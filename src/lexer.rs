@@ -57,6 +57,11 @@ pub enum TokenKind {
     Question,
     Amp,
     Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
 
     Eof,
 }
@@ -245,6 +250,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             Some(b">=") => Some(TokenKind::GtEq),
             Some(b"&&") => Some(TokenKind::AndAnd),
             Some(b"||") => Some(TokenKind::OrOr),
+            Some(b"+=") => Some(TokenKind::PlusEq),
+            Some(b"-=") => Some(TokenKind::MinusEq),
+            Some(b"*=") => Some(TokenKind::StarEq),
+            Some(b"/=") => Some(TokenKind::SlashEq),
+            Some(b"%=") => Some(TokenKind::PercentEq),
             _ => None,
         };
         if let Some(kind) = two_kind {

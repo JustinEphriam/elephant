@@ -374,6 +374,25 @@ impl Parser {
                             value,
                             span,
                         });
+                    } else if let Some(op) = self.eat_compound_assign_op() {
+                        let lhs_expr = expr.clone();
+                        let target = expr_to_assign_target(expr)?;
+                        let rhs = self.parse_expr(0)?;
+                        let value_span = lhs_expr.span.merge(rhs.span);
+                        let span = target.span.merge(rhs.span);
+                        let value = Expr {
+                            kind: ExprKind::Binary {
+                                op,
+                                lhs: Box::new(lhs_expr),
+                                rhs: Box::new(rhs),
+                            },
+                            span: value_span,
+                        };
+                        stmts.push(Stmt::Assign {
+                            target,
+                            value,
+                            span,
+                        });
                     } else if self.check(&TokenKind::RBrace) {
                         tail = Some(Box::new(expr));
                     } else {
@@ -389,6 +408,19 @@ impl Parser {
             tail,
             span: lbrace.merge(rbrace),
         })
+    }
+
+    fn eat_compound_assign_op(&mut self) -> Option<BinaryOp> {
+        let op = match self.peek().kind {
+            TokenKind::PlusEq => BinaryOp::Add,
+            TokenKind::MinusEq => BinaryOp::Sub,
+            TokenKind::StarEq => BinaryOp::Mul,
+            TokenKind::SlashEq => BinaryOp::Div,
+            TokenKind::PercentEq => BinaryOp::Mod,
+            _ => return None,
+        };
+        self.advance();
+        Some(op)
     }
 
     fn parse_let_stmt(&mut self) -> Result<Stmt, Diagnostic> {

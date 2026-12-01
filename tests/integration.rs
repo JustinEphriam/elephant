@@ -2186,3 +2186,109 @@ pub fn main() -> Nil {
         "cannot borrow immutable variable `a` as `mut`",
     );
 }
+
+#[test]
+fn compound_assignment_operators_asan() {
+    let src = r#"
+type Inner {
+  Inner(val: Int, scale: Float)
+}
+
+type Outer {
+  Outer(inner: Inner)
+}
+
+fn bump(x: mut Int, delta: Int) -> Nil {
+  x += delta
+}
+
+pub fn main() -> Nil {
+  let mut a = 10
+  a += 5
+  a -= 3
+  a *= 2 + 1
+  a /= 4
+  a %= 5
+
+  let mut f = 2.0
+  f += 3.0
+  f -= 1.0
+  f *= 2.5
+  f /= 2.0
+
+  let mut p = 7
+  bump(mut p, 8)
+
+  let mut o = Outer(Inner(4, 1.5))
+  o.inner.val += 5
+  o.inner.val *= 2 + 1
+  o.inner.val -= 2
+  o.inner.scale += 0.5
+
+  let mut i = 0
+  let mut sum = 0
+  while i < 5 {
+    sum += i
+    i += 1
+  }
+  while i > 2 {
+    i -= 1
+  }
+
+  io.println(
+    int.to_string(a)
+      <> "," <> float.format(f, 1)
+      <> "," <> int.to_string(p)
+      <> "," <> int.to_string(o.inner.val)
+      <> "," <> float.format(o.inner.scale, 1)
+      <> "," <> int.to_string(sum)
+      <> "," <> int.to_string(i),
+  )
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "compound_assign.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "compound_assign.elph");
+    assert_eq!(out, "4,5.0,15,25,2.0,10,2\n");
+}
+
+#[test]
+fn negative_compound_assign_immutable() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let i = 0
+  i += 1
+}
+"#,
+        "cannot mutate immutable variable",
+    );
+}
+
+#[test]
+fn negative_compound_assign_shared_borrow() {
+    assert_compile_error(
+        r#"
+fn f(x: &Int) -> Nil {
+  x += 1
+}
+
+pub fn main() -> Nil {
+  f(&1)
+}
+"#,
+        "cannot mutate through shared",
+    );
+}
+
+#[test]
+fn negative_compound_assign_string() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "a"
+  s += "b"
+}
+"#,
+        "arithmetic operator requires",
+    );
+}

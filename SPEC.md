@@ -22,7 +22,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
-  - Borrows / Assignment: `&`, `mut`, `=`
+  - Borrows / Assignment: `&`, `mut`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
   - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `,`, `:`, `.`, `->`
 - **Newline Rules (No Semicolons)**:
@@ -103,7 +103,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 ### 3.1 `let`, `let mut`, and Top-Level `const`
 - `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants and `pub const` across packages).
 - `let x = expr` creates an immutable binding.
-- `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`) or borrowed exclusively (`mut x`).
+- `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`, or compound updates `+=`, `-=`, `*=`, `/=`, `%=` on mutable bindings/fields) or borrowed exclusively (`mut x`).
 - Shadowing with `let` is allowed (and creates a distinct variable binding):
   ```gleam
   let v = vec.new()
@@ -177,7 +177,7 @@ Within a single call expression:
 let mut i = 0
 while i < 5 {
   vec.push(mut nums, i)
-  i = i + 1
+  i += 1
 }
 
 for j in 0..5 {
