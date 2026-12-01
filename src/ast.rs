@@ -174,6 +174,11 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<CaseArm>,
     },
+    If {
+        cond: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<Expr>>,
+    },
     Block(Block),
     Spawn(Block),
     ThreadScope(Block),

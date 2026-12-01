@@ -742,6 +742,7 @@ impl Parser {
                 let value = if self.check(&TokenKind::RBrace)
                     || self.check(&TokenKind::Comma)
                     || self.check(&TokenKind::RParen)
+                    || self.check(&TokenKind::Else)
                     || self.check(&TokenKind::Eof)
                     || self.peek().newline_before
                 {
@@ -756,11 +757,44 @@ impl Parser {
                 })
             }
             TokenKind::Case => self.parse_case_expr(),
+            TokenKind::If => self.parse_if_expr(),
             other => Err(Diagnostic::new(
                 format!("unexpected token {:?} in expression", other),
                 tok.span,
             )),
         }
+    }
+
+    fn parse_if_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.expect(&TokenKind::If, "`if`")?.span;
+        let cond = self.parse_expr(0)?;
+        let then_branch = self.parse_block()?;
+        let mut end = then_branch.span;
+        let else_branch = if self.eat(&TokenKind::Else) {
+            if self.check(&TokenKind::If) {
+                let nested = self.parse_if_expr()?;
+                end = nested.span;
+                Some(Box::new(nested))
+            } else {
+                let else_block = self.parse_block()?;
+                let bspan = else_block.span;
+                end = bspan;
+                Some(Box::new(Expr {
+                    kind: ExprKind::Block(else_block),
+                    span: bspan,
+                }))
+            }
+        } else {
+            None
+        };
+        Ok(Expr {
+            kind: ExprKind::If {
+                cond: Box::new(cond),
+                then_branch,
+                else_branch,
+            },
+            span: start.merge(end),
+        })
     }
 
     fn parse_case_expr(&mut self) -> Result<Expr, Diagnostic> {

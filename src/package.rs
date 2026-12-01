@@ -668,6 +668,23 @@ impl<'a> Rewriter<'a> {
                     arms: rarms,
                 }
             }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let rcond = self.rewrite_expr(cond)?;
+                let rthen = self.rewrite_block(then_branch)?;
+                let relse = match else_branch {
+                    Some(eb) => Some(Box::new(self.rewrite_expr(eb)?)),
+                    None => None,
+                };
+                ExprKind::If {
+                    cond: Box::new(rcond),
+                    then_branch: rthen,
+                    else_branch: relse,
+                }
+            }
             ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b)?),
             ExprKind::Spawn(b) => ExprKind::Spawn(self.rewrite_block(b)?),
             ExprKind::ThreadScope(b) => ExprKind::ThreadScope(self.rewrite_block(b)?),
@@ -857,6 +874,17 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
                 shift_span(&mut arm.span, off);
                 shift_pattern_spans(&mut arm.pattern, off);
                 shift_expr_spans(&mut arm.body, off);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            shift_expr_spans(cond, off);
+            shift_block_spans(then_branch, off);
+            if let Some(eb) = else_branch {
+                shift_expr_spans(eb, off);
             }
         }
         ExprKind::Block(b) | ExprKind::Spawn(b) | ExprKind::ThreadScope(b) => {

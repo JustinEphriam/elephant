@@ -6,7 +6,7 @@ syn case match
 
 syn keyword elephantStorage      pub mut
 syn keyword elephantKeyword      fn type let return import spawn
-syn keyword elephantConditional  case
+syn keyword elephantConditional  case if else
 syn keyword elephantRepeat       while break continue
 syn keyword elephantBoolean      True False
 syn keyword elephantNil          Nil

@@ -1470,6 +1470,11 @@ impl<'a> Checker<'a> {
                 self.check_constructor(name, args, expr.span)
             }
             ExprKind::Case { scrutinee, arms } => self.check_case(scrutinee, arms, expr.span),
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.check_if(cond, then_branch, else_branch.as_deref(), expr.span),
             ExprKind::Block(block) => {
                 let tb = self.check_block(block, None)?;
                 let ty = tb.ty.clone();
@@ -2039,6 +2044,54 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn check_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&Expr>,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let cond_t = self.check_expr(cond)?;
+        self.unifier.unify(&Type::Bool, &cond_t.ty, cond_t.span)?;
+
+        if let Some(eb) = else_branch {
+            let res_ty = self.unifier.fresh_var();
+            let then_t = self.check_block(then_branch, None)?;
+            if let Some(tail) = &then_t.tail {
+                self.reject_raw_borrow_expr(tail)?;
+            }
+            self.unifier.unify(&res_ty, &then_t.ty, then_t.span)?;
+            let else_t = self.check_expr(eb)?;
+            self.reject_raw_borrow_expr(&else_t)?;
+            self.unifier.unify(&res_ty, &else_t.ty, else_t.span)?;
+            let final_ty = if typed_block_diverges(&then_t) && typed_expr_diverges(&else_t) {
+                Type::Never
+            } else {
+                res_ty
+            };
+            Ok(TypedExpr {
+                kind: TypedExprKind::If {
+                    cond: Box::new(cond_t),
+                    then_branch: then_t,
+                    else_branch: Some(Box::new(else_t)),
+                },
+                ty: final_ty,
+                span,
+            })
+        } else {
+            let then_t = self.check_block(then_branch, Some(&Type::Nil))?;
+            Ok(TypedExpr {
+                kind: TypedExprKind::If {
+                    cond: Box::new(cond_t),
+                    then_branch: then_t,
+                    else_branch: None,
+                },
+                ty: Type::Nil,
+                span,
+            })
+        }
+    }
+
     fn check_case(
         &mut self,
         scrutinee: &Expr,
@@ -2415,6 +2468,17 @@ impl<'a> Checker<'a> {
                     self.resolve_expr(&mut arm.body)?;
                 }
             }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.resolve_expr(cond)?;
+                self.resolve_block(then_branch)?;
+                if let Some(eb) = else_branch {
+                    self.resolve_expr(eb)?;
+                }
+            }
             TypedExprKind::Block(b) => self.resolve_block(b)?,
             TypedExprKind::Spawn { captures, body } => {
                 self.resolve_block(body)?;
@@ -2584,6 +2648,17 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
                 fix_owned_modes_in_expr(&mut arm.body, to_owned);
             }
         }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            fix_owned_modes_in_expr(cond, to_owned);
+            fix_owned_modes_in_block(then_branch, to_owned);
+            if let Some(eb) = else_branch {
+                fix_owned_modes_in_expr(eb, to_owned);
+            }
+        }
         TypedExprKind::Block(b) | TypedExprKind::ThreadScope { body: b } => {
             fix_owned_modes_in_block(b, to_owned);
         }
@@ -2604,6 +2679,15 @@ fn typed_expr_diverges(expr: &TypedExpr) -> bool {
         TypedExprKind::Case {
             scrutinee, arms, ..
         } => typed_expr_diverges(scrutinee) || arms.iter().all(|a| typed_expr_diverges(&a.body)),
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            typed_expr_diverges(cond)
+                || (typed_block_diverges(then_branch)
+                    && else_branch.as_ref().is_some_and(|e| typed_expr_diverges(e)))
+        }
         TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::FieldAccess { target: inner, .. } => typed_expr_diverges(inner),
         TypedExprKind::Binary { op, lhs, rhs, .. } => {

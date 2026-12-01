@@ -1545,3 +1545,117 @@ pub fn main() -> Nil {
     let out = run_c_with_optional_asan(&c_src, "diverging_exprs.elph");
     assert_eq!(out, "42\nbad:checked_nope\nnonpos:-5\n1509\n11\n22\n77\n");
 }
+
+#[test]
+fn if_else_expressions_and_drop_flags_asan() {
+    let src = r#"
+fn consume(s: String) -> Nil {
+  io.println("consumed=" <> s)
+}
+
+fn classify(n: Int) -> String {
+  if n < 0 {
+    "neg" <> "_val"
+  } else if n == 0 {
+    "zero" <> "_val"
+  } else {
+    "pos" <> "_val"
+  }
+}
+
+fn maybe_move(flag: Bool) -> Nil {
+  let s = "heap_" <> "item"
+  if flag {
+    consume(s)
+  }
+  if !flag {
+    io.println("kept")
+  }
+}
+
+fn early_ret_then_use(flag: Bool) -> String {
+  let s = "alive_" <> "str"
+  if flag {
+    return "early_" <> s
+  }
+  s
+}
+
+fn loop_with_if(n: Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    i = i + 1
+    if i == 2 {
+      continue
+    }
+    if i == 5 {
+      break
+    }
+    acc = acc + i
+  }
+  acc
+}
+
+pub fn main() -> Nil {
+  io.println(classify(-1))
+  io.println(classify(0))
+  io.println(classify(3))
+  maybe_move(True)
+  maybe_move(False)
+  io.println(early_ret_then_use(True))
+  io.println(early_ret_then_use(False))
+  io.println_int(loop_with_if(10))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "if_else.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "if_else.elph");
+    assert_eq!(
+        out,
+        "neg_val\nzero_val\npos_val\nconsumed=heap_item\nkept\nearly_alive_str\nalive_str\n8\n"
+    );
+}
+
+#[test]
+fn negative_if_without_else_non_nil() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = if True { 42 }
+}
+"#,
+        "type mismatch: expected `Nil`, found `Int`",
+    );
+}
+
+#[test]
+fn negative_if_branch_type_mismatch() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = if True { 1 } else { "no" }
+}
+"#,
+        "type mismatch: expected `Int`, found `String`",
+    );
+}
+
+#[test]
+fn negative_use_after_conditional_if_move() {
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let s = "abc"
+  if True {
+    take(s)
+  }
+  io.println(&s)
+}
+"#,
+        "use of partially moved value `s`",
+    );
+}

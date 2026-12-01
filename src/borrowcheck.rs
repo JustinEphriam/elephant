@@ -147,6 +147,11 @@ pub enum CheckedExprKind {
         scrutinee_moves_var: Option<VarId>,
         arms: Vec<CheckedCaseArm>,
     },
+    If {
+        cond: Box<CheckedExpr>,
+        then_branch: CheckedBlock,
+        else_branch: Option<Box<CheckedExpr>>,
+    },
     Block(CheckedBlock),
     Spawn {
         mono_id: u32,
@@ -780,6 +785,11 @@ impl<'a> BorrowChecker<'a> {
                 scrutinee_var,
                 arms,
             } => self.check_case(scrutinee, *scrutinee_borrowed, *scrutinee_var, arms)?,
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.check_if(cond, then_branch, else_branch.as_deref())?,
             TypedExprKind::Block(b) => CheckedExprKind::Block(self.check_block(b)?),
             TypedExprKind::Spawn { captures, body } => self.check_spawn(captures, body)?,
             TypedExprKind::ThreadScope { body } => {
@@ -1099,7 +1109,6 @@ impl<'a> BorrowChecker<'a> {
         }
 
         let base_vars = self.vars.clone();
-        let tracked_outer_ids: Vec<VarId> = base_vars.keys().copied().collect();
 
         let mut arm_results = Vec::with_capacity(arms.len());
         let mut post_states: Vec<Option<HashMap<VarId, VarState>>> = Vec::with_capacity(arms.len());
@@ -1130,58 +1139,7 @@ impl<'a> BorrowChecker<'a> {
             });
         }
 
-        self.vars = base_vars;
-        let non_div: Vec<&HashMap<VarId, VarState>> =
-            post_states.iter().filter_map(|s| s.as_ref()).collect();
-
-        if !non_div.is_empty() {
-            for id in tracked_outer_ids {
-                let mut any_owned = false;
-                let mut any_moved_span: Option<Span> = None;
-                let mut all_moved = true;
-
-                for st_map in &non_div {
-                    if let Some(vs) = st_map.get(&id) {
-                        match vs.state {
-                            OwnershipState::Owned => {
-                                any_owned = true;
-                                all_moved = false;
-                            }
-                            OwnershipState::Moved(sp) => {
-                                if any_moved_span.is_none() {
-                                    any_moved_span = Some(sp);
-                                }
-                            }
-                            OwnershipState::MaybeMoved(sp) => {
-                                all_moved = false;
-                                if any_moved_span.is_none() {
-                                    any_moved_span = Some(sp);
-                                }
-                            }
-                            OwnershipState::SharedBorrow | OwnershipState::MutBorrow => {
-                                all_moved = false;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(vs) = self.vars.get_mut(&id) {
-                    if all_moved {
-                        if let Some(sp) = any_moved_span {
-                            vs.state = OwnershipState::Moved(sp);
-                        }
-                    } else if any_owned && any_moved_span.is_some() {
-                        vs.state = OwnershipState::MaybeMoved(any_moved_span.unwrap());
-                        self.drop_flag_vars.insert(id);
-                    } else if let Some(sp) = any_moved_span {
-                        if matches!(vs.state, OwnershipState::Owned | OwnershipState::MaybeMoved(_)) {
-                            vs.state = OwnershipState::MaybeMoved(sp);
-                            self.drop_flag_vars.insert(id);
-                        }
-                    }
-                }
-            }
-        }
+        self.merge_branch_states(base_vars, &post_states);
 
         if scrutinee_borrowed {
             if let Some(vid) = scrutinee_var {
@@ -1197,6 +1155,105 @@ impl<'a> BorrowChecker<'a> {
             scrutinee_moves_var,
             arms: arm_results,
         })
+    }
+
+    fn check_if(
+        &mut self,
+        cond: &TypedExpr,
+        then_branch: &TypedBlock,
+        else_branch: Option<&TypedExpr>,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let cond_c = self.check_expr_move(cond)?;
+        let base_vars = self.vars.clone();
+
+        let then_c = self.check_block(then_branch)?;
+        let post_then = if block_diverges(&then_c) {
+            None
+        } else {
+            Some(self.vars.clone())
+        };
+
+        let (else_c, post_else) = if let Some(eb) = else_branch {
+            self.vars = base_vars.clone();
+            let ec = self.check_expr_move(eb)?;
+            let pe = if expr_diverges(&ec) {
+                None
+            } else {
+                Some(self.vars.clone())
+            };
+            (Some(Box::new(ec)), pe)
+        } else {
+            (None, Some(base_vars.clone()))
+        };
+
+        self.merge_branch_states(base_vars, &[post_then, post_else]);
+
+        Ok(CheckedExprKind::If {
+            cond: Box::new(cond_c),
+            then_branch: then_c,
+            else_branch: else_c,
+        })
+    }
+
+    fn merge_branch_states(
+        &mut self,
+        base_vars: HashMap<VarId, VarState>,
+        post_states: &[Option<HashMap<VarId, VarState>>],
+    ) {
+        let tracked_outer_ids: Vec<VarId> = base_vars.keys().copied().collect();
+        self.vars = base_vars;
+        let non_div: Vec<&HashMap<VarId, VarState>> =
+            post_states.iter().filter_map(|s| s.as_ref()).collect();
+
+        if non_div.is_empty() {
+            return;
+        }
+        for id in tracked_outer_ids {
+            let mut any_owned = false;
+            let mut any_moved_span: Option<Span> = None;
+            let mut all_moved = true;
+
+            for st_map in &non_div {
+                if let Some(vs) = st_map.get(&id) {
+                    match vs.state {
+                        OwnershipState::Owned => {
+                            any_owned = true;
+                            all_moved = false;
+                        }
+                        OwnershipState::Moved(sp) => {
+                            if any_moved_span.is_none() {
+                                any_moved_span = Some(sp);
+                            }
+                        }
+                        OwnershipState::MaybeMoved(sp) => {
+                            all_moved = false;
+                            if any_moved_span.is_none() {
+                                any_moved_span = Some(sp);
+                            }
+                        }
+                        OwnershipState::SharedBorrow | OwnershipState::MutBorrow => {
+                            all_moved = false;
+                        }
+                    }
+                }
+            }
+
+            if let Some(vs) = self.vars.get_mut(&id) {
+                if all_moved {
+                    if let Some(sp) = any_moved_span {
+                        vs.state = OwnershipState::Moved(sp);
+                    }
+                } else if any_owned && any_moved_span.is_some() {
+                    vs.state = OwnershipState::MaybeMoved(any_moved_span.unwrap());
+                    self.drop_flag_vars.insert(id);
+                } else if let Some(sp) = any_moved_span {
+                    if matches!(vs.state, OwnershipState::Owned | OwnershipState::MaybeMoved(_)) {
+                        vs.state = OwnershipState::MaybeMoved(sp);
+                        self.drop_flag_vars.insert(id);
+                    }
+                }
+            }
+        }
     }
 
     fn bind_pattern(&mut self, pat: &TypedPattern, borrowed: bool) -> Result<CheckedPattern, Diagnostic> {
@@ -1259,6 +1316,15 @@ pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
         CheckedExprKind::Case {
             scrutinee, arms, ..
         } => expr_diverges(scrutinee) || arms.iter().all(|a| expr_diverges(&a.body)),
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_diverges(cond)
+                || (block_diverges(then_branch)
+                    && else_branch.as_ref().is_some_and(|e| expr_diverges(e)))
+        }
         CheckedExprKind::Unary { expr: inner, .. }
         | CheckedExprKind::FieldAccess { target: inner, .. } => expr_diverges(inner),
         CheckedExprKind::Binary { op, lhs, rhs, .. } => {

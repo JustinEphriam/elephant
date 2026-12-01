@@ -518,6 +518,25 @@ fn collect_from_expr(
                 );
             }
         }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_block(
+                then_branch,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+            );
+            if let Some(eb) = else_branch {
+                collect_from_expr(eb, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+        }
         CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
             collect_from_block(b, env, seen, visited_fns, queue, spawns, next_spawn_id);
         }
@@ -802,6 +821,15 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
                     span: arm.span,
                 })
                 .collect(),
+        },
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => CheckedExprKind::If {
+            cond: Box::new(subst_expr(cond, sub)),
+            then_branch: subst_block(then_branch, sub),
+            else_branch: else_branch.as_ref().map(|eb| Box::new(subst_expr(eb, sub))),
         },
         CheckedExprKind::Block(b) => CheckedExprKind::Block(subst_block(b, sub)),
         CheckedExprKind::ThreadScope { body } => CheckedExprKind::ThreadScope {

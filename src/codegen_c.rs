@@ -1717,6 +1717,41 @@ impl<'a> Codegen<'a> {
                 buf,
                 depth,
             ),
+            CheckedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cval = self.emit_expr(cond, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(cond) {
+                    return "el_nil()".into();
+                }
+                let res = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {{0}};", c_type_name(&expr.ty), res).unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "if ({}) {{", cval).unwrap();
+                let then_val =
+                    self.emit_block_contents(then_branch, drop_flags, ret_sink, buf, depth + 1);
+                if !block_diverges(then_branch) {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", res, then_val).unwrap();
+                }
+                Self::indent(buf, depth);
+                if let Some(eb) = else_branch {
+                    writeln!(buf, "}} else {{").unwrap();
+                    let else_val = self.emit_expr(eb, drop_flags, ret_sink, buf, depth + 1);
+                    if !expr_diverges(eb) {
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "{} = {};", res, else_val).unwrap();
+                    }
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                } else {
+                    writeln!(buf, "}}").unwrap();
+                }
+                res
+            }
             CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
                 let res = self.fresh_tmp();
                 Self::indent(buf, depth);

@@ -594,6 +594,11 @@ pub enum TypedExprKind {
         scrutinee_var: Option<VarId>,
         arms: Vec<TypedCaseArm>,
     },
+    If {
+        cond: Box<TypedExpr>,
+        then_branch: TypedBlock,
+        else_branch: Option<Box<TypedExpr>>,
+    },
     Block(TypedBlock),
     Spawn {
         captures: Vec<TypedSpawnCapture>,

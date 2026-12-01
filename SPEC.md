@@ -14,7 +14,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
 - **Keywords**:
-  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `while`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - String concatenation: `<>`
@@ -156,7 +156,11 @@ Within a single call expression:
 
 ## 5. Control Flow & Pattern Matching
 
-### 5.1 `case` Expressions
+### 5.1 `if` / `else` Expressions
+- `if cond { ... } else { ... }` and `else if` chains evaluate to the common type of their branches.
+- `if cond { ... }` without `else` requires the body to have type `Nil` (or `Never`) and evaluates to `Nil`.
+
+### 5.2 `case` Expressions
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` covers `Some(_)` without a two-level `case`).
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
