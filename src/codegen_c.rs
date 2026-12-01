@@ -2440,6 +2440,35 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::WgAdd => format!("el_wg_add({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::WgDone => format!("el_wg_done({})", c_args[0]),
                 BuiltinFn::WgWait => format!("el_wg_wait({})", c_args[0]),
+                BuiltinFn::MemSwap => {
+                    let cty = c_type_name(&type_args[0]);
+                    let p0 = self.fresh_tmp();
+                    let p1 = self.fresh_tmp();
+                    let sw = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", cty, p0, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", cty, p1, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = *{};", cty, sw, p0).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "*{} = *{};", p0, p1).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "*{} = {};", p1, sw).unwrap();
+                    "el_nil()".into()
+                }
+                BuiltinFn::MemReplace => {
+                    let cty = c_type_name(&type_args[0]);
+                    let p0 = self.fresh_tmp();
+                    let old = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", cty, p0, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = *{};", cty, old, p0).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "*{} = {};", p0, c_args[1]).unwrap();
+                    old
+                }
             },
         };
 

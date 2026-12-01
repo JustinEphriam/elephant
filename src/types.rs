@@ -366,6 +366,8 @@ impl TypeEnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinFn {
     Clone,
+    MemSwap,
+    MemReplace,
     VecNew,
     VecPush,
     VecWith,

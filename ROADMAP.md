@@ -20,7 +20,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Container place borrows (`&v[i]`, `mut v[i]`, `case &m[&k]`) checked under the same freezing and aliasing rules as record fields, eliminating most `vec.get_clone` / `map.get_clone` calls.
 - [ ] **Borrow-only second-class views (`StrView`, `Slice(a)`)**
   - Second-class contiguous views (`ptr + len`) usable strictly as function parameters (never stored in structs or returned), enabling zero-copy lexing/parsing down call chains with zero `'a` lifetimes.
-- [ ] **Ownership movement helpers (`mem.swap`, `mem.replace`)**
+- [x] **Ownership movement helpers (`mem.swap`, `mem.replace`)**
   - `mem.swap(mut a, mut b)` and `mem.replace(mut place, new_val) -> old_val` to swap/extract owned Move values out of `mut` bindings or struct fields without cloning.
 - [ ] **Second-class (non-escaping) closures**
   - Inline anonymous functions (`fn(a, b) { ... }`) permitted as function-call arguments only (e.g., `vec.sort_by(mut v, fn(a, b) { ... })`), able to borrow `&` / `mut` outer locals with zero heap allocation and zero lifetimes.

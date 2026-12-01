@@ -14,7 +14,7 @@ syn keyword elephantBuiltinType  Int Float Bool String Vec Box Map Thread Chan W
 syn keyword elephantBuiltinCtor  Some None Ok Err DirEntry
 syn keyword elephantBuiltin      clone
 
-syn match elephantModule "\v<(vec|box|str|io|int|float|bool|fs|os|map|time|thread|chan|wg)>\ze\."
+syn match elephantModule "\v<(vec|box|str|io|int|float|bool|fs|os|map|time|thread|chan|wg|mem)>\ze\."
 
 syn match elephantFnName "\v<fn>\s+\zs[a-z_][a-zA-Z0-9_]*"
 syn match elephantFnCall "\v<[a-z_][a-zA-Z0-9_]*>\ze\("

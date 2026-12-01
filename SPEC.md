@@ -214,6 +214,9 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 ## 6. Standard Built-ins (v0.1)
 
 - `clone(x: &a) -> a`
+- **Memory movement (`mem`)**:
+  - `mem.swap(a: mut a, b: mut a) -> Nil` *(swaps two non-overlapping `mut` places without cloning)*
+  - `mem.replace(place: mut a, val: a) -> a` *(replaces `place` with `val` and returns the previous value)*
 - **Vectors (`vec`)**:
   - `vec.new() -> Vec(a)`
   - `vec.push(v: mut Vec(a), item: a) -> Nil`

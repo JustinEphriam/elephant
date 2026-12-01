@@ -491,6 +491,22 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     };
 
     add("clone", vec!["a"], vec![(ParamMode::Ref, a())], a(), BuiltinFn::Clone, None);
+    add(
+        "mem.swap",
+        vec!["a"],
+        vec![(ParamMode::Mut, a()), (ParamMode::Mut, a())],
+        Type::Nil,
+        BuiltinFn::MemSwap,
+        None,
+    );
+    add(
+        "mem.replace",
+        vec!["a"],
+        vec![(ParamMode::Mut, a()), (ParamMode::Owned, a())],
+        a(),
+        BuiltinFn::MemReplace,
+        None,
+    );
 
     add("vec.new", vec!["a"], vec![], vec_a(), BuiltinFn::VecNew, None);
     add(

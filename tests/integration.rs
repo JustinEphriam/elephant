@@ -2108,3 +2108,81 @@ pub fn main() -> Nil {
         err
     );
 }
+
+#[test]
+fn mem_swap_and_replace_asan() {
+    let src = r#"
+type PairStr {
+  PairStr(left: String, right: String)
+}
+
+type State {
+  State(buf: String, items: Vec(String))
+}
+
+fn take_and_reset(st: mut State) -> String {
+  mem.replace(mut st.buf, "reset_" <> "buf")
+}
+
+pub fn main() -> Nil {
+  let mut a = "first_" <> "val"
+  let mut b = "second_" <> "val"
+  mem.swap(mut a, mut b)
+
+  let mut n1 = 10
+  let mut n2 = 20
+  mem.swap(mut n1, mut n2)
+
+  let mut p = PairStr("left_" <> "x", "right_" <> "y")
+  mem.swap(mut p.left, mut p.right)
+
+  let mut v1 = vec.new()
+  vec.push(mut v1, "one_" <> "1")
+  let mut v2 = vec.new()
+  vec.push(mut v2, "two_" <> "2")
+  vec.push(mut v2, "two_" <> "3")
+  mem.swap(mut v1, mut v2)
+
+  let mut st = State("init_" <> "buf", v1)
+  let prev_local = mem.replace(mut a, "new_" <> "a")
+  let prev_field = take_and_reset(mut st)
+
+  io.println(a <> "|" <> b <> "|" <> prev_local)
+  io.println(p.left <> "|" <> p.right)
+  io.println(prev_field <> "|" <> st.buf)
+  io.println(int.to_string(n1) <> "," <> int.to_string(n2) <> "," <> int.to_string(vec.len(&st.items)) <> "," <> int.to_string(vec.len(&v2)))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "mem_helpers.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "mem_helpers.elph");
+    assert_eq!(
+        out,
+        "new_a|first_val|second_val\nright_y|left_x\ninit_buf|reset_buf\n20,10,2,1\n"
+    );
+}
+
+#[test]
+fn negative_mem_swap_aliasing() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = "x"
+  mem.swap(mut a, mut a)
+}
+"#,
+        "cannot borrow `a` as `mut` while it or an overlapping field is also used in the same call",
+    );
+}
+
+#[test]
+fn negative_mem_replace_immutable() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = "x"
+  let _ = mem.replace(mut a, "y")
+}
+"#,
+        "cannot borrow immutable variable `a` as `mut`",
+    );
+}
