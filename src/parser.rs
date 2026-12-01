@@ -641,6 +641,13 @@ impl Parser {
                         span,
                     },
                 };
+            } else if self.eat(&TokenKind::Question) {
+                let end = self.prev_span();
+                let span = expr.span.merge(end);
+                expr = Expr {
+                    kind: ExprKind::Try(Box::new(expr)),
+                    span,
+                };
             } else {
                 break;
             }

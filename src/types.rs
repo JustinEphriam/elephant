@@ -568,6 +568,12 @@ pub struct TypedExpr {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryKind {
+    Result,
+    Option,
+}
+
 #[derive(Debug, Clone)]
 pub enum TypedExprKind {
     Int(i64),
@@ -583,6 +589,11 @@ pub enum TypedExprKind {
     Unary {
         op: UnaryOp,
         expr: Box<TypedExpr>,
+    },
+    Try {
+        expr: Box<TypedExpr>,
+        kind: TryKind,
+        ret_type: Type,
     },
     Binary {
         op: BinaryOp,

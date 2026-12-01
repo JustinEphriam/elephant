@@ -1667,6 +1667,55 @@ impl<'a> Codegen<'a> {
                     UnaryOp::Not => format!("(!({}))", iv),
                 }
             }
+            CheckedExprKind::Try {
+                expr: inner,
+                kind,
+                ret_type,
+                early_drops,
+            } => {
+                let val = self.emit_expr(inner, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(inner) {
+                    return "el_nil()".into();
+                }
+                let tmp = self.fresh_tmp();
+                let ok_tmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&inner.ty), tmp, val).unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "if ({}.tag != 0) {{", tmp).unwrap();
+                let ret_tmp = self.fresh_tmp();
+                let rcty = c_type_name(ret_type);
+                Self::indent(buf, depth + 1);
+                match kind {
+                    TryKind::Result => {
+                        writeln!(
+                            buf,
+                            "{} {} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {}.data.v1.f0 }} }} }};",
+                            rcty, ret_tmp, rcty, tmp
+                        )
+                        .unwrap();
+                    }
+                    TryKind::Option => {
+                        writeln!(buf, "{} {} = ({}){{ .tag = 1 }};", rcty, ret_tmp, rcty).unwrap();
+                    }
+                }
+                self.emit_active_temp_drops(buf, depth + 1);
+                self.emit_drops(early_drops, drop_flags, buf, depth + 1);
+                if let Some(sink) = ret_sink {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", sink, ret_tmp).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "return NULL;").unwrap();
+                } else {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "return {};", ret_tmp).unwrap();
+                }
+                Self::indent(buf, depth);
+                writeln!(buf, "}}").unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {}.data.v0.f0;", c_type_name(&expr.ty), ok_tmp, tmp).unwrap();
+                ok_tmp
+            }
             CheckedExprKind::Binary {
                 op,
                 lhs,

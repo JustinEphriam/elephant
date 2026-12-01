@@ -53,6 +53,7 @@ pub enum TokenKind {
     Slash,
     Percent,
     Bang,
+    Question,
     Amp,
     Eq,
 
@@ -271,6 +272,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b'/' => TokenKind::Slash,
             b'%' => TokenKind::Percent,
             b'!' => TokenKind::Bang,
+            b'?' => TokenKind::Question,
             b'&' => TokenKind::Amp,
             b'=' => TokenKind::Eq,
             other => {

@@ -23,6 +23,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment: `&`, `mut`, `=`
+  - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `,`, `:`, `.`, `->`
 - **Newline Rules (No Semicolons)**:
   Statements do not require semicolons. To avoid ambiguity across lines:
@@ -197,8 +198,12 @@ for owned in items {
 - Loop-local Move variables are dropped at the end of every iteration.
 - `break` and `continue` are diverging expressions (`Never`) that exit or advance the innermost loop, automatically dropping all live loop-local Move variables before jumping. They can appear directly as `case` arm bodies (`None -> break`, `None -> continue`).
 
-### 5.4 `return`
+### 5.4 `return` and Error Propagation (`?`)
 `return expr` (or `return` for `Nil`) is a diverging expression (`Never`) that exits the current function after evaluating `expr` and dropping all still-live local Move variables across all enclosing scopes. It can be used directly in `case` arm bodies (`Err(e) -> return Err(e)`).
+
+Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
+- On `Ok(v)` / `Some(v)`, evaluates to `v`.
+- On `Err(e)` / `None`, drops any active expression temporaries and all still-live local Move variables, then returns `Err(e)` / `None` from the enclosing function (or `spawn` block).
 
 ### 5.5 Pipe Operator (`|>`)
 `a |> f(b)` desugars to `f(a, b)` and `a |> f` desugars to `f(a)`. Works seamlessly with owned move pipelines (`vec.new() |> vec.with(1) |> vec.with(2)`).

@@ -1825,3 +1825,167 @@ pub fn main() -> Nil {
         "cannot move outer variable `s` inside a loop",
     );
 }
+
+#[test]
+fn try_operator_result_and_option_asan() {
+    let src = r#"
+type Pair {
+  Pair(first: String, second: String)
+}
+
+type Holder {
+  Holder(text: String, count: Int)
+}
+
+fn ok_str(s: &String) -> Result(String, String) {
+  Ok(clone(s) <> "_ok")
+}
+
+fn fail_str(msg: &String) -> Result(String, String) {
+  Err("err:" <> clone(msg))
+}
+
+fn get_holder(flag: Bool) -> Result(Holder, String) {
+  if flag {
+    Ok(Holder("held_" <> "value", 10))
+  } else {
+    Err("no_" <> "holder")
+  }
+}
+
+fn make_pair(fail_second: Bool) -> Result(Pair, String) {
+  let guard = "live_" <> "local"
+  let p = Pair(
+    ok_str(&guard)?,
+    if fail_second { fail_str(&"second")? } else { ok_str(&"second")? },
+  )
+  Ok(p)
+}
+
+fn parse_and_sum(inputs: Vec(String)) -> Result(Int, String) {
+  let mut sum = 0
+  for s in inputs {
+    let n = int.parse(&s)?
+    sum = sum + n
+  }
+  Ok(sum)
+}
+
+fn option_chain(flag: Bool) -> Option(Int) {
+  let keep = "opt_" <> "guard"
+  let opt_h = if flag { Some(Holder(keep, 10)) } else { None }
+  let c = opt_h?.count
+  Some(c + 9)
+}
+
+pub fn main() -> Nil {
+  case make_pair(False) {
+    Ok(Pair(a, b)) -> io.println(a <> "|" <> b)
+    Err(e) -> io.println(&e)
+  }
+  case make_pair(True) {
+    Ok(Pair(a, b)) -> io.println(a <> "|" <> b)
+    Err(e) -> io.println(&e)
+  }
+
+  let h_len = case get_holder(True) {
+    Ok(h) -> str.len(&h.text)
+    Err(_) -> -1
+  }
+  io.println_int(h_len)
+
+  let mut good = vec.new()
+  vec.push(mut good, "10")
+  vec.push(mut good, "20")
+  vec.push(mut good, "30")
+  case parse_and_sum(good) {
+    Ok(v) -> io.println_int(v)
+    Err(e) -> io.println(&e)
+  }
+
+  let mut bad = vec.new()
+  vec.push(mut bad, "5" <> "")
+  vec.push(mut bad, "oops" <> "_num")
+  vec.push(mut bad, "99" <> "_tail")
+  case parse_and_sum(bad) {
+    Ok(v) -> io.println_int(v)
+    Err(e) -> io.println(&e)
+  }
+
+  case option_chain(True) {
+    Some(n) -> io.println_int(n)
+    None -> io.println("none")
+  }
+  case option_chain(False) {
+    Some(n) -> io.println_int(n)
+    None -> io.println("none")
+  }
+
+  let th = spawn {
+    let a = int.parse(&"15")?
+    let b = int.parse(&"27")?
+    Ok(a + b)
+  }
+  case thread.join(th) {
+    Ok(v) -> io.println_int(v)
+    Err(e) -> io.println(&e)
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "try_op.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "try_op.elph");
+    assert_eq!(
+        out,
+        "live_local_ok|second_ok\nerr:second\n10\n60\ninvalid Int\n19\nnone\n42\n"
+    );
+}
+
+#[test]
+fn negative_try_in_wrong_return_type() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = int.parse(&"42")?
+}
+"#,
+        "`?` on `Result` requires enclosing function to return `Result",
+    );
+}
+
+#[test]
+fn negative_try_on_non_result_option() {
+    assert_compile_error(
+        r#"
+fn f() -> Option(Int) {
+  let _ = 42?
+  Some(1)
+}
+
+pub fn main() -> Nil {
+  let _ = f()
+}
+"#,
+        "`?` operator requires `Result` or `Option`",
+    );
+}
+
+#[test]
+fn negative_try_mismatched_err_type() {
+    assert_compile_error(
+        r#"
+fn inner() -> Result(Int, Int) {
+  Err(1)
+}
+
+fn outer() -> Result(Int, String) {
+  let v = inner()?
+  Ok(v)
+}
+
+pub fn main() -> Nil {
+  let _ = outer()
+}
+"#,
+        "`?` on `Result` requires enclosing function to return `Result(_, Int)`",
+    );
+}

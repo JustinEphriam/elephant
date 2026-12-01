@@ -144,6 +144,12 @@ pub enum CheckedExprKind {
         op: UnaryOp,
         expr: Box<CheckedExpr>,
     },
+    Try {
+        expr: Box<CheckedExpr>,
+        kind: TryKind,
+        ret_type: Type,
+        early_drops: Vec<DropTarget>,
+    },
     Binary {
         op: BinaryOp,
         lhs: Box<CheckedExpr>,
@@ -923,6 +929,29 @@ impl<'a> BorrowChecker<'a> {
                 op: *op,
                 expr: Box::new(self.check_expr_move(inner)?),
             },
+            TypedExprKind::Try {
+                expr: inner,
+                kind,
+                ret_type,
+            } => {
+                let inner_c = self.check_expr_move(inner)?;
+                let early_drops = self.all_live_drops();
+                for d in &early_drops {
+                    if matches!(d.kind, DropKind::Var) {
+                        if let Some(vs) = self.vars.get(&d.id) {
+                            if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                                self.drop_flag_vars.insert(d.id);
+                            }
+                        }
+                    }
+                }
+                CheckedExprKind::Try {
+                    expr: Box::new(inner_c),
+                    kind: *kind,
+                    ret_type: ret_type.clone(),
+                    early_drops,
+                }
+            }
             TypedExprKind::Binary {
                 op,
                 lhs,
@@ -1549,7 +1578,8 @@ pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
                     && else_branch.as_ref().is_some_and(|e| expr_diverges(e)))
         }
         CheckedExprKind::Unary { expr: inner, .. }
-        | CheckedExprKind::FieldAccess { target: inner, .. } => expr_diverges(inner),
+        | CheckedExprKind::FieldAccess { target: inner, .. }
+        | CheckedExprKind::Try { expr: inner, .. } => expr_diverges(inner),
         CheckedExprKind::Binary { op, lhs, rhs, .. } => {
             expr_diverges(lhs)
                 || (!matches!(op, BinaryOp::And | BinaryOp::Or) && expr_diverges(rhs))

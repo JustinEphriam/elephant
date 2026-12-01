@@ -296,6 +296,14 @@ fn collect_from_expr(
         CheckedExprKind::Unary { expr: inner, .. } => {
             collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
         }
+        CheckedExprKind::Try {
+            expr: inner,
+            ret_type,
+            ..
+        } => {
+            collect_type(ret_type, env, seen);
+            collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
         CheckedExprKind::Binary { lhs, rhs, .. } => {
             collect_from_expr(lhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
             collect_from_expr(rhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
@@ -805,6 +813,17 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
         CheckedExprKind::Unary { op, expr: inner } => CheckedExprKind::Unary {
             op: *op,
             expr: Box::new(subst_expr(inner, sub)),
+        },
+        CheckedExprKind::Try {
+            expr: inner,
+            kind,
+            ret_type,
+            early_drops,
+        } => CheckedExprKind::Try {
+            expr: Box::new(subst_expr(inner, sub)),
+            kind: *kind,
+            ret_type: ret_type.substitute(sub),
+            early_drops: subst_drops(early_drops, sub),
         },
         CheckedExprKind::Binary {
             op,

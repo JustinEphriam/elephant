@@ -1477,6 +1477,7 @@ impl<'a> Checker<'a> {
                 self.check_constructor(name, args, expr.span)
             }
             ExprKind::Case { scrutinee, arms } => self.check_case(scrutinee, arms, expr.span),
+            ExprKind::Try(inner) => self.check_try(inner, expr.span),
             ExprKind::If {
                 cond,
                 then_branch,
@@ -2051,6 +2052,92 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn check_try(&mut self, inner: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let inner_t = self.check_expr(inner)?;
+        self.reject_raw_borrow_expr(&inner_t)?;
+        let inner_ty = self.unifier.resolve(&inner_t.ty);
+        match inner_ty {
+            Type::Adt { ref name, ref args } if name == "Result" && args.len() == 2 => {
+                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
+                    self.scope_escape_checks.push((
+                        self.current_ret_type.clone(),
+                        span,
+                        "early return via `?` inside `thread.scope`",
+                    ));
+                }
+                let ok_ty = args[0].clone();
+                let err_ty = args[1].clone();
+                let fresh_ok = self.unifier.fresh_var();
+                let expected_ret = Type::Adt {
+                    name: "Result".into(),
+                    args: vec![fresh_ok, err_ty.clone()],
+                };
+                self.unifier
+                    .unify(&expected_ret, &self.current_ret_type.clone(), span)
+                    .map_err(|_| {
+                        let cur = self.unifier.resolve(&self.current_ret_type);
+                        Diagnostic::new(
+                            format!(
+                                "`?` on `Result` requires enclosing function to return `Result(_, {})`, found `{}`",
+                                err_ty.display(),
+                                cur.display()
+                            ),
+                            span,
+                        )
+                    })?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Try {
+                        expr: Box::new(inner_t),
+                        kind: TryKind::Result,
+                        ret_type: self.current_ret_type.clone(),
+                    },
+                    ty: ok_ty,
+                    span,
+                })
+            }
+            Type::Adt { ref name, ref args } if name == "Option" && args.len() == 1 => {
+                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
+                    self.scope_escape_checks.push((
+                        self.current_ret_type.clone(),
+                        span,
+                        "early return via `?` inside `thread.scope`",
+                    ));
+                }
+                let some_ty = args[0].clone();
+                let fresh_some = self.unifier.fresh_var();
+                let expected_ret = Type::Adt {
+                    name: "Option".into(),
+                    args: vec![fresh_some],
+                };
+                self.unifier
+                    .unify(&expected_ret, &self.current_ret_type.clone(), span)
+                    .map_err(|_| {
+                        let cur = self.unifier.resolve(&self.current_ret_type);
+                        Diagnostic::new(
+                            format!(
+                                "`?` on `Option` requires enclosing function to return `Option(_)`, found `{}`",
+                                cur.display()
+                            ),
+                            span,
+                        )
+                    })?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Try {
+                        expr: Box::new(inner_t),
+                        kind: TryKind::Option,
+                        ret_type: self.current_ret_type.clone(),
+                    },
+                    ty: some_ty,
+                    span,
+                })
+            }
+            other => Err(Diagnostic::new(
+                format!("`?` operator requires `Result` or `Option`, found `{}`", other.display()),
+                span,
+            )),
+        }
+    }
+
     fn check_for(
         &mut self,
         var: &str,
@@ -2578,6 +2665,14 @@ impl<'a> Checker<'a> {
             | TypedExprKind::String(_)
             | TypedExprKind::Var { .. } => {}
             TypedExprKind::Unary { expr: inner, .. } => self.resolve_expr(inner)?,
+            TypedExprKind::Try {
+                expr: inner,
+                ret_type,
+                ..
+            } => {
+                self.resolve_expr(inner)?;
+                *ret_type = self.resolve_ty_strict(ret_type, expr.span)?;
+            }
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 self.resolve_expr(lhs)?;
                 self.resolve_expr(rhs)?;
@@ -2783,7 +2878,8 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
                 *mode = ParamMode::Owned;
             }
         }
-        TypedExprKind::Unary { expr: inner, .. } => fix_owned_modes_in_expr(inner, to_owned),
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Try { expr: inner, .. } => fix_owned_modes_in_expr(inner, to_owned),
         TypedExprKind::Binary { lhs, rhs, .. } => {
             fix_owned_modes_in_expr(lhs, to_owned);
             fix_owned_modes_in_expr(rhs, to_owned);
@@ -2848,7 +2944,8 @@ fn typed_expr_diverges(expr: &TypedExpr) -> bool {
                     && else_branch.as_ref().is_some_and(|e| typed_expr_diverges(e)))
         }
         TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::FieldAccess { target: inner, .. } => typed_expr_diverges(inner),
+        | TypedExprKind::FieldAccess { target: inner, .. }
+        | TypedExprKind::Try { expr: inner, .. } => typed_expr_diverges(inner),
         TypedExprKind::Binary { op, lhs, rhs, .. } => {
             typed_expr_diverges(lhs)
                 || (!matches!(op, BinaryOp::And | BinaryOp::Or) && typed_expr_diverges(rhs))

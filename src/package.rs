@@ -645,6 +645,7 @@ impl<'a> Rewriter<'a> {
                 op: *op,
                 expr: Box::new(self.rewrite_expr(inner)?),
             },
+            ExprKind::Try(inner) => ExprKind::Try(Box::new(self.rewrite_expr(inner)?)),
             ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
                 op: *op,
                 lhs: Box::new(self.rewrite_expr(lhs)?),
@@ -895,7 +896,9 @@ fn shift_block_spans(b: &mut Block, off: usize) {
 fn shift_expr_spans(e: &mut Expr, off: usize) {
     shift_span(&mut e.span, off);
     match &mut e.kind {
-        ExprKind::Borrow { inner, .. } | ExprKind::Unary { expr: inner, .. } => {
+        ExprKind::Borrow { inner, .. }
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try(inner) => {
             shift_expr_spans(inner, off);
         }
         ExprKind::Binary { lhs, rhs, .. } => {

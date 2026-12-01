@@ -13,7 +13,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 - [x] **Diverging control flow as expressions (`break`, `continue`, `return`)**
   - Allow `None -> break`, `None -> continue`, and `Err(e) -> return Err(e)` directly as `case` arm bodies without wrapping in `{ ... }`.
   - Add a `!` / `Never` diverging type so diverging expressions unify with any branch type.
-- [ ] **Error propagation (`?` or `try`)**
+- [x] **Error propagation (`?` or `try`)**
   - Concise propagation for `Result(ok, err)` and `Option(a)` to avoid nested `case` pyramids.
 - [ ] **Direct indexing, container place borrows & fixed-size stack arrays**
   - Indexed reads/writes (`v[i]`, `s[i]`) and fixed-size arrays (`[T; N]`) to eliminate helper wrappers (`vec_get_int`, `byte_at_or`) in hot loops and compiler code.
