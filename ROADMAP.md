@@ -18,7 +18,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 - [x] **Direct indexing, container place borrows & fixed-size stack arrays**
   - Indexed reads/writes (`v[i]`, `s[i]`) and fixed-size arrays (`[T; N]`) to eliminate helper wrappers (`vec_get_int`, `byte_at_or`) in hot loops and compiler code.
   - Container place borrows (`&v[i]`, `mut v[i]`, `case &m[&k]`) checked under the same freezing and aliasing rules as record fields, eliminating most `vec.get_clone` / `map.get_clone` calls.
-- [ ] **Borrow-only second-class views (`StrView`, `Slice(a)`)**
+- [x] **Borrow-only second-class views (`StrView`, `Slice(a)`)**
   - Second-class contiguous views (`ptr + len`) usable strictly as function parameters (never stored in structs or returned), enabling zero-copy lexing/parsing down call chains with zero `'a` lifetimes.
 - [x] **Ownership movement helpers (`mem.swap`, `mem.replace`)**
   - `mem.swap(mut a, mut b)` and `mem.replace(mut place, new_val) -> old_val` to swap/extract owned Move values out of `mut` bindings or struct fields without cloning.

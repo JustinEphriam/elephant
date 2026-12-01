@@ -51,6 +51,8 @@ impl Unifier {
                 }
             }
             Type::Vec(inner) => Type::Vec(Box::new(self.resolve(inner))),
+            Type::Slice(inner) => Type::Slice(Box::new(self.resolve(inner))),
+            Type::Array(inner, len) => Type::Array(Box::new(self.resolve(inner)), *len),
             Type::Box(inner) => Type::Box(Box::new(self.resolve(inner))),
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
@@ -67,7 +69,12 @@ impl Unifier {
         let r = self.resolve(ty);
         match r {
             Type::Var(id) => id == var_id,
-            Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+            Type::Vec(inner)
+            | Type::Slice(inner)
+            | Type::Array(inner, _)
+            | Type::Box(inner)
+            | Type::Thread(inner)
+            | Type::Chan(inner) => {
                 self.occurs(var_id, &inner)
             }
             Type::Map(k, v) => self.occurs(var_id, &k) || self.occurs(var_id, &v),
@@ -107,9 +114,11 @@ impl Unifier {
             | (Type::Bool, Type::Bool)
             | (Type::Nil, Type::Nil)
             | (Type::String, Type::String)
+            | (Type::StrView, Type::StrView)
             | (Type::WaitGroup, Type::WaitGroup) => Ok(()),
             (Type::Param(p1), Type::Param(p2)) if p1 == p2 => Ok(()),
             (Type::Vec(i1), Type::Vec(i2)) => self.unify(&i1, &i2, span),
+            (Type::Slice(i1), Type::Slice(i2)) => self.unify(&i1, &i2, span),
             (Type::Array(e1, n1), Type::Array(e2, n2)) if n1 == n2 => self.unify(&e1, &e2, span),
             (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
             (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
@@ -147,7 +156,9 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     | "Bool"
                     | "Nil"
                     | "String"
+                    | "StrView"
                     | "Vec"
+                    | "Slice"
                     | "Box"
                     | "Map"
                     | "Thread"
@@ -208,7 +219,9 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     | "Bool"
                     | "Nil"
                     | "String"
+                    | "StrView"
                     | "Vec"
+                    | "Slice"
                     | "Box"
                     | "Map"
                     | "Thread"
@@ -247,7 +260,17 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     }
                 }
                 field_names.push(f.name.clone());
-                fields.push(resolve_type_expr(&f.ty, &env, &consts, &param_set)?);
+                let field_ty = resolve_type_expr(&f.ty, &env, &consts, &param_set)?;
+                if field_ty.contains_view() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "view type `{}` cannot be stored in a type field",
+                            field_ty.display()
+                        ),
+                        f.span,
+                    ));
+                }
+                fields.push(field_ty);
             }
             let vidx = variants.len();
             env.constructors.insert(v.name.clone(), (td.name.clone(), vidx));
@@ -294,12 +317,30 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         let mut params = Vec::new();
         for p in &f.params {
             let ty = resolve_type_expr(&p.ty, &env, &consts, &type_param_set)?;
+            if p.mode != ParamMode::Owned && ty.is_view() {
+                return Err(Diagnostic::new(
+                    format!(
+                        "view type `{}` is already a borrow; pass it by value without `&` or `mut`",
+                        ty.display()
+                    ),
+                    p.span,
+                ));
+            }
             check_no_chan_of_thread(&ty, &env, p.span)?;
             params.push((p.mode, ty));
         }
         let ret_type = match &f.ret_type {
             Some(rt) => {
                 let ty = resolve_type_expr(rt, &env, &consts, &type_param_set)?;
+                if ty.contains_view() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot return second-class view type `{}` from a function",
+                            ty.display()
+                        ),
+                        rt.span,
+                    ));
+                }
                 check_no_chan_of_thread(&ty, &env, rt.span)?;
                 ty
             }
@@ -330,6 +371,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         clone_checks: Vec::new(),
         chan_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
+        no_view_checks: Vec::new(),
         loop_depth: 0,
         in_defer: false,
         thread_scope_depth: None,
@@ -415,6 +457,15 @@ fn resolve_type_expr(
 ) -> Result<Type, Diagnostic> {
     if let Some(alen) = &te.array_len {
         let elem = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+        if elem.contains_view() {
+            return Err(Diagnostic::new(
+                format!(
+                    "view type `{}` cannot be stored inside fixed-size array",
+                    elem.display()
+                ),
+                te.args[0].span,
+            ));
+        }
         let n = resolve_array_len(alen, consts, te.span)?;
         return Ok(Type::Array(Box::new(elem), n));
     }
@@ -447,31 +498,49 @@ fn resolve_type_expr(
         "Bool" => expect_arity(te, 0).map(|_| Type::Bool),
         "Nil" => expect_arity(te, 0).map(|_| Type::Nil),
         "String" => expect_arity(te, 0).map(|_| Type::String),
+        "StrView" => expect_arity(te, 0).map(|_| Type::StrView),
         "WaitGroup" => expect_arity(te, 0).map(|_| Type::WaitGroup),
+        "Slice" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            if inner.contains_view() {
+                return Err(Diagnostic::new(
+                    "cannot nest a view type inside `Slice`",
+                    te.args[0].span,
+                ));
+            }
+            Ok(Type::Slice(Box::new(inner)))
+        }
         "Vec" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Vec", te.args[0].span)?;
             Ok(Type::Vec(Box::new(inner)))
         }
         "Box" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Box", te.args[0].span)?;
             Ok(Type::Box(Box::new(inner)))
         }
         "Thread" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Thread", te.args[0].span)?;
             Ok(Type::Thread(Box::new(inner)))
         }
         "Chan" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Chan", te.args[0].span)?;
             Ok(Type::Chan(Box::new(inner)))
         }
         "Map" => {
             expect_arity(te, 2)?;
             let key = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             let val = resolve_type_expr(&te.args[1], env, consts, allowed_params)?;
+            reject_view_in_container(&key, "Map", te.args[0].span)?;
+            reject_view_in_container(&val, "Map", te.args[1].span)?;
             if !matches!(key, Type::String | Type::Int | Type::Param(_)) {
                 return Err(Diagnostic::new(
                     format!(
@@ -490,7 +559,9 @@ fn resolve_type_expr(
             expect_arity(te, sig.type_params.len())?;
             let mut args = Vec::new();
             for a in &te.args {
-                args.push(resolve_type_expr(a, env, consts, allowed_params)?);
+                let resolved_arg = resolve_type_expr(a, env, consts, allowed_params)?;
+                reject_view_in_container(&resolved_arg, name, a.span)?;
+                args.push(resolved_arg);
             }
             Ok(Type::Adt {
                 name: name.to_string(),
@@ -498,6 +569,20 @@ fn resolve_type_expr(
             })
         }
     }
+}
+
+fn reject_view_in_container(ty: &Type, container: &str, span: Span) -> Result<(), Diagnostic> {
+    if ty.contains_view() {
+        return Err(Diagnostic::new(
+            format!(
+                "view type `{}` cannot be stored inside `{}`",
+                ty.display(),
+                container
+            ),
+            span,
+        ));
+    }
+    Ok(())
 }
 
 fn expect_arity(te: &TypeExpr, expected: usize) -> Result<(), Diagnostic> {
@@ -521,6 +606,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let v = || Type::Param("v".into());
     let vec_a = || Type::Vec(Box::new(a()));
     let vec_k = || Type::Vec(Box::new(k()));
+    let slice_a = || Type::Slice(Box::new(a()));
     let box_a = || Type::Box(Box::new(a()));
     let thread_a = || Type::Thread(Box::new(a()));
     let chan_a = || Type::Chan(Box::new(a()));
@@ -629,6 +715,79 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         ],
         Type::Nil,
         BuiltinFn::VecSet,
+        None,
+    );
+    add(
+        "vec.as_slice",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a())],
+        slice_a(),
+        BuiltinFn::VecAsSlice,
+        None,
+    );
+    add(
+        "vec.slice",
+        vec!["a"],
+        vec![
+            (ParamMode::Ref, vec_a()),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        slice_a(),
+        BuiltinFn::VecSlice,
+        None,
+    );
+
+    add(
+        "slice.len",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a())],
+        Type::Int,
+        BuiltinFn::SliceLen,
+        None,
+    );
+    add(
+        "slice.is_empty",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a())],
+        Type::Bool,
+        BuiltinFn::SliceIsEmpty,
+        None,
+    );
+    add(
+        "slice.sub",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        slice_a(),
+        BuiltinFn::SliceSub,
+        None,
+    );
+    add(
+        "slice.get",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a()), (ParamMode::Owned, Type::Int)],
+        opt(a()),
+        BuiltinFn::SliceGet,
+        Some(0),
+    );
+    add(
+        "slice.get_clone",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a()), (ParamMode::Owned, Type::Int)],
+        opt(a()),
+        BuiltinFn::SliceGetClone,
+        None,
+    );
+    add(
+        "slice.to_vec",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a())],
+        vec_a(),
+        BuiltinFn::SliceToVec,
         None,
     );
 
@@ -775,6 +934,106 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         ],
         Type::Bool,
         BuiltinFn::StrEqSlices,
+        None,
+    );
+    add(
+        "str.as_view",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::StrView,
+        BuiltinFn::StrAsView,
+        None,
+    );
+    add(
+        "str.view",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::StrView,
+        BuiltinFn::StrView,
+        None,
+    );
+    add(
+        "view.len",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::Int,
+        BuiltinFn::ViewLen,
+        None,
+    );
+    add(
+        "view.is_empty",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::ViewIsEmpty,
+        None,
+    );
+    add(
+        "view.slice",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::StrView,
+        BuiltinFn::ViewSlice,
+        None,
+    );
+    add(
+        "view.byte_at",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
+        opt(Type::Int),
+        BuiltinFn::ViewByteAt,
+        None,
+    );
+    add(
+        "view.eq",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::ViewEq,
+        None,
+    );
+    add(
+        "view.eq_str",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::ViewEqStr,
+        None,
+    );
+    add(
+        "view.starts_with",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::ViewStartsWith,
+        None,
+    );
+    add(
+        "view.find_byte",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        opt(Type::Int),
+        BuiltinFn::ViewFindByte,
+        None,
+    );
+    add(
+        "view.to_string",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::String,
+        BuiltinFn::ViewToString,
         None,
     );
 
@@ -1096,6 +1355,7 @@ struct Checker<'a> {
     clone_checks: Vec<(Type, Span)>,
     chan_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
+    no_view_checks: Vec<(Type, Span, &'static str)>,
     loop_depth: usize,
     in_defer: bool,
     thread_scope_depth: Option<usize>,
@@ -1195,6 +1455,7 @@ impl<'a> Checker<'a> {
         self.clone_checks.clear();
         self.chan_elem_checks.clear();
         self.scope_escape_checks.clear();
+        self.no_view_checks.clear();
         self.loop_depth = 0;
         self.thread_scope_depth = None;
         self.spawn_frames.clear();
@@ -1312,6 +1573,20 @@ impl<'a> Checker<'a> {
             }
         }
 
+        for (ty, span, label) in self.no_view_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if resolved.contains_view() {
+                return Err(Diagnostic::new(
+                    format!(
+                        "second-class view type `{}` cannot instantiate `{}`",
+                        resolved.display(),
+                        label
+                    ),
+                    span,
+                ));
+            }
+        }
+
         self.resolve_block(&mut body)?;
 
         Ok(TypedFn {
@@ -1386,6 +1661,15 @@ impl<'a> Checker<'a> {
                     self.unifier.unify(&ann, &val.ty, *span)?;
                 }
                 val.ty = self.unifier.resolve(&val.ty);
+                if *mutable && val.ty.contains_view() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot declare mutable binding of second-class view type `{}`",
+                            val.ty.display()
+                        ),
+                        *span,
+                    ));
+                }
                 check_no_chan_of_thread(&val.ty, self.env, *span)?;
                 let id = self.fresh_var_id();
                 self.insert_binding(
@@ -1440,9 +1724,15 @@ impl<'a> Checker<'a> {
                             let container_ty = self.unifier.resolve(&cur_ty);
                             let (index_t, index_borrow, kind, elem_ty) =
                                 self.check_index_op(&container_ty, idx_expr, target.span)?;
-                            if kind == IndexKind::StringByte {
+                            if matches!(kind, IndexKind::StringByte | IndexKind::StrViewByte) {
                                 return Err(Diagnostic::new(
-                                    "cannot mutate bytes of `String` via indexing",
+                                    "cannot mutate bytes of `String` or `StrView` via indexing",
+                                    *span,
+                                ));
+                            }
+                            if kind == IndexKind::Slice {
+                                return Err(Diagnostic::new(
+                                    "cannot assign through immutable `Slice`",
                                     *span,
                                 ));
                             }
@@ -1710,6 +2000,11 @@ impl<'a> Checker<'a> {
             typed_elems.push(te);
         }
         let resolved_elem = self.unifier.resolve(&elem_ty);
+        self.no_view_checks.push((
+            resolved_elem.clone(),
+            span,
+            "fixed-size array",
+        ));
         let len = typed_elems.len();
         Ok(TypedExpr {
             kind: TypedExprKind::ArrayLit {
@@ -1731,6 +2026,11 @@ impl<'a> Checker<'a> {
         let val_t = self.check_expr(value)?;
         self.reject_raw_borrow_expr(&val_t)?;
         let elem_ty = self.unifier.resolve(&val_t.ty);
+        self.no_view_checks.push((
+            elem_ty.clone(),
+            val_t.span,
+            "fixed-size array",
+        ));
         self.copy_checks.push((
             elem_ty.clone(),
             val_t.span,
@@ -1897,6 +2197,16 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
                 Ok((idx_t, None, IndexKind::StringByte, Type::Int))
             }
+            Type::StrView => {
+                let idx_t = self.check_expr(index)?;
+                self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::StrViewByte, Type::Int))
+            }
+            Type::Slice(elem) => {
+                let idx_t = self.check_expr(index)?;
+                self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::Slice, *elem))
+            }
             Type::Map(k, v) => {
                 let arg = self.check_call_arg(index, ParamMode::Ref, &k)?;
                 Ok((arg.expr, Some(arg.pass_mode), IndexKind::Map, *v))
@@ -2043,7 +2353,7 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 match r {
-                    Type::Int | Type::Float | Type::Bool | Type::Never => Ok(TypedExpr {
+                    Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never => Ok(TypedExpr {
                         kind: TypedExprKind::Binary {
                             op,
                             lhs: Box::new(lhs_t),
@@ -2147,6 +2457,9 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         let fn_name = self.resolve_callee_name(callee)?;
+        if fn_name == "arr.as_slice" || fn_name == "arr.slice" {
+            return self.check_arr_slice_call(&fn_name, args, span);
+        }
         let sig = self
             .fns
             .get(&fn_name)
@@ -2182,12 +2495,31 @@ impl<'a> Checker<'a> {
 
         if let Some(idx) = sig.require_copy_param {
             if let Some(ty) = inst_vars.get(idx) {
-                let label = if sig.builtin == Some(BuiltinFn::MapGet) {
-                    "map.get"
-                } else {
-                    "vec.get"
+                let label = match sig.builtin {
+                    Some(BuiltinFn::MapGet) => "map.get",
+                    Some(BuiltinFn::SliceGet) => "slice.get",
+                    _ => "vec.get",
                 };
                 self.copy_checks.push((ty.clone(), span, label));
+            }
+        }
+        let check_no_views = match sig.builtin {
+            None => true,
+            Some(
+                BuiltinFn::Debug | BuiltinFn::Echo | BuiltinFn::Display,
+            ) => false,
+            Some(_) => !inst_vars.is_empty(),
+        };
+        if check_no_views {
+            let label = match sig.builtin {
+                None => "generic function",
+                Some(BuiltinFn::Clone) => "clone",
+                Some(BuiltinFn::MemSwap) => "mem.swap",
+                Some(BuiltinFn::MemReplace) => "mem.replace",
+                Some(_) => "container or slice operation",
+            };
+            for tv in &inst_vars {
+                self.no_view_checks.push((tv.clone(), span, label));
             }
         }
         if matches!(
@@ -2245,6 +2577,61 @@ impl<'a> Checker<'a> {
                 args: typed_args,
             },
             ty: ret_ty,
+            span,
+        })
+    }
+
+    fn check_arr_slice_call(
+        &mut self,
+        fn_name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let is_range = fn_name == "arr.slice";
+        let expected_len = if is_range { 3 } else { 1 };
+        if args.len() != expected_len {
+            return Err(Diagnostic::new(
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    fn_name,
+                    expected_len,
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let arr_var = self.unifier.fresh_var();
+        let arr_arg = self.check_call_arg(&args[0], ParamMode::Ref, &arr_var)?;
+        let resolved_arr = self.unifier.resolve(&arr_var);
+        let Type::Array(elem_ty, n) = resolved_arr else {
+            return Err(Diagnostic::new(
+                format!(
+                    "`{}` expects a fixed-size array `[T; N]`, found `{}`",
+                    fn_name,
+                    resolved_arr.display()
+                ),
+                args[0].span,
+            ));
+        };
+        let mut typed_args = vec![arr_arg];
+        if is_range {
+            typed_args.push(self.check_call_arg(&args[1], ParamMode::Owned, &Type::Int)?);
+            typed_args.push(self.check_call_arg(&args[2], ParamMode::Owned, &Type::Int)?);
+        }
+        let kind = if is_range {
+            BuiltinFn::ArrSlice
+        } else {
+            BuiltinFn::ArrAsSlice
+        };
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::Builtin {
+                    kind,
+                    type_args: vec![Type::Array(elem_ty.clone(), n)],
+                },
+                args: typed_args,
+            },
+            ty: Type::Slice(elem_ty),
             span,
         })
     }
@@ -2533,6 +2920,9 @@ impl<'a> Checker<'a> {
             sub.insert(tp.clone(), fv.clone());
             type_args.push(fv);
         }
+        for tv in &type_args {
+            self.no_view_checks.push((tv.clone(), span, "type constructor"));
+        }
 
         let mut checked_by_arg: Vec<Option<TypedExpr>> = Vec::with_capacity(args.len());
         for (arg_idx, a) in args.iter().enumerate() {
@@ -2701,10 +3091,10 @@ impl<'a> Checker<'a> {
             ForIter::Collection(iter_expr) => {
                 let mut elem_ty = self.unifier.fresh_var();
                 let expected_vec = Type::Vec(Box::new(elem_ty.clone()));
-                let (iter_t, borrowed, array_len, iter_var) = match &iter_expr.kind {
+                let (iter_t, borrowed, iter_kind, iter_var) = match &iter_expr.kind {
                     ExprKind::Borrow { mutable: true, .. } => {
                         return Err(Diagnostic::new(
-                            "`for` loop only supports `&vec`/`&arr` (borrowed) or `vec` (owned), not `mut`",
+                            "`for` loop only supports `&vec`/`&arr` (borrowed) or `vec`/`slice` (owned/view), not `mut`",
                             iter_expr.span,
                         ));
                     }
@@ -2714,15 +3104,26 @@ impl<'a> Checker<'a> {
                     } => {
                         let it = self.check_expr(inner)?;
                         let resolved_it = self.unifier.resolve(&it.ty);
-                        let arr_len = if let Type::Array(arr_elem, n) = resolved_it {
-                            elem_ty = *arr_elem;
-                            Some(n)
-                        } else {
-                            self.unifier.unify(&expected_vec, &it.ty, it.span)?;
-                            None
+                        let iter_kind = match resolved_it {
+                            Type::Array(arr_elem, n) => {
+                                elem_ty = *arr_elem;
+                                ForIterKind::Array(n)
+                            }
+                            Type::Slice(slice_elem) => {
+                                elem_ty = *slice_elem;
+                                ForIterKind::Slice
+                            }
+                            _ => {
+                                self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                                ForIterKind::Vec
+                            }
                         };
-                        let iv = extract_typed_place(&it).map(|(id, ..)| id);
-                        (it, true, arr_len, iv)
+                        let iv = if iter_kind == ForIterKind::Slice {
+                            None
+                        } else {
+                            extract_typed_place(&it).map(|(id, ..)| id)
+                        };
+                        (it, true, iter_kind, iv)
                     }
                     _ => {
                         let it = self.check_expr(iter_expr)?;
@@ -2731,23 +3132,29 @@ impl<'a> Checker<'a> {
                             Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
                             _ => None,
                         };
-                        let arr_len = if let Type::Array(arr_elem, n) = resolved_it {
-                            if borrowed_var.is_none() {
-                                return Err(Diagnostic::new(
-                                    "use `for x in &arr` to iterate over a fixed-size array",
-                                    iter_expr.span,
-                                ));
+                        match resolved_it {
+                            Type::Array(arr_elem, n) => {
+                                if borrowed_var.is_none() {
+                                    return Err(Diagnostic::new(
+                                        "use `for x in &arr` to iterate over a fixed-size array",
+                                        iter_expr.span,
+                                    ));
+                                }
+                                elem_ty = *arr_elem;
+                                (it, true, ForIterKind::Array(n), borrowed_var)
                             }
-                            elem_ty = *arr_elem;
-                            Some(n)
-                        } else {
-                            self.unifier.unify(&expected_vec, &it.ty, it.span)?;
-                            None
-                        };
-                        if let Some(vid) = borrowed_var {
-                            (it, true, arr_len, Some(vid))
-                        } else {
-                            (it, false, None, None)
+                            Type::Slice(slice_elem) => {
+                                elem_ty = *slice_elem;
+                                (it, true, ForIterKind::Slice, None)
+                            }
+                            _ => {
+                                self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                                if let Some(vid) = borrowed_var {
+                                    (it, true, ForIterKind::Vec, Some(vid))
+                                } else {
+                                    (it, false, ForIterKind::Vec, None)
+                                }
+                            }
                         }
                     }
                 };
@@ -2784,7 +3191,7 @@ impl<'a> Checker<'a> {
                     elem_ty: resolved_elem,
                     iter: iter_t,
                     borrowed,
-                    array_len,
+                    iter_kind,
                     iter_var,
                     body: body_t,
                     span,
@@ -3312,6 +3719,15 @@ impl<'a> Checker<'a> {
                 let mut to_owned = HashSet::new();
                 for cap in captures {
                     cap.ty = self.resolve_ty_strict(&cap.ty, cap.span)?;
+                    if cap.ty.contains_view() {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "cannot capture second-class view `{}` in `spawn`",
+                                cap.name
+                            ),
+                            cap.span,
+                        ));
+                    }
                     if self.env.is_copy(&cap.ty) && cap.capture_mode != CaptureMode::Copy {
                         cap.capture_mode = CaptureMode::Copy;
                         to_owned.insert(cap.inner_id);
@@ -3360,9 +3776,12 @@ fn resolve_type_expr_in_fn(
 fn contains_unresolved_var(ty: &Type) -> bool {
     match ty {
         Type::Var(_) => true,
-        Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
-            contains_unresolved_var(inner)
-        }
+        Type::Vec(inner)
+        | Type::Slice(inner)
+        | Type::Array(inner, _)
+        | Type::Box(inner)
+        | Type::Thread(inner)
+        | Type::Chan(inner) => contains_unresolved_var(inner),
         Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
         Type::Adt { args, .. } => args.iter().any(contains_unresolved_var),
         _ => false,
@@ -3393,7 +3812,11 @@ fn check_no_chan_of_thread_inner(
             }
             check_no_chan_of_thread_inner(inner, env, span, visiting)
         }
-        Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Thread(inner) => {
+        Type::Vec(inner)
+        | Type::Slice(inner)
+        | Type::Array(inner, _)
+        | Type::Box(inner)
+        | Type::Thread(inner) => {
             check_no_chan_of_thread_inner(inner, env, span, visiting)
         }
         Type::Map(k, v) => {
@@ -3678,6 +4101,15 @@ fn eval_const_by_name(
     let ty = val.ty();
     if let Some(te) = &cd.ty {
         let ann = resolve_type_expr(te, env, resolved, &HashSet::new())?;
+        if ann.contains_view() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot use second-class view type `{}` in `const`",
+                    ann.display()
+                ),
+                te.span,
+            ));
+        }
         if ann != ty {
             return Err(Diagnostic::new(
                 format!("type mismatch in const `{}`: expected `{}`, found `{}`", name, ann.display(), ty.display()),

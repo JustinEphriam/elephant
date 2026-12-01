@@ -237,6 +237,31 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `vec.get_clone(v: &Vec(a), idx: Int) -> Option(a)` *(works for any `a`)*
   - `vec.set(v: mut Vec(a), idx: Int, item: a) -> Nil`
+  - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
+  - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
+- **Arrays (`arr`)**:
+  - `arr.as_slice(a: &[T; N]) -> Slice(T)`
+  - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`
+- **Second-class Views (`StrView`, `Slice(a)`)**:
+  - Contiguous read-only fat-pointer views (`data + len`) that cannot be returned from functions, stored inside structs/enums/containers/`const`, declared `let mut`, passed by `&`/`mut`, captured in `spawn`, instantiated as generic type arguments, constructed from temporary rvalues, or returned out of blocks outliving a local source variable.
+  - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView`, and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
+  - `str.as_view(s: &String) -> StrView`
+  - `str.view(s: &String, start: Int, end: Int) -> StrView`
+  - `view.len(v: StrView) -> Int`
+  - `view.is_empty(v: StrView) -> Bool`
+  - `view.slice(v: StrView, start: Int, end: Int) -> StrView`
+  - `view.byte_at(v: StrView, idx: Int) -> Option(Int)`
+  - `view.eq(a: StrView, b: StrView) -> Bool`
+  - `view.eq_str(v: StrView, s: &String) -> Bool`
+  - `view.starts_with(v: StrView, prefix: &String) -> Bool`
+  - `view.find_byte(v: StrView, start: Int, byte: Int) -> Option(Int)`
+  - `view.to_string(v: StrView) -> String`
+  - `slice.len(s: Slice(a)) -> Int`
+  - `slice.is_empty(s: Slice(a)) -> Bool`
+  - `slice.sub(s: Slice(a), start: Int, end: Int) -> Slice(a)`
+  - `slice.get(s: Slice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
+  - `slice.get_clone(s: Slice(a), idx: Int) -> Option(a)` *(works for any `a`)*
+  - `slice.to_vec(s: Slice(a)) -> Vec(a)` *(clones elements into a new owned `Vec(a)`)*
 - **Maps (`map`)**: *(key type `k` must be `String` or `Int`)*
   - `map.new() -> Map(k, v)`
   - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`

@@ -104,7 +104,7 @@ pub enum CheckedStmt {
         elem_ty: Type,
         iter: CheckedExpr,
         borrowed: bool,
-        array_len: Option<usize>,
+        iter_kind: ForIterKind,
         iter_id: Option<VarId>,
         idx_id: Option<VarId>,
         body: CheckedBlock,
@@ -305,6 +305,8 @@ struct VarState {
     for_frozen_depth: usize,
     scope_frozen_depth: usize,
     defer_pinned_depth: usize,
+    view_frozen_depth: usize,
+    decl_depth: usize,
 }
 
 enum ScopeEntry {
@@ -333,6 +335,8 @@ pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnos
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
+            view_sources: HashMap::new(),
+            current_depth: 0,
             next_synth_id: 100_000,
         };
         functions.push(bc.check_fn(f)?);
@@ -351,6 +355,8 @@ struct BorrowChecker<'a> {
     loop_outer_cutoff: Option<HashSet<VarId>>,
     defer_outer_cutoff: Option<HashSet<VarId>>,
     loop_scope_depths: Vec<usize>,
+    view_sources: HashMap<VarId, Vec<(VarId, Vec<usize>, String)>>,
+    current_depth: usize,
     next_synth_id: u32,
 }
 
@@ -489,6 +495,8 @@ impl<'a> BorrowChecker<'a> {
                 for_frozen_depth: 0,
                 scope_frozen_depth: 0,
                 defer_pinned_depth: 0,
+                view_frozen_depth: 0,
+                decl_depth: self.current_depth,
             },
         );
         if let Some(scope) = self.scopes.last_mut() {
@@ -522,49 +530,163 @@ impl<'a> BorrowChecker<'a> {
         })
     }
 
-    fn check_block(&mut self, block: &TypedBlock) -> Result<CheckedBlock, Diagnostic> {
-        self.push_scope();
-        let mut stmts = Vec::with_capacity(block.stmts.len());
-        let mut diverged = false;
-        for s in &block.stmts {
-            if let TypedStmt::Defer { expr, .. } = s {
-                self.check_defer(expr)?;
-                continue;
-            }
-            let cs = self.check_stmt(s)?;
-            if stmt_diverges(&cs) {
-                diverged = true;
-            }
-            stmts.push(cs);
+    fn collect_view_sources(&self, expr: &TypedExpr) -> Vec<(VarId, Vec<usize>, String)> {
+        if !expr.ty.is_view() {
+            return Vec::new();
         }
-
-        let tail = if let Some(t) = &block.tail {
-            let ct = self.check_expr_move(t)?;
-            if expr_diverges(&ct) {
-                diverged = true;
+        match &expr.kind {
+            TypedExprKind::Var { id, .. } => {
+                self.view_sources.get(id).cloned().unwrap_or_default()
             }
-            Some(Box::new(ct))
-        } else {
-            None
-        };
-
-        let end_drops = if diverged {
-            self.discard_diverged_scope();
-            Vec::new()
-        } else {
-            self.pop_scope_drops()
-        };
-
-        Ok(CheckedBlock {
-            stmts,
-            tail,
-            end_drops,
-            ty: block.ty.clone(),
-            span: block.span,
-        })
+            TypedExprKind::Call {
+                callee: Callee::Builtin { kind, .. },
+                args,
+            } => match kind {
+                BuiltinFn::StrAsView
+                | BuiltinFn::StrView
+                | BuiltinFn::VecAsSlice
+                | BuiltinFn::VecSlice
+                | BuiltinFn::ArrAsSlice
+                | BuiltinFn::ArrSlice => {
+                    if let Some((id, name, _, path)) = args.first().and_then(|a| extract_typed_place(&a.expr)) {
+                        vec![(id, path, name)]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                BuiltinFn::ViewSlice | BuiltinFn::SliceSub => {
+                    args.first()
+                        .map(|a| self.collect_view_sources(&a.expr))
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            },
+            TypedExprKind::Block(b) => b
+                .tail
+                .as_ref()
+                .map(|t| self.collect_view_sources(t))
+                .unwrap_or_default(),
+            TypedExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut out = then_branch
+                    .tail
+                    .as_ref()
+                    .map(|t| self.collect_view_sources(t))
+                    .unwrap_or_default();
+                if let Some(eb) = else_branch {
+                    out.extend(self.collect_view_sources(eb));
+                }
+                out
+            }
+            TypedExprKind::Case { arms, .. } => {
+                let mut out = Vec::new();
+                for arm in arms {
+                    out.extend(self.collect_view_sources(&arm.body));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
     }
 
-    fn check_stmt(&mut self, stmt: &TypedStmt) -> Result<CheckedStmt, Diagnostic> {
+    fn reject_escaping_view(
+        &self,
+        expr: &TypedExpr,
+        min_decl_depth: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !expr.ty.is_view() {
+            return Ok(());
+        }
+        for (src_id, _, src_name) in self.collect_view_sources(expr) {
+            if self
+                .vars
+                .get(&src_id)
+                .is_some_and(|vs| vs.decl_depth >= min_decl_depth)
+            {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot return a view borrowing local variable `{}` from this block",
+                        src_name
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_block(&mut self, block: &TypedBlock) -> Result<CheckedBlock, Diagnostic> {
+        self.push_scope();
+        self.current_depth += 1;
+        let block_depth = self.current_depth;
+        let mut block_view_freezes: Vec<VarId> = Vec::new();
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let mut diverged = false;
+        let result: Result<(Option<Box<CheckedExpr>>, Vec<DropTarget>), Diagnostic> = (|| {
+            for s in &block.stmts {
+                if let TypedStmt::Defer { expr, .. } = s {
+                    self.check_defer(expr)?;
+                    continue;
+                }
+                let cs = self.check_stmt_in_block(s, &mut block_view_freezes)?;
+                if stmt_diverges(&cs) {
+                    diverged = true;
+                }
+                stmts.push(cs);
+            }
+
+            let tail = if let Some(t) = &block.tail {
+                let ct = self.check_expr_move(t)?;
+                if expr_diverges(&ct) {
+                    diverged = true;
+                } else {
+                    self.reject_escaping_view(t, block_depth, t.span)?;
+                }
+                Some(Box::new(ct))
+            } else {
+                None
+            };
+
+            let end_drops = if diverged {
+                self.discard_diverged_scope();
+                Vec::new()
+            } else {
+                self.pop_scope_drops()
+            };
+            Ok((tail, end_drops))
+        })();
+
+        for id in block_view_freezes {
+            if let Some(vs) = self.vars.get_mut(&id) {
+                vs.view_frozen_depth = vs.view_frozen_depth.saturating_sub(1);
+            }
+        }
+        self.current_depth -= 1;
+
+        match result {
+            Ok((tail, end_drops)) => Ok(CheckedBlock {
+                stmts,
+                tail,
+                end_drops,
+                ty: block.ty.clone(),
+                span: block.span,
+            }),
+            Err(e) => {
+                self.discard_diverged_scope();
+                Err(e)
+            }
+        }
+    }
+
+    fn check_stmt_in_block(
+        &mut self,
+        stmt: &TypedStmt,
+        block_view_freezes: &mut Vec<VarId>,
+    ) -> Result<CheckedStmt, Diagnostic> {
         match stmt {
             TypedStmt::Let {
                 id,
@@ -575,6 +697,16 @@ impl<'a> BorrowChecker<'a> {
                 span,
             } => {
                 let val = self.check_expr_move(value)?;
+                if value.ty.is_view() {
+                    let sources = self.collect_view_sources(value);
+                    for (src_id, _, _) in &sources {
+                        if let Some(vs) = self.vars.get_mut(src_id) {
+                            vs.view_frozen_depth += 1;
+                            block_view_freezes.push(*src_id);
+                        }
+                    }
+                    self.view_sources.insert(*id, sources);
+                }
                 self.add_var(*id, name.clone(), ty.clone(), *mutable, ParamMode::Owned);
                 Ok(CheckedStmt::Let {
                     id: *id,
@@ -675,6 +807,15 @@ impl<'a> BorrowChecker<'a> {
                         *span,
                     ));
                 }
+                if vs.view_frozen_depth > 0 {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot mutate `{}` while it is borrowed by a view",
+                            target_name
+                        ),
+                        *span,
+                    ));
+                }
 
                 let map_assign = matches!(
                     checked_steps.last(),
@@ -764,6 +905,7 @@ impl<'a> BorrowChecker<'a> {
 
                 self.loop_scope_depths.push(self.scopes.len());
                 self.push_scope();
+                self.current_depth += 1;
                 self.add_var(
                     *var_id,
                     var_name.clone(),
@@ -772,6 +914,7 @@ impl<'a> BorrowChecker<'a> {
                     ParamMode::Owned,
                 );
                 let body_res = self.check_block(body);
+                self.current_depth -= 1;
                 let _ = self.pop_scope_drops();
                 self.loop_scope_depths.pop();
 
@@ -793,15 +936,20 @@ impl<'a> BorrowChecker<'a> {
                 elem_ty,
                 iter,
                 borrowed,
-                array_len,
+                iter_kind,
                 iter_var,
                 body,
                 span,
             } => {
                 let mut iter_id = None;
                 let mut idx_id = None;
+                let slice_sources = if *iter_kind == ForIterKind::Slice {
+                    self.collect_view_sources(iter)
+                } else {
+                    Vec::new()
+                };
                 let iter_c = if *borrowed {
-                    if extract_typed_place(iter).is_some() {
+                    if *iter_kind != ForIterKind::Slice && extract_typed_place(iter).is_some() {
                         self.check_place_borrowed(iter, false)?
                     } else {
                         let ic = self.check_expr_move(iter)?;
@@ -832,6 +980,11 @@ impl<'a> BorrowChecker<'a> {
                             vs.for_frozen_depth += 1;
                         }
                     }
+                    for (src_id, _, _) in &slice_sources {
+                        if let Some(vs) = self.vars.get_mut(src_id) {
+                            vs.for_frozen_depth += 1;
+                        }
+                    }
                 } else if let (Some(it_id), Some(ix_id)) = (iter_id, idx_id) {
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.push(ScopeEntry::OwnedVecSlice {
@@ -849,6 +1002,7 @@ impl<'a> BorrowChecker<'a> {
 
                 self.loop_scope_depths.push(self.scopes.len());
                 self.push_scope();
+                self.current_depth += 1;
                 self.add_var(
                     *var_id,
                     var_name.clone(),
@@ -857,6 +1011,7 @@ impl<'a> BorrowChecker<'a> {
                     *var_mode,
                 );
                 let body_res = self.check_block(body);
+                self.current_depth -= 1;
                 let item_end_drops = self.pop_scope_drops();
                 self.loop_scope_depths.pop();
 
@@ -864,6 +1019,11 @@ impl<'a> BorrowChecker<'a> {
                 if *borrowed {
                     if let Some(vid) = iter_var {
                         if let Some(vs) = self.vars.get_mut(vid) {
+                            vs.for_frozen_depth = vs.for_frozen_depth.saturating_sub(1);
+                        }
+                    }
+                    for (src_id, _, _) in &slice_sources {
+                        if let Some(vs) = self.vars.get_mut(src_id) {
                             vs.for_frozen_depth = vs.for_frozen_depth.saturating_sub(1);
                         }
                     }
@@ -878,7 +1038,7 @@ impl<'a> BorrowChecker<'a> {
                     elem_ty: elem_ty.clone(),
                     iter: iter_c,
                     borrowed: *borrowed,
-                    array_len: *array_len,
+                    iter_kind: *iter_kind,
                     iter_id,
                     idx_id,
                     body: body_c,
@@ -971,6 +1131,15 @@ impl<'a> BorrowChecker<'a> {
                 span,
             ));
         }
+        if vs.view_frozen_depth > 0 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move `{}` while it is borrowed by a view",
+                    vs.name
+                ),
+                span,
+            ));
+        }
         if let Some(outer) = &self.loop_outer_cutoff {
             if outer.contains(&id) {
                 return Err(Diagnostic::new(
@@ -1047,6 +1216,15 @@ impl<'a> BorrowChecker<'a> {
                 return Err(Diagnostic::new(
                     format!(
                         "cannot borrow `{}` as `mut` while it is frozen by an enclosing `thread.scope`",
+                        vs.name
+                    ),
+                    span,
+                ));
+            }
+            if vs.view_frozen_depth > 0 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot borrow `{}` as `mut` while it is borrowed by a view",
                         vs.name
                     ),
                     span,
@@ -1347,9 +1525,15 @@ impl<'a> BorrowChecker<'a> {
                 index_borrow,
                 kind,
             } => {
-                if *kind == IndexKind::StringByte {
+                if matches!(kind, IndexKind::StringByte | IndexKind::StrViewByte) {
                     return Err(Diagnostic::new(
-                        "cannot borrow byte of `String` as a place",
+                        "cannot borrow byte of `String` or `StrView` as a place",
+                        expr.span,
+                    ));
+                }
+                if mutable && *kind == IndexKind::Slice {
+                    return Err(Diagnostic::new(
+                        "cannot mutably borrow element of immutable `Slice`",
                         expr.span,
                     ));
                 }
@@ -1399,19 +1583,78 @@ impl<'a> BorrowChecker<'a> {
         callee: &Callee,
         args: &[TypedCallArg],
     ) -> Result<CheckedExprKind, Diagnostic> {
+        if let Callee::Builtin { kind, .. } = callee {
+            if matches!(
+                kind,
+                BuiltinFn::StrAsView
+                    | BuiltinFn::StrView
+                    | BuiltinFn::VecAsSlice
+                    | BuiltinFn::VecSlice
+                    | BuiltinFn::ArrAsSlice
+                    | BuiltinFn::ArrSlice
+            ) {
+                if let Some(arg0) = args.first() {
+                    if extract_typed_place(&arg0.expr).is_none() {
+                        return Err(Diagnostic::new(
+                            "cannot create a view from a temporary value; bind it to a variable first",
+                            arg0.span,
+                        ));
+                    }
+                }
+            }
+        }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum UseKind {
+            CopyMove,
             Ref,
             Mut,
             Move,
         }
         let mut seen: Vec<(VarId, Vec<usize>, UseKind, Span, String)> = Vec::new();
+        let mut check_and_push = |id: VarId,
+                                  path: Vec<usize>,
+                                  kind: UseKind,
+                                  span: Span,
+                                  name: String|
+         -> Result<(), Diagnostic> {
+            for (prev_id, prev_path, prev_kind, prev_span, _) in &seen {
+                if *prev_id == id
+                    && (path.starts_with(prev_path) || prev_path.starts_with(&path))
+                    && (kind == UseKind::Mut
+                        || *prev_kind == UseKind::Mut
+                        || (kind == UseKind::Move && *prev_kind == UseKind::Ref)
+                        || (*prev_kind == UseKind::Move && kind == UseKind::Ref))
+                {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot borrow `{}` as `mut` while it or an overlapping field is also used in the same call",
+                            name
+                        ),
+                        span,
+                    )
+                    .with_note("conflicting argument here", *prev_span));
+                }
+            }
+            seen.push((id, path, kind, span, name));
+            Ok(())
+        };
         for a in args {
+            if a.expr.ty.is_view() {
+                for (src_id, src_path, src_name) in self.collect_view_sources(&a.expr) {
+                    check_and_push(src_id, src_path, UseKind::Ref, a.span, src_name)?;
+                }
+            }
             if let Some((id, name, _, path)) = extract_typed_place(&a.expr) {
                 let kind = match a.pass_mode {
                     ArgPassMode::BorrowMut => UseKind::Mut,
                     ArgPassMode::BorrowRef => UseKind::Ref,
-                    ArgPassMode::Move => UseKind::Move,
+                    ArgPassMode::Move => {
+                        if self.env.is_copy(&a.expr.ty) {
+                            UseKind::CopyMove
+                        } else {
+                            UseKind::Move
+                        }
+                    }
                     ArgPassMode::TempBorrow => {
                         if self.env.is_copy(&a.expr.ty) {
                             continue;
@@ -1420,22 +1663,7 @@ impl<'a> BorrowChecker<'a> {
                         }
                     }
                 };
-                for (prev_id, prev_path, prev_kind, prev_span, _) in &seen {
-                    if *prev_id == id
-                        && (path.starts_with(prev_path) || prev_path.starts_with(&path))
-                        && (kind == UseKind::Mut || *prev_kind == UseKind::Mut)
-                    {
-                        return Err(Diagnostic::new(
-                            format!(
-                                "cannot borrow `{}` as `mut` while it or an overlapping field is also used in the same call",
-                                name
-                            ),
-                            a.span,
-                        )
-                        .with_note("conflicting argument here", *prev_span));
-                    }
-                }
-                seen.push((id, path, kind, a.span, name));
+                check_and_push(id, path, kind, a.span, name)?;
             }
         }
 
@@ -1525,6 +1753,8 @@ impl<'a> BorrowChecker<'a> {
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
+            view_sources: HashMap::new(),
+            current_depth: 0,
             next_synth_id: self.next_synth_id,
         };
         inner_bc.push_scope();
@@ -1612,9 +1842,25 @@ impl<'a> BorrowChecker<'a> {
         for arm in arms {
             self.vars = base_vars.clone();
             self.push_scope();
-            let cpat = self.bind_pattern(&arm.pattern, scrutinee_borrowed)?;
-            let cbody = self.check_expr_move(&arm.body)?;
-            let diverged = expr_diverges(&cbody);
+            self.current_depth += 1;
+            let arm_depth = self.current_depth;
+            let res: Result<(CheckedPattern, CheckedExpr, bool), Diagnostic> = (|| {
+                let cpat = self.bind_pattern(&arm.pattern, scrutinee_borrowed)?;
+                let cbody = self.check_expr_move(&arm.body)?;
+                let diverged = expr_diverges(&cbody);
+                if !diverged {
+                    self.reject_escaping_view(&arm.body, arm_depth, arm.body.span)?;
+                }
+                Ok((cpat, cbody, diverged))
+            })();
+            self.current_depth -= 1;
+            let (cpat, cbody, diverged) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    self.discard_diverged_scope();
+                    return Err(e);
+                }
+            };
             let end_drops = if diverged {
                 self.discard_diverged_scope();
                 Vec::new()
@@ -1812,12 +2058,22 @@ impl<'a> BorrowChecker<'a> {
 
         let mut used = HashSet::new();
         collect_used_vars_in_expr(&expr_c, &mut used);
-        let mut pinned_vars: Vec<VarId> = used
-            .into_iter()
-            .filter(|id| {
-                outer_ids.contains(id) && self.vars.get(id).is_some_and(|vs| !vs.is_copy)
-            })
-            .collect();
+        let mut to_pin = HashSet::new();
+        for id in &used {
+            if outer_ids.contains(id) && self.vars.get(id).is_some_and(|vs| !vs.is_copy) {
+                to_pin.insert(*id);
+            }
+            if let Some(sources) = self.view_sources.get(id) {
+                for (src_id, _, _) in sources {
+                    if outer_ids.contains(src_id)
+                        && self.vars.get(src_id).is_some_and(|vs| !vs.is_copy)
+                    {
+                        to_pin.insert(*src_id);
+                    }
+                }
+            }
+        }
+        let mut pinned_vars: Vec<VarId> = to_pin.into_iter().collect();
         pinned_vars.sort_by_key(|id| id.0);
         for id in &pinned_vars {
             if let Some(vs) = self.vars.get_mut(id) {

@@ -169,6 +169,9 @@ impl<'a> Codegen<'a> {
             if let Type::Vec(inner) = ty {
                 self.emit_vec_decls(inner, &cname);
             }
+            if let Type::Slice(inner) = ty {
+                self.emit_slice_decls(inner, &cname);
+            }
             if let Type::Array(inner, len) = ty {
                 self.emit_array_decls(inner, *len, &cname);
             }
@@ -210,6 +213,9 @@ impl<'a> Codegen<'a> {
             self.emit_type_drop_and_clone(ty);
             if let Type::Vec(inner) = ty {
                 self.emit_vec_impls(inner);
+            }
+            if let Type::Slice(inner) = ty {
+                self.emit_slice_impls(inner, &c_type_name(ty));
             }
             if let Type::Array(inner, len) = ty {
                 self.emit_array_impls(inner, *len, &c_type_name(ty));
@@ -255,6 +261,15 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "struct {} {{ {}* data; size_t len; size_t cap; }};",
+                    cname, c_inner
+                )
+                .unwrap();
+            }
+            Type::Slice(inner) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ const {}* data; int64_t len; }};",
                     cname, c_inner
                 )
                 .unwrap();
@@ -560,6 +575,20 @@ impl<'a> Codegen<'a> {
                     writeln!(self.out, "    }}").unwrap();
                     writeln!(self.out, "    return out;\n}}").unwrap();
                 }
+            }
+            Type::Slice(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_drop({}* p) {{\n    (void)p;\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{\n    return *p;\n}}",
+                    cname, cname, cname
+                )
+                .unwrap();
             }
             Type::Map(k, v) => {
                 let ck = c_type_name(k);
@@ -879,6 +908,146 @@ impl<'a> Codegen<'a> {
             c_inner, cname, cname, len
         )
         .unwrap();
+    }
+
+    fn emit_slice_decls(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_from_ptr(const {}* data, int64_t len, int64_t start, int64_t end);",
+            cname, cname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* s, int64_t idx);",
+            c_inner, cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len({} s);",
+            cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty({} s);",
+            cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_sub({} s, int64_t start, int64_t end);",
+            cname, cname, cname
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = c_type_name(&Type::Adt {
+                name: "Option".into(),
+                args: vec![inner.clone()],
+            });
+            if self.prog.env.is_copy(inner) {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get({} s, int64_t idx);",
+                    opt_name, cname, cname
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone({} s, int64_t idx);",
+                opt_name, cname, cname
+            )
+            .unwrap();
+        }
+        let vty = Type::Vec(Box::new(inner.clone()));
+        if self.prog.value_types.contains(&vty) {
+            let vname = c_type_name(&vty);
+            writeln!(
+                self.out,
+                "static inline {} {}_to_vec({} s);",
+                vname, cname, cname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_slice_impls(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_from_ptr(const {}* data, int64_t len, int64_t start, int64_t end) {{\n    if (start < 0 || end < start || end > len) el_panic(\"slice range out of bounds\");\n    int64_t n = end - start;\n    {} out = {{ (data && n > 0) ? (data + start) : NULL, n }};\n    return out;\n}}",
+            cname, cname, c_inner, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* s, int64_t idx) {{\n    if (idx < 0 || idx >= s->len) el_panic(\"slice index out of bounds\");\n    return &s->data[idx];\n}}",
+            c_inner, cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len({} s) {{\n    return s.len;\n}}",
+            cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty({} s) {{\n    return s.len == 0;\n}}",
+            cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_sub({} s, int64_t start, int64_t end) {{\n    return {}_from_ptr(s.data, s.len, start, end);\n}}",
+            cname, cname, cname, cname
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = c_type_name(&Type::Adt {
+                name: "Option".into(),
+                args: vec![inner.clone()],
+            });
+            if self.prog.env.is_copy(inner) {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get({} s, int64_t idx) {{\n    if (idx < 0 || idx >= s.len) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s.data[idx] }} }} }};\n}}",
+                    opt_name, cname, cname, opt_name, opt_name
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone({} s, int64_t idx) {{\n    if (idx < 0 || idx >= s.len) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n}}",
+                opt_name,
+                cname,
+                cname,
+                opt_name,
+                opt_name,
+                self.c_clone_expr(inner, "&s.data[idx]")
+            )
+            .unwrap();
+        }
+        let vty = Type::Vec(Box::new(inner.clone()));
+        if self.prog.value_types.contains(&vty) {
+            let vname = c_type_name(&vty);
+            writeln!(
+                self.out,
+                "static inline {} {}_to_vec({} s) {{\n    size_t n = (size_t)s.len;\n    {}* buf = NULL;\n    if (n > 0) {{\n        buf = ({}*)malloc(sizeof({}) * n);\n        if (!buf) el_panic(\"out of memory\");\n        for (size_t i = 0; i < n; i++) buf[i] = {};\n    }}\n    {} out = {{ buf, n, n }};\n    return out;\n}}",
+                vname,
+                cname,
+                cname,
+                c_inner,
+                c_inner,
+                c_inner,
+                self.c_clone_expr(inner, "&s.data[i]"),
+                vname
+            )
+            .unwrap();
+        }
     }
 
     fn emit_vec_impls(&mut self, inner: &Type) {
@@ -1324,6 +1493,17 @@ impl<'a> Codegen<'a> {
                 .unwrap();
                 self.emit_debug_wrapper(&cname);
             }
+            Type::Slice(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (int64_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}",
+                    cname,
+                    cname,
+                    self.c_debug_into_stmt(inner, "out", "&p->data[i]")
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
             Type::Array(inner, len) => {
                 writeln!(
                     self.out,
@@ -1453,6 +1633,16 @@ impl<'a> Codegen<'a> {
                 "static inline El_Option__Int el_rt_str_byte_at(const ElString* s, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= s->len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)s->data[idx] }} }} }};\n}}"
             )
             .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Option__Int el_rt_str_view_byte_at(ElStrView v, int64_t idx) {{\n    if (idx < 0 || idx >= v.len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)v.data[idx] }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Option__Int el_rt_str_view_find_byte(ElStrView v, int64_t start, int64_t byte) {{\n    int64_t pos = el_str_view_find_byte_raw(v, start, byte);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
+            )
+            .unwrap();
         }
         if self.has_result(&Type::Int, &Type::String) {
             writeln!(
@@ -1527,7 +1717,13 @@ impl<'a> Codegen<'a> {
 
     fn c_drop_stmt(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => String::new(),
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::StrView
+            | Type::Slice(_) => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
             Type::Vec(_)
@@ -1550,8 +1746,10 @@ impl<'a> Codegen<'a> {
             Type::Bool => format!("el_debug_append_bool({}, *({}))", out_ptr, val_ptr),
             Type::Nil | Type::Never => format!("el_debug_append_nil({})", out_ptr),
             Type::String => format!("el_debug_append_string({}, {})", out_ptr, val_ptr),
+            Type::StrView => format!("el_str_view_debug_into({}, {})", out_ptr, val_ptr),
             Type::WaitGroup => format!("el_string_push_cstr({}, \"<WaitGroup>\")", out_ptr),
             Type::Vec(_)
+            | Type::Slice(_)
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
@@ -1571,8 +1769,10 @@ impl<'a> Codegen<'a> {
             Type::Bool => format!("el_debug_bool({})", val_ptr),
             Type::Nil | Type::Never => format!("el_debug_nil({})", val_ptr),
             Type::String => format!("el_debug_string({})", val_ptr),
+            Type::StrView => format!("el_str_view_debug({})", val_ptr),
             Type::WaitGroup => format!("el_debug_wg({})", val_ptr),
             Type::Vec(_)
+            | Type::Slice(_)
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
@@ -1587,7 +1787,13 @@ impl<'a> Codegen<'a> {
 
     fn c_clone_expr(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => format!("(*({}))", ptr_expr),
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::StrView
+            | Type::Slice(_) => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
             Type::Vec(_)
@@ -2121,7 +2327,7 @@ impl<'a> Codegen<'a> {
                 elem_ty,
                 iter,
                 borrowed,
-                array_len,
+                iter_kind,
                 iter_id,
                 idx_id,
                 body,
@@ -2172,20 +2378,31 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     Self::indent(buf, depth);
-                    if let Some(alen) = array_len {
-                        writeln!(
-                            buf,
-                            "for (size_t {} = 0; {} < {}; {}++) {{",
-                            iv, iv, alen, iv
-                        )
-                        .unwrap();
-                    } else {
-                        writeln!(
-                            buf,
-                            "for (size_t {} = 0; {} < {}->len; {}++) {{",
-                            iv, iv, vp, iv
-                        )
-                        .unwrap();
+                    match iter_kind {
+                        ForIterKind::Array(alen) => {
+                            writeln!(
+                                buf,
+                                "for (size_t {} = 0; {} < {}; {}++) {{",
+                                iv, iv, alen, iv
+                            )
+                            .unwrap();
+                        }
+                        ForIterKind::Slice => {
+                            writeln!(
+                                buf,
+                                "for (int64_t {} = 0; {} < {}->len; {}++) {{",
+                                iv, iv, vp, iv
+                            )
+                            .unwrap();
+                        }
+                        ForIterKind::Vec => {
+                            writeln!(
+                                buf,
+                                "for (size_t {} = 0; {} < {}->len; {}++) {{",
+                                iv, iv, vp, iv
+                            )
+                            .unwrap();
+                        }
                     }
                     Self::indent(buf, depth + 1);
                     if *var_mode == ParamMode::Ref {
@@ -2448,6 +2665,13 @@ impl<'a> Codegen<'a> {
                 let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth);
                 if expr_diverges(rhs) {
                     return "el_nil()".into();
+                }
+                if lhs.ty == Type::StrView && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    if *op == BinaryOp::Eq {
+                        return format!("el_str_view_eq({}, {})", lv, rv);
+                    } else {
+                        return format!("(!el_str_view_eq({}, {}))", lv, rv);
+                    }
                 }
                 let cop = match op {
                     BinaryOp::Add => "+",
@@ -2903,6 +3127,17 @@ impl<'a> Codegen<'a> {
         buf: &mut String,
         depth: usize,
     ) -> String {
+        if kind == IndexKind::StrViewByte {
+            let tval = self.emit_expr(target, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(target) {
+                return "el_nil()".into();
+            }
+            let ival = self.emit_expr(index, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(index) {
+                return "el_nil()".into();
+            }
+            return format!("el_str_view_byte_at_checked({}, {})", tval, ival);
+        }
         if kind != IndexKind::StringByte && !drop_temp_target {
             let temp_mark = self.active_temps.len();
             let mut post_drops = Vec::new();
@@ -3065,7 +3300,7 @@ impl<'a> Codegen<'a> {
                 kind,
                 ..
             } => {
-                if *kind == IndexKind::StringByte {
+                if matches!(kind, IndexKind::StringByte | IndexKind::StrViewByte) {
                     return None;
                 }
                 let base = self.emit_place_ptr(
@@ -3312,6 +3547,82 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
                     c_args.join(", ")
                 ),
+                BuiltinFn::VecAsSlice => {
+                    let vp = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let vname = c_type_name(&Type::Vec(Box::new(type_args[0].clone())));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", vname, vp, c_args[0]).unwrap();
+                    format!(
+                        "{}_from_ptr({}->data, (int64_t){}->len, 0, (int64_t){}->len)",
+                        sname, vp, vp, vp
+                    )
+                }
+                BuiltinFn::VecSlice => {
+                    let vp = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let vname = c_type_name(&Type::Vec(Box::new(type_args[0].clone())));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", vname, vp, c_args[0]).unwrap();
+                    format!(
+                        "{}_from_ptr({}->data, (int64_t){}->len, {}, {})",
+                        sname, vp, vp, c_args[1], c_args[2]
+                    )
+                }
+                BuiltinFn::ArrAsSlice => {
+                    let Type::Array(elem, len) = &type_args[0] else {
+                        unreachable!();
+                    };
+                    let sname = c_type_name(&Type::Slice(elem.clone()));
+                    format!(
+                        "{}_from_ptr(({})->data, (int64_t){}, 0, (int64_t){})",
+                        sname, c_args[0], len, len
+                    )
+                }
+                BuiltinFn::ArrSlice => {
+                    let Type::Array(elem, len) = &type_args[0] else {
+                        unreachable!();
+                    };
+                    let sname = c_type_name(&Type::Slice(elem.clone()));
+                    format!(
+                        "{}_from_ptr(({})->data, (int64_t){}, {}, {})",
+                        sname, c_args[0], len, c_args[1], c_args[2]
+                    )
+                }
+                BuiltinFn::SliceLen => format!(
+                    "{}_len({})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::SliceIsEmpty => format!(
+                    "{}_is_empty({})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::SliceSub => format!(
+                    "{}_sub({}, {}, {})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1],
+                    c_args[2]
+                ),
+                BuiltinFn::SliceGet => format!(
+                    "{}_get({}, {})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::SliceGetClone => format!(
+                    "{}_get_clone({}, {})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::SliceToVec => format!(
+                    "{}_to_vec({})",
+                    c_type_name(&Type::Slice(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
                 BuiltinFn::BoxNew => format!(
                     "{}_new({})",
                     c_type_name(&Type::Box(Box::new(type_args[0].clone()))),
@@ -3356,6 +3667,31 @@ impl<'a> Codegen<'a> {
                     "el_string_eq_slices({}, {}, {}, {}, {})",
                     c_args[0], c_args[1], c_args[2], c_args[3], c_args[4]
                 ),
+                BuiltinFn::StrAsView => format!("el_str_as_view({})", c_args[0]),
+                BuiltinFn::StrView => {
+                    format!("el_str_view({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
+                BuiltinFn::ViewLen => format!("el_str_view_len({})", c_args[0]),
+                BuiltinFn::ViewIsEmpty => format!("el_str_view_is_empty({})", c_args[0]),
+                BuiltinFn::ViewSlice => format!(
+                    "el_str_view_slice({}, {}, {})",
+                    c_args[0], c_args[1], c_args[2]
+                ),
+                BuiltinFn::ViewByteAt => {
+                    format!("el_rt_str_view_byte_at({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ViewEq => format!("el_str_view_eq({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::ViewEqStr => {
+                    format!("el_str_view_eq_str({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ViewStartsWith => {
+                    format!("el_str_view_starts_with({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ViewFindByte => format!(
+                    "el_rt_str_view_find_byte({}, {}, {})",
+                    c_args[0], c_args[1], c_args[2]
+                ),
+                BuiltinFn::ViewToString => format!("el_str_view_to_string({})", c_args[0]),
                 BuiltinFn::IoPrintln => format!("el_io_println({})", c_args[0]),
                 BuiltinFn::IoPrint => format!("el_io_print({})", c_args[0]),
                 BuiltinFn::IoEprintln => format!("el_io_eprintln({})", c_args[0]),
@@ -3486,6 +3822,8 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::Display => {
                     if type_args[0] == Type::String {
                         format!("el_string_clone({})", c_args[0])
+                    } else if type_args[0] == Type::StrView {
+                        format!("el_str_view_to_string(*({}))", c_args[0])
                     } else {
                         self.c_debug_expr(&type_args[0], &c_args[0])
                     }

@@ -3002,3 +3002,310 @@ pub fn main() -> Nil {
         "Copy",
     );
 }
+
+#[test]
+fn second_class_views_asan() {
+    let c_src = elephant::compile_to_c(
+        r#"
+type Item {
+  Item(label: String, weight: Int)
+}
+
+fn tokenize(rest: StrView, acc: mut Vec(String)) -> Nil {
+  if view.is_empty(rest) {
+    return
+  }
+  case view.find_byte(rest, 0, 58) {
+    Some(pos) -> {
+      let tok = view.slice(rest, 0, pos)
+      vec.push(mut acc, view.to_string(tok))
+      tokenize(view.slice(rest, pos + 1, view.len(rest)), mut acc)
+    }
+    None -> {
+      vec.push(mut acc, view.to_string(rest))
+    }
+  }
+}
+
+fn sum_slice(xs: Slice(Int)) -> Int {
+  let mut total = 0
+  for x in xs {
+    total += x
+  }
+  total
+}
+
+fn sum_items(xs: Slice(Item)) -> Int {
+  let mut total = 0
+  for it in xs {
+    total += it.weight
+  }
+  total
+}
+
+fn inspect_item(xs: Slice(Item), idx: Int) -> String {
+  case &xs[idx] {
+    Item(label:, ..) -> label <> ":" <> int.to_string(xs[idx].weight)
+  }
+}
+
+pub fn main() -> Nil {
+  let mut text = "alpha:beta:gamma"
+  let mut toks = vec.new()
+  tokenize(str.as_view(&text), mut toks)
+
+  let out_summary = {
+    let full = str.as_view(&text)
+    let prefix = str.view(&text, 0, 5)
+    let eq1 = prefix == view.slice(full, 0, 5)
+    let eq2 = prefix != view.slice(full, 6, 10)
+    let eq3 = view.eq(prefix, str.view(&text, 0, 5))
+    let eq4 = view.eq_str(prefix, "alpha")
+    let sw = view.starts_with(full, "alp")
+    let b0 = full[0]
+    let b_oob = case view.byte_at(prefix, 99) {
+      Some(_) -> -1
+      None -> 77
+    }
+    let empty_v = view.slice(full, 2, 2)
+    let empty_str_v = view.to_string(empty_v)
+    {
+      let scoped_v = str.view(&text, 0, 5)
+      io.println("scoped={scoped_v}")
+    }
+    "eq=" <> bool.to_string(eq1 && eq2 && eq3 && eq4 && sw) <> "|b0=" <> int.to_string(b0) <> "|oob=" <> int.to_string(b_oob) <> "|empty=" <> bool.to_string(view.is_empty(empty_v)) <> ":" <> int.to_string(str.len(&empty_str_v))
+  }
+  str.push(mut text, "!")
+
+  let mut items = vec.new()
+  vec.push(mut items, Item(label: "a", weight: 10))
+  vec.push(mut items, Item(label: "b", weight: 20))
+  vec.push(mut items, Item(label: "c", weight: 30))
+
+  let s_all = vec.as_slice(&items)
+  let s_sub = slice.sub(s_all, 1, 3)
+  let items_sum = sum_items(s_sub)
+  let desc = inspect_item(s_sub, 0)
+  let cloned_opt = slice.get_clone(s_sub, 1)
+  let cloned_label = case cloned_opt {
+    Some(Item(label:, ..)) -> label
+    None -> "none"
+  }
+  let copied_vec = slice.to_vec(vec.slice(&items, 0, 2))
+
+  let arr = [5, 10, 15, 20]
+  let arr_sub = arr.slice(&arr, 1, 4)
+  let arr_sum = sum_slice(arr_sub) + sum_slice(arr.as_slice(&arr))
+  let got = case slice.get(arr_sub, 1) {
+    Some(v) -> v
+    None -> -1
+  }
+  let empty_s = arr.slice(&arr, 0, 0)
+
+  let mut nums = vec.new()
+  vec.push(mut nums, 7)
+  vec.push(mut nums, 8)
+  let nums_sum = {
+    let nv = vec.as_slice(&nums)
+    slice.len(nv) + nv[1]
+  }
+  vec.push(mut nums, 9)
+
+  let out = "toks=" <> int.to_string(vec.len(&toks)) <> ":" <> toks[0] <> "," <> toks[2]
+  io.println(out <> "|" <> out_summary)
+  io.println("items=" <> int.to_string(items_sum) <> "|desc=" <> desc <> "|cloned=" <> cloned_label <> "|vec_copy=" <> int.to_string(vec.len(&copied_vec)))
+  io.println("arr=" <> int.to_string(arr_sum) <> "|got=" <> int.to_string(got) <> "|empty_s=" <> bool.to_string(slice.is_empty(empty_s)) <> "|nums=" <> int.to_string(nums_sum) <> ":" <> int.to_string(vec.len(&nums)) <> "|after=" <> text)
+}
+"#,
+        "views.elph",
+    )
+    .unwrap();
+    let out = run_c_with_optional_asan(&c_src, "second_class_views_asan");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "scoped=alpha",
+            "toks=3:alpha,gamma|eq=True|b0=97|oob=77|empty=True:0",
+            "items=50|desc=b:20|cloned=c|vec_copy=2",
+            "arr=95|got=15|empty_s=True|nums=10:3|after=alpha:beta:gamma!",
+        ]
+    );
+}
+
+#[test]
+fn negative_view_return_rejected() {
+    assert_compile_error(
+        r#"
+fn bad(s: &String) -> StrView {
+  str.as_view(s)
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "cannot return second-class view",
+    );
+    assert_compile_error(
+        r#"
+fn bad(v: &Vec(Int)) -> Slice(Int) {
+  vec.as_slice(v)
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "cannot return second-class view",
+    );
+}
+
+#[test]
+fn negative_view_in_struct_and_vec_rejected() {
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad(v: StrView)
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "cannot be stored in a type field",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _v: Vec(StrView) = vec.new()
+}
+"#,
+        "cannot be stored inside",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let s = "abc"
+  let v = str.as_view(&s)
+  let _o = Some(v)
+}
+"#,
+        "cannot instantiate",
+    );
+}
+
+#[test]
+fn negative_view_mutate_source_while_in_scope() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "hello"
+  let v = str.view(&s, 0, 2)
+  str.push(mut s, "!")
+  let _ = view.len(v)
+}
+"#,
+        "borrowed by a view",
+    );
+}
+
+#[test]
+fn negative_view_call_mut_aliasing() {
+    assert_compile_error(
+        r#"
+fn take(v: mut Vec(Int), s: Slice(Int)) -> Int {
+  vec.push(mut v, 1)
+  slice.len(s)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, 10)
+  let _ = take(mut v, vec.as_slice(&v))
+}
+"#,
+        "cannot borrow `v` as `mut`",
+    );
+}
+
+#[test]
+fn negative_view_call_move_aliasing() {
+    assert_compile_error(
+        r#"
+fn take(v: Vec(Int), s: Slice(Int)) -> Int {
+  vec.len(&v) + slice.len(s)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, 10)
+  let _ = take(v, vec.as_slice(&v))
+}
+"#,
+        "overlapping",
+    );
+}
+
+#[test]
+fn negative_view_escape_local_block() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _v = {
+    let s = "local"
+    str.as_view(&s)
+  }
+}
+"#,
+        "borrowing local variable `s`",
+    );
+}
+
+#[test]
+fn negative_view_from_temporary() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = str.view(&("a" <> "b"), 0, 2)
+}
+"#,
+        "temporary value",
+    );
+}
+
+#[test]
+fn negative_view_for_slice_mutate_source() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, 1)
+  for _x in vec.as_slice(&v) {
+    vec.push(mut v, 2)
+  }
+}
+"#,
+        "borrowed by a `for` loop",
+    );
+}
+
+#[test]
+fn negative_view_mut_slice_index() {
+    assert_compile_error(
+        r#"
+fn bump(x: mut Int) -> Nil {
+  x += 1
+}
+
+fn bad(xs: Slice(Int)) -> Nil {
+  bump(mut xs[0])
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "immutable `Slice`",
+    );
+}

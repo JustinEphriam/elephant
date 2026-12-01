@@ -44,8 +44,10 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Nil => "Nil".into(),
         Type::Never => "Never".into(),
         Type::String => "String".into(),
+        Type::StrView => "StrView".into(),
         Type::WaitGroup => "WaitGroup".into(),
         Type::Vec(inner) => format!("Vec__{}", mangle_type(inner)),
+        Type::Slice(inner) => format!("Slice__{}", mangle_type(inner)),
         Type::Array(inner, len) => format!("Array__{}__{}", mangle_type(inner), len),
         Type::Box(inner) => format!("Box__{}", mangle_type(inner)),
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
@@ -71,8 +73,16 @@ pub fn c_type_name(ty: &Type) -> String {
         Type::Bool => "bool".into(),
         Type::Nil | Type::Never => "ElNil".into(),
         Type::String => "ElString".into(),
+        Type::StrView => "ElStrView".into(),
         Type::WaitGroup => "ElWaitGroup".into(),
-        Type::Vec(_) | Type::Array(_, _) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+        Type::Vec(_)
+        | Type::Slice(_)
+        | Type::Array(_, _)
+        | Type::Box(_)
+        | Type::Map(_, _)
+        | Type::Thread(_)
+        | Type::Chan(_)
+        | Type::Adt { .. } => {
             format!("El_{}", mangle_type(ty))
         }
         Type::Param(_) | Type::Var(_) => unreachable!("unmonomorphized type in codegen"),
@@ -177,6 +187,7 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
         match ty {
             Type::Box(inner) => box_types.push((**inner).clone()),
             Type::Vec(_)
+            | Type::Slice(_)
             | Type::Array(_, _)
             | Type::Map(_, _)
             | Type::Thread(_)
@@ -208,6 +219,7 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
     }
     match ty {
         Type::Vec(inner)
+        | Type::Slice(inner)
         | Type::Array(inner, _)
         | Type::Box(inner)
         | Type::Thread(inner)
@@ -413,6 +425,8 @@ fn collect_from_expr(
                             | BuiltinFn::VecGet
                             | BuiltinFn::VecGetClone
                             | BuiltinFn::VecSet
+                            | BuiltinFn::VecAsSlice
+                            | BuiltinFn::VecSlice
                     ) && !type_args.is_empty()
                     {
                         let vty = Type::Vec(Box::new(type_args[0].clone()));
@@ -426,6 +440,42 @@ fn collect_from_expr(
                                 args: vec![type_args[0].clone()],
                             };
                             collect_type(&oty, env, seen);
+                        }
+                        if matches!(kind, BuiltinFn::VecAsSlice | BuiltinFn::VecSlice) {
+                            let sty = Type::Slice(Box::new(type_args[0].clone()));
+                            collect_type(&sty, env, seen);
+                        }
+                    }
+                    if matches!(kind, BuiltinFn::ArrAsSlice | BuiltinFn::ArrSlice)
+                        && !type_args.is_empty()
+                    {
+                        if let Type::Array(elem, _) = &type_args[0] {
+                            let sty = Type::Slice(elem.clone());
+                            collect_type(&sty, env, seen);
+                        }
+                    }
+                    if matches!(
+                        kind,
+                        BuiltinFn::SliceLen
+                            | BuiltinFn::SliceIsEmpty
+                            | BuiltinFn::SliceSub
+                            | BuiltinFn::SliceGet
+                            | BuiltinFn::SliceGetClone
+                            | BuiltinFn::SliceToVec
+                    ) && !type_args.is_empty()
+                    {
+                        let sty = Type::Slice(Box::new(type_args[0].clone()));
+                        collect_type(&sty, env, seen);
+                        if matches!(kind, BuiltinFn::SliceGet | BuiltinFn::SliceGetClone) {
+                            let oty = Type::Adt {
+                                name: "Option".into(),
+                                args: vec![type_args[0].clone()],
+                            };
+                            collect_type(&oty, env, seen);
+                        }
+                        if matches!(kind, BuiltinFn::SliceToVec) {
+                            let vty = Type::Vec(Box::new(type_args[0].clone()));
+                            collect_type(&vty, env, seen);
                         }
                     }
                     if matches!(kind, BuiltinFn::BoxNew | BuiltinFn::BoxUnbox)
@@ -469,7 +519,7 @@ fn collect_from_expr(
                         }
                     }
                     match kind {
-                        BuiltinFn::StrByteAt => {
+                        BuiltinFn::StrByteAt | BuiltinFn::ViewByteAt | BuiltinFn::ViewFindByte => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Option".into(),
@@ -730,10 +780,26 @@ fn topo_visit(
     state.insert(ty.clone(), 1);
     match ty {
         Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Slice(elem) => {
+            if matches!(
+                elem.as_ref(),
+                Type::Vec(_)
+                    | Type::Slice(_)
+                    | Type::Array(_, _)
+                    | Type::Map(_, _)
+                    | Type::Thread(_)
+                    | Type::Chan(_)
+                    | Type::Adt { .. }
+            ) && all.contains(elem)
+            {
+                topo_visit(elem, all, env, state, order);
+            }
+        }
         Type::Array(elem, _) => {
             if matches!(
                 elem.as_ref(),
                 Type::Vec(_)
+                    | Type::Slice(_)
                     | Type::Array(_, _)
                     | Type::Map(_, _)
                     | Type::Thread(_)
@@ -758,6 +824,7 @@ fn topo_visit(
                         if matches!(
                             cf,
                             Type::Vec(_)
+                                | Type::Slice(_)
                                 | Type::Array(_, _)
                                 | Type::Map(_, _)
                                 | Type::Thread(_)
@@ -905,7 +972,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             elem_ty,
             iter,
             borrowed,
-            array_len,
+            iter_kind,
             iter_id,
             idx_id,
             body,
@@ -919,7 +986,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             elem_ty: elem_ty.substitute(sub),
             iter: subst_expr(iter, sub),
             borrowed: *borrowed,
-            array_len: *array_len,
+            iter_kind: *iter_kind,
             iter_id: *iter_id,
             idx_id: *idx_id,
             body: subst_block(body, sub),

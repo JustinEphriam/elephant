@@ -14,7 +14,9 @@ pub enum Type {
     Nil,
     Never,
     String,
+    StrView,
     Vec(Box<Type>),
+    Slice(Box<Type>),
     Array(Box<Type>, usize),
     Box(Box<Type>),
     Map(Box<Type>, Box<Type>),
@@ -35,7 +37,9 @@ impl Type {
             Type::Nil => "Nil".into(),
             Type::Never => "Never".into(),
             Type::String => "String".into(),
+            Type::StrView => "StrView".into(),
             Type::Vec(inner) => format!("Vec({})", inner.display()),
+            Type::Slice(inner) => format!("Slice({})", inner.display()),
             Type::Array(inner, len) => format!("[{}; {}]", inner.display(), len),
             Type::Box(inner) => format!("Box({})", inner.display()),
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
@@ -55,6 +59,32 @@ impl Type {
         }
     }
 
+    pub fn is_view(&self) -> bool {
+        matches!(self, Type::StrView | Type::Slice(_))
+    }
+
+    pub fn contains_view(&self) -> bool {
+        match self {
+            Type::StrView | Type::Slice(_) => true,
+            Type::Vec(inner)
+            | Type::Array(inner, _)
+            | Type::Box(inner)
+            | Type::Thread(inner)
+            | Type::Chan(inner) => inner.contains_view(),
+            Type::Map(k, v) => k.contains_view() || v.contains_view(),
+            Type::Adt { args, .. } => args.iter().any(|a| a.contains_view()),
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::String
+            | Type::WaitGroup
+            | Type::Param(_)
+            | Type::Var(_) => false,
+        }
+    }
+
     pub fn substitute(&self, map: &HashMap<String, Type>) -> Type {
         match self {
             Type::Int
@@ -63,11 +93,13 @@ impl Type {
             | Type::Nil
             | Type::Never
             | Type::String
+            | Type::StrView
             | Type::WaitGroup
             | Type::Var(_) => {
                 self.clone()
             }
             Type::Vec(inner) => Type::Vec(Box::new(inner.substitute(map))),
+            Type::Slice(inner) => Type::Slice(Box::new(inner.substitute(map))),
             Type::Array(inner, len) => Type::Array(Box::new(inner.substitute(map)), *len),
             Type::Box(inner) => Type::Box(Box::new(inner.substitute(map))),
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
@@ -185,7 +217,11 @@ impl TypeEnv {
     fn contains_thread_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Thread(_) => true,
-            Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Chan(inner) => {
+            Type::Vec(inner)
+            | Type::Slice(inner)
+            | Type::Array(inner, _)
+            | Type::Box(inner)
+            | Type::Chan(inner) => {
                 self.contains_thread_inner(inner, visiting)
             }
             Type::Map(k, v) => {
@@ -265,7 +301,13 @@ impl TypeEnv {
 
     fn is_copy_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => true,
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::StrView
+            | Type::Slice(_) => true,
             Type::Array(inner, _) => self.is_copy_inner(inner, visiting),
             Type::String
             | Type::Vec(_)
@@ -381,6 +423,10 @@ pub enum BuiltinFn {
     VecGet,
     VecGetClone,
     VecSet,
+    VecAsSlice,
+    VecSlice,
+    ArrAsSlice,
+    ArrSlice,
     BoxNew,
     BoxUnbox,
     StrLen,
@@ -397,6 +443,23 @@ pub enum BuiltinFn {
     StrToLower,
     StrWithCapacity,
     StrEqSlices,
+    StrAsView,
+    StrView,
+    ViewLen,
+    ViewIsEmpty,
+    ViewSlice,
+    ViewByteAt,
+    ViewEq,
+    ViewEqStr,
+    ViewStartsWith,
+    ViewFindByte,
+    ViewToString,
+    SliceLen,
+    SliceIsEmpty,
+    SliceSub,
+    SliceGet,
+    SliceGetClone,
+    SliceToVec,
     IoPrintln,
     IoPrint,
     IoEprintln,
@@ -523,8 +586,17 @@ pub struct TypedBlock {
 pub enum IndexKind {
     Vec,
     Array(usize),
+    Slice,
     Map,
     StringByte,
+    StrViewByte,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForIterKind {
+    Vec,
+    Array(usize),
+    Slice,
 }
 
 #[derive(Debug, Clone)]
@@ -581,7 +653,7 @@ pub enum TypedStmt {
         elem_ty: Type,
         iter: TypedExpr,
         borrowed: bool,
-        array_len: Option<usize>,
+        iter_kind: ForIterKind,
         iter_var: Option<VarId>,
         body: TypedBlock,
         span: Span,
@@ -740,7 +812,7 @@ pub fn extract_typed_place(expr: &TypedExpr) -> Option<(VarId, String, ParamMode
                 cur = target;
             }
             TypedExprKind::Index { target, kind, .. } => {
-                if *kind == IndexKind::StringByte {
+                if matches!(kind, IndexKind::StringByte | IndexKind::StrViewByte) {
                     return None;
                 }
                 rev_path.clear();
