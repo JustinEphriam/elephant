@@ -91,6 +91,7 @@ impl Parser {
 
     pub fn parse_module(&mut self) -> Result<Module, Diagnostic> {
         let mut imports = Vec::new();
+        let mut consts = Vec::new();
         let mut types = Vec::new();
         let mut functions = Vec::new();
 
@@ -104,10 +105,14 @@ impl Parser {
 
             match &self.peek().kind {
                 TokenKind::Type => types.push(self.parse_type_def(is_pub, start)?),
+                TokenKind::Const => consts.push(self.parse_const_def(is_pub, start)?),
                 TokenKind::Fn => functions.push(self.parse_fn_def(is_pub, start)?),
                 other => {
                     return Err(Diagnostic::new(
-                        format!("expected `import`, `type`, or `fn` declaration, found {:?}", other),
+                        format!(
+                            "expected `import`, `const`, `type`, or `fn` declaration, found {:?}",
+                            other
+                        ),
                         self.peek().span,
                     ));
                 }
@@ -116,8 +121,41 @@ impl Parser {
 
         Ok(Module {
             imports,
+            consts,
             types,
             functions,
+        })
+    }
+
+    fn parse_const_def(&mut self, is_pub: bool, start: Span) -> Result<ConstDef, Diagnostic> {
+        self.expect(&TokenKind::Const, "`const`")?;
+        let tok = self.peek().clone();
+        let name = match tok.kind {
+            TokenKind::UpperIdent(n) | TokenKind::Ident(n) => {
+                self.advance();
+                n
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    format!("expected constant name, found {:?}", tok.kind),
+                    tok.span,
+                ));
+            }
+        };
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr(0)?;
+        let span = start.merge(value.span);
+        Ok(ConstDef {
+            is_pub,
+            name,
+            ty,
+            value,
+            span,
         })
     }
 

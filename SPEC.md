@@ -14,7 +14,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
 - **Keywords**:
-  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+  `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - String concatenation: `<>`
@@ -100,7 +100,8 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 
 ## 3. Bindings, Ownership & Implicit Drop
 
-### 3.1 `let` and `let mut`
+### 3.1 `let`, `let mut`, and Top-Level `const`
+- `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants and `pub const` across packages).
 - `let x = expr` creates an immutable binding.
 - `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`) or borrowed exclusively (`mut x`).
 - Shadowing with `let` is allowed (and creates a distinct variable binding):

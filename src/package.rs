@@ -70,6 +70,7 @@ struct ParsedFile {
 struct RawPackage {
     dir: PathBuf,
     files: Vec<ParsedFile>,
+    consts: HashMap<String, (bool, String)>,
     types: HashMap<String, (bool, String)>,
     ctors: HashMap<String, (bool, String)>,
     fns: HashMap<String, (bool, String)>,
@@ -172,6 +173,7 @@ impl Loader {
         is_root: bool,
     ) -> Result<usize, String> {
         let pkg_idx = self.packages.len();
+        let mut consts = HashMap::new();
         let mut types = HashMap::new();
         let mut ctors = HashMap::new();
         let mut fns = HashMap::new();
@@ -228,12 +230,35 @@ impl Loader {
                 };
                 fns.insert(f.name.clone(), (f.is_pub, mangled_fn));
             }
+            for c in &pf.module.consts {
+                if consts.contains_key(&c.name)
+                    || ctors.contains_key(&c.name)
+                    || fns.contains_key(&c.name)
+                {
+                    return Err(format_package_diagnostic(
+                        &self.units,
+                        &Diagnostic::new(
+                            format!("duplicate constant `{}` in package", c.name),
+                            c.span,
+                        ),
+                    ));
+                }
+                let mangled_const = if is_root {
+                    c.name.clone()
+                } else if c.name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+                    format!("P{}_{}", pkg_idx, c.name)
+                } else {
+                    format!("p{}_{}", pkg_idx, c.name)
+                };
+                consts.insert(c.name.clone(), (c.is_pub, mangled_const));
+            }
         }
 
         self.dir_to_pkg.insert(dir.clone(), pkg_idx);
         self.packages.push(RawPackage {
             dir,
             files,
+            consts,
             types,
             ctors,
             fns,
@@ -305,6 +330,7 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
         return Err(format!("error: `{}` does not exist", path.display()));
     }
 
+    let mut all_consts = Vec::new();
     let mut all_types = Vec::new();
     let mut all_functions = Vec::new();
 
@@ -342,16 +368,18 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
                 file_imports.insert(alias, target_pkg_idx);
             }
 
-            let rewriter = Rewriter {
+            let mut const_rewriter = Rewriter {
                 packages: &loader.packages,
                 units: &loader.units,
                 current_pkg: pkg_idx,
                 imports: &file_imports,
                 locals: Vec::new(),
             };
-
+            for c in &module.consts {
+                all_consts.push(const_rewriter.rewrite_const_def(c)?);
+            }
             for td in &module.types {
-                all_types.push(rewriter.rewrite_type_def(td)?);
+                all_types.push(const_rewriter.rewrite_type_def(td)?);
             }
             let mut fn_rewriter = Rewriter {
                 packages: &loader.packages,
@@ -369,6 +397,7 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
     Ok(LoadedPackageProgram {
         module: Module {
             imports: Vec::new(),
+            consts: all_consts,
             types: all_types,
             functions: all_functions,
         },
@@ -436,6 +465,34 @@ impl<'a> Rewriter<'a> {
         }
     }
 
+    fn resolve_const_name(
+        &self,
+        module: &Option<String>,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<String>, String> {
+        if let Some(alias) = module {
+            let Some(&target_idx) = self.imports.get(alias) else {
+                return Ok(None);
+            };
+            let target = &self.packages[target_idx];
+            let Some((is_pub, mangled)) = target.consts.get(name) else {
+                return Ok(None);
+            };
+            if !is_pub {
+                return Err(self.err(Diagnostic::new(
+                    format!("constant `{}.{}` is private", alias, name),
+                    span,
+                )));
+            }
+            Ok(Some(mangled.clone()))
+        } else if let Some((_, mangled)) = self.packages[self.current_pkg].consts.get(name) {
+            Ok(Some(mangled.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn resolve_ctor_name(
         &self,
         module: &Option<String>,
@@ -481,6 +538,23 @@ impl<'a> Rewriter<'a> {
             name,
             args,
             span: te.span,
+        })
+    }
+
+    fn rewrite_const_def(&mut self, c: &ConstDef) -> Result<ConstDef, String> {
+        let (_, mangled_name) = &self.packages[self.current_pkg].consts[&c.name];
+        self.locals.clear();
+        let ty = match &c.ty {
+            Some(te) => Some(self.rewrite_type_expr(te)?),
+            None => None,
+        };
+        let value = self.rewrite_expr(&c.value)?;
+        Ok(ConstDef {
+            is_pub: c.is_pub,
+            name: mangled_name.clone(),
+            ty,
+            value,
+            span: c.span,
         })
     }
 
@@ -636,7 +710,17 @@ impl<'a> Rewriter<'a> {
             ExprKind::Bool(v) => ExprKind::Bool(*v),
             ExprKind::Nil => ExprKind::Nil,
             ExprKind::String(s) => ExprKind::String(s.clone()),
-            ExprKind::Var(v) => ExprKind::Var(v.clone()),
+            ExprKind::Var(v) => {
+                if !self.is_local(v) {
+                    if let Some((_, mangled)) = self.packages[self.current_pkg].consts.get(v) {
+                        ExprKind::Var(mangled.clone())
+                    } else {
+                        ExprKind::Var(v.clone())
+                    }
+                } else {
+                    ExprKind::Var(v.clone())
+                }
+            }
             ExprKind::Borrow { mutable, inner } => ExprKind::Borrow {
                 mutable: *mutable,
                 inner: Box::new(self.rewrite_expr(inner)?),
@@ -651,10 +735,31 @@ impl<'a> Rewriter<'a> {
                 lhs: Box::new(self.rewrite_expr(lhs)?),
                 rhs: Box::new(self.rewrite_expr(rhs)?),
             },
-            ExprKind::FieldAccess { target, field } => ExprKind::FieldAccess {
-                target: Box::new(self.rewrite_expr(target)?),
-                field: field.clone(),
-            },
+            ExprKind::FieldAccess { target, field } => {
+                if let ExprKind::Var(alias) = &target.kind {
+                    if !self.is_local(alias) {
+                        if let Some(&target_idx) = self.imports.get(alias) {
+                            let target_pkg = &self.packages[target_idx];
+                            if let Some((is_pub, mangled)) = target_pkg.consts.get(field) {
+                                if !is_pub {
+                                    return Err(self.err(Diagnostic::new(
+                                        format!("constant `{}.{}` is private", alias, field),
+                                        expr.span,
+                                    )));
+                                }
+                                return Ok(Expr {
+                                    kind: ExprKind::Var(mangled.clone()),
+                                    span: expr.span,
+                                });
+                            }
+                        }
+                    }
+                }
+                ExprKind::FieldAccess {
+                    target: Box::new(self.rewrite_expr(target)?),
+                    field: field.clone(),
+                }
+            }
             ExprKind::Call { callee, args } => {
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -667,6 +772,14 @@ impl<'a> Rewriter<'a> {
                 }
             }
             ExprKind::Constructor { module, name, args } => {
+                if args.is_empty() {
+                    if let Some(mangled) = self.resolve_const_name(module, name, expr.span)? {
+                        return Ok(Expr {
+                            kind: ExprKind::Var(mangled),
+                            span: expr.span,
+                        });
+                    }
+                }
                 let rname = self.resolve_ctor_name(module, name, expr.span)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -815,6 +928,13 @@ fn shift_span(s: &mut Span, off: usize) {
 fn shift_module_spans(m: &mut Module, off: usize) {
     for imp in &mut m.imports {
         shift_span(&mut imp.span, off);
+    }
+    for c in &mut m.consts {
+        shift_span(&mut c.span, off);
+        if let Some(te) = &mut c.ty {
+            shift_type_expr_spans(te, off);
+        }
+        shift_expr_spans(&mut c.value, off);
     }
     for td in &mut m.types {
         shift_span(&mut td.span, off);

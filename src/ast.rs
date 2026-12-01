@@ -8,8 +8,18 @@ pub struct ImportDef {
 }
 
 #[derive(Debug, Clone)]
+pub struct ConstDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Module {
     pub imports: Vec<ImportDef>,
+    pub consts: Vec<ConstDef>,
     pub types: Vec<TypeDef>,
     pub functions: Vec<FnDef>,
 }

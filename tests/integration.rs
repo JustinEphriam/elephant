@@ -1989,3 +1989,122 @@ pub fn main() -> Nil {
         "`?` on `Result` requires enclosing function to return `Result(_, Int)`",
     );
 }
+
+#[test]
+fn top_level_consts_and_packages_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_const_pkg_{}_{}", std::process::id(), id));
+    let sub = root.join("cfg");
+    fs::create_dir_all(&sub).unwrap();
+
+    fs::write(
+        sub.join("cfg.elph"),
+        r#"
+const INTERNAL_STEP = 5
+pub const LIMIT: Int = INTERNAL_STEP * 4
+pub const lower_tag: String = "cfg_" <> "v1"
+pub const ENABLED = True && !False
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("main.elph"),
+        r#"
+import "cfg"
+
+const BASE = 10
+const DERIVED: Int = BASE * 2 + cfg.LIMIT
+const RATIO: Float = 1.5 * 2.0
+const GREETING = cfg.lower_tag <> ":ready"
+const local_num = -3
+
+pub fn main() -> Nil {
+  let local_num = 99
+  io.println(GREETING)
+  io.println(
+    int.to_string(DERIVED)
+      <> ","
+      <> float.format(RATIO, 1)
+      <> ","
+      <> bool.to_string(cfg.ENABLED)
+      <> ","
+      <> int.to_string(local_num),
+  )
+}
+"#,
+    )
+    .unwrap();
+
+    let c_src = elephant::compile_path_to_c(&root).unwrap();
+    let out = run_c_with_optional_asan(&c_src, "const_pkg.elph");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(out, "cfg_v1:ready\n40,3.0,True,99\n");
+}
+
+#[test]
+fn negative_cyclic_const() {
+    assert_compile_error(
+        r#"
+const A = B + 1
+const B = A + 1
+
+pub fn main() -> Nil {
+  io.println_int(A)
+}
+"#,
+        "cyclic const definition",
+    );
+}
+
+#[test]
+fn negative_non_const_initializer() {
+    assert_compile_error(
+        r#"
+fn helper() -> Int { 5 }
+const BAD = helper()
+
+pub fn main() -> Nil {
+  io.println_int(BAD)
+}
+"#,
+        "expression is not a compile-time constant",
+    );
+}
+
+#[test]
+fn negative_private_const_access() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_priv_const_{}_{}", std::process::id(), id));
+    let sub = root.join("cfg");
+    fs::create_dir_all(&sub).unwrap();
+
+    fs::write(
+        sub.join("cfg.elph"),
+        r#"
+const SECRET = 42
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("main.elph"),
+        r#"
+import "cfg"
+
+pub fn main() -> Nil {
+  io.println_int(cfg.SECRET)
+}
+"#,
+    )
+    .unwrap();
+
+    let res = elephant::compile_path_to_c(&root);
+    let _ = fs::remove_dir_all(&root);
+    let err = res.expect_err("expected private constant error");
+    assert!(
+        err.contains("constant `cfg.SECRET` is private"),
+        "unexpected error: {}",
+        err
+    );
+}

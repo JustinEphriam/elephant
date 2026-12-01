@@ -233,6 +233,40 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
     let mut fns: HashMap<String, FnSig> = HashMap::new();
     register_builtins(&mut fns);
 
+    let mut const_defs: HashMap<String, &ConstDef> = HashMap::new();
+    for c in &module.consts {
+        if const_defs.contains_key(&c.name)
+            || env.constructors.contains_key(&c.name)
+            || fns.contains_key(&c.name)
+            || matches!(
+                c.name.as_str(),
+                "Int"
+                    | "Float"
+                    | "Bool"
+                    | "Nil"
+                    | "String"
+                    | "Vec"
+                    | "Box"
+                    | "Map"
+                    | "Thread"
+                    | "Chan"
+                    | "WaitGroup"
+            )
+        {
+            return Err(Diagnostic::new(
+                format!("constant `{}` collides with an existing definition", c.name),
+                c.span,
+            ));
+        }
+        const_defs.insert(c.name.clone(), c);
+    }
+
+    let mut consts: HashMap<String, (Type, ConstVal)> = HashMap::new();
+    let mut visiting_consts: HashSet<String> = HashSet::new();
+    for c in &module.consts {
+        eval_const_by_name(&c.name, &const_defs, &env, &mut visiting_consts, &mut consts)?;
+    }
+
     for f in &module.functions {
         if fns.contains_key(&f.name) {
             return Err(Diagnostic::new(
@@ -278,6 +312,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
     let mut checker = Checker {
         env: &env,
         fns: &fns,
+        consts: &consts,
         unifier: Unifier::new(),
         next_var_id: 1,
         scopes: Vec::new(),
@@ -956,6 +991,7 @@ struct SpawnFrame {
 struct Checker<'a> {
     env: &'a TypeEnv,
     fns: &'a HashMap<String, FnSig>,
+    consts: &'a HashMap<String, (Type, ConstVal)>,
     unifier: Unifier,
     next_var_id: u32,
     scopes: Vec<HashMap<String, BindingInfo>>,
@@ -1400,18 +1436,24 @@ impl<'a> Checker<'a> {
                 span: expr.span,
             }),
             ExprKind::Var(name) => {
-                let info = self.lookup_or_capture_binding(name, expr.span).ok_or_else(|| {
-                    Diagnostic::new(format!("undefined variable `{}`", name), expr.span)
-                })?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Var {
-                        id: info.id,
-                        name: name.clone(),
-                        mode: info.mode,
-                    },
-                    ty: info.ty,
-                    span: expr.span,
-                })
+                if let Some(info) = self.lookup_or_capture_binding(name, expr.span) {
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::Var {
+                            id: info.id,
+                            name: name.clone(),
+                            mode: info.mode,
+                        },
+                        ty: info.ty,
+                        span: expr.span,
+                    })
+                } else if let Some((_, val)) = self.consts.get(name) {
+                    Ok(const_val_to_typed_expr(val, expr.span))
+                } else {
+                    Err(Diagnostic::new(
+                        format!("undefined variable `{}`", name),
+                        expr.span,
+                    ))
+                }
             }
             ExprKind::Borrow { .. } => Err(Diagnostic::new(
                 "borrows (`&` / `mut`) can only appear as function call arguments or `case` scrutinees",
@@ -1473,6 +1515,11 @@ impl<'a> Checker<'a> {
                         format!("unknown package `{}` for constructor `{}`", pkg, name),
                         expr.span,
                     ));
+                }
+                if args.is_empty() {
+                    if let Some((_, val)) = self.consts.get(name) {
+                        return Ok(const_val_to_typed_expr(val, expr.span));
+                    }
                 }
                 self.check_constructor(name, args, expr.span)
             }
@@ -3001,5 +3048,201 @@ fn classify_auto_borrow(expr: &TypedExpr) -> ArgPassMode {
         ArgPassMode::BorrowRef
     } else {
         ArgPassMode::TempBorrow
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Nil,
+    String(String),
+}
+
+impl ConstVal {
+    fn ty(&self) -> Type {
+        match self {
+            ConstVal::Int(_) => Type::Int,
+            ConstVal::Float(_) => Type::Float,
+            ConstVal::Bool(_) => Type::Bool,
+            ConstVal::Nil => Type::Nil,
+            ConstVal::String(_) => Type::String,
+        }
+    }
+}
+
+fn const_val_to_typed_expr(val: &ConstVal, span: Span) -> TypedExpr {
+    let kind = match val {
+        ConstVal::Int(v) => TypedExprKind::Int(*v),
+        ConstVal::Float(v) => TypedExprKind::Float(*v),
+        ConstVal::Bool(v) => TypedExprKind::Bool(*v),
+        ConstVal::Nil => TypedExprKind::Nil,
+        ConstVal::String(s) => TypedExprKind::String(s.clone()),
+    };
+    TypedExpr {
+        kind,
+        ty: val.ty(),
+        span,
+    }
+}
+
+fn eval_const_by_name(
+    name: &str,
+    defs: &HashMap<String, &ConstDef>,
+    env: &TypeEnv,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, (Type, ConstVal)>,
+) -> Result<(Type, ConstVal), Diagnostic> {
+    if let Some(pair) = resolved.get(name) {
+        return Ok(pair.clone());
+    }
+    let cd = defs
+        .get(name)
+        .copied()
+        .ok_or_else(|| Diagnostic::new(format!("unknown constant `{}`", name), Span::default()))?;
+    if !visiting.insert(name.to_string()) {
+        return Err(Diagnostic::new(
+            format!("cyclic const definition involving `{}`", name),
+            cd.span,
+        ));
+    }
+    let val = eval_const_expr(&cd.value, defs, env, visiting, resolved)?;
+    visiting.remove(name);
+    let ty = val.ty();
+    if let Some(te) = &cd.ty {
+        let ann = resolve_type_expr(te, env, &HashSet::new())?;
+        if ann != ty {
+            return Err(Diagnostic::new(
+                format!("type mismatch in const `{}`: expected `{}`, found `{}`", name, ann.display(), ty.display()),
+                cd.span,
+            ));
+        }
+    }
+    resolved.insert(name.to_string(), (ty.clone(), val.clone()));
+    Ok((ty, val))
+}
+
+fn eval_const_expr(
+    expr: &Expr,
+    defs: &HashMap<String, &ConstDef>,
+    env: &TypeEnv,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, (Type, ConstVal)>,
+) -> Result<ConstVal, Diagnostic> {
+    match &expr.kind {
+        ExprKind::Int(v) => Ok(ConstVal::Int(*v)),
+        ExprKind::Float(v) => Ok(ConstVal::Float(*v)),
+        ExprKind::Bool(v) => Ok(ConstVal::Bool(*v)),
+        ExprKind::Nil => Ok(ConstVal::Nil),
+        ExprKind::String(s) => Ok(ConstVal::String(s.clone())),
+        ExprKind::Var(name) => {
+            if defs.contains_key(name) {
+                Ok(eval_const_by_name(name, defs, env, visiting, resolved)?.1)
+            } else {
+                Err(Diagnostic::new(
+                    format!("undefined constant `{}` in const expression", name),
+                    expr.span,
+                ))
+            }
+        }
+        ExprKind::Constructor { module: None, name, args } if args.is_empty() => {
+            if defs.contains_key(name) {
+                Ok(eval_const_by_name(name, defs, env, visiting, resolved)?.1)
+            } else {
+                Err(Diagnostic::new(
+                    "expression is not a compile-time constant",
+                    expr.span,
+                ))
+            }
+        }
+        ExprKind::Unary { op, expr: inner } => {
+            let v = eval_const_expr(inner, defs, env, visiting, resolved)?;
+            match (op, v) {
+                (UnaryOp::Neg, ConstVal::Int(n)) => n
+                    .checked_neg()
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
+                (UnaryOp::Neg, ConstVal::Float(f)) => Ok(ConstVal::Float(-f)),
+                (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
+                (_, other) => Err(Diagnostic::new(
+                    format!("invalid unary operand `{}` in const expression", other.ty().display()),
+                    expr.span,
+                )),
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let lv = eval_const_expr(lhs, defs, env, visiting, resolved)?;
+            let rv = eval_const_expr(rhs, defs, env, visiting, resolved)?;
+            match (op, lv, rv) {
+                (BinaryOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_add(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
+                (BinaryOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_sub(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
+                (BinaryOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a
+                    .checked_mul(b)
+                    .map(ConstVal::Int)
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
+                (BinaryOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    if b == 0 {
+                        Err(Diagnostic::new("division by zero in const expression", expr.span))
+                    } else {
+                        a.checked_div(b)
+                            .map(ConstVal::Int)
+                            .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))
+                    }
+                }
+                (BinaryOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    if b == 0 {
+                        Err(Diagnostic::new("modulo by zero in const expression", expr.span))
+                    } else {
+                        a.checked_rem(b)
+                            .map(ConstVal::Int)
+                            .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))
+                    }
+                }
+                (BinaryOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a + b)),
+                (BinaryOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a - b)),
+                (BinaryOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a * b)),
+                (BinaryOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a / b)),
+                (BinaryOp::Concat, ConstVal::String(a), ConstVal::String(b)) => {
+                    Ok(ConstVal::String(format!("{}{}", a, b)))
+                }
+                (BinaryOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinaryOp::NotEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a != b)),
+                (BinaryOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
+                (BinaryOp::LtEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a <= b)),
+                (BinaryOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a > b)),
+                (BinaryOp::GtEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a >= b)),
+                (BinaryOp::Eq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinaryOp::NotEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a != b)),
+                (BinaryOp::Lt, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a < b)),
+                (BinaryOp::LtEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a <= b)),
+                (BinaryOp::Gt, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a > b)),
+                (BinaryOp::GtEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a >= b)),
+                (BinaryOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinaryOp::NotEq, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a != b)),
+                (BinaryOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a && b)),
+                (BinaryOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a || b)),
+                (BinaryOp::Eq, ConstVal::String(a), ConstVal::String(b)) => Ok(ConstVal::Bool(a == b)),
+                (BinaryOp::NotEq, ConstVal::String(a), ConstVal::String(b)) => Ok(ConstVal::Bool(a != b)),
+                (_, l, r) => Err(Diagnostic::new(
+                    format!(
+                        "invalid binary operands `{}` and `{}` in const expression",
+                        l.ty().display(),
+                        r.ty().display()
+                    ),
+                    expr.span,
+                )),
+            }
+        }
+        _ => Err(Diagnostic::new(
+            "expression is not a compile-time constant",
+            expr.span,
+        )),
     }
 }
