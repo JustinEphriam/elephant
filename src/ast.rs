@@ -1,0 +1,213 @@
+use crate::span::Span;
+
+#[derive(Debug, Clone)]
+pub struct ImportDef {
+    pub alias: Option<String>,
+    pub path: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub imports: Vec<ImportDef>,
+    pub types: Vec<TypeDef>,
+    pub functions: Vec<FnDef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<Variant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDef {
+    pub name: Option<String>,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    Owned,
+    Ref,
+    Mut,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub mode: ParamMode,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeExpr {
+    pub module: Option<String>,
+    pub name: String,
+    pub args: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssignTarget {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    Assign {
+        target: AssignTarget,
+        value: Expr,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+    Concat,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Nil,
+    String(String),
+    Var(String),
+    Borrow {
+        mutable: bool,
+        inner: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+    },
+    Constructor {
+        module: Option<String>,
+        name: String,
+        args: Vec<Expr>,
+    },
+    Case {
+        scrutinee: Box<Expr>,
+        arms: Vec<CaseArm>,
+    },
+    Block(Block),
+    Spawn(Block),
+    ThreadScope(Block),
+}
+
+#[derive(Debug, Clone)]
+pub struct CaseArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatternKind {
+    Wildcard,
+    Var(String),
+    Int(i64),
+    Bool(bool),
+    Nil,
+    Constructor {
+        module: Option<String>,
+        name: String,
+        args: Vec<Pattern>,
+    },
+}

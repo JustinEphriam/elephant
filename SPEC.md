@@ -1,0 +1,299 @@
+# Elephant (`.elph`) Language Specification — v0.1
+
+Elephant is a statically typed, compiled systems/application language combining **Gleam-style syntax and algebraic data types** with **zero-GC single-owner memory safety and implicit RAII `drop`**—without Rust's lifetime annotations (`'a`).
+
+Elephant compiles to standard C11 and links into standalone native binaries using `cc`/`clang`/`gcc`.
+
+---
+
+## 1. Lexical Structure
+
+- **File extension**: `.elph`
+- **Comments**: Line comments begin with `//` and extend to the end of the line.
+- **Identifiers**:
+  - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
+  - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
+- **Keywords**:
+  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `while`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+- **Operators & Delimiters**:
+  - Arithmetic: `+`, `-`, `*`, `/`, `%`
+  - String concatenation: `<>`
+  - Pipe: `|>`
+  - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
+  - Logical: `&&`, `||`, `!`
+  - Borrows / Assignment: `&`, `mut`, `=`
+  - Punctuation: `(`, `)`, `{`, `}`, `,`, `:`, `.`, `->`
+- **Newline Rules (No Semicolons)**:
+  Statements do not require semicolons. To avoid ambiguity across lines:
+  - A `(` on a new line does **not** continue the previous expression as a function call.
+  - A `-` on a new line starts a unary negation rather than binary subtraction.
+  - A `|>` on a new line **does** continue the previous expression as a multi-line pipeline.
+
+---
+
+## 2. Types
+
+### 2.1 Primitive Types
+| Type | C11 Representation | Semantics |
+|---|---|---|
+| `Int` | `int64_t` | `Copy` |
+| `Float` | `double` | `Copy` |
+| `Bool` | `bool` (`True` / `False`) | `Copy` |
+| `Nil` | `ElNil` (`Nil`) | `Copy` |
+
+### 2.2 Built-in Owned Types (Move)
+- `String`: heap-allocated UTF-8/byte buffer with length & capacity.
+- `Vec(a)`: growable owned dynamic array of `a`.
+- `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
+- `Map(k, v)`: owned open-addressed hash map with `String` or `Int` keys.
+- `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
+- `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
+- `WaitGroup`: mutex-guarded reference-counted atomic task counter (`clone(&wg)` shares the counter across threads; `wg.add`, `wg.done`, `wg.wait`).
+
+### 2.3 Built-in Algebraic Data Types
+Preloaded in every module:
+```gleam
+pub type Option(a) {
+  Some(a)
+  None
+}
+
+pub type Result(ok, err) {
+  Ok(ok)
+  Err(err)
+}
+
+pub type DirEntry {
+  DirEntry(name: String, is_dir: Bool)
+}
+}
+```
+
+### 2.4 User-Defined Algebraic Data Types (ADTs)
+```gleam
+pub type User {
+  User(name: String, age: Int)
+}
+
+pub type Tree(a) {
+  Leaf
+  Node(value: a, left: Box(Tree(a)), right: Box(Tree(a)))
+}
+```
+- Field labels (`name:`, `age:`) enable `.field` access on single-variant records; positional construction and pattern matching are used.
+- Direct recursive cycles without `Box(...)` (e.g., `type Bad { Bad(Bad) }`) are rejected at compile time.
+
+### 2.5 `Copy` vs `Move`
+- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply.
+- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+
+### 2.6 Record Field Access & Mutation
+Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
+- **Reading `Copy` fields**: Accessing a `Copy` field (`u.age`, `r.origin.x`) copies the field value without moving the parent struct.
+- **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), or destructure the whole record via `case`.
+- **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
+- **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
+
+---
+
+## 3. Bindings, Ownership & Implicit Drop
+
+### 3.1 `let` and `let mut`
+- `let x = expr` creates an immutable binding.
+- `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`) or borrowed exclusively (`mut x`).
+- Shadowing with `let` is allowed (and creates a distinct variable binding):
+  ```gleam
+  let v = vec.new()
+  let v = vec.with(v, 10)
+  ```
+
+### 3.2 Move Semantics
+- Assigning a Move value (`let b = a`) or passing it by value to a function (`consume(a)`) **moves** ownership out of `a`.
+- Reading `a` after it has been moved is a compile-time error.
+- Only one owner exists for any non-`Copy` value at any time.
+
+### 3.3 Implicit Drop (RAII)
+- When an owned Move variable leaves scope—at block end, arm end, loop iteration end, reassignment, or before an early `return`—the compiler automatically calls the type's destructor (`drop`) in reverse declaration order.
+- Dropping a container (`Vec(a)`, `Box(a)`, or an ADT) recursively drops all owned elements and fields.
+- Conditional moves (e.g., moving a variable in only one arm of a `case`) are tracked with compiler-generated drop flags so the value is dropped if and only if it was not moved.
+- Unused temporary Move values (such as ignored return values or rvalues passed to `&T` parameters) are dropped immediately after the statement/call completes.
+
+### 3.4 Explicit Clone
+To create an independent second owner of any value, call `clone(&x)`:
+```gleam
+let a = vec.new() |> vec.with(1)
+let b = clone(&a) // `a` and `b` are independent owners
+```
+
+---
+
+## 4. Second-Class Borrows (Zero `'a` Lifetimes)
+
+Elephant has **second-class borrows**: references can appear **only** as function parameters or as the scrutinee of `case &x`. They cannot be stored inside ADTs/structs, placed in `Vec`/`Box`, bound in `let` statements, or returned from functions.
+
+Because a borrow can never outlive the function call or `case` expression that created it, **no lifetime annotations exist**.
+
+### 4.1 Parameter Modes
+```gleam
+fn read_len(v: &Vec(Int)) -> Int { vec.len(v) }       // Shared read borrow
+fn append_one(v: mut Vec(Int)) -> Nil { vec.push(mut v, 1) } // Exclusive mutable borrow
+fn take_all(v: Vec(Int)) -> Int { vec.len(&v) }       // Owned (moves v into function)
+```
+At call sites:
+- Pass `&x` (or reborrow a `&T`/`mut T` parameter) for `&T`.
+- Pass `mut x` (or reborrow a `mut T` parameter) for `mut T`.
+- Temporary rvalues (e.g., `io.println("hi")` or `io.println(int.to_string(42))`) are automatically materialized, borrowed as `&T`, and dropped right after the call.
+- `&Box(T)` / `mut Box(T)` automatically dereferences when passed where `&T` / `mut T` is expected.
+
+### 4.2 Single-Writer Aliasing Rules
+Within a single call expression:
+- A variable may be borrowed as `&x` multiple times simultaneously (`eq(&s, &s)` is valid).
+- A variable borrowed as `mut x` **cannot** appear anywhere else in the same call—neither as another `mut x`, nor as `&x`, nor moved by value.
+- An immutable `let` binding or a `&T` parameter cannot be borrowed as `mut`.
+- A Move value cannot be moved out of a `&T` or `mut T` borrow.
+
+---
+
+## 5. Control Flow & Pattern Matching
+
+### 5.1 `case` Expressions
+- Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
+- **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
+- **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
+  - `Copy` fields bind as owned copies.
+  - Move fields bind as shared borrows (`&FieldType`).
+  - While inside the arms of `case &x`, `x` is **frozen** (cannot be moved, mutated, or borrowed as `mut`).
+
+### 5.2 `while` Loops
+```gleam
+let mut i = 0
+while i < 5 {
+  vec.push(mut nums, i)
+  i = i + 1
+}
+```
+- Outer Move variables may be borrowed (`&x` or `mut x`) inside a `while` loop, but **cannot be moved** out across loop iterations.
+- Loop-local Move variables are dropped at the end of every iteration.
+- `break` and `continue` exit or advance the innermost `while` loop, automatically dropping all live loop-local Move variables before jumping.
+
+### 5.3 `return`
+`return expr` (or `return` for `Nil`) exits the current function after evaluating `expr` and dropping all still-live local Move variables across all enclosing scopes.
+
+### 5.4 Pipe Operator (`|>`)
+`a |> f(b)` desugars to `f(a, b)` and `a |> f` desugars to `f(a)`. Works seamlessly with owned move pipelines (`vec.new() |> vec.with(1) |> vec.with(2)`).
+
+---
+
+## 6. Standard Built-ins (v0.1)
+
+- `clone(x: &a) -> a`
+- **Vectors (`vec`)**:
+  - `vec.new() -> Vec(a)`
+  - `vec.push(v: mut Vec(a), item: a) -> Nil`
+  - `vec.with(v: Vec(a), item: a) -> Vec(a)`
+  - `vec.pop(v: mut Vec(a)) -> Option(a)`
+  - `vec.len(v: &Vec(a)) -> Int`
+  - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
+  - `vec.get_clone(v: &Vec(a), idx: Int) -> Option(a)` *(works for any `a`)*
+  - `vec.set(v: mut Vec(a), idx: Int, item: a) -> Nil`
+- **Maps (`map`)**: *(key type `k` must be `String` or `Int`)*
+  - `map.new() -> Map(k, v)`
+  - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`
+  - `map.has(m: &Map(k, v), key: &k) -> Bool`
+  - `map.get(m: &Map(k, v), key: &k) -> Option(v)` *(requires `v` to be `Copy`)*
+  - `map.get_clone(m: &Map(k, v), key: &k) -> Option(v)` *(works for any `v`)*
+  - `map.remove(m: mut Map(k, v), key: &k) -> Option(v)`
+  - `map.len(m: &Map(k, v)) -> Int`
+  - `map.keys(m: &Map(k, v)) -> Vec(k)`
+- **Boxes (`box`)**:
+  - `box.new(val: a) -> Box(a)`
+  - `box.unbox(b: Box(a)) -> a`
+- **Strings (`str`) & `<>`**:
+  - `a <> b -> String` (accepts `String` or `&String` without moving variables)
+  - `str.len(s: &String) -> Int`
+  - `str.concat(a: &String, b: &String) -> String`
+  - `str.eq(a: &String, b: &String) -> Bool`
+  - `str.push(s: mut String, suffix: &String) -> Nil`
+  - `str.byte_at(s: &String, idx: Int) -> Option(Int)`
+  - `str.slice(s: &String, start: Int, end: Int) -> String`
+  - `str.push_byte(s: mut String, b: Int) -> Nil`
+  - `str.count_byte(s: &String, b: Int) -> Int`
+  - `str.find_byte(s: &String, b: Int, from: Int) -> Int`
+  - `str.find_sub(s: &String, needle: &String, from: Int) -> Int`
+  - `str.eq_slice(s: &String, start: Int, end: Int, other: &String) -> Bool`
+  - `str.to_lower(s: &String) -> String`
+  - `str.with_capacity(cap: Int) -> String`
+  - `str.eq_slices(a: &String, a_start: Int, b: &String, b_start: Int, len: Int) -> Bool`
+- **Conversions & I/O (`int`, `float`, `bool`, `io`)**:
+  - `int.to_string(n: Int) -> String`
+  - `int.to_float(n: Int) -> Float`
+  - `float.to_string(f: Float) -> String`
+  - `float.format(f: Float, decimals: Int) -> String`
+  - `bool.to_string(b: Bool) -> String`
+  - `int.parse(s: &String) -> Result(Int, String)`
+  - `float.parse(s: &String) -> Result(Float, String)`
+  - `io.println(s: &String) -> Nil`
+  - `io.print(s: &String) -> Nil`
+  - `io.eprintln(s: &String) -> Nil`
+  - `io.println_int(n: Int) -> Nil`
+- **Filesystem, Time & OS (`fs`, `time`, `os`)**:
+  - `fs.read_file(path: &String) -> Result(String, String)`
+  - `fs.read_file_into(path: &String, buf: mut String) -> Result(Nil, String)`
+  - `fs.write_file(path: &String, content: &String) -> Result(Nil, String)`
+  - `fs.exists(path: &String) -> Bool`
+  - `fs.is_dir(path: &String) -> Bool`
+  - `fs.is_real_dir(path: &String) -> Bool` *(does not follow symlinks)*
+  - `fs.list_dir(path: &String) -> Result(Vec(String), String)`
+  - `fs.read_dir(path: &String) -> Result(Vec(DirEntry), String)` *(uses `dirent.d_type` when available, falling back to `lstat`)*
+  - `time.now_secs() -> Float`
+  - `os.args() -> Vec(String)`
+  - `os.exec(cmd: &String, args: &Vec(String)) -> Result(Int, String)`
+  - `os.exit(code: Int) -> Nil`
+- **Concurrency (`spawn`, `thread`, `chan`, `wg`)**:
+  - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
+  - `thread.scope { ... }`: structured concurrency block freezing outer variables against mutation/moves while allowing `spawn` inside it to borrow outer variables by shared `&T` reference without cloning; `Thread` handles cannot escape a `thread.scope`.
+  - `thread.join(t: Thread(a)) -> a`
+  - `thread.cpu_count() -> Int`
+  - `chan.new(capacity: Int) -> Chan(a)`
+  - `chan.unbounded() -> Chan(a)`
+  - `chan.send(c: &Chan(a), val: a) -> Bool` *(moves `val`; returns `False` if closed)*
+  - `chan.recv(c: &Chan(a)) -> Option(a)` *(returns `None` when closed and empty)*
+  - `chan.close(c: &Chan(a)) -> Nil`
+  - `wg.new() -> WaitGroup`
+  - `wg.add(w: &WaitGroup, delta: Int) -> Nil`
+  - `wg.done(w: &WaitGroup) -> Nil`
+  - `wg.wait(w: &WaitGroup) -> Nil`
+
+---
+
+## 7. Compilation Model (C11)
+
+1. **Monomorphization**: Generic functions and ADTs (`Vec(Int)`, `Tree(Int)`, etc.) are specialized for every concrete type instantiation reachable from `main`.
+2. **Value Layout**:
+   - `Owned T` passes by value (`T`); callee takes ownership and drops it.
+   - `&T` compiles to `const T*`.
+   - `mut T` compiles to `T*`.
+   - `Box(T)` compiles to `T*` (heap-allocated).
+   - Multi-variant ADTs compile to tagged structs (`struct { int tag; union { ... } data; }`).
+3. **Standalone Binary**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -O2 -pthread`.
+
+---
+
+## 8. Packages & Imports (Odin-Style)
+
+Elephant uses Odin's directory-as-package model:
+- **Directory = Package**: Every `.elph` file inside the same directory belongs to the same package, shares a single namespace, and can reference package-private `fn` and `type` declarations across files without imports.
+- **Visibility**:
+  - `pub fn` and `pub type` are exported to external importers.
+  - `fn` and `type` (without `pub`) are package-private.
+- **Import syntax**:
+  ```gleam
+  import "lexer"                  // resolves ./lexer/ with default alias `lexer`
+  import p "compiler/parser"      // custom alias `p`
+  import "core:fs"                // planned standard library collection syntax
+  ```
+- **Qualified access**: Imported functions, types, and constructors are referenced via their package alias (`lexer.tokenize(&src)`, `p.Node(v, l, r)`).
+- **Acyclic imports**: Cyclic package imports are rejected at compile time.
+- **CLI modes**:
+  - `elephant run file.elph` compiles a single standalone file.
+  - `elephant run ./dir` compiles all `.elph` files in `./dir/` as the root package and resolves imported package directories.

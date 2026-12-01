@@ -1,0 +1,233 @@
+fn lower_ascii(b: Int) -> Int {
+  case b >= 65 && b <= 90 {
+    True -> b + 32
+    False -> b
+  }
+}
+
+pub fn is_c_file(path: &String) -> Bool {
+  let len = str.len(path)
+  let mut slash_idx = -1
+  let mut dot_idx = -1
+  let mut i = len - 1
+  while i >= 0 {
+    let b = byte_at_or(path, i, 0)
+    case b == 47 {
+      True -> {
+        slash_idx = i
+        break
+      }
+      False -> Nil
+    }
+    case b == 46 && dot_idx < 0 {
+      True -> {
+        dot_idx = i
+      }
+      False -> Nil
+    }
+    i = i - 1
+  }
+  case dot_idx <= slash_idx || dot_idx < 0 {
+    True -> {
+      return False
+    }
+    False -> Nil
+  }
+  let ext_len = len - dot_idx
+  case ext_len {
+    2 -> {
+      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
+      c1 == 99 || c1 == 104
+    }
+    3 -> {
+      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
+      let c2 = lower_ascii(byte_at_or(path, dot_idx + 2, 0))
+      c1 == 99 && c2 == 99
+    }
+    4 -> {
+      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
+      case c1 == 99 || c1 == 104 {
+        False -> False
+        True -> {
+          let c2 = lower_ascii(byte_at_or(path, dot_idx + 2, 0))
+          let c3 = lower_ascii(byte_at_or(path, dot_idx + 3, 0))
+          (c2 == 112 && c3 == 112) || (c2 == 120 && c3 == 120) || (c2 == 43 && c3 == 43)
+        }
+      }
+    }
+    _ -> False
+  }
+}
+
+pub fn join_path(dir: &String, name: &String) -> String {
+  let len = str.len(dir)
+  case len > 0 && byte_at_or(dir, len - 1, 0) == 47 {
+    True -> dir <> name
+    False -> dir <> "/" <> name
+  }
+}
+
+pub fn collect_c_files(dir_path: &String, out: mut Vec(String)) -> Result(Nil, String) {
+  let mut stack = vec.new()
+  vec.push(mut stack, clone(dir_path))
+  while vec.len(&stack) > 0 {
+    case vec.pop(mut stack) {
+      Some(cur_dir) -> {
+        case fs.list_dir(&cur_dir) {
+          Ok(entries) -> {
+            let n = vec.len(&entries)
+            let mut i = 0
+            while i < n {
+              case vec.get_clone(&entries, i) {
+                Some(name) -> {
+                  let full = join_path(&cur_dir, &name)
+                  case fs.is_real_dir(&full) {
+                    True -> vec.push(mut stack, full)
+                    False -> {
+                      case is_c_file(&full) {
+                        True -> vec.push(mut out, full)
+                        False -> Nil
+                      }
+                    }
+                  }
+                }
+                None -> Nil
+              }
+              i = i + 1
+            }
+          }
+          Err(e) -> {
+            return Err(e)
+          }
+        }
+      }
+      None -> {
+        break
+      }
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn walk_to_chan(dir_path: &String, jobs: &Chan(Vec(String))) -> Result(Nil, String) {
+  let mut stack = vec.new()
+  vec.push(mut stack, clone(dir_path))
+  while vec.len(&stack) > 0 {
+    case vec.pop(mut stack) {
+      Some(cur_dir) -> {
+        case fs.list_dir(&cur_dir) {
+          Ok(entries) -> {
+            let mut dir_files = vec.new()
+            let n = vec.len(&entries)
+            let mut i = 0
+            while i < n {
+              case vec.get_clone(&entries, i) {
+                Some(name) -> {
+                  let full = join_path(&cur_dir, &name)
+                  case fs.is_real_dir(&full) {
+                    True -> vec.push(mut stack, full)
+                    False -> {
+                      case is_c_file(&full) {
+                        True -> vec.push(mut dir_files, full)
+                        False -> Nil
+                      }
+                    }
+                  }
+                }
+                None -> Nil
+              }
+              i = i + 1
+            }
+            while vec.len(&dir_files) > 0 {
+              let mut chunk = vec.new()
+              let mut k = 0
+              while k < 64 {
+                case vec.pop(mut dir_files) {
+                  Some(p) -> vec.push(mut chunk, p)
+                  None -> {
+                    break
+                  }
+                }
+                k = k + 1
+              }
+              let _ = chan.send(jobs, chunk)
+            }
+          }
+          Err(e) -> {
+            return Err(e)
+          }
+        }
+      }
+      None -> {
+        break
+      }
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn walk_worker(
+  dirs: &Chan(String),
+  jobs: &Chan(Vec(String)),
+  walk_wg: &WaitGroup,
+  walk_errs: &Chan(String),
+) -> Nil {
+  while True {
+    case chan.recv(dirs) {
+      Some(cur_dir) -> {
+        case fs.read_dir(&cur_dir) {
+          Ok(entries) -> {
+            let mut ents = entries
+            let mut dir_files = vec.new()
+            while vec.len(&ents) > 0 {
+              case vec.pop(mut ents) {
+                Some(ent) -> {
+                  case ent {
+                    DirEntry(name, is_dir) -> {
+                      case is_dir {
+                        True -> {
+                          wg.add(walk_wg, 1)
+                          let _ = chan.send(dirs, join_path(&cur_dir, &name))
+                        }
+                        False -> {
+                          case is_c_file(&name) {
+                            True -> vec.push(mut dir_files, join_path(&cur_dir, &name))
+                            False -> Nil
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                None -> {
+                  break
+                }
+              }
+            }
+            while vec.len(&dir_files) > 0 {
+              let mut chunk = vec.new()
+              let mut k = 0
+              while k < 64 {
+                case vec.pop(mut dir_files) {
+                  Some(p) -> vec.push(mut chunk, p)
+                  None -> {
+                    break
+                  }
+                }
+                k = k + 1
+              }
+              let _ = chan.send(jobs, chunk)
+            }
+          }
+          Err(e) -> {
+            let _ = chan.send(walk_errs, e)
+          }
+        }
+        wg.done(walk_wg)
+      }
+      None -> {
+        break
+      }
+    }
+  }
+}

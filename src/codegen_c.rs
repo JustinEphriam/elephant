@@ -1,0 +1,2340 @@
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use crate::ast::{BinaryOp, ParamMode, UnaryOp};
+use crate::borrowcheck::*;
+use crate::mono::*;
+use crate::types::*;
+
+const RUNTIME_H: &str = include_str!("../runtime/elephant_rt.h");
+
+pub fn generate_c(prog: &MonoProgram) -> String {
+    let mut g = Codegen {
+        prog,
+        out: String::new(),
+        tmp_counter: 0,
+        value_type_set: prog.value_types.iter().cloned().collect(),
+    };
+    g.emit_program();
+    g.out
+}
+
+struct Codegen<'a> {
+    prog: &'a MonoProgram,
+    out: String,
+    tmp_counter: u32,
+    value_type_set: HashSet<Type>,
+}
+
+impl<'a> Codegen<'a> {
+    fn fresh_tmp(&mut self) -> String {
+        let id = self.tmp_counter;
+        self.tmp_counter += 1;
+        format!("__t{}", id)
+    }
+
+    fn has_option(&self, inner: &Type) -> bool {
+        self.value_type_set.contains(&Type::Adt {
+            name: "Option".into(),
+            args: vec![inner.clone()],
+        })
+    }
+
+    fn has_result(&self, ok: &Type, err: &Type) -> bool {
+        self.value_type_set.contains(&Type::Adt {
+            name: "Result".into(),
+            args: vec![ok.clone(), err.clone()],
+        })
+    }
+
+    fn has_vec(&self, inner: &Type) -> bool {
+        self.value_type_set.contains(&Type::Vec(Box::new(inner.clone())))
+    }
+
+    fn emit_program(&mut self) {
+        self.out.push_str(RUNTIME_H);
+        self.out.push('\n');
+
+        for ty in &self.prog.value_types {
+            let cname = c_type_name(ty);
+            writeln!(self.out, "typedef struct {} {};", cname, cname).unwrap();
+            if let Type::Chan(_) = ty {
+                writeln!(self.out, "typedef struct {}_Inner {}_Inner;", cname, cname).unwrap();
+            }
+            if let Type::Thread(_) = ty {
+                writeln!(self.out, "typedef struct {}_State {}_State;", cname, cname).unwrap();
+            }
+        }
+        for inner in &self.prog.box_types {
+            let bname = format!("El_Box__{}", mangle_type(inner));
+            let iname = c_type_name(inner);
+            writeln!(self.out, "typedef {}* {};", iname, bname).unwrap();
+        }
+        self.out.push('\n');
+
+        for ty in &self.prog.value_types {
+            self.emit_type_def(ty);
+        }
+        for ty in &self.prog.value_types {
+            match ty {
+                Type::Chan(inner) => self.emit_chan_inner_def(inner, &c_type_name(ty)),
+                Type::Thread(inner) => self.emit_thread_state_def(inner, &c_type_name(ty)),
+                _ => {}
+            }
+        }
+        for sp in &self.prog.spawns {
+            self.emit_spawn_arg_def(sp);
+        }
+        self.out.push('\n');
+
+        for ty in &self.prog.value_types {
+            let cname = c_type_name(ty);
+            writeln!(self.out, "static inline void {}_drop({}* p);", cname, cname).unwrap();
+            writeln!(self.out, "static inline {} {}_clone(const {}* p);", cname, cname, cname).unwrap();
+            if let Type::Vec(inner) = ty {
+                self.emit_vec_decls(inner, &cname);
+            }
+            if let Type::Map(k, v) = ty {
+                self.emit_map_decls(k, v, &cname);
+            }
+            if let Type::Chan(inner) = ty {
+                self.emit_chan_decls(inner, &cname);
+            }
+            if let Type::Thread(inner) = ty {
+                self.emit_thread_decls(inner, &cname);
+            }
+        }
+        for inner in &self.prog.box_types {
+            let bname = format!("El_Box__{}", mangle_type(inner));
+            let iname = c_type_name(inner);
+            writeln!(self.out, "static inline void {}_drop({}* p);", bname, bname).unwrap();
+            writeln!(self.out, "static inline {} {}_clone(const {}* p);", bname, bname, bname).unwrap();
+            writeln!(self.out, "static inline {} {}_new({} val);", bname, bname, iname).unwrap();
+            writeln!(self.out, "static inline {} {}_unbox({} b);", iname, bname, bname).unwrap();
+        }
+        for f in &self.prog.functions {
+            writeln!(self.out, "{};", self.fn_signature(f)).unwrap();
+        }
+        for sp in &self.prog.spawns {
+            writeln!(self.out, "static void* {}_entry(void* raw);", sp.c_name).unwrap();
+        }
+        self.out.push('\n');
+
+        for ty in &self.prog.value_types {
+            self.emit_type_drop_and_clone(ty);
+            if let Type::Vec(inner) = ty {
+                self.emit_vec_impls(inner);
+            }
+            if let Type::Map(k, v) = ty {
+                self.emit_map_impls(k, v);
+            }
+            if let Type::Chan(inner) = ty {
+                self.emit_chan_impls(inner);
+            }
+            if let Type::Thread(inner) = ty {
+                self.emit_thread_impls(inner);
+            }
+        }
+        for inner in &self.prog.box_types {
+            self.emit_box_impls(inner);
+        }
+        self.emit_stdlib_wrappers();
+
+        for sp in &self.prog.spawns {
+            self.emit_spawn_fn(sp);
+        }
+        for f in &self.prog.functions {
+            self.emit_fn(f);
+        }
+
+        self.out.push_str(
+            "int main(int argc, char** argv) {\n    el_argc = argc;\n    el_argv = argv;\n    el_fn_main();\n    return 0;\n}\n",
+        );
+    }
+
+    fn emit_type_def(&mut self, ty: &Type) {
+        let cname = c_type_name(ty);
+        match ty {
+            Type::Vec(inner) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ {}* data; size_t len; size_t cap; }};",
+                    cname, c_inner
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                let ck = c_type_name(k);
+                let cv = c_type_name(v);
+                writeln!(
+                    self.out,
+                    "struct {} {{ uint8_t* states; {}* keys; {}* vals; size_t len; size_t filled; size_t cap; }};",
+                    cname, ck, cv
+                )
+                .unwrap();
+            }
+            Type::Chan(_) => {
+                writeln!(self.out, "struct {} {{ {}_Inner* inner; }};", cname, cname).unwrap();
+            }
+            Type::Thread(_) => {
+                writeln!(self.out, "struct {} {{ {}_State* state; }};", cname, cname).unwrap();
+            }
+            Type::Adt { name, args } => {
+                let sig = self.prog.env.types.get(name).unwrap();
+                let sub = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+
+                if sig.variants.len() == 1 {
+                    let v = &sig.variants[0];
+                    if v.fields.is_empty() {
+                        writeln!(self.out, "struct {} {{ uint8_t _unused; }};", cname).unwrap();
+                    } else {
+                        writeln!(self.out, "struct {} {{", cname).unwrap();
+                        for (i, f) in v.fields.iter().enumerate() {
+                            let cf = f.substitute(&sub);
+                            writeln!(self.out, "    {} f{};", c_type_name(&cf), i).unwrap();
+                        }
+                        writeln!(self.out, "}};").unwrap();
+                    }
+                } else {
+                    let has_any_fields = sig.variants.iter().any(|v| !v.fields.is_empty());
+                    if !has_any_fields {
+                        writeln!(self.out, "struct {} {{ int tag; }};", cname).unwrap();
+                    } else {
+                        writeln!(self.out, "struct {} {{\n    int tag;\n    union {{", cname)
+                            .unwrap();
+                        for (vi, v) in sig.variants.iter().enumerate() {
+                            if !v.fields.is_empty() {
+                                writeln!(self.out, "        struct {{").unwrap();
+                                for (fi, f) in v.fields.iter().enumerate() {
+                                    let cf = f.substitute(&sub);
+                                    writeln!(
+                                        self.out,
+                                        "            {} f{};",
+                                        c_type_name(&cf),
+                                        fi
+                                    )
+                                    .unwrap();
+                                }
+                                writeln!(self.out, "        }} v{};", vi).unwrap();
+                            }
+                        }
+                        writeln!(self.out, "    }} data;\n}};").unwrap();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_chan_inner_def(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "struct {}_Inner {{\n    pthread_mutex_t mu;\n    pthread_cond_t not_empty;\n    pthread_cond_t not_full;\n    {}* buf;\n    size_t cap;\n    size_t head;\n    size_t tail;\n    size_t count;\n    bool closed;\n    bool unbounded;\n    size_t refcount;\n}};",
+            cname, c_inner
+        )
+        .unwrap();
+    }
+
+    fn emit_thread_state_def(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "struct {}_State {{\n    pthread_t handle;\n    {} result;\n}};",
+            cname, c_inner
+        )
+        .unwrap();
+    }
+
+    fn emit_spawn_arg_def(&mut self, sp: &crate::mono::MonoSpawn) {
+        let thread_ty = Type::Thread(Box::new(sp.ret_type.clone()));
+        let tname = c_type_name(&thread_ty);
+        writeln!(self.out, "typedef struct {}_arg {{", sp.c_name).unwrap();
+        writeln!(self.out, "    {}_State* state;", tname).unwrap();
+        for (i, cap) in sp.captures.iter().enumerate() {
+            let cty = c_type_name(&cap.ty);
+            match cap.capture_mode {
+                CaptureMode::Copy | CaptureMode::Move => {
+                    writeln!(self.out, "    {} cap_{};", cty, i).unwrap();
+                }
+                CaptureMode::Ref => {
+                    writeln!(self.out, "    const {}* cap_{};", cty, i).unwrap();
+                }
+            }
+        }
+        writeln!(self.out, "}} {}_arg;", sp.c_name).unwrap();
+    }
+
+    fn emit_chan_decls(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(self.out, "static inline {} {}_new(int64_t cap);", cname, cname).unwrap();
+        writeln!(self.out, "static inline {} {}_unbounded(void);", cname, cname).unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_send(const {}* c, {} val);",
+            cname, cname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_close(const {}* c);",
+            cname, cname
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(
+                self.out,
+                "static inline {} {}_recv(const {}* c);",
+                opt_name, cname, cname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_thread_decls(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(self.out, "static inline {} {}_join({} t);", c_inner, cname, cname).unwrap();
+    }
+
+    fn emit_chan_impls(&mut self, inner: &Type) {
+        let cty = Type::Chan(Box::new(inner.clone()));
+        let cname = c_type_name(&cty);
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new(int64_t cap) {{\n    size_t c = cap > 0 ? (size_t)cap : 1;\n    {}_Inner* inner = ({}_Inner*)malloc(sizeof({}_Inner));\n    if (!inner) el_panic(\"out of memory\");\n    pthread_mutex_init(&inner->mu, NULL);\n    pthread_cond_init(&inner->not_empty, NULL);\n    pthread_cond_init(&inner->not_full, NULL);\n    inner->buf = ({}*)malloc(sizeof({}) * c);\n    if (!inner->buf) el_panic(\"out of memory\");\n    inner->cap = c;\n    inner->head = 0;\n    inner->tail = 0;\n    inner->count = 0;\n    inner->closed = false;\n    inner->unbounded = false;\n    inner->refcount = 1;\n    return ({}){{ inner }};\n}}",
+            cname, cname, cname, cname, cname, c_inner, c_inner, cname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_unbounded(void) {{\n    size_t c = 64;\n    {}_Inner* inner = ({}_Inner*)malloc(sizeof({}_Inner));\n    if (!inner) el_panic(\"out of memory\");\n    pthread_mutex_init(&inner->mu, NULL);\n    pthread_cond_init(&inner->not_empty, NULL);\n    pthread_cond_init(&inner->not_full, NULL);\n    inner->buf = ({}*)malloc(sizeof({}) * c);\n    if (!inner->buf) el_panic(\"out of memory\");\n    inner->cap = c;\n    inner->head = 0;\n    inner->tail = 0;\n    inner->count = 0;\n    inner->closed = false;\n    inner->unbounded = true;\n    inner->refcount = 1;\n    return ({}){{ inner }};\n}}",
+            cname, cname, cname, cname, cname, c_inner, c_inner, cname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_send(const {}* c, {} val) {{\n    {}_Inner* inner = c->inner;\n    pthread_mutex_lock(&inner->mu);\n    while (!inner->unbounded && inner->count == inner->cap && !inner->closed) {{\n        pthread_cond_wait(&inner->not_full, &inner->mu);\n    }}\n    if (inner->closed) {{\n        pthread_mutex_unlock(&inner->mu);",
+            cname, cname, c_inner, cname
+        )
+        .unwrap();
+        if !inner_copy {
+            writeln!(self.out, "        {};", self.c_drop_stmt(inner, "&val")).unwrap();
+        }
+        writeln!(
+            self.out,
+            "        return false;\n    }}\n    if (inner->unbounded && inner->count == inner->cap) {{\n        size_t new_cap = inner->cap * 2;\n        {}* nb = ({}*)malloc(sizeof({}) * new_cap);\n        if (!nb) el_panic(\"out of memory\");\n        for (size_t i = 0; i < inner->count; i++) {{\n            nb[i] = inner->buf[(inner->head + i) % inner->cap];\n        }}\n        free(inner->buf);\n        inner->buf = nb;\n        inner->cap = new_cap;\n        inner->head = 0;\n        inner->tail = inner->count;\n    }}\n    inner->buf[inner->tail] = val;\n    inner->tail = (inner->tail + 1) % inner->cap;\n    inner->count++;\n    pthread_cond_signal(&inner->not_empty);\n    pthread_mutex_unlock(&inner->mu);\n    return true;\n}}",
+            c_inner, c_inner, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_close(const {}* c) {{\n    {}_Inner* inner = c->inner;\n    pthread_mutex_lock(&inner->mu);\n    inner->closed = true;\n    pthread_cond_broadcast(&inner->not_empty);\n    pthread_cond_broadcast(&inner->not_full);\n    pthread_mutex_unlock(&inner->mu);\n    return el_nil();\n}}",
+            cname, cname, cname
+        )
+        .unwrap();
+
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(
+                self.out,
+                "static inline {} {}_recv(const {}* c) {{\n    {}_Inner* inner = c->inner;\n    pthread_mutex_lock(&inner->mu);\n    while (inner->count == 0 && !inner->closed) {{\n        pthread_cond_wait(&inner->not_empty, &inner->mu);\n    }}\n    if (inner->count == 0 && inner->closed) {{\n        pthread_mutex_unlock(&inner->mu);\n        return ({}){{ .tag = 1 }};\n    }}\n    {} val = inner->buf[inner->head];\n    inner->head = (inner->head + 1) % inner->cap;\n    inner->count--;\n    pthread_cond_signal(&inner->not_full);\n    pthread_mutex_unlock(&inner->mu);\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = val }} }} }};\n}}",
+                opt_name, cname, cname, cname, opt_name, c_inner, opt_name
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_thread_impls(&mut self, inner: &Type) {
+        let tty = Type::Thread(Box::new(inner.clone()));
+        let tname = c_type_name(&tty);
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_join({} t) {{\n    {}_State* st = t.state;\n    if (!st) el_panic(\"thread already joined\");\n    pthread_join(st->handle, NULL);\n    {} res = st->result;\n    free(st);\n    return res;\n}}",
+            c_inner, tname, tname, tname, c_inner
+        )
+        .unwrap();
+    }
+
+    fn emit_type_drop_and_clone(&mut self, ty: &Type) {
+        let cname = c_type_name(ty);
+        match ty {
+            Type::Vec(inner) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                let c_inner = c_type_name(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(self.out, "    if (!p) return;").unwrap();
+                if !inner_copy {
+                    writeln!(self.out, "    for (size_t i = 0; i < p->len; i++) {{").unwrap();
+                    writeln!(
+                        self.out,
+                        "        {};",
+                        self.c_drop_stmt(inner, "&p->data[i]")
+                    )
+                    .unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "    free(p->data);\n    p->data = NULL;\n    p->len = 0;\n    p->cap = 0;\n}}"
+                )
+                .unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{",
+                    cname, cname, cname
+                )
+                .unwrap();
+                writeln!(self.out, "    {} out = {{ NULL, p->len, p->len }};", cname).unwrap();
+                writeln!(self.out, "    if (p->len > 0) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "        out.data = ({}*)malloc(sizeof({}) * p->len);",
+                    c_inner, c_inner
+                )
+                .unwrap();
+                writeln!(self.out, "        if (!out.data) el_panic(\"out of memory\");").unwrap();
+                writeln!(self.out, "        for (size_t i = 0; i < p->len; i++) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "            out.data[i] = {};",
+                    self.c_clone_expr(inner, "&p->data[i]")
+                )
+                .unwrap();
+                writeln!(self.out, "        }}").unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(self.out, "    return out;\n}}").unwrap();
+            }
+            Type::Map(k, v) => {
+                let ck = c_type_name(k);
+                let cv = c_type_name(v);
+                let key_copy = self.prog.env.is_copy(k);
+                let val_copy = self.prog.env.is_copy(v);
+
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(self.out, "    if (!p) return;").unwrap();
+                if !key_copy || !val_copy {
+                    writeln!(self.out, "    for (size_t i = 0; i < p->cap; i++) {{").unwrap();
+                    writeln!(self.out, "        if (p->states[i] == 1) {{").unwrap();
+                    if !key_copy {
+                        writeln!(self.out, "            {};", self.c_drop_stmt(k, "&p->keys[i]")).unwrap();
+                    }
+                    if !val_copy {
+                        writeln!(self.out, "            {};", self.c_drop_stmt(v, "&p->vals[i]")).unwrap();
+                    }
+                    writeln!(self.out, "        }}").unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "    free(p->states);\n    free(p->keys);\n    free(p->vals);\n    p->states = NULL;\n    p->keys = NULL;\n    p->vals = NULL;\n    p->len = 0;\n    p->filled = 0;\n    p->cap = 0;\n}}"
+                )
+                .unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{",
+                    cname, cname, cname
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "    {} out = {{ NULL, NULL, NULL, p->len, p->len, p->cap }};",
+                    cname
+                )
+                .unwrap();
+                writeln!(self.out, "    if (p->cap > 0) {{").unwrap();
+                writeln!(self.out, "        out.states = (uint8_t*)calloc(p->cap, 1);").unwrap();
+                writeln!(
+                    self.out,
+                    "        out.keys = ({}*)malloc(sizeof({}) * p->cap);",
+                    ck, ck
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        out.vals = ({}*)malloc(sizeof({}) * p->cap);",
+                    cv, cv
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        if (!out.states || !out.keys || !out.vals) el_panic(\"out of memory\");"
+                )
+                .unwrap();
+                writeln!(self.out, "        for (size_t i = 0; i < p->cap; i++) {{").unwrap();
+                writeln!(self.out, "            if (p->states[i] == 1) {{").unwrap();
+                writeln!(self.out, "                out.states[i] = 1;").unwrap();
+                writeln!(
+                    self.out,
+                    "                out.keys[i] = {};",
+                    self.c_clone_expr(k, "&p->keys[i]")
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "                out.vals[i] = {};",
+                    self.c_clone_expr(v, "&p->vals[i]")
+                )
+                .unwrap();
+                writeln!(self.out, "            }}").unwrap();
+                writeln!(self.out, "        }}").unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(self.out, "    return out;\n}}").unwrap();
+            }
+            Type::Chan(inner) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(
+                    self.out,
+                    "    if (!p || !p->inner) return;\n    {}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{",
+                    cname
+                )
+                .unwrap();
+                if !inner_copy {
+                    writeln!(self.out, "        for (size_t i = 0; i < inner->count; i++) {{").unwrap();
+                    writeln!(self.out, "            size_t idx = (inner->head + i) % inner->cap;").unwrap();
+                    writeln!(
+                        self.out,
+                        "            {};",
+                        self.c_drop_stmt(inner, "&inner->buf[idx]")
+                    )
+                    .unwrap();
+                    writeln!(self.out, "        }}").unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "        free(inner->buf);\n        pthread_cond_destroy(&inner->not_empty);\n        pthread_cond_destroy(&inner->not_full);\n        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}"
+                )
+                .unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{\n    {}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({}){{ inner }};\n}}",
+                    cname, cname, cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::Thread(inner) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(
+                    self.out,
+                    "    if (!p || !p->state) return;\n    {}_State* st = p->state;\n    p->state = NULL;\n    pthread_join(st->handle, NULL);",
+                    cname
+                )
+                .unwrap();
+                if !inner_copy {
+                    writeln!(
+                        self.out,
+                        "    {};",
+                        self.c_drop_stmt(inner, "&st->result")
+                    )
+                    .unwrap();
+                }
+                writeln!(self.out, "    free(st);\n}}").unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{\n    (void)p;\n    el_panic(\"cannot clone Thread\");\n    return ({}){{ NULL }};\n}}",
+                    cname, cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::Adt { name, args } => {
+                let sig = self.prog.env.types.get(name).unwrap();
+                let sub = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(self.out, "    if (!p) return;").unwrap();
+                if sig.variants.len() == 1 {
+                    for (fi, f) in sig.variants[0].fields.iter().enumerate() {
+                        let cf = f.substitute(&sub);
+                        if !self.prog.env.is_copy(&cf) {
+                            writeln!(
+                                self.out,
+                                "    {};",
+                                self.c_drop_stmt(&cf, &format!("&p->f{}", fi))
+                            )
+                            .unwrap();
+                        }
+                    }
+                } else {
+                    writeln!(self.out, "    switch (p->tag) {{").unwrap();
+                    for (vi, v) in sig.variants.iter().enumerate() {
+                        let any_move = v
+                            .fields
+                            .iter()
+                            .any(|f| !self.prog.env.is_copy(&f.substitute(&sub)));
+                        if any_move {
+                            writeln!(self.out, "        case {}: {{", vi).unwrap();
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let cf = f.substitute(&sub);
+                                if !self.prog.env.is_copy(&cf) {
+                                    writeln!(
+                                        self.out,
+                                        "            {};",
+                                        self.c_drop_stmt(
+                                            &cf,
+                                            &format!("&p->data.v{}.f{}", vi, fi)
+                                        )
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            writeln!(self.out, "            break;\n        }}").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "        default: break;\n    }}").unwrap();
+                }
+                writeln!(self.out, "}}").unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{",
+                    cname, cname, cname
+                )
+                .unwrap();
+                if sig.variants.len() == 1 {
+                    let v = &sig.variants[0];
+                    if v.fields.is_empty() {
+                        writeln!(self.out, "    return *p;\n}}").unwrap();
+                    } else {
+                        writeln!(self.out, "    {} out;", cname).unwrap();
+                        for (fi, f) in v.fields.iter().enumerate() {
+                            let cf = f.substitute(&sub);
+                            writeln!(
+                                self.out,
+                                "    out.f{} = {};",
+                                fi,
+                                self.c_clone_expr(&cf, &format!("&p->f{}", fi))
+                            )
+                            .unwrap();
+                        }
+                        writeln!(self.out, "    return out;\n}}").unwrap();
+                    }
+                } else {
+                    writeln!(self.out, "    {} out;\n    out.tag = p->tag;", cname).unwrap();
+                    writeln!(self.out, "    switch (p->tag) {{").unwrap();
+                    for (vi, v) in sig.variants.iter().enumerate() {
+                        if !v.fields.is_empty() {
+                            writeln!(self.out, "        case {}: {{", vi).unwrap();
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let cf = f.substitute(&sub);
+                                writeln!(
+                                    self.out,
+                                    "            out.data.v{}.f{} = {};",
+                                    vi,
+                                    fi,
+                                    self.c_clone_expr(
+                                        &cf,
+                                        &format!("&p->data.v{}.f{}", vi, fi)
+                                    )
+                                )
+                                .unwrap();
+                            }
+                            writeln!(self.out, "            break;\n        }}").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "        default: break;\n    }}").unwrap();
+                    writeln!(self.out, "    return out;\n}}").unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_vec_decls(&mut self, inner: &Type, vname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(self.out, "static inline {} {}_new(void);", vname, vname).unwrap();
+        writeln!(self.out, "static inline ElNil {}_push({}* v, {} item);", vname, vname, c_inner)
+            .unwrap();
+        writeln!(self.out, "static inline {} {}_with({} v, {} item);", vname, vname, vname, c_inner)
+            .unwrap();
+        writeln!(self.out, "static inline int64_t {}_len(const {}* v);", vname, vname).unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set({}* v, int64_t idx, {} item);",
+            vname, vname, c_inner
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(self.out, "static inline {} {}_pop({}* v);", opt_name, vname, vname).unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* v, int64_t idx);",
+                opt_name, vname, vname
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* v, int64_t idx);",
+                opt_name, vname, vname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_vec_impls(&mut self, inner: &Type) {
+        let vtype = Type::Vec(Box::new(inner.clone()));
+        let vname = c_type_name(&vtype);
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new(void) {{\n    {} v = {{ NULL, 0, 0 }};\n    return v;\n}}",
+            vname, vname, vname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_push({}* v, {} item) {{\n    if (v->len == v->cap) {{\n        size_t new_cap = v->cap == 0 ? 4 : v->cap * 2;\n        {}* buf = ({}*)realloc(v->data, sizeof({}) * new_cap);\n        if (!buf) el_panic(\"out of memory\");\n        v->data = buf;\n        v->cap = new_cap;\n    }}\n    v->data[v->len++] = item;\n    return el_nil();\n}}",
+            vname, vname, c_inner, c_inner, c_inner, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_with({} v, {} item) {{\n    {}_push(&v, item);\n    return v;\n}}",
+            vname, vname, vname, c_inner, vname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const {}* v) {{\n    return (int64_t)v->len;\n}}",
+            vname, vname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set({}* v, int64_t idx, {} item) {{",
+            vname, vname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    if (idx < 0 || (size_t)idx >= v->len) el_panic(\"vec.set index out of bounds\");"
+        )
+        .unwrap();
+        if !inner_copy {
+            writeln!(
+                self.out,
+                "    {};",
+                self.c_drop_stmt(inner, "&v->data[idx]")
+            )
+            .unwrap();
+        }
+        writeln!(self.out, "    v->data[idx] = item;\n    return el_nil();\n}}").unwrap();
+
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(
+                self.out,
+                "static inline {} {}_pop({}* v) {{\n    if (v->len == 0) return ({}){{ .tag = 1 }};\n    v->len--;\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v->data[v->len] }} }} }};\n}}",
+                opt_name, vname, vname, opt_name, opt_name
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v->data[idx] }} }} }};\n}}",
+                opt_name, vname, vname, opt_name, opt_name
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n}}",
+                opt_name,
+                vname,
+                vname,
+                opt_name,
+                opt_name,
+                self.c_clone_expr(inner, "&v->data[idx]")
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_box_impls(&mut self, inner: &Type) {
+        let bname = format!("El_Box__{}", mangle_type(inner));
+        let iname = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+
+        writeln!(self.out, "static inline void {}_drop({}* p) {{", bname, bname).unwrap();
+        writeln!(self.out, "    if (p && *p) {{").unwrap();
+        if !inner_copy {
+            writeln!(self.out, "        {};", self.c_drop_stmt(inner, "*p")).unwrap();
+        }
+        writeln!(self.out, "        free(*p);\n        *p = NULL;\n    }}\n}}").unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_clone(const {}* p) {{\n    {} copy = {};\n    return {}_new(copy);\n}}",
+            bname,
+            bname,
+            bname,
+            iname,
+            self.c_clone_expr(inner, "*p"),
+            bname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new({} val) {{\n    {}* ptr = ({}*)malloc(sizeof({}));\n    if (!ptr) el_panic(\"out of memory\");\n    *ptr = val;\n    return ptr;\n}}",
+            bname, bname, iname, iname, iname, iname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_unbox({} b) {{\n    {} val = *b;\n    free(b);\n    return val;\n}}",
+            iname, bname, bname, iname
+        )
+        .unwrap();
+    }
+
+    fn key_hash_expr(k: &Type, ptr: &str) -> String {
+        match k {
+            Type::String => format!("el_string_hash({})", ptr),
+            Type::Int => format!("el_int_hash(*({}))", ptr),
+            _ => unreachable!("Map key must be String or Int"),
+        }
+    }
+
+    fn key_eq_expr(k: &Type, a_ptr: &str, b_ptr: &str) -> String {
+        match k {
+            Type::String => format!("el_string_eq({}, {})", a_ptr, b_ptr),
+            Type::Int => format!("(*({}) == *({}))", a_ptr, b_ptr),
+            _ => unreachable!("Map key must be String or Int"),
+        }
+    }
+
+    fn emit_map_decls(&mut self, k: &Type, v: &Type, mname: &str) {
+        let ck = c_type_name(k);
+        let cv = c_type_name(v);
+        writeln!(self.out, "static inline {} {}_new(void);", mname, mname).unwrap();
+        writeln!(
+            self.out,
+            "static inline void {}_rehash({}* m, size_t new_cap);",
+            mname, mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set({}* m, {} key, {} val);",
+            mname, mname, ck, cv
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_has(const {}* m, const {}* key);",
+            mname, mname, ck
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const {}* m);",
+            mname, mname
+        )
+        .unwrap();
+        if self.has_option(v) {
+            let opt_name = format!("El_Option__{}", mangle_type(v));
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* m, const {}* key);",
+                opt_name, mname, mname, ck
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* m, const {}* key);",
+                opt_name, mname, mname, ck
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_remove({}* m, const {}* key);",
+                opt_name, mname, mname, ck
+            )
+            .unwrap();
+        }
+        if self.has_vec(k) {
+            let vec_name = format!("El_Vec__{}", mangle_type(k));
+            writeln!(
+                self.out,
+                "static inline {} {}_keys(const {}* m);",
+                vec_name, mname, mname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_map_impls(&mut self, k: &Type, v: &Type) {
+        let mtype = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
+        let mname = c_type_name(&mtype);
+        let ck = c_type_name(k);
+        let cv = c_type_name(v);
+        let key_copy = self.prog.env.is_copy(k);
+        let val_copy = self.prog.env.is_copy(v);
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new(void) {{\n    {} m = {{ NULL, NULL, NULL, 0, 0, 0 }};\n    return m;\n}}",
+            mname, mname, mname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline void {}_rehash({}* m, size_t new_cap) {{\n    uint8_t* ns = (uint8_t*)calloc(new_cap, 1);\n    {}* nk = ({}*)malloc(sizeof({}) * new_cap);\n    {}* nv = ({}*)malloc(sizeof({}) * new_cap);\n    if (!ns || !nk || !nv) el_panic(\"out of memory\");\n    size_t mask = new_cap - 1;\n    for (size_t i = 0; i < m->cap; i++) {{\n        if (m->states[i] == 1) {{\n            size_t idx = (size_t)({} & mask);\n            while (ns[idx] == 1) idx = (idx + 1) & mask;\n            ns[idx] = 1;\n            nk[idx] = m->keys[i];\n            nv[idx] = m->vals[i];\n        }}\n    }}\n    free(m->states);\n    free(m->keys);\n    free(m->vals);\n    m->states = ns;\n    m->keys = nk;\n    m->vals = nv;\n    m->cap = new_cap;\n    m->filled = m->len;\n}}",
+            mname,
+            mname,
+            ck,
+            ck,
+            ck,
+            cv,
+            cv,
+            cv,
+            Self::key_hash_expr(k, "&m->keys[i]")
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set({}* m, {} key, {} val) {{",
+            mname, mname, ck, cv
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    if (m->cap == 0 || (m->filled + 1) * 4 >= m->cap * 3) {{\n        size_t next_cap = m->cap == 0 ? 8 : ((m->len + 1) * 4 >= m->cap * 3 ? m->cap * 2 : m->cap);\n        {}_rehash(m, next_cap);\n    }}",
+            mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    size_t first_tomb = (size_t)-1;\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) {{",
+            Self::key_hash_expr(k, "&key"),
+            Self::key_eq_expr(k, "&m->keys[idx]", "&key")
+        )
+        .unwrap();
+        if !key_copy {
+            writeln!(self.out, "            {};", self.c_drop_stmt(k, "&key")).unwrap();
+        }
+        if !val_copy {
+            writeln!(
+                self.out,
+                "            {};",
+                self.c_drop_stmt(v, "&m->vals[idx]")
+            )
+            .unwrap();
+        }
+        writeln!(
+            self.out,
+            "            m->vals[idx] = val;\n            return el_nil();\n        }}\n        if (m->states[idx] == 2 && first_tomb == (size_t)-1) first_tomb = idx;\n        idx = (idx + 1) & mask;\n    }}\n    size_t slot = first_tomb != (size_t)-1 ? first_tomb : idx;\n    if (m->states[slot] == 0) m->filled++;\n    m->states[slot] = 1;\n    m->keys[slot] = key;\n    m->vals[slot] = val;\n    m->len++;\n    return el_nil();\n}}"
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_has(const {}* m, const {}* key) {{\n    if (m->len == 0) return false;\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return true;\n        idx = (idx + 1) & mask;\n    }}\n    return false;\n}}",
+            mname,
+            mname,
+            ck,
+            Self::key_hash_expr(k, "key"),
+            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const {}* m) {{\n    return (int64_t)m->len;\n}}",
+            mname, mname
+        )
+        .unwrap();
+
+        if self.has_option(v) {
+            let opt_name = format!("El_Option__{}", mangle_type(v));
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* m, const {}* key) {{\n    if (m->len == 0) return ({}){{ .tag = 1 }};\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = m->vals[idx] }} }} }};\n        idx = (idx + 1) & mask;\n    }}\n    return ({}){{ .tag = 1 }};\n}}",
+                opt_name,
+                mname,
+                mname,
+                ck,
+                opt_name,
+                Self::key_hash_expr(k, "key"),
+                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                opt_name,
+                opt_name
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* m, const {}* key) {{\n    if (m->len == 0) return ({}){{ .tag = 1 }};\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n        idx = (idx + 1) & mask;\n    }}\n    return ({}){{ .tag = 1 }};\n}}",
+                opt_name,
+                mname,
+                mname,
+                ck,
+                opt_name,
+                Self::key_hash_expr(k, "key"),
+                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                opt_name,
+                self.c_clone_expr(v, "&m->vals[idx]"),
+                opt_name
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_remove({}* m, const {}* key) {{\n    if (m->len == 0) return ({}){{ .tag = 1 }};\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) {{\n            {} out = m->vals[idx];",
+                opt_name,
+                mname,
+                mname,
+                ck,
+                opt_name,
+                Self::key_hash_expr(k, "key"),
+                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                cv
+            )
+            .unwrap();
+            if !key_copy {
+                writeln!(
+                    self.out,
+                    "            {};",
+                    self.c_drop_stmt(k, "&m->keys[idx]")
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "            m->states[idx] = 2;\n            m->len--;\n            return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = out }} }} }};\n        }}\n        idx = (idx + 1) & mask;\n    }}\n    return ({}){{ .tag = 1 }};\n}}",
+                opt_name, opt_name
+            )
+            .unwrap();
+        }
+
+        if self.has_vec(k) {
+            let vec_name = format!("El_Vec__{}", mangle_type(k));
+            writeln!(
+                self.out,
+                "static inline {} {}_keys(const {}* m) {{\n    {} out = {}_new();\n    for (size_t i = 0; i < m->cap; i++) {{\n        if (m->states[i] == 1) {}_push(&out, {});\n    }}\n    return out;\n}}",
+                vec_name,
+                mname,
+                mname,
+                vec_name,
+                vec_name,
+                vec_name,
+                self.c_clone_expr(k, "&m->keys[i]")
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_stdlib_wrappers(&mut self) {
+        if self.has_option(&Type::Int) {
+            writeln!(
+                self.out,
+                "static inline El_Option__Int el_rt_str_byte_at(const ElString* s, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= s->len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)s->data[idx] }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::Int, &Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__Int__String el_rt_int_parse(const ElString* s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::Float, &Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__Float__String el_rt_float_parse(const ElString* s) {{\n    double v = 0.0;\n    if (el_parse_float_raw(s, &v)) return (El_Result__Float__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Float__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Float\") }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::String, &Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__String__String el_rt_fs_read_file(const ElString* path) {{\n    ElString content = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_raw(path, &content, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = content }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::Nil, &Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_write_file(const ElString* path, const ElString* content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_write_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_read_file_into(const ElString* path, ElString* buf) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_into_raw(path, buf, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_vec(&Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Vec__String el_rt_os_args(void) {{\n    El_Vec__String out = El_Vec__String_new();\n    for (int i = 0; i < el_argc; i++) {{\n        El_Vec__String_push(&out, el_string_from_cstr(el_argv[i]));\n    }}\n    return out;\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::Int, &Type::String) && self.has_vec(&Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__Int__String el_rt_os_exec(const ElString* cmd, const El_Vec__String* args) {{\n    int64_t code = 0;\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_os_exec_raw(cmd, args->data, args->len, &code, &err)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = code }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_vec(&Type::String)
+            && self.has_result(&Type::Vec(Box::new(Type::String)), &Type::String)
+        {
+            writeln!(
+                self.out,
+                "static inline El_Result__Vec__String__String el_rt_fs_list_dir(const ElString* path) {{\n    const char* p = path->data ? path->data : \"\";\n    DIR* d = opendir(p);\n    if (!d) return (El_Result__Vec__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    El_Vec__String entries = El_Vec__String_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        El_Vec__String_push(&entries, el_string_from_cstr(ent->d_name));\n    }}\n    closedir(d);\n    return (El_Result__Vec__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        let dir_ent = Type::Adt {
+            name: "DirEntry".into(),
+            args: vec![],
+        };
+        if self.has_vec(&dir_ent)
+            && self.has_result(&Type::Vec(Box::new(dir_ent.clone())), &Type::String)
+        {
+            writeln!(
+                self.out,
+                "static inline El_Result__Vec__DirEntry__String el_rt_fs_read_dir(const ElString* path) {{\n    const char* p = path->data ? path->data : \"\";\n    DIR* d = opendir(p);\n    if (!d) return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    El_Vec__DirEntry entries = El_Vec__DirEntry_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        bool is_d = el_dirent_is_dir(p, path->len, ent);\n        El_DirEntry item = {{ .f0 = el_string_from_cstr(ent->d_name), .f1 = is_d }};\n        El_Vec__DirEntry_push(&entries, item);\n    }}\n    closedir(d);\n    return (El_Result__Vec__DirEntry__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+    }
+
+    fn c_drop_stmt(&self, ty: &Type, ptr_expr: &str) -> String {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Nil => String::new(),
+            Type::String => format!("el_string_drop({})", ptr_expr),
+            Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
+            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+                format!("{}_drop({})", c_type_name(ty), ptr_expr)
+            }
+            Type::Param(_) | Type::Var(_) => unreachable!(),
+        }
+    }
+
+    fn c_clone_expr(&self, ty: &Type, ptr_expr: &str) -> String {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Nil => format!("(*({}))", ptr_expr),
+            Type::String => format!("el_string_clone({})", ptr_expr),
+            Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
+            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+                format!("{}_clone({})", c_type_name(ty), ptr_expr)
+            }
+            Type::Param(_) | Type::Var(_) => unreachable!(),
+        }
+    }
+
+    fn fn_signature(&self, f: &MonoFn) -> String {
+        let ret = c_type_name(&f.ret_type);
+        let params = if f.params.is_empty() {
+            "void".to_string()
+        } else {
+            f.params
+                .iter()
+                .map(|p| {
+                    let cty = c_type_name(&p.ty);
+                    match p.mode {
+                        ParamMode::Owned => format!("{} v_{}", cty, p.id.0),
+                        ParamMode::Ref => format!("const {}* v_{}", cty, p.id.0),
+                        ParamMode::Mut => format!("{}* v_{}", cty, p.id.0),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!("static {} {}({})", ret, f.c_name, params)
+    }
+
+    fn emit_spawn_fn(&mut self, sp: &crate::mono::MonoSpawn) {
+        writeln!(self.out, "static void* {}_entry(void* raw) {{", sp.c_name).unwrap();
+        let mut body_buf = String::new();
+        let thread_ty = Type::Thread(Box::new(sp.ret_type.clone()));
+        let tname = c_type_name(&thread_ty);
+        writeln!(body_buf, "    {}_arg* __arg = ({}_arg*)raw;", sp.c_name, sp.c_name).unwrap();
+        writeln!(body_buf, "    {}_State* __state = __arg->state;", tname).unwrap();
+        for (i, cap) in sp.captures.iter().enumerate() {
+            let cty = c_type_name(&cap.ty);
+            match cap.capture_mode {
+                CaptureMode::Copy | CaptureMode::Move => {
+                    writeln!(body_buf, "    {} v_{} = __arg->cap_{};", cty, cap.inner_id.0, i)
+                        .unwrap();
+                    if cap.capture_mode == CaptureMode::Move
+                        && sp.drop_flag_vars.contains(&cap.inner_id)
+                    {
+                        writeln!(body_buf, "    bool v_{}__moved = false;", cap.inner_id.0)
+                            .unwrap();
+                    }
+                }
+                CaptureMode::Ref => {
+                    writeln!(
+                        body_buf,
+                        "    const {}* v_{} = __arg->cap_{};",
+                        cty, cap.inner_id.0, i
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        writeln!(body_buf, "    free(__arg);").unwrap();
+
+        let tail_expr = self.emit_block_contents(
+            &sp.body,
+            &sp.drop_flag_vars,
+            Some("__state->result"),
+            &mut body_buf,
+            1,
+        );
+        if sp.ret_type != Type::Nil {
+            writeln!(body_buf, "    __state->result = {};", tail_expr).unwrap();
+        } else {
+            let _ = tail_expr;
+            writeln!(body_buf, "    __state->result = el_nil();").unwrap();
+        }
+        self.emit_drops(&sp.capture_end_drops, &sp.drop_flag_vars, &mut body_buf, 1);
+        writeln!(body_buf, "    return NULL;").unwrap();
+
+        self.out.push_str(&body_buf);
+        self.out.push_str("}\n\n");
+    }
+
+    fn emit_fn(&mut self, f: &MonoFn) {
+        writeln!(self.out, "{} {{", self.fn_signature(f)).unwrap();
+        let mut body_buf = String::new();
+
+        for p in &f.params {
+            if p.mode == ParamMode::Owned && f.drop_flag_vars.contains(&p.id) {
+                writeln!(body_buf, "    bool v_{}__moved = false;", p.id.0).unwrap();
+            }
+        }
+
+        let tail_expr =
+            self.emit_block_contents(&f.body, &f.drop_flag_vars, None, &mut body_buf, 1);
+
+        if f.ret_type != Type::Nil {
+            writeln!(body_buf, "    {} __fn_ret = {};", c_type_name(&f.ret_type), tail_expr)
+                .unwrap();
+            self.emit_drops(&f.param_end_drops, &f.drop_flag_vars, &mut body_buf, 1);
+            writeln!(body_buf, "    return __fn_ret;").unwrap();
+        } else {
+            let _ = tail_expr;
+            self.emit_drops(&f.param_end_drops, &f.drop_flag_vars, &mut body_buf, 1);
+            writeln!(body_buf, "    return el_nil();").unwrap();
+        }
+
+        self.out.push_str(&body_buf);
+        self.out.push_str("}\n\n");
+    }
+
+    fn indent(buf: &mut String, depth: usize) {
+        for _ in 0..depth {
+            buf.push_str("    ");
+        }
+    }
+
+    fn emit_drops(
+        &self,
+        drops: &[DropTarget],
+        drop_flags: &HashSet<VarId>,
+        buf: &mut String,
+        depth: usize,
+    ) {
+        for d in drops {
+            if self.prog.env.is_copy(&d.ty) {
+                continue;
+            }
+            let stmt = self.c_drop_stmt(&d.ty, &format!("&v_{}", d.id.0));
+            if stmt.is_empty() {
+                continue;
+            }
+            Self::indent(buf, depth);
+            if drop_flags.contains(&d.id) {
+                writeln!(buf, "if (!v_{}__moved) {{ {}; }}", d.id.0, stmt).unwrap();
+            } else {
+                writeln!(buf, "{};", stmt).unwrap();
+            }
+        }
+    }
+
+    fn emit_block_contents(
+        &mut self,
+        block: &CheckedBlock,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let mut diverged = false;
+        for s in &block.stmts {
+            if self.emit_stmt(s, drop_flags, ret_sink, buf, depth) {
+                diverged = true;
+            }
+        }
+        let res_var = self.fresh_tmp();
+        if diverged {
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {{0}};", c_type_name(&block.ty), res_var).unwrap();
+            return res_var;
+        }
+        if let Some(tail) = &block.tail {
+            let val = self.emit_expr(tail, drop_flags, ret_sink, buf, depth);
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {};", c_type_name(&block.ty), res_var, val).unwrap();
+            self.emit_drops(&block.end_drops, drop_flags, buf, depth);
+            res_var
+        } else {
+            self.emit_drops(&block.end_drops, drop_flags, buf, depth);
+            "el_nil()".to_string()
+        }
+    }
+
+    fn emit_stmt(
+        &mut self,
+        stmt: &CheckedStmt,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> bool {
+        match stmt {
+            CheckedStmt::Let { id, ty, value, .. } => {
+                let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
+                Self::indent(buf, depth);
+                writeln!(buf, "{} v_{} = {};", c_type_name(ty), id.0, val).unwrap();
+                if drop_flags.contains(id) {
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
+                }
+                false
+            }
+            CheckedStmt::Assign {
+                target_id,
+                root_mode,
+                fields,
+                value,
+                pre_drop,
+                pre_drop_field,
+                ..
+            } => {
+                let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
+                let tmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&value.ty), tmp, val).unwrap();
+
+                let mut target_val = if *root_mode == ParamMode::Owned {
+                    format!("v_{}", target_id.0)
+                } else {
+                    format!("(*v_{})", target_id.0)
+                };
+                for step in fields {
+                    target_val = format!("{}.f{}", target_val, step.field_idx);
+                }
+                let target_ptr = if fields.is_empty() && *root_mode != ParamMode::Owned {
+                    format!("v_{}", target_id.0)
+                } else {
+                    format!("&({})", target_val)
+                };
+
+                if let Some(d) = pre_drop {
+                    self.emit_drops(std::slice::from_ref(d), drop_flags, buf, depth);
+                }
+                if let Some(fty) = pre_drop_field {
+                    let dstmt = self.c_drop_stmt(fty, &target_ptr);
+                    if !dstmt.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", dstmt).unwrap();
+                    }
+                }
+                Self::indent(buf, depth);
+                writeln!(buf, "{} = {};", target_val, tmp).unwrap();
+                if fields.is_empty() && *root_mode == ParamMode::Owned && drop_flags.contains(target_id) {
+                    Self::indent(buf, depth);
+                    writeln!(buf, "v_{}__moved = false;", target_id.0).unwrap();
+                }
+                false
+            }
+            CheckedStmt::While { cond, body, .. } => {
+                Self::indent(buf, depth);
+                writeln!(buf, "while (1) {{").unwrap();
+                let cval = self.emit_expr(cond, drop_flags, ret_sink, buf, depth + 1);
+                Self::indent(buf, depth + 1);
+                writeln!(buf, "if (!({})) break;", cval).unwrap();
+                let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                Self::indent(buf, depth);
+                writeln!(buf, "}}").unwrap();
+                false
+            }
+            CheckedStmt::Break { drops, .. } => {
+                self.emit_drops(drops, drop_flags, buf, depth);
+                Self::indent(buf, depth);
+                writeln!(buf, "break;").unwrap();
+                true
+            }
+            CheckedStmt::Continue { drops, .. } => {
+                self.emit_drops(drops, drop_flags, buf, depth);
+                Self::indent(buf, depth);
+                writeln!(buf, "continue;").unwrap();
+                true
+            }
+            CheckedStmt::Return { value, drops, .. } => {
+                if let Some(v) = value {
+                    let rval = self.emit_expr(v, drop_flags, ret_sink, buf, depth);
+                    let rtmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", c_type_name(&v.ty), rtmp, rval).unwrap();
+                    self.emit_drops(drops, drop_flags, buf, depth);
+                    if let Some(sink) = ret_sink {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} = {};", sink, rtmp).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return NULL;").unwrap();
+                    } else {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return {};", rtmp).unwrap();
+                    }
+                } else {
+                    self.emit_drops(drops, drop_flags, buf, depth);
+                    if let Some(sink) = ret_sink {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} = el_nil();", sink).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return NULL;").unwrap();
+                    } else {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return el_nil();").unwrap();
+                    }
+                }
+                true
+            }
+            CheckedStmt::Expr { expr, drop_result } => {
+                let val = self.emit_expr(expr, drop_flags, ret_sink, buf, depth);
+                if *drop_result && !self.prog.env.is_copy(&expr.ty) {
+                    let tmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", c_type_name(&expr.ty), tmp, val).unwrap();
+                    let dstmt = self.c_drop_stmt(&expr.ty, &format!("&{}", tmp));
+                    if !dstmt.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", dstmt).unwrap();
+                    }
+                } else {
+                    Self::indent(buf, depth);
+                    writeln!(buf, "(void)({});", val).unwrap();
+                }
+                false
+            }
+        }
+    }
+
+    fn emit_expr(
+        &mut self,
+        expr: &CheckedExpr,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        match &expr.kind {
+            CheckedExprKind::Int(v) => {
+                if *v == i64::MIN {
+                    "(-9223372036854775807LL - 1)".into()
+                } else {
+                    format!("((int64_t){}LL)", v)
+                }
+            }
+            CheckedExprKind::Float(v) => format!("((double){:?})", v),
+            CheckedExprKind::Bool(v) => if *v { "true" } else { "false" }.into(),
+            CheckedExprKind::Nil => "el_nil()".into(),
+            CheckedExprKind::String(s) => {
+                format!("el_string_from_cstr({})", c_string_literal(s))
+            }
+            CheckedExprKind::Var {
+                id,
+                mode,
+                moves_var,
+                ..
+            } => {
+                if *mode != ParamMode::Owned {
+                    format!("(*v_{})", id.0)
+                } else if *moves_var && drop_flags.contains(id) {
+                    let tmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = v_{};", c_type_name(&expr.ty), tmp, id.0).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "v_{}__moved = true;", id.0).unwrap();
+                    tmp
+                } else {
+                    format!("v_{}", id.0)
+                }
+            }
+            CheckedExprKind::Unary { op, expr: inner } => {
+                let iv = self.emit_expr(inner, drop_flags, ret_sink, buf, depth);
+                match op {
+                    UnaryOp::Neg => format!("(-({}))", iv),
+                    UnaryOp::Not => format!("(!({}))", iv),
+                }
+            }
+            CheckedExprKind::Binary {
+                op,
+                lhs,
+                rhs,
+                lhs_borrow,
+                rhs_borrow,
+                lhs_drop_temp,
+                rhs_drop_temp,
+            } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let res = self.fresh_tmp();
+                    let lv = self.emit_expr(lhs, drop_flags, ret_sink, buf, depth);
+                    Self::indent(buf, depth);
+                    if *op == BinaryOp::And {
+                        writeln!(buf, "bool {} = false;\n{}if ({}) {{", res, "    ".repeat(depth), lv).unwrap();
+                        let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth + 1);
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "{} = {};", res, rv).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "}}").unwrap();
+                    } else {
+                        writeln!(buf, "bool {} = true;\n{}if (!({})) {{", res, "    ".repeat(depth), lv).unwrap();
+                        let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth + 1);
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "{} = {};", res, rv).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "}}").unwrap();
+                    }
+                    return res;
+                }
+
+                if *op == BinaryOp::Concat || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && lhs.ty == Type::String) {
+                    let mut post_drops = Vec::new();
+                    let lptr = self.emit_borrowed_operand(lhs, *lhs_borrow, *lhs_drop_temp, drop_flags, ret_sink, buf, depth, &mut post_drops);
+                    let rptr = self.emit_borrowed_operand(rhs, *rhs_borrow, *rhs_drop_temp, drop_flags, ret_sink, buf, depth, &mut post_drops);
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    match op {
+                        BinaryOp::Concat => writeln!(buf, "ElString {} = el_string_concat({}, {});", res, lptr, rptr).unwrap(),
+                        BinaryOp::Eq => writeln!(buf, "bool {} = el_string_eq({}, {});", res, lptr, rptr).unwrap(),
+                        BinaryOp::NotEq => writeln!(buf, "bool {} = !el_string_eq({}, {});", res, lptr, rptr).unwrap(),
+                        _ => unreachable!(),
+                    }
+                    for (tname, tty) in post_drops {
+                        let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+                        if !d.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", d).unwrap();
+                        }
+                    }
+                    return res;
+                }
+
+                let lv = self.emit_expr(lhs, drop_flags, ret_sink, buf, depth);
+                let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth);
+                let cop = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::NotEq => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::LtEq => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::GtEq => ">=",
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::Concat => unreachable!(),
+                };
+                format!("(({}) {} ({}))", lv, cop, rv)
+            }
+            CheckedExprKind::Call { callee, args } => {
+                self.emit_call(callee, args, &expr.ty, drop_flags, ret_sink, buf, depth)
+            }
+            CheckedExprKind::FieldAccess {
+                target,
+                field_idx,
+                drop_temp_target,
+                ..
+            } => {
+                if let Some(val) = Self::place_val_expr(expr) {
+                    return val;
+                }
+                let tval = self.emit_expr(target, drop_flags, ret_sink, buf, depth);
+                let ttmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&target.ty), ttmp, tval).unwrap();
+                let res = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {}.f{};", c_type_name(&expr.ty), res, ttmp, field_idx)
+                    .unwrap();
+                if *drop_temp_target && !self.prog.env.is_copy(&target.ty) {
+                    let dstmt = self.c_drop_stmt(&target.ty, &format!("&{}", ttmp));
+                    if !dstmt.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", dstmt).unwrap();
+                    }
+                }
+                res
+            }
+            CheckedExprKind::Constructor {
+                type_name,
+                type_args,
+                variant_idx,
+                args,
+                ..
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.emit_expr(a, drop_flags, ret_sink, buf, depth));
+                }
+                let adt_ty = Type::Adt {
+                    name: type_name.clone(),
+                    args: type_args.clone(),
+                };
+                let cname = c_type_name(&adt_ty);
+                let sig = self.prog.env.types.get(type_name).unwrap();
+                if sig.variants.len() == 1 {
+                    if arg_vals.is_empty() {
+                        format!("(({}){{ 0 }})", cname)
+                    } else {
+                        let fields: Vec<String> = arg_vals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| format!(".f{} = {}", i, v))
+                            .collect();
+                        format!("(({}){{ {} }})", cname, fields.join(", "))
+                    }
+                } else if arg_vals.is_empty() {
+                    format!("(({}){{ .tag = {} }})", cname, variant_idx)
+                } else {
+                    let fields: Vec<String> = arg_vals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| format!(".f{} = {}", i, v))
+                        .collect();
+                    format!(
+                        "(({}){{ .tag = {}, .data = {{ .v{} = {{ {} }} }} }})",
+                        cname,
+                        variant_idx,
+                        variant_idx,
+                        fields.join(", ")
+                    )
+                }
+            }
+            CheckedExprKind::Case {
+                scrutinee,
+                scrutinee_borrowed,
+                arms,
+                ..
+            } => self.emit_case(
+                scrutinee,
+                *scrutinee_borrowed,
+                arms,
+                &expr.ty,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+            ),
+            CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
+                let res = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {};", c_type_name(&expr.ty), res).unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "{{").unwrap();
+                let val = self.emit_block_contents(b, drop_flags, ret_sink, buf, depth + 1);
+                Self::indent(buf, depth + 1);
+                writeln!(buf, "{} = {};", res, val).unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "}}").unwrap();
+                res
+            }
+            CheckedExprKind::Spawn {
+                mono_id, captures, ..
+            } => {
+                let tname = c_type_name(&expr.ty);
+                let sp_name = format!("el_spawn_{}", mono_id);
+                let st_var = self.fresh_tmp();
+                let arg_var = self.fresh_tmp();
+                let res_var = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(
+                    buf,
+                    "{}_State* {} = ({}_State*)calloc(1, sizeof({}_State));",
+                    tname, st_var, tname, tname
+                )
+                .unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "if (!{}) el_panic(\"out of memory\");", st_var).unwrap();
+                Self::indent(buf, depth);
+                writeln!(
+                    buf,
+                    "{}_arg* {} = ({}_arg*)malloc(sizeof({}_arg));",
+                    sp_name, arg_var, sp_name, sp_name
+                )
+                .unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "if (!{}) el_panic(\"out of memory\");", arg_var).unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "{}->state = {};", arg_var, st_var).unwrap();
+                for (i, cap) in captures.iter().enumerate() {
+                    let expr_str = match cap.capture_mode {
+                        CaptureMode::Copy | CaptureMode::Move => {
+                            if cap.outer_mode == ParamMode::Owned {
+                                format!("v_{}", cap.outer_id.0)
+                            } else {
+                                format!("(*v_{})", cap.outer_id.0)
+                            }
+                        }
+                        CaptureMode::Ref => {
+                            if cap.outer_mode == ParamMode::Owned {
+                                format!("&v_{}", cap.outer_id.0)
+                            } else {
+                                format!("v_{}", cap.outer_id.0)
+                            }
+                        }
+                    };
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}->cap_{} = {};", arg_var, i, expr_str).unwrap();
+                    if cap.moves_outer && drop_flags.contains(&cap.outer_id) {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "v_{}__moved = true;", cap.outer_id.0).unwrap();
+                    }
+                }
+                Self::indent(buf, depth);
+                writeln!(
+                    buf,
+                    "if (pthread_create(&{}->handle, NULL, {}_entry, {}) != 0) el_panic(\"pthread_create failed\");",
+                    st_var, sp_name, arg_var
+                )
+                .unwrap();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {{ {} }};", tname, res_var, st_var).unwrap();
+                res_var
+            }
+        }
+    }
+
+    fn place_val_expr(expr: &CheckedExpr) -> Option<String> {
+        match &expr.kind {
+            CheckedExprKind::Var { id, mode, .. } => match mode {
+                ParamMode::Owned => Some(format!("v_{}", id.0)),
+                ParamMode::Ref | ParamMode::Mut => Some(format!("(*v_{})", id.0)),
+            },
+            CheckedExprKind::FieldAccess {
+                target, field_idx, ..
+            } => {
+                let base = Self::place_val_expr(target)?;
+                Some(format!("{}.f{}", base, field_idx))
+            }
+            _ => None,
+        }
+    }
+
+    fn place_ptr_expr(expr: &CheckedExpr) -> Option<String> {
+        match &expr.kind {
+            CheckedExprKind::Var { id, mode, .. } => match mode {
+                ParamMode::Owned => Some(format!("&v_{}", id.0)),
+                ParamMode::Ref | ParamMode::Mut => Some(format!("v_{}", id.0)),
+            },
+            CheckedExprKind::FieldAccess { .. } => {
+                let val = Self::place_val_expr(expr)?;
+                Some(format!("&({})", val))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_borrowed_operand(
+        &mut self,
+        expr: &CheckedExpr,
+        borrow: Option<ArgPassMode>,
+        drop_temp: bool,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+        post_drops: &mut Vec<(String, Type)>,
+    ) -> String {
+        if borrow == Some(ArgPassMode::BorrowRef) {
+            if let Some(ptr) = Self::place_ptr_expr(expr) {
+                return ptr;
+            }
+        }
+        let val = self.emit_expr(expr, drop_flags, ret_sink, buf, depth);
+        let tmp = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {};", c_type_name(&expr.ty), tmp, val).unwrap();
+        if drop_temp {
+            post_drops.push((tmp.clone(), expr.ty.clone()));
+        }
+        format!("&{}", tmp)
+    }
+
+    fn emit_call(
+        &mut self,
+        callee: &Callee,
+        args: &[CheckedCallArg],
+        ret_ty: &Type,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let mut post_drops: Vec<(String, Type)> = Vec::new();
+        let mut c_args: Vec<String> = Vec::with_capacity(args.len());
+
+        for a in args {
+            let carg = match a.pass_mode {
+                ArgPassMode::Move => self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth),
+                ArgPassMode::TempBorrow => {
+                    let val = self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth);
+                    let tmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", c_type_name(&a.expr.ty), tmp, val).unwrap();
+                    if a.drop_temp {
+                        post_drops.push((tmp.clone(), a.expr.ty.clone()));
+                    }
+                    if a.deref_box {
+                        if let Type::Box(inner) = &a.expr.ty {
+                            format!("(const {}*){}", c_type_name(inner), tmp)
+                        } else {
+                            format!("&{}", tmp)
+                        }
+                    } else {
+                        format!("&{}", tmp)
+                    }
+                }
+                ArgPassMode::BorrowRef => {
+                    let ptr = Self::place_ptr_expr(&a.expr).expect("BorrowRef must be place");
+                    if a.deref_box {
+                        let Type::Box(inner) = &a.expr.ty else {
+                            unreachable!();
+                        };
+                        format!("(const {}*)(*({}))", c_type_name(inner), ptr)
+                    } else {
+                        ptr
+                    }
+                }
+                ArgPassMode::BorrowMut => {
+                    let ptr = Self::place_ptr_expr(&a.expr).expect("BorrowMut must be place");
+                    if a.deref_box {
+                        let Type::Box(inner) = &a.expr.ty else {
+                            unreachable!();
+                        };
+                        format!("({}*)(*({}))", c_type_name(inner), ptr)
+                    } else {
+                        ptr
+                    }
+                }
+            };
+            c_args.push(carg);
+        }
+
+        let call_str = match callee {
+            Callee::User { name, type_args } => {
+                format!("{}({})", mangle_fn_name(name, type_args), c_args.join(", "))
+            }
+            Callee::Builtin { kind, type_args } => match kind {
+                BuiltinFn::Clone => self.c_clone_expr(&type_args[0], &c_args[0]),
+                BuiltinFn::VecNew => {
+                    format!("{}_new()", c_type_name(&Type::Vec(Box::new(type_args[0].clone()))))
+                }
+                BuiltinFn::VecPush => format!(
+                    "{}_push({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecWith => format!(
+                    "{}_with({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecPop => format!(
+                    "{}_pop({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecLen => format!(
+                    "{}_len({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecSet => format!(
+                    "{}_set({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::BoxNew => format!(
+                    "{}_new({})",
+                    c_type_name(&Type::Box(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::BoxUnbox => format!(
+                    "{}_unbox({})",
+                    c_type_name(&Type::Box(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::StrLen => format!("el_string_len({})", c_args[0]),
+                BuiltinFn::StrConcat => format!("el_string_concat({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrEq => format!("el_string_eq({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrPush => format!("el_string_push({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrByteAt => {
+                    format!("el_rt_str_byte_at({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrSlice => {
+                    format!("el_string_slice({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
+                BuiltinFn::StrPushByte => {
+                    format!("el_string_push_byte({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrCountByte => {
+                    format!("el_string_count_byte({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrFindByte => format!(
+                    "el_string_find_byte({}, {}, {})",
+                    c_args[0], c_args[1], c_args[2]
+                ),
+                BuiltinFn::StrFindSub => format!(
+                    "el_string_find_sub({}, {}, {})",
+                    c_args[0], c_args[1], c_args[2]
+                ),
+                BuiltinFn::StrEqSlice => format!(
+                    "el_string_eq_slice({}, {}, {}, {})",
+                    c_args[0], c_args[1], c_args[2], c_args[3]
+                ),
+                BuiltinFn::StrToLower => format!("el_string_to_lower({})", c_args[0]),
+                BuiltinFn::StrWithCapacity => format!("el_string_with_capacity({})", c_args[0]),
+                BuiltinFn::StrEqSlices => format!(
+                    "el_string_eq_slices({}, {}, {}, {}, {})",
+                    c_args[0], c_args[1], c_args[2], c_args[3], c_args[4]
+                ),
+                BuiltinFn::IoPrintln => format!("el_io_println({})", c_args[0]),
+                BuiltinFn::IoPrint => format!("el_io_print({})", c_args[0]),
+                BuiltinFn::IoEprintln => format!("el_io_eprintln({})", c_args[0]),
+                BuiltinFn::IoPrintlnInt => format!("el_io_println_int({})", c_args[0]),
+                BuiltinFn::IntToString => format!("el_int_to_string({})", c_args[0]),
+                BuiltinFn::IntToFloat => format!("el_int_to_float({})", c_args[0]),
+                BuiltinFn::FloatToString => format!("el_float_to_string({})", c_args[0]),
+                BuiltinFn::FloatFormat => format!("el_float_format({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::BoolToString => format!("el_bool_to_string({})", c_args[0]),
+                BuiltinFn::IntParse => format!("el_rt_int_parse({})", c_args[0]),
+                BuiltinFn::FloatParse => format!("el_rt_float_parse({})", c_args[0]),
+                BuiltinFn::FsReadFile => format!("el_rt_fs_read_file({})", c_args[0]),
+                BuiltinFn::FsReadFileInto => {
+                    format!("el_rt_fs_read_file_into({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::FsWriteFile => {
+                    format!("el_rt_fs_write_file({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::FsExists => format!("el_fs_exists({})", c_args[0]),
+                BuiltinFn::FsIsDir => format!("el_fs_is_dir({})", c_args[0]),
+                BuiltinFn::FsIsRealDir => format!("el_fs_is_real_dir({})", c_args[0]),
+                BuiltinFn::FsListDir => format!("el_rt_fs_list_dir({})", c_args[0]),
+                BuiltinFn::FsReadDir => format!("el_rt_fs_read_dir({})", c_args[0]),
+                BuiltinFn::TimeNowSecs => "el_time_now_secs()".into(),
+                BuiltinFn::OsArgs => "el_rt_os_args()".into(),
+                BuiltinFn::OsExec => format!("el_rt_os_exec({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::OsExit => format!("el_os_exit({})", c_args[0]),
+                BuiltinFn::MapNew => format!(
+                    "{}_new()",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    ))
+                ),
+                BuiltinFn::MapSet => format!(
+                    "{}_set({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapHas => format!(
+                    "{}_has({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapRemove => format!(
+                    "{}_remove({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapLen => format!(
+                    "{}_len({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapKeys => format!(
+                    "{}_keys({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ThreadJoin => format!(
+                    "{}_join({})",
+                    c_type_name(&Type::Thread(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::ThreadCpuCount => "el_thread_cpu_count()".into(),
+                BuiltinFn::ChanNew => format!(
+                    "{}_new({})",
+                    c_type_name(&Type::Chan(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::ChanUnbounded => format!(
+                    "{}_unbounded()",
+                    c_type_name(&Type::Chan(Box::new(type_args[0].clone())))
+                ),
+                BuiltinFn::ChanSend => format!(
+                    "{}_send({}, {})",
+                    c_type_name(&Type::Chan(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::ChanRecv => format!(
+                    "{}_recv({})",
+                    c_type_name(&Type::Chan(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::ChanClose => format!(
+                    "{}_close({})",
+                    c_type_name(&Type::Chan(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::WgNew => "el_wg_new()".into(),
+                BuiltinFn::WgAdd => format!("el_wg_add({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::WgDone => format!("el_wg_done({})", c_args[0]),
+                BuiltinFn::WgWait => format!("el_wg_wait({})", c_args[0]),
+            },
+        };
+
+        let res = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {};", c_type_name(ret_ty), res, call_str).unwrap();
+
+        for (tname, tty) in post_drops {
+            let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+            if !d.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", d).unwrap();
+            }
+        }
+        res
+    }
+
+    fn emit_case(
+        &mut self,
+        scrutinee: &CheckedExpr,
+        scrutinee_borrowed: bool,
+        arms: &[CheckedCaseArm],
+        res_ty: &Type,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let mut temp_scrut_drop: Option<(String, Type)> = None;
+        let scrut_expr = if scrutinee_borrowed {
+            if let Some(ptr) = Self::place_ptr_expr(scrutinee) {
+                ptr
+            } else {
+                let val = self.emit_expr(scrutinee, drop_flags, ret_sink, buf, depth);
+                let tmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&scrutinee.ty), tmp, val).unwrap();
+                if !self.prog.env.is_copy(&scrutinee.ty) {
+                    temp_scrut_drop = Some((tmp.clone(), scrutinee.ty.clone()));
+                }
+                format!("&{}", tmp)
+            }
+        } else {
+            let val = self.emit_expr(scrutinee, drop_flags, ret_sink, buf, depth);
+            let tmp = self.fresh_tmp();
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {};", c_type_name(&scrutinee.ty), tmp, val).unwrap();
+            tmp
+        };
+
+        let res = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {};", c_type_name(res_ty), res).unwrap();
+
+        let last_idx = arms.len() - 1;
+        for (idx, arm) in arms.iter().enumerate() {
+            Self::indent(buf, depth);
+            if idx == 0 && arms.len() == 1 {
+                writeln!(buf, "{{").unwrap();
+            } else if idx == 0 {
+                let cond = self.pattern_cond(&arm.pattern, &scrut_expr, scrutinee_borrowed);
+                writeln!(buf, "if ({}) {{", cond).unwrap();
+            } else if idx == last_idx {
+                writeln!(buf, "else {{").unwrap();
+            } else {
+                let cond = self.pattern_cond(&arm.pattern, &scrut_expr, scrutinee_borrowed);
+                writeln!(buf, "else if ({}) {{", cond).unwrap();
+            }
+
+            self.emit_pattern_binds(
+                &arm.pattern,
+                &scrut_expr,
+                scrutinee_borrowed,
+                drop_flags,
+                buf,
+                depth + 1,
+            );
+            let body_val = self.emit_expr(&arm.body, drop_flags, ret_sink, buf, depth + 1);
+            Self::indent(buf, depth + 1);
+            writeln!(buf, "{} = {};", res, body_val).unwrap();
+            self.emit_drops(&arm.end_drops, drop_flags, buf, depth + 1);
+
+            Self::indent(buf, depth);
+            writeln!(buf, "}}").unwrap();
+        }
+
+        if let Some((tname, tty)) = temp_scrut_drop {
+            let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+            if !d.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", d).unwrap();
+            }
+        }
+
+        res
+    }
+
+    fn pattern_cond(&self, pat: &CheckedPattern, val_expr: &str, is_ptr: bool) -> String {
+        match &pat.kind {
+            CheckedPatternKind::Wildcard { .. } | CheckedPatternKind::Var { .. } => "true".into(),
+            CheckedPatternKind::Int(v) => {
+                let lhs = if is_ptr {
+                    format!("(*({}))", val_expr)
+                } else {
+                    val_expr.to_string()
+                };
+                if *v == i64::MIN {
+                    format!("({} == (-9223372036854775807LL - 1))", lhs)
+                } else {
+                    format!("({} == (int64_t){}LL)", lhs, v)
+                }
+            }
+            CheckedPatternKind::Bool(v) => {
+                let lhs = if is_ptr {
+                    format!("(*({}))", val_expr)
+                } else {
+                    val_expr.to_string()
+                };
+                format!("({} == {})", lhs, if *v { "true" } else { "false" })
+            }
+            CheckedPatternKind::Nil => "true".into(),
+            CheckedPatternKind::Constructor {
+                type_name,
+                variant_idx,
+                args,
+                ..
+            } => {
+                let sig = self.prog.env.types.get(type_name).unwrap();
+                let mut conds = Vec::new();
+                if sig.variants.len() > 1 {
+                    if is_ptr {
+                        conds.push(format!("(({})->tag == {})", val_expr, variant_idx));
+                    } else {
+                        conds.push(format!("(({}).tag == {})", val_expr, variant_idx));
+                    }
+                }
+                for (fi, sub) in args.iter().enumerate() {
+                    let field_expr = self.field_access_expr(
+                        val_expr,
+                        is_ptr,
+                        sig.variants.len() > 1,
+                        *variant_idx,
+                        fi,
+                    );
+                    let sub_cond = self.pattern_cond(sub, &field_expr, is_ptr);
+                    if sub_cond != "true" {
+                        conds.push(sub_cond);
+                    }
+                }
+                if conds.is_empty() {
+                    "true".into()
+                } else {
+                    conds.join(" && ")
+                }
+            }
+        }
+    }
+
+    fn emit_pattern_binds(
+        &self,
+        pat: &CheckedPattern,
+        val_expr: &str,
+        is_ptr: bool,
+        drop_flags: &HashSet<VarId>,
+        buf: &mut String,
+        depth: usize,
+    ) {
+        match &pat.kind {
+            CheckedPatternKind::Wildcard { drop_temp_id } => {
+                if let Some(tid) = drop_temp_id {
+                    if !self.prog.env.is_copy(&pat.ty) {
+                        let wname = format!("__w_{}", tid.0);
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} {} = {};", c_type_name(&pat.ty), wname, val_expr).unwrap();
+                        let d = self.c_drop_stmt(&pat.ty, &format!("&{}", wname));
+                        if !d.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", d).unwrap();
+                        }
+                    }
+                }
+            }
+            CheckedPatternKind::Var { id, .. } => {
+                let cty = c_type_name(&pat.ty);
+                Self::indent(buf, depth);
+                if is_ptr {
+                    if self.prog.env.is_copy(&pat.ty) {
+                        writeln!(buf, "{} v_{} = *({});", cty, id.0, val_expr).unwrap();
+                    } else {
+                        writeln!(buf, "const {}* v_{} = {};", cty, id.0, val_expr).unwrap();
+                    }
+                } else {
+                    writeln!(buf, "{} v_{} = {};", cty, id.0, val_expr).unwrap();
+                    if drop_flags.contains(id) {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
+                    }
+                }
+            }
+            CheckedPatternKind::Constructor {
+                type_name,
+                variant_idx,
+                args,
+                ..
+            } => {
+                let sig = self.prog.env.types.get(type_name).unwrap();
+                for (fi, sub) in args.iter().enumerate() {
+                    let field_expr = self.field_access_expr(
+                        val_expr,
+                        is_ptr,
+                        sig.variants.len() > 1,
+                        *variant_idx,
+                        fi,
+                    );
+                    self.emit_pattern_binds(sub, &field_expr, is_ptr, drop_flags, buf, depth);
+                }
+            }
+            CheckedPatternKind::Int(_)
+            | CheckedPatternKind::Bool(_)
+            | CheckedPatternKind::Nil => {}
+        }
+    }
+
+    fn field_access_expr(
+        &self,
+        val_expr: &str,
+        is_ptr: bool,
+        multi_variant: bool,
+        variant_idx: usize,
+        field_idx: usize,
+    ) -> String {
+        if is_ptr {
+            if multi_variant {
+                format!("(&(({})->data.v{}.f{}))", val_expr, variant_idx, field_idx)
+            } else {
+                format!("(&(({})->f{}))", val_expr, field_idx)
+            }
+        } else if multi_variant {
+            format!("(({}).data.v{}.f{})", val_expr, variant_idx, field_idx)
+        } else {
+            format!("(({}).f{})", val_expr, field_idx)
+        }
+    }
+}
+
+fn c_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for b in s.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            other => {
+                let _ = write!(out, "\\x{:02x}", other);
+            }
+        }
+    }
+    out.push('"');
+    out
+}

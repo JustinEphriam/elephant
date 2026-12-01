@@ -1,0 +1,886 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+use crate::lexer;
+use crate::parser::Parser;
+use crate::span::{format_diagnostic, Diagnostic, Span};
+
+#[derive(Debug, Clone)]
+pub struct SourceUnit {
+    pub filename: String,
+    pub source: String,
+    pub base_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedPackageProgram {
+    pub module: Module,
+    pub units: Vec<SourceUnit>,
+}
+
+pub fn format_package_diagnostic(units: &[SourceUnit], diag: &Diagnostic) -> String {
+    let mut shifted = diag.clone();
+    let unit = find_unit(units, diag.span.start);
+    shifted.span = Span::new(
+        diag.span.start.saturating_sub(unit.base_offset),
+        diag.span.end.saturating_sub(unit.base_offset),
+    );
+    if let Some((msg, nspan)) = &diag.note {
+        let nunit = find_unit(units, nspan.start);
+        if nunit.base_offset == unit.base_offset {
+            shifted.note = Some((
+                msg.clone(),
+                Span::new(
+                    nspan.start.saturating_sub(nunit.base_offset),
+                    nspan.end.saturating_sub(nunit.base_offset),
+                ),
+            ));
+        } else {
+            let main_msg = format_diagnostic(&unit.source, &unit.filename, &Diagnostic {
+                message: shifted.message,
+                span: shifted.span,
+                note: None,
+            });
+            let note_diag = Diagnostic::new(msg.clone(), Span::new(
+                nspan.start.saturating_sub(nunit.base_offset),
+                nspan.end.saturating_sub(nunit.base_offset),
+            ));
+            let note_str = format_diagnostic(&nunit.source, &nunit.filename, &note_diag);
+            return format!("{}{}", main_msg, note_str);
+        }
+    }
+    format_diagnostic(&unit.source, &unit.filename, &shifted)
+}
+
+fn find_unit(units: &[SourceUnit], offset: usize) -> &SourceUnit {
+    for u in units.iter().rev() {
+        if offset >= u.base_offset {
+            return u;
+        }
+    }
+    &units[0]
+}
+
+struct ParsedFile {
+    module: Module,
+}
+
+struct RawPackage {
+    dir: PathBuf,
+    files: Vec<ParsedFile>,
+    types: HashMap<String, (bool, String)>,
+    ctors: HashMap<String, (bool, String)>,
+    fns: HashMap<String, (bool, String)>,
+}
+
+struct Loader {
+    units: Vec<SourceUnit>,
+    next_offset: usize,
+    dir_to_pkg: HashMap<PathBuf, usize>,
+    visiting: HashSet<PathBuf>,
+    packages: Vec<RawPackage>,
+}
+
+impl Loader {
+    fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            next_offset: 0,
+            dir_to_pkg: HashMap::new(),
+            visiting: HashSet::new(),
+            packages: Vec::new(),
+        }
+    }
+
+    fn parse_file(&mut self, file_path: &Path) -> Result<ParsedFile, String> {
+        let source = fs::read_to_string(file_path)
+            .map_err(|e| format!("error: failed to read `{}`: {}", file_path.display(), e))?;
+        let filename = file_path.to_string_lossy().to_string();
+        let base_offset = self.next_offset;
+        self.next_offset += source.len() + 1;
+
+        let tokens = lexer::lex(&source).map_err(|d| format_diagnostic(&source, &filename, &d))?;
+        let mut parser = Parser::new(tokens);
+        let mut module = parser
+            .parse_module()
+            .map_err(|d| format_diagnostic(&source, &filename, &d))?;
+        shift_module_spans(&mut module, base_offset);
+
+        self.units.push(SourceUnit {
+            filename,
+            source,
+            base_offset,
+        });
+        Ok(ParsedFile { module })
+    }
+
+    fn load_package_dir(&mut self, dir: &Path, is_root: bool) -> Result<usize, String> {
+        let canon = fs::canonicalize(dir)
+            .map_err(|e| format!("error: failed to resolve package `{}`: {}", dir.display(), e))?;
+        if let Some(&idx) = self.dir_to_pkg.get(&canon) {
+            return Ok(idx);
+        }
+        if !self.visiting.insert(canon.clone()) {
+            return Err(format!(
+                "error: cyclic package import involving `{}`",
+                canon.display()
+            ));
+        }
+
+        let mut elph_files = collect_elph_files(&canon)?;
+        if elph_files.is_empty() {
+            self.visiting.remove(&canon);
+            return Err(format!(
+                "error: package directory `{}` contains no `.elph` files",
+                canon.display()
+            ));
+        }
+        elph_files.sort();
+
+        let mut parsed_files = Vec::new();
+        for f in elph_files {
+            parsed_files.push(self.parse_file(&f)?);
+        }
+
+        let pkg_idx = self.alloc_package(canon.clone(), parsed_files, is_root)?;
+        self.resolve_package_imports(pkg_idx)?;
+        self.visiting.remove(&canon);
+        Ok(pkg_idx)
+    }
+
+    fn load_single_file_root(&mut self, file_path: &Path) -> Result<usize, String> {
+        let dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_dir = fs::canonicalize(dir)
+            .map_err(|e| format!("error: failed to resolve directory `{}`: {}", dir.display(), e))?;
+        self.visiting.insert(canon_dir.clone());
+        let parsed = self.parse_file(file_path)?;
+        let pkg_idx = self.alloc_package(canon_dir.clone(), vec![parsed], true)?;
+        self.resolve_package_imports(pkg_idx)?;
+        self.visiting.remove(&canon_dir);
+        Ok(pkg_idx)
+    }
+
+    fn alloc_package(
+        &mut self,
+        dir: PathBuf,
+        files: Vec<ParsedFile>,
+        is_root: bool,
+    ) -> Result<usize, String> {
+        let pkg_idx = self.packages.len();
+        let mut types = HashMap::new();
+        let mut ctors = HashMap::new();
+        let mut fns = HashMap::new();
+
+        for pf in &files {
+            for td in &pf.module.types {
+                if types.contains_key(&td.name) {
+                    return Err(format_package_diagnostic(
+                        &self.units,
+                        &Diagnostic::new(
+                            format!("duplicate type `{}` in package", td.name),
+                            td.span,
+                        ),
+                    ));
+                }
+                let mangled_ty = if is_root {
+                    td.name.clone()
+                } else {
+                    format!("P{}_{}", pkg_idx, td.name)
+                };
+                types.insert(td.name.clone(), (td.is_pub, mangled_ty));
+                for v in &td.variants {
+                    if ctors.contains_key(&v.name) {
+                        return Err(format_package_diagnostic(
+                            &self.units,
+                            &Diagnostic::new(
+                                format!("duplicate constructor `{}` in package", v.name),
+                                v.span,
+                            ),
+                        ));
+                    }
+                    let mangled_ctor = if is_root {
+                        v.name.clone()
+                    } else {
+                        format!("P{}_{}", pkg_idx, v.name)
+                    };
+                    ctors.insert(v.name.clone(), (td.is_pub, mangled_ctor));
+                }
+            }
+            for f in &pf.module.functions {
+                if fns.contains_key(&f.name) {
+                    return Err(format_package_diagnostic(
+                        &self.units,
+                        &Diagnostic::new(
+                            format!("duplicate function `{}` in package", f.name),
+                            f.span,
+                        ),
+                    ));
+                }
+                let mangled_fn = if is_root {
+                    f.name.clone()
+                } else {
+                    format!("p{}_{}", pkg_idx, f.name)
+                };
+                fns.insert(f.name.clone(), (f.is_pub, mangled_fn));
+            }
+        }
+
+        self.dir_to_pkg.insert(dir.clone(), pkg_idx);
+        self.packages.push(RawPackage {
+            dir,
+            files,
+            types,
+            ctors,
+            fns,
+        });
+        Ok(pkg_idx)
+    }
+
+    fn resolve_package_imports(&mut self, pkg_idx: usize) -> Result<(), String> {
+        let dir = self.packages[pkg_idx].dir.clone();
+        let imports: Vec<ImportDef> = self.packages[pkg_idx]
+            .files
+            .iter()
+            .flat_map(|f| f.module.imports.clone())
+            .collect();
+
+        for imp in imports {
+            let target = dir.join(&imp.path);
+            if !target.is_dir() {
+                return Err(format_package_diagnostic(
+                    &self.units,
+                    &Diagnostic::new(
+                        format!("cannot find package directory `{}`", imp.path),
+                        imp.span,
+                    ),
+                ));
+            }
+            let canon_target = fs::canonicalize(&target).map_err(|e| {
+                format_package_diagnostic(
+                    &self.units,
+                    &Diagnostic::new(format!("invalid import `{}`: {}", imp.path, e), imp.span),
+                )
+            })?;
+            if self.visiting.contains(&canon_target) {
+                return Err(format_package_diagnostic(
+                    &self.units,
+                    &Diagnostic::new(
+                        format!("cyclic package import `{}`", imp.path),
+                        imp.span,
+                    ),
+                ));
+            }
+            self.load_package_dir(&canon_target, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn collect_elph_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("error: failed to read directory `{}`: {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("error: directory entry error: {}", e))?;
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("elph") {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, String> {
+    let mut loader = Loader::new();
+    if path.is_dir() {
+        loader.load_package_dir(path, true)?;
+    } else if path.is_file() {
+        loader.load_single_file_root(path)?;
+    } else {
+        return Err(format!("error: `{}` does not exist", path.display()));
+    }
+
+    let mut all_types = Vec::new();
+    let mut all_functions = Vec::new();
+
+    for pkg_idx in 0..loader.packages.len() {
+        let pkg_dir = loader.packages[pkg_idx].dir.clone();
+        let file_count = loader.packages[pkg_idx].files.len();
+        for f_idx in 0..file_count {
+            let module = loader.packages[pkg_idx].files[f_idx].module.clone();
+            let mut file_imports: HashMap<String, usize> = HashMap::new();
+            for imp in &module.imports {
+                let alias = match &imp.alias {
+                    Some(a) => a.clone(),
+                    None => Path::new(&imp.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| {
+                            format_package_diagnostic(
+                                &loader.units,
+                                &Diagnostic::new("invalid import path", imp.span),
+                            )
+                        })?
+                        .to_string(),
+                };
+                if file_imports.contains_key(&alias) {
+                    return Err(format_package_diagnostic(
+                        &loader.units,
+                        &Diagnostic::new(
+                            format!("duplicate import alias `{}`", alias),
+                            imp.span,
+                        ),
+                    ));
+                }
+                let target_canon = fs::canonicalize(pkg_dir.join(&imp.path)).unwrap();
+                let target_pkg_idx = loader.dir_to_pkg[&target_canon];
+                file_imports.insert(alias, target_pkg_idx);
+            }
+
+            let rewriter = Rewriter {
+                packages: &loader.packages,
+                units: &loader.units,
+                current_pkg: pkg_idx,
+                imports: &file_imports,
+                locals: Vec::new(),
+            };
+
+            for td in &module.types {
+                all_types.push(rewriter.rewrite_type_def(td)?);
+            }
+            let mut fn_rewriter = Rewriter {
+                packages: &loader.packages,
+                units: &loader.units,
+                current_pkg: pkg_idx,
+                imports: &file_imports,
+                locals: Vec::new(),
+            };
+            for f in &module.functions {
+                all_functions.push(fn_rewriter.rewrite_fn_def(f)?);
+            }
+        }
+    }
+
+    Ok(LoadedPackageProgram {
+        module: Module {
+            imports: Vec::new(),
+            types: all_types,
+            functions: all_functions,
+        },
+        units: loader.units,
+    })
+}
+
+struct Rewriter<'a> {
+    packages: &'a [RawPackage],
+    units: &'a [SourceUnit],
+    current_pkg: usize,
+    imports: &'a HashMap<String, usize>,
+    locals: Vec<HashSet<String>>,
+}
+
+impl<'a> Rewriter<'a> {
+    fn err(&self, diag: Diagnostic) -> String {
+        format_package_diagnostic(self.units, &diag)
+    }
+
+    fn push_scope(&mut self) {
+        self.locals.push(HashSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.locals.pop();
+    }
+
+    fn add_local(&mut self, name: &str) {
+        if let Some(s) = self.locals.last_mut() {
+            s.insert(name.to_string());
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.locals.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn resolve_type_name(&self, te: &TypeExpr) -> Result<String, String> {
+        if let Some(alias) = &te.module {
+            let &target_idx = self.imports.get(alias).ok_or_else(|| {
+                self.err(Diagnostic::new(
+                    format!("unknown package `{}`", alias),
+                    te.span,
+                ))
+            })?;
+            let target = &self.packages[target_idx];
+            let (is_pub, mangled) = target.types.get(&te.name).ok_or_else(|| {
+                self.err(Diagnostic::new(
+                    format!("package `{}` has no type `{}`", alias, te.name),
+                    te.span,
+                ))
+            })?;
+            if !is_pub {
+                return Err(self.err(Diagnostic::new(
+                    format!("type `{}.{}` is private", alias, te.name),
+                    te.span,
+                )));
+            }
+            Ok(mangled.clone())
+        } else if let Some((_, mangled)) = self.packages[self.current_pkg].types.get(&te.name) {
+            Ok(mangled.clone())
+        } else {
+            Ok(te.name.clone())
+        }
+    }
+
+    fn resolve_ctor_name(
+        &self,
+        module: &Option<String>,
+        name: &str,
+        span: Span,
+    ) -> Result<String, String> {
+        if let Some(alias) = module {
+            let &target_idx = self.imports.get(alias).ok_or_else(|| {
+                self.err(Diagnostic::new(
+                    format!("unknown package `{}`", alias),
+                    span,
+                ))
+            })?;
+            let target = &self.packages[target_idx];
+            let (is_pub, mangled) = target.ctors.get(name).ok_or_else(|| {
+                self.err(Diagnostic::new(
+                    format!("package `{}` has no constructor `{}`", alias, name),
+                    span,
+                ))
+            })?;
+            if !is_pub {
+                return Err(self.err(Diagnostic::new(
+                    format!("constructor `{}.{}` is private", alias, name),
+                    span,
+                )));
+            }
+            Ok(mangled.clone())
+        } else if let Some((_, mangled)) = self.packages[self.current_pkg].ctors.get(name) {
+            Ok(mangled.clone())
+        } else {
+            Ok(name.to_string())
+        }
+    }
+
+    fn rewrite_type_expr(&self, te: &TypeExpr) -> Result<TypeExpr, String> {
+        let name = self.resolve_type_name(te)?;
+        let mut args = Vec::with_capacity(te.args.len());
+        for a in &te.args {
+            args.push(self.rewrite_type_expr(a)?);
+        }
+        Ok(TypeExpr {
+            module: None,
+            name,
+            args,
+            span: te.span,
+        })
+    }
+
+    fn rewrite_type_def(&self, td: &TypeDef) -> Result<TypeDef, String> {
+        let (_, mangled_name) = &self.packages[self.current_pkg].types[&td.name];
+        let mut variants = Vec::with_capacity(td.variants.len());
+        for v in &td.variants {
+            let (_, mangled_v) = &self.packages[self.current_pkg].ctors[&v.name];
+            let mut fields = Vec::with_capacity(v.fields.len());
+            for f in &v.fields {
+                fields.push(FieldDef {
+                    name: f.name.clone(),
+                    ty: self.rewrite_type_expr(&f.ty)?,
+                    span: f.span,
+                });
+            }
+            variants.push(Variant {
+                name: mangled_v.clone(),
+                fields,
+                span: v.span,
+            });
+        }
+        Ok(TypeDef {
+            is_pub: td.is_pub,
+            name: mangled_name.clone(),
+            type_params: td.type_params.clone(),
+            variants,
+            span: td.span,
+        })
+    }
+
+    fn rewrite_fn_def(&mut self, f: &FnDef) -> Result<FnDef, String> {
+        let (_, mangled_name) = &self.packages[self.current_pkg].fns[&f.name];
+        self.locals.clear();
+        self.push_scope();
+        let mut params = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            self.add_local(&p.name);
+            params.push(Param {
+                name: p.name.clone(),
+                mode: p.mode,
+                ty: self.rewrite_type_expr(&p.ty)?,
+                span: p.span,
+            });
+        }
+        let ret_type = match &f.ret_type {
+            Some(rt) => Some(self.rewrite_type_expr(rt)?),
+            None => None,
+        };
+        let body = self.rewrite_block(&f.body)?;
+        self.pop_scope();
+        Ok(FnDef {
+            is_pub: f.is_pub,
+            name: mangled_name.clone(),
+            params,
+            ret_type,
+            body,
+            span: f.span,
+        })
+    }
+
+    fn rewrite_block(&mut self, block: &Block) -> Result<Block, String> {
+        self.push_scope();
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        for s in &block.stmts {
+            stmts.push(self.rewrite_stmt(s)?);
+        }
+        let tail = match &block.tail {
+            Some(t) => Some(Box::new(self.rewrite_expr(t)?)),
+            None => None,
+        };
+        self.pop_scope();
+        Ok(Block {
+            stmts,
+            tail,
+            span: block.span,
+        })
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &Stmt) -> Result<Stmt, String> {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let rty = match ty {
+                    Some(te) => Some(self.rewrite_type_expr(te)?),
+                    None => None,
+                };
+                let rval = self.rewrite_expr(value)?;
+                self.add_local(name);
+                Ok(Stmt::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: rty,
+                    value: rval,
+                    span: *span,
+                })
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => Ok(Stmt::Assign {
+                target: target.clone(),
+                value: self.rewrite_expr(value)?,
+                span: *span,
+            }),
+            Stmt::While { cond, body, span } => Ok(Stmt::While {
+                cond: self.rewrite_expr(cond)?,
+                body: self.rewrite_block(body)?,
+                span: *span,
+            }),
+            Stmt::Break(span) => Ok(Stmt::Break(*span)),
+            Stmt::Continue(span) => Ok(Stmt::Continue(*span)),
+            Stmt::Return { value, span } => Ok(Stmt::Return {
+                value: match value {
+                    Some(v) => Some(self.rewrite_expr(v)?),
+                    None => None,
+                },
+                span: *span,
+            }),
+            Stmt::Expr(e) => Ok(Stmt::Expr(self.rewrite_expr(e)?)),
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &Expr) -> Result<Expr, String> {
+        let kind = match &expr.kind {
+            ExprKind::Int(v) => ExprKind::Int(*v),
+            ExprKind::Float(v) => ExprKind::Float(*v),
+            ExprKind::Bool(v) => ExprKind::Bool(*v),
+            ExprKind::Nil => ExprKind::Nil,
+            ExprKind::String(s) => ExprKind::String(s.clone()),
+            ExprKind::Var(v) => ExprKind::Var(v.clone()),
+            ExprKind::Borrow { mutable, inner } => ExprKind::Borrow {
+                mutable: *mutable,
+                inner: Box::new(self.rewrite_expr(inner)?),
+            },
+            ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite_expr(inner)?),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.rewrite_expr(lhs)?),
+                rhs: Box::new(self.rewrite_expr(rhs)?),
+            },
+            ExprKind::FieldAccess { target, field } => ExprKind::FieldAccess {
+                target: Box::new(self.rewrite_expr(target)?),
+                field: field.clone(),
+            },
+            ExprKind::Call { callee, args } => {
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_expr(a)?);
+                }
+                let rcallee = self.rewrite_callee(callee)?;
+                ExprKind::Call {
+                    callee: Box::new(rcallee),
+                    args: rargs,
+                }
+            }
+            ExprKind::Constructor { module, name, args } => {
+                let rname = self.resolve_ctor_name(module, name, expr.span)?;
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_expr(a)?);
+                }
+                ExprKind::Constructor {
+                    module: None,
+                    name: rname,
+                    args: rargs,
+                }
+            }
+            ExprKind::Case { scrutinee, arms } => {
+                let rscrut = self.rewrite_expr(scrutinee)?;
+                let mut rarms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    self.push_scope();
+                    let rpat = self.rewrite_pattern(&arm.pattern)?;
+                    let rbody = self.rewrite_expr(&arm.body)?;
+                    self.pop_scope();
+                    rarms.push(CaseArm {
+                        pattern: rpat,
+                        body: rbody,
+                        span: arm.span,
+                    });
+                }
+                ExprKind::Case {
+                    scrutinee: Box::new(rscrut),
+                    arms: rarms,
+                }
+            }
+            ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b)?),
+            ExprKind::Spawn(b) => ExprKind::Spawn(self.rewrite_block(b)?),
+            ExprKind::ThreadScope(b) => ExprKind::ThreadScope(self.rewrite_block(b)?),
+        };
+        Ok(Expr {
+            kind,
+            span: expr.span,
+        })
+    }
+
+    fn rewrite_callee(&self, callee: &Expr) -> Result<Expr, String> {
+        match &callee.kind {
+            ExprKind::Var(name) => {
+                let resolved = if !self.is_local(name) {
+                    if let Some((_, mangled)) = self.packages[self.current_pkg].fns.get(name) {
+                        mangled.clone()
+                    } else {
+                        name.clone()
+                    }
+                } else {
+                    name.clone()
+                };
+                Ok(Expr {
+                    kind: ExprKind::Var(resolved),
+                    span: callee.span,
+                })
+            }
+            ExprKind::FieldAccess { target, field } => {
+                if let ExprKind::Var(alias) = &target.kind {
+                    if !self.is_local(alias) {
+                        if let Some(&target_idx) = self.imports.get(alias) {
+                            let target_pkg = &self.packages[target_idx];
+                            let (is_pub, mangled) = target_pkg.fns.get(field).ok_or_else(|| {
+                                self.err(Diagnostic::new(
+                                    format!("package `{}` has no function `{}`", alias, field),
+                                    callee.span,
+                                ))
+                            })?;
+                            if !is_pub {
+                                return Err(self.err(Diagnostic::new(
+                                    format!("function `{}.{}` is private", alias, field),
+                                    callee.span,
+                                )));
+                            }
+                            return Ok(Expr {
+                                kind: ExprKind::Var(mangled.clone()),
+                                span: callee.span,
+                            });
+                        }
+                    }
+                }
+                Ok(callee.clone())
+            }
+            _ => Ok(callee.clone()),
+        }
+    }
+
+    fn rewrite_pattern(&mut self, pat: &Pattern) -> Result<Pattern, String> {
+        let kind = match &pat.kind {
+            PatternKind::Wildcard => PatternKind::Wildcard,
+            PatternKind::Var(name) => {
+                self.add_local(name);
+                PatternKind::Var(name.clone())
+            }
+            PatternKind::Int(v) => PatternKind::Int(*v),
+            PatternKind::Bool(v) => PatternKind::Bool(*v),
+            PatternKind::Nil => PatternKind::Nil,
+            PatternKind::Constructor { module, name, args } => {
+                let rname = self.resolve_ctor_name(module, name, pat.span)?;
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_pattern(a)?);
+                }
+                PatternKind::Constructor {
+                    module: None,
+                    name: rname,
+                    args: rargs,
+                }
+            }
+        };
+        Ok(Pattern {
+            kind,
+            span: pat.span,
+        })
+    }
+}
+
+fn shift_span(s: &mut Span, off: usize) {
+    s.start += off;
+    s.end += off;
+}
+
+fn shift_module_spans(m: &mut Module, off: usize) {
+    for imp in &mut m.imports {
+        shift_span(&mut imp.span, off);
+    }
+    for td in &mut m.types {
+        shift_span(&mut td.span, off);
+        for v in &mut td.variants {
+            shift_span(&mut v.span, off);
+            for f in &mut v.fields {
+                shift_span(&mut f.span, off);
+                shift_type_expr_spans(&mut f.ty, off);
+            }
+        }
+    }
+    for f in &mut m.functions {
+        shift_span(&mut f.span, off);
+        for p in &mut f.params {
+            shift_span(&mut p.span, off);
+            shift_type_expr_spans(&mut p.ty, off);
+        }
+        if let Some(rt) = &mut f.ret_type {
+            shift_type_expr_spans(rt, off);
+        }
+        shift_block_spans(&mut f.body, off);
+    }
+}
+
+fn shift_type_expr_spans(te: &mut TypeExpr, off: usize) {
+    shift_span(&mut te.span, off);
+    for a in &mut te.args {
+        shift_type_expr_spans(a, off);
+    }
+}
+
+fn shift_block_spans(b: &mut Block, off: usize) {
+    shift_span(&mut b.span, off);
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Let { ty, value, span, .. } => {
+                shift_span(span, off);
+                if let Some(te) = ty {
+                    shift_type_expr_spans(te, off);
+                }
+                shift_expr_spans(value, off);
+            }
+            Stmt::Assign { target, value, span } => {
+                shift_span(&mut target.span, off);
+                shift_span(span, off);
+                shift_expr_spans(value, off);
+            }
+            Stmt::While { cond, body, span } => {
+                shift_span(span, off);
+                shift_expr_spans(cond, off);
+                shift_block_spans(body, off);
+            }
+            Stmt::Break(span) | Stmt::Continue(span) => shift_span(span, off),
+            Stmt::Return { value, span } => {
+                shift_span(span, off);
+                if let Some(v) = value {
+                    shift_expr_spans(v, off);
+                }
+            }
+            Stmt::Expr(e) => shift_expr_spans(e, off),
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        shift_expr_spans(t, off);
+    }
+}
+
+fn shift_expr_spans(e: &mut Expr, off: usize) {
+    shift_span(&mut e.span, off);
+    match &mut e.kind {
+        ExprKind::Borrow { inner, .. } | ExprKind::Unary { expr: inner, .. } => {
+            shift_expr_spans(inner, off);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            shift_expr_spans(lhs, off);
+            shift_expr_spans(rhs, off);
+        }
+        ExprKind::Call { callee, args } => {
+            shift_expr_spans(callee, off);
+            for a in args {
+                shift_expr_spans(a, off);
+            }
+        }
+        ExprKind::FieldAccess { target, .. } => shift_expr_spans(target, off),
+        ExprKind::Constructor { args, .. } => {
+            for a in args {
+                shift_expr_spans(a, off);
+            }
+        }
+        ExprKind::Case { scrutinee, arms } => {
+            shift_expr_spans(scrutinee, off);
+            for arm in arms {
+                shift_span(&mut arm.span, off);
+                shift_pattern_spans(&mut arm.pattern, off);
+                shift_expr_spans(&mut arm.body, off);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Spawn(b) | ExprKind::ThreadScope(b) => {
+            shift_block_spans(b, off);
+        }
+        _ => {}
+    }
+}
+
+fn shift_pattern_spans(p: &mut Pattern, off: usize) {
+    shift_span(&mut p.span, off);
+    if let PatternKind::Constructor { args, .. } = &mut p.kind {
+        for a in args {
+            shift_pattern_spans(a, off);
+        }
+    }
+}

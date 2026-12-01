@@ -1,0 +1,892 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::borrowcheck::*;
+use crate::span::Diagnostic;
+use crate::types::*;
+
+#[derive(Debug, Clone)]
+pub struct MonoFn {
+    pub c_name: String,
+    pub orig_name: String,
+    pub params: Vec<TypedParam>,
+    pub ret_type: Type,
+    pub body: CheckedBlock,
+    pub param_end_drops: Vec<DropTarget>,
+    pub drop_flag_vars: HashSet<VarId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonoSpawn {
+    pub id: u32,
+    pub c_name: String,
+    pub captures: Vec<CheckedSpawnCapture>,
+    pub ret_type: Type,
+    pub body: CheckedBlock,
+    pub capture_end_drops: Vec<DropTarget>,
+    pub drop_flag_vars: HashSet<VarId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonoProgram {
+    pub env: TypeEnv,
+    pub value_types: Vec<Type>,
+    pub box_types: Vec<Type>,
+    pub functions: Vec<MonoFn>,
+    pub spawns: Vec<MonoSpawn>,
+}
+
+pub fn mangle_type(ty: &Type) -> String {
+    match ty {
+        Type::Int => "Int".into(),
+        Type::Float => "Float".into(),
+        Type::Bool => "Bool".into(),
+        Type::Nil => "Nil".into(),
+        Type::String => "String".into(),
+        Type::WaitGroup => "WaitGroup".into(),
+        Type::Vec(inner) => format!("Vec__{}", mangle_type(inner)),
+        Type::Box(inner) => format!("Box__{}", mangle_type(inner)),
+        Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
+        Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
+        Type::Chan(inner) => format!("Chan__{}", mangle_type(inner)),
+        Type::Adt { name, args } => {
+            if args.is_empty() {
+                name.clone()
+            } else {
+                let parts: Vec<String> = args.iter().map(mangle_type).collect();
+                format!("{}__{}", name, parts.join("__"))
+            }
+        }
+        Type::Param(p) => format!("Param_{}", p),
+        Type::Var(id) => format!("Var_{}", id),
+    }
+}
+
+pub fn c_type_name(ty: &Type) -> String {
+    match ty {
+        Type::Int => "int64_t".into(),
+        Type::Float => "double".into(),
+        Type::Bool => "bool".into(),
+        Type::Nil => "ElNil".into(),
+        Type::String => "ElString".into(),
+        Type::WaitGroup => "ElWaitGroup".into(),
+        Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            format!("El_{}", mangle_type(ty))
+        }
+        Type::Param(_) | Type::Var(_) => unreachable!("unmonomorphized type in codegen"),
+    }
+}
+
+pub fn mangle_fn_name(name: &str, type_args: &[Type]) -> String {
+    let clean = name.replace('.', "_");
+    if type_args.is_empty() {
+        format!("el_fn_{}", clean)
+    } else {
+        let parts: Vec<String> = type_args.iter().map(mangle_type).collect();
+        format!("el_fn_{}__{}", clean, parts.join("__"))
+    }
+}
+
+pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
+    let fn_map: HashMap<String, &CheckedFn> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f))
+        .collect();
+
+    let main_fn = fn_map.get("main").ok_or_else(|| {
+        Diagnostic::new(
+            "program has no `main` function; add `pub fn main() -> Nil { ... }`",
+            crate::span::Span::default(),
+        )
+    })?;
+    if !main_fn.params.is_empty() {
+        return Err(Diagnostic::new(
+            "`main` function must take 0 parameters",
+            main_fn.span,
+        ));
+    }
+
+    let mut visited_fns: HashSet<(String, Vec<Type>)> = HashSet::new();
+    let mut queue: VecDeque<(String, Vec<Type>)> = VecDeque::new();
+    let mut mono_fns: Vec<MonoFn> = Vec::new();
+    let mut spawns: Vec<MonoSpawn> = Vec::new();
+    let mut next_spawn_id: u32 = 0;
+    let mut seen_types: HashSet<Type> = HashSet::new();
+
+    visited_fns.insert(("main".into(), vec![]));
+    queue.push_back(("main".into(), vec![]));
+
+    while let Some((fname, type_args)) = queue.pop_front() {
+        let f = fn_map.get(&fname).ok_or_else(|| {
+            Diagnostic::new(format!("missing function `{}`", fname), main_fn.span)
+        })?;
+        let sub: HashMap<String, Type> = f
+            .type_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+
+        let params: Vec<TypedParam> = f
+            .params
+            .iter()
+            .map(|p| TypedParam {
+                id: p.id,
+                name: p.name.clone(),
+                mode: p.mode,
+                ty: p.ty.substitute(&sub),
+                span: p.span,
+            })
+            .collect();
+        let ret_type = f.ret_type.substitute(&sub);
+        let mut body = subst_block(&f.body, &sub);
+        let param_end_drops = subst_drops(&f.param_end_drops, &sub);
+
+        for p in &params {
+            collect_type(&p.ty, &module.env, &mut seen_types);
+        }
+        collect_type(&ret_type, &module.env, &mut seen_types);
+        collect_from_block(
+            &mut body,
+            &module.env,
+            &mut seen_types,
+            &mut visited_fns,
+            &mut queue,
+            &mut spawns,
+            &mut next_spawn_id,
+        );
+
+        mono_fns.push(MonoFn {
+            c_name: mangle_fn_name(&fname, &type_args),
+            orig_name: fname,
+            params,
+            ret_type,
+            body,
+            param_end_drops,
+            drop_flag_vars: f.drop_flag_vars.clone(),
+        });
+    }
+
+    let mut box_types = Vec::new();
+    let mut raw_value_types = Vec::new();
+    for ty in &seen_types {
+        match ty {
+            Type::Box(inner) => box_types.push((**inner).clone()),
+            Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+                raw_value_types.push(ty.clone())
+            }
+            _ => {}
+        }
+    }
+    box_types.sort_by_key(mangle_type);
+    raw_value_types.sort_by_key(mangle_type);
+    spawns.sort_by_key(|s| s.id);
+
+    let value_types = topo_sort_value_types(&raw_value_types, &module.env);
+
+    Ok(MonoProgram {
+        env: module.env.clone(),
+        value_types,
+        box_types,
+        functions: mono_fns,
+        spawns,
+    })
+}
+
+fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
+    if !seen.insert(ty.clone()) {
+        return;
+    }
+    match ty {
+        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+            collect_type(inner, env, seen)
+        }
+        Type::Map(k, v) => {
+            collect_type(k, env, seen);
+            collect_type(v, env, seen);
+        }
+        Type::Adt { name, args } => {
+            for a in args {
+                collect_type(a, env, seen);
+            }
+            if let Some(sig) = env.types.get(name) {
+                let sub: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                for v in &sig.variants {
+                    for f in &v.fields {
+                        collect_type(&f.substitute(&sub), env, seen);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_from_block(
+    block: &mut CheckedBlock,
+    env: &TypeEnv,
+    seen: &mut HashSet<Type>,
+    visited_fns: &mut HashSet<(String, Vec<Type>)>,
+    queue: &mut VecDeque<(String, Vec<Type>)>,
+    spawns: &mut Vec<MonoSpawn>,
+    next_spawn_id: &mut u32,
+) {
+    collect_type(&block.ty, env, seen);
+    for s in &mut block.stmts {
+        match s {
+            CheckedStmt::Let { ty, value, .. } => {
+                collect_type(ty, env, seen);
+                collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+            CheckedStmt::Assign { fields, value, .. } => {
+                for step in fields {
+                    collect_type(&step.field_ty, env, seen);
+                }
+                collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+            CheckedStmt::While { cond, body, .. } => {
+                collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+            CheckedStmt::Break { .. } | CheckedStmt::Continue { .. } => {}
+            CheckedStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                }
+            }
+            CheckedStmt::Expr { expr, .. } => {
+                collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+        }
+    }
+    if let Some(t) = &mut block.tail {
+        collect_from_expr(t, env, seen, visited_fns, queue, spawns, next_spawn_id);
+    }
+}
+
+fn collect_from_expr(
+    expr: &mut CheckedExpr,
+    env: &TypeEnv,
+    seen: &mut HashSet<Type>,
+    visited_fns: &mut HashSet<(String, Vec<Type>)>,
+    queue: &mut VecDeque<(String, Vec<Type>)>,
+    spawns: &mut Vec<MonoSpawn>,
+    next_spawn_id: &mut u32,
+) {
+    collect_type(&expr.ty, env, seen);
+    let expr_ty = expr.ty.clone();
+    match &mut expr.kind {
+        CheckedExprKind::Unary { expr: inner, .. } => {
+            collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Binary { lhs, rhs, .. } => {
+            collect_from_expr(lhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(rhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Call { callee, args } => {
+            for a in args {
+                collect_from_expr(
+                    &mut a.expr,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                );
+            }
+            match callee {
+                Callee::User { name, type_args } => {
+                    for ta in type_args.iter() {
+                        collect_type(ta, env, seen);
+                    }
+                    let key = (name.clone(), type_args.clone());
+                    if visited_fns.insert(key.clone()) {
+                        queue.push_back(key);
+                    }
+                }
+                Callee::Builtin { kind, type_args } => {
+                    for ta in type_args.iter() {
+                        collect_type(ta, env, seen);
+                    }
+                    if matches!(
+                        kind,
+                        BuiltinFn::VecNew
+                            | BuiltinFn::VecPush
+                            | BuiltinFn::VecWith
+                            | BuiltinFn::VecPop
+                            | BuiltinFn::VecLen
+                            | BuiltinFn::VecGet
+                            | BuiltinFn::VecGetClone
+                            | BuiltinFn::VecSet
+                    ) && !type_args.is_empty()
+                    {
+                        let vty = Type::Vec(Box::new(type_args[0].clone()));
+                        collect_type(&vty, env, seen);
+                        if matches!(
+                            kind,
+                            BuiltinFn::VecPop | BuiltinFn::VecGet | BuiltinFn::VecGetClone
+                        ) {
+                            let oty = Type::Adt {
+                                name: "Option".into(),
+                                args: vec![type_args[0].clone()],
+                            };
+                            collect_type(&oty, env, seen);
+                        }
+                    }
+                    if matches!(kind, BuiltinFn::BoxNew | BuiltinFn::BoxUnbox)
+                        && !type_args.is_empty()
+                    {
+                        let bty = Type::Box(Box::new(type_args[0].clone()));
+                        collect_type(&bty, env, seen);
+                    }
+                    if matches!(
+                        kind,
+                        BuiltinFn::MapNew
+                            | BuiltinFn::MapSet
+                            | BuiltinFn::MapHas
+                            | BuiltinFn::MapGet
+                            | BuiltinFn::MapGetClone
+                            | BuiltinFn::MapRemove
+                            | BuiltinFn::MapLen
+                            | BuiltinFn::MapKeys
+                    ) && type_args.len() >= 2
+                    {
+                        let mty = Type::Map(
+                            Box::new(type_args[0].clone()),
+                            Box::new(type_args[1].clone()),
+                        );
+                        collect_type(&mty, env, seen);
+                        if matches!(
+                            kind,
+                            BuiltinFn::MapGet | BuiltinFn::MapGetClone | BuiltinFn::MapRemove
+                        ) {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![type_args[1].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        if matches!(kind, BuiltinFn::MapKeys) {
+                            collect_type(&Type::Vec(Box::new(type_args[0].clone())), env, seen);
+                        }
+                    }
+                    match kind {
+                        BuiltinFn::StrByteAt => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![Type::Int],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::IntParse | BuiltinFn::OsExec => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::FloatParse => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::Float, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::FsReadFile => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::String, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::FsWriteFile | BuiltinFn::FsReadFileInto => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::Nil, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ThreadJoin if !type_args.is_empty() => {
+                            let tty = Type::Thread(Box::new(type_args[0].clone()));
+                            collect_type(&tty, env, seen);
+                        }
+                        BuiltinFn::ChanNew
+                        | BuiltinFn::ChanUnbounded
+                        | BuiltinFn::ChanSend
+                        | BuiltinFn::ChanRecv
+                        | BuiltinFn::ChanClose
+                            if !type_args.is_empty() =>
+                        {
+                            let cty = Type::Chan(Box::new(type_args[0].clone()));
+                            collect_type(&cty, env, seen);
+                            if matches!(kind, BuiltinFn::ChanRecv) {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![type_args[0].clone()],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                        }
+                        BuiltinFn::OsArgs => {
+                            collect_type(&Type::Vec(Box::new(Type::String)), env, seen);
+                        }
+                        BuiltinFn::FsListDir => {
+                            let vec_s = Type::Vec(Box::new(Type::String));
+                            collect_type(&vec_s, env, seen);
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![vec_s, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::FsReadDir => {
+                            let dir_ent = Type::Adt {
+                                name: "DirEntry".into(),
+                                args: vec![],
+                            };
+                            let vec_de = Type::Vec(Box::new(dir_ent));
+                            collect_type(&vec_de, env, seen);
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![vec_de, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        CheckedExprKind::FieldAccess { target, .. } => {
+            collect_from_expr(target, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Constructor { args, .. } => {
+            for a in args {
+                collect_from_expr(a, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+        }
+        CheckedExprKind::Case {
+            scrutinee, arms, ..
+        } => {
+            collect_from_expr(
+                scrutinee,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+            );
+            for arm in arms {
+                collect_from_pattern(&arm.pattern, env, seen);
+                collect_from_expr(
+                    &mut arm.body,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                );
+            }
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
+            collect_from_block(b, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Spawn {
+            mono_id,
+            captures,
+            body,
+            capture_end_drops,
+            drop_flag_vars,
+        } => {
+            let id = *next_spawn_id;
+            *next_spawn_id += 1;
+            *mono_id = id;
+            let ret_type = match expr_ty {
+                Type::Thread(inner) => *inner,
+                other => other,
+            };
+            for c in captures.iter() {
+                collect_type(&c.ty, env, seen);
+            }
+            collect_type(&ret_type, env, seen);
+            collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            spawns.push(MonoSpawn {
+                id,
+                c_name: format!("el_spawn_{}", id),
+                captures: captures.clone(),
+                ret_type,
+                body: body.clone(),
+                capture_end_drops: capture_end_drops.clone(),
+                drop_flag_vars: drop_flag_vars.clone(),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn collect_from_pattern(pat: &CheckedPattern, env: &TypeEnv, seen: &mut HashSet<Type>) {
+    collect_type(&pat.ty, env, seen);
+    if let CheckedPatternKind::Constructor { args, .. } = &pat.kind {
+        for a in args {
+            collect_from_pattern(a, env, seen);
+        }
+    }
+}
+
+fn topo_sort_value_types(types: &[Type], env: &TypeEnv) -> Vec<Type> {
+    let mut state: HashMap<Type, u8> = HashMap::new();
+    let mut order = Vec::new();
+    for ty in types {
+        topo_visit(ty, types, env, &mut state, &mut order);
+    }
+    order
+}
+
+fn topo_visit(
+    ty: &Type,
+    all: &[Type],
+    env: &TypeEnv,
+    state: &mut HashMap<Type, u8>,
+    order: &mut Vec<Type>,
+) {
+    if state.get(ty).copied().unwrap_or(0) != 0 {
+        return;
+    }
+    state.insert(ty.clone(), 1);
+    match ty {
+        Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Adt { name, args } => {
+            if let Some(sig) = env.types.get(name) {
+                let sub: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                for v in &sig.variants {
+                    for f in &v.fields {
+                        let cf = f.substitute(&sub);
+                        if matches!(
+                            cf,
+                            Type::Vec(_)
+                                | Type::Map(_, _)
+                                | Type::Thread(_)
+                                | Type::Chan(_)
+                                | Type::Adt { .. }
+                        ) && all.contains(&cf)
+                        {
+                            topo_visit(&cf, all, env, state, order);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    state.insert(ty.clone(), 2);
+    order.push(ty.clone());
+}
+
+fn subst_drops(drops: &[DropTarget], sub: &HashMap<String, Type>) -> Vec<DropTarget> {
+    drops
+        .iter()
+        .map(|d| DropTarget {
+            id: d.id,
+            ty: d.ty.substitute(sub),
+        })
+        .collect()
+}
+
+fn subst_block(block: &CheckedBlock, sub: &HashMap<String, Type>) -> CheckedBlock {
+    CheckedBlock {
+        stmts: block.stmts.iter().map(|s| subst_stmt(s, sub)).collect(),
+        tail: block.tail.as_ref().map(|t| Box::new(subst_expr(t, sub))),
+        end_drops: subst_drops(&block.end_drops, sub),
+        ty: block.ty.substitute(sub),
+        span: block.span,
+    }
+}
+
+fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
+    match stmt {
+        CheckedStmt::Let {
+            id,
+            name,
+            mutable,
+            ty,
+            value,
+            span,
+        } => CheckedStmt::Let {
+            id: *id,
+            name: name.clone(),
+            mutable: *mutable,
+            ty: ty.substitute(sub),
+            value: subst_expr(value, sub),
+            span: *span,
+        },
+        CheckedStmt::Assign {
+            target_id,
+            target_name,
+            root_mode,
+            fields,
+            value,
+            pre_drop,
+            pre_drop_field,
+            span,
+        } => CheckedStmt::Assign {
+            target_id: *target_id,
+            target_name: target_name.clone(),
+            root_mode: *root_mode,
+            fields: fields
+                .iter()
+                .map(|s| FieldStep {
+                    field_idx: s.field_idx,
+                    field_name: s.field_name.clone(),
+                    field_ty: s.field_ty.substitute(sub),
+                })
+                .collect(),
+            value: subst_expr(value, sub),
+            pre_drop: pre_drop.as_ref().map(|d| DropTarget {
+                id: d.id,
+                ty: d.ty.substitute(sub),
+            }),
+            pre_drop_field: pre_drop_field.as_ref().map(|t| t.substitute(sub)),
+            span: *span,
+        },
+        CheckedStmt::While { cond, body, span } => CheckedStmt::While {
+            cond: subst_expr(cond, sub),
+            body: subst_block(body, sub),
+            span: *span,
+        },
+        CheckedStmt::Break { drops, span } => CheckedStmt::Break {
+            drops: subst_drops(drops, sub),
+            span: *span,
+        },
+        CheckedStmt::Continue { drops, span } => CheckedStmt::Continue {
+            drops: subst_drops(drops, sub),
+            span: *span,
+        },
+        CheckedStmt::Return { value, drops, span } => CheckedStmt::Return {
+            value: value.as_ref().map(|v| subst_expr(v, sub)),
+            drops: subst_drops(drops, sub),
+            span: *span,
+        },
+        CheckedStmt::Expr { expr, drop_result } => CheckedStmt::Expr {
+            expr: subst_expr(expr, sub),
+            drop_result: *drop_result,
+        },
+    }
+}
+
+fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
+    let kind = match &expr.kind {
+        CheckedExprKind::Int(v) => CheckedExprKind::Int(*v),
+        CheckedExprKind::Float(v) => CheckedExprKind::Float(*v),
+        CheckedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
+        CheckedExprKind::Nil => CheckedExprKind::Nil,
+        CheckedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+        CheckedExprKind::Var {
+            id,
+            name,
+            mode,
+            moves_var,
+        } => CheckedExprKind::Var {
+            id: *id,
+            name: name.clone(),
+            mode: *mode,
+            moves_var: *moves_var,
+        },
+        CheckedExprKind::Unary { op, expr: inner } => CheckedExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_expr(inner, sub)),
+        },
+        CheckedExprKind::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_borrow,
+            rhs_borrow,
+            lhs_drop_temp,
+            rhs_drop_temp,
+        } => CheckedExprKind::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr(lhs, sub)),
+            rhs: Box::new(subst_expr(rhs, sub)),
+            lhs_borrow: *lhs_borrow,
+            rhs_borrow: *rhs_borrow,
+            lhs_drop_temp: *lhs_drop_temp,
+            rhs_drop_temp: *rhs_drop_temp,
+        },
+        CheckedExprKind::Call { callee, args } => CheckedExprKind::Call {
+            callee: match callee {
+                Callee::User { name, type_args } => Callee::User {
+                    name: name.clone(),
+                    type_args: type_args.iter().map(|t| t.substitute(sub)).collect(),
+                },
+                Callee::Builtin { kind, type_args } => Callee::Builtin {
+                    kind: *kind,
+                    type_args: type_args.iter().map(|t| t.substitute(sub)).collect(),
+                },
+            },
+            args: args
+                .iter()
+                .map(|a| CheckedCallArg {
+                    expr: subst_expr(&a.expr, sub),
+                    pass_mode: a.pass_mode,
+                    deref_box: a.deref_box,
+                    param_mode: a.param_mode,
+                    drop_temp: a.drop_temp,
+                    span: a.span,
+                })
+                .collect(),
+        },
+        CheckedExprKind::FieldAccess {
+            target,
+            field_idx,
+            field_name,
+            drop_temp_target,
+        } => CheckedExprKind::FieldAccess {
+            target: Box::new(subst_expr(target, sub)),
+            field_idx: *field_idx,
+            field_name: field_name.clone(),
+            drop_temp_target: *drop_temp_target,
+        },
+        CheckedExprKind::Constructor {
+            type_name,
+            type_args,
+            variant_idx,
+            variant_name,
+            args,
+        } => CheckedExprKind::Constructor {
+            type_name: type_name.clone(),
+            type_args: type_args.iter().map(|t| t.substitute(sub)).collect(),
+            variant_idx: *variant_idx,
+            variant_name: variant_name.clone(),
+            args: args.iter().map(|a| subst_expr(a, sub)).collect(),
+        },
+        CheckedExprKind::Case {
+            scrutinee,
+            scrutinee_borrowed,
+            scrutinee_moves_var,
+            arms,
+        } => CheckedExprKind::Case {
+            scrutinee: Box::new(subst_expr(scrutinee, sub)),
+            scrutinee_borrowed: *scrutinee_borrowed,
+            scrutinee_moves_var: *scrutinee_moves_var,
+            arms: arms
+                .iter()
+                .map(|arm| CheckedCaseArm {
+                    pattern: subst_pattern(&arm.pattern, sub),
+                    body: subst_expr(&arm.body, sub),
+                    end_drops: subst_drops(&arm.end_drops, sub),
+                    span: arm.span,
+                })
+                .collect(),
+        },
+        CheckedExprKind::Block(b) => CheckedExprKind::Block(subst_block(b, sub)),
+        CheckedExprKind::ThreadScope { body } => CheckedExprKind::ThreadScope {
+            body: subst_block(body, sub),
+        },
+        CheckedExprKind::Spawn {
+            mono_id,
+            captures,
+            body,
+            capture_end_drops,
+            drop_flag_vars,
+        } => CheckedExprKind::Spawn {
+            mono_id: *mono_id,
+            captures: captures
+                .iter()
+                .map(|c| CheckedSpawnCapture {
+                    outer_id: c.outer_id,
+                    inner_id: c.inner_id,
+                    name: c.name.clone(),
+                    ty: c.ty.substitute(sub),
+                    outer_mode: c.outer_mode,
+                    capture_mode: c.capture_mode,
+                    moves_outer: c.moves_outer,
+                    span: c.span,
+                })
+                .collect(),
+            body: subst_block(body, sub),
+            capture_end_drops: subst_drops(capture_end_drops, sub),
+            drop_flag_vars: drop_flag_vars.clone(),
+        },
+    };
+    CheckedExpr {
+        kind,
+        ty: expr.ty.substitute(sub),
+        span: expr.span,
+    }
+}
+
+fn subst_pattern(pat: &CheckedPattern, sub: &HashMap<String, Type>) -> CheckedPattern {
+    let kind = match &pat.kind {
+        CheckedPatternKind::Wildcard { drop_temp_id } => CheckedPatternKind::Wildcard {
+            drop_temp_id: *drop_temp_id,
+        },
+        CheckedPatternKind::Var { id, name, mode } => CheckedPatternKind::Var {
+            id: *id,
+            name: name.clone(),
+            mode: *mode,
+        },
+        CheckedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
+        CheckedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
+        CheckedPatternKind::Nil => CheckedPatternKind::Nil,
+        CheckedPatternKind::Constructor {
+            type_name,
+            type_args,
+            variant_idx,
+            variant_name,
+            args,
+            borrowed,
+        } => CheckedPatternKind::Constructor {
+            type_name: type_name.clone(),
+            type_args: type_args.iter().map(|t| t.substitute(sub)).collect(),
+            variant_idx: *variant_idx,
+            variant_name: variant_name.clone(),
+            args: args.iter().map(|a| subst_pattern(a, sub)).collect(),
+            borrowed: *borrowed,
+        },
+    };
+    CheckedPattern {
+        kind,
+        ty: pat.ty.substitute(sub),
+        span: pat.span,
+    }
+}

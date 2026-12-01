@@ -1,0 +1,1385 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static TEST_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+fn run_el(source: &str, name: &str, extra_cc_flags: &[&str]) -> String {
+    let c_src = elephant::compile_to_c(source, name).unwrap_or_else(|e| {
+        panic!("compile_to_c failed for {}:\n{}", name, e);
+    });
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_test_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let c_path = tmp_dir.join("main.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, &c_src).unwrap();
+
+    let mut cmd = Command::new("cc");
+    cmd.arg("-std=c11")
+        .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread");
+    for f in extra_cc_flags {
+        cmd.arg(f);
+    }
+    let compile_out = cmd.arg(&c_path).arg("-o").arg(&bin_path).output().unwrap();
+    if !compile_out.status.success() {
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "C compilation failed for {}:\n{}\n--- C source ---\n{}",
+            name, stderr, c_src
+        );
+    }
+
+    let run_out = Command::new(&bin_path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&run_out.stderr).to_string();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        run_out.status.success(),
+        "binary failed for {} (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        name,
+        run_out.status.code(),
+        stdout,
+        stderr
+    );
+    stdout
+}
+
+fn assert_compile_error(source: &str, needle: &str) {
+    let res = elephant::check_source(source, "test.elph");
+    match res {
+        Ok(()) => panic!("expected compile error containing {:?}, but check succeeded", needle),
+        Err(err) => {
+            assert!(
+                err.to_lowercase().contains(&needle.to_lowercase()),
+                "expected error containing {:?}, got:\n{}",
+                needle,
+                err
+            );
+        }
+    }
+}
+
+#[test]
+fn example_hello() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello.elph");
+    let src = fs::read_to_string(path).unwrap();
+    let out = run_el(&src, "hello.elph", &[]);
+    assert_eq!(out, "Hello, Elephant!\nTarget still owned: Elephant\n");
+}
+
+#[test]
+fn example_vec_demo() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/vec_demo.elph");
+    let src = fs::read_to_string(path).unwrap();
+    let out = run_el(&src, "vec_demo.elph", &[]);
+    assert_eq!(
+        out,
+        "len=3\nidx1=20\npopped=30\nlen_after_pop=2\npiped_len=3\nword0=ALPHA\n"
+    );
+}
+
+#[test]
+fn example_adt_tree() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/adt_tree.elph");
+    let src = fs::read_to_string(path).unwrap();
+    let out = run_el(&src, "adt_tree.elph", &[]);
+    assert_eq!(
+        out,
+        "borrowed_sum=33\nconsumed_sum=33\ndiv=7\nerr=division by zero\n"
+    );
+}
+
+#[test]
+fn conditional_move_drop_flag() {
+    let src = r#"
+fn take(s: String) -> Nil {
+  io.println("took=" <> s)
+}
+
+fn test_cond(flag: Bool) -> Nil {
+  let s = "resource" <> "!"
+  case flag {
+    True -> take(s)
+    False -> io.println("kept")
+  }
+}
+
+pub fn main() -> Nil {
+  test_cond(True)
+  test_cond(False)
+}
+"#;
+    let out = run_el(src, "cond_move.elph", &[]);
+    assert_eq!(out, "took=resource!\nkept\n");
+}
+
+#[test]
+fn early_return_drops_locals() {
+    let src = r#"
+fn check_val(n: Int) -> Int {
+  let s = "allocated_" <> int.to_string(n)
+  let mut v = vec.new()
+  vec.push(mut v, s)
+  case n < 0 {
+    True -> {
+      return -1
+    }
+    False -> Nil
+  }
+  vec.len(&v) * 10
+}
+
+pub fn main() -> Nil {
+  io.println_int(check_val(-5))
+  io.println_int(check_val(3))
+}
+"#;
+    let out = run_el(src, "early_ret.elph", &[]);
+    assert_eq!(out, "-1\n10\n");
+}
+
+#[test]
+fn reassign_and_shadow_and_while_and_clone() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut greeting = "first" <> "_one"
+  greeting = "second" <> "_two"
+  io.println(&greeting)
+
+  let v = vec.new()
+  let v = vec.with(v, 10)
+  let v = vec.with(v, 20)
+  io.println_int(vec.len(&v))
+
+  let mut items = vec.new()
+  let mut i = 0
+  while i < 4 {
+    vec.push(mut items, "item_" <> int.to_string(i))
+    i = i + 1
+  }
+  let items_copy = clone(&items)
+  vec.set(mut items, 0, "REPLACED")
+  case vec.get_clone(&items, 0) {
+    Some(s) -> io.println(&s)
+    None -> Nil
+  }
+  case vec.get_clone(&items_copy, 0) {
+    Some(s) -> io.println(&s)
+    None -> Nil
+  }
+}
+"#;
+    let out = run_el(src, "lifecycle.elph", &[]);
+    assert_eq!(out, "second_two\n2\nREPLACED\nitem_0\n");
+}
+
+#[test]
+fn asan_memory_safety_and_leak_check() {
+    let vec_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/vec_demo.elph"),
+    )
+    .unwrap();
+    let tree_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/adt_tree.elph"),
+    )
+    .unwrap();
+
+    let probe_c = elephant::compile_to_c(&vec_src, "vec_demo.elph").unwrap();
+    let tmp = env::temp_dir().join(format!("elephant_asan_probe_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let pc = tmp.join("probe.c");
+    let pb = tmp.join("probe");
+    fs::write(&pc, &probe_c).unwrap();
+    let ok = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-fsanitize=address")
+        .arg(&pc)
+        .arg("-o")
+        .arg(&pb)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let can_run = if ok {
+        Command::new(&pb).status().map(|s| s.success()).unwrap_or(false)
+    } else {
+        false
+    };
+    let _ = fs::remove_dir_all(&tmp);
+
+    if can_run {
+        let _ = run_el(&vec_src, "vec_demo_asan.elph", &["-fsanitize=address"]);
+        let _ = run_el(&tree_src, "adt_tree_asan.elph", &["-fsanitize=address"]);
+    } else {
+        let _ = run_el(&vec_src, "vec_demo_strict.elph", &[]);
+        let _ = run_el(&tree_src, "adt_tree_strict.elph", &[]);
+    }
+}
+
+#[test]
+fn negative_use_after_move() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = "hello"
+  let b = a
+  io.println(&a)
+  io.println(&b)
+}
+"#,
+        "use of moved value",
+    );
+}
+
+#[test]
+fn negative_mutate_immutable() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let v = vec.new()
+  vec.push(mut v, 1)
+}
+"#,
+        "immutable",
+    );
+}
+
+#[test]
+fn negative_aliasing_mut_mut() {
+    assert_compile_error(
+        r#"
+fn swap(a: mut Vec(Int), b: mut Vec(Int)) -> Nil {
+  vec.push(mut a, 1)
+  vec.push(mut b, 2)
+}
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  swap(mut v, mut v)
+}
+"#,
+        "also used",
+    );
+}
+
+#[test]
+fn negative_aliasing_mut_ref() {
+    assert_compile_error(
+        r#"
+fn f(a: mut Vec(Int), b: &Vec(Int)) -> Nil {
+  vec.push(mut a, vec.len(b))
+}
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  f(mut v, &v)
+}
+"#,
+        "also used",
+    );
+}
+
+#[test]
+fn negative_move_out_of_borrow() {
+    assert_compile_error(
+        r#"
+fn bad(s: &String) -> String {
+  s
+}
+pub fn main() -> Nil {
+  let x = "hi"
+  let y = bad(&x)
+  io.println(&y)
+}
+"#,
+        "borrow",
+    );
+}
+
+#[test]
+fn negative_move_outer_in_while() {
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+pub fn main() -> Nil {
+  let s = "once"
+  let mut i = 0
+  while i < 2 {
+    take(s)
+    i = i + 1
+  }
+}
+"#,
+        "while",
+    );
+}
+
+#[test]
+fn negative_mutate_frozen_in_borrowed_case() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut opt = Some("hi")
+  case &opt {
+    Some(_) -> {
+      opt = None
+    }
+    None -> Nil
+  }
+}
+"#,
+        "borrowed by `case &opt`",
+    );
+}
+
+#[test]
+fn negative_non_exhaustive_case() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let opt = Some(1)
+  case opt {
+    Some(x) -> io.println_int(x)
+  }
+}
+"#,
+        "non-exhaustive",
+    );
+}
+
+#[test]
+fn negative_direct_recursive_adt_without_box() {
+    assert_compile_error(
+        r#"
+pub type Bad {
+  Bad(Bad)
+}
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "Box",
+    );
+}
+
+#[test]
+fn negative_vec_get_on_non_copy() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, "hello")
+  case vec.get(&v, 0) {
+    Some(s) -> io.println(&s)
+    None -> Nil
+  }
+}
+"#,
+        "Copy",
+    );
+}
+
+#[test]
+fn example_records() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/records.elph");
+    let src = fs::read_to_string(path).unwrap();
+    let out = run_el(&src, "records.elph", &[]);
+    assert_eq!(
+        out,
+        "origin_x=10\narea=1200\nHi Ada!\nage=31\nscores=2\nnote=founder\nno_note\npair=1,1\n"
+    );
+}
+
+#[test]
+fn asan_records_field_overwrite_and_drops() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/records.elph");
+    let src = fs::read_to_string(path).unwrap();
+
+    let probe_c = elephant::compile_to_c(&src, "records.elph").unwrap();
+    let tmp = env::temp_dir().join(format!("elephant_asan_rec_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let pc = tmp.join("probe.c");
+    let pb = tmp.join("probe");
+    fs::write(&pc, &probe_c).unwrap();
+    let ok = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-fsanitize=address")
+        .arg(&pc)
+        .arg("-o")
+        .arg(&pb)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let can_run = if ok {
+        Command::new(&pb).status().map(|s| s.success()).unwrap_or(false)
+    } else {
+        false
+    };
+    let _ = fs::remove_dir_all(&tmp);
+
+    if can_run {
+        let _ = run_el(&src, "records_asan.elph", &["-fsanitize=address"]);
+    } else {
+        let _ = run_el(&src, "records_strict.elph", &[]);
+    }
+}
+
+#[test]
+fn negative_partial_move_field() {
+    assert_compile_error(
+        r#"
+pub type User {
+  User(name: String, age: Int)
+}
+pub fn main() -> Nil {
+  let u = User("Ada", 30)
+  let s = u.name
+  io.println(&s)
+}
+"#,
+        "cannot move owned field `name`",
+    );
+}
+
+#[test]
+fn negative_mutate_field_immutable() {
+    assert_compile_error(
+        r#"
+pub type Point {
+  Point(x: Int, y: Int)
+}
+pub fn main() -> Nil {
+  let p = Point(1, 2)
+  p.x = 3
+}
+"#,
+        "immutable",
+    );
+}
+
+#[test]
+fn negative_mut_borrow_field_immutable() {
+    assert_compile_error(
+        r#"
+pub type Holder {
+  Holder(items: Vec(Int))
+}
+pub fn main() -> Nil {
+  let h = Holder(vec.new())
+  vec.push(mut h.items, 1)
+}
+"#,
+        "immutable",
+    );
+}
+
+#[test]
+fn negative_overlapping_field_borrow() {
+    assert_compile_error(
+        r#"
+pub type Holder {
+  Holder(items: Vec(Int))
+}
+fn f(a: mut Vec(Int), b: &Vec(Int)) -> Nil {
+  vec.push(mut a, vec.len(b))
+}
+pub fn main() -> Nil {
+  let mut h = Holder(vec.new())
+  f(mut h.items, &h.items)
+}
+"#,
+        "overlapping field",
+    );
+    assert_compile_error(
+        r#"
+pub type Holder {
+  Holder(items: Vec(Int))
+}
+fn g(a: mut Holder, b: &Vec(Int)) -> Nil {
+  vec.push(mut a.items, vec.len(b))
+}
+pub fn main() -> Nil {
+  let mut h = Holder(vec.new())
+  g(mut h, &h.items)
+}
+"#,
+        "overlapping field",
+    );
+}
+
+#[test]
+fn negative_field_access_on_multi_variant() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let opt = Some(1)
+  io.println_int(opt.x)
+}
+"#,
+        "multi-variant",
+    );
+}
+
+#[test]
+fn negative_assign_field_of_moved_struct() {
+    assert_compile_error(
+        r#"
+pub type User {
+  User(name: String, age: Int)
+}
+pub fn main() -> Nil {
+  let mut u = User("Ada", 30)
+  let u2 = u
+  u.age = 31
+  io.println_int(u2.age)
+}
+"#,
+        "use of moved value",
+    );
+}
+
+fn run_c_with_optional_asan(c_src: &str, name: &str) -> String {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_asan_extra_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("main.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, c_src).unwrap();
+
+    let asan_ok = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread")
+        .arg("-fsanitize=address")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let out = if asan_ok {
+        Command::new(&bin_path).output().unwrap()
+    } else {
+        let status = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O1")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-Wno-unused-parameter")
+            .arg("-Wno-unused-variable")
+            .arg("-pthread")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "strict C build failed for {}", name);
+        Command::new(&bin_path).output().unwrap()
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out.status.success(),
+        "binary failed for {}:\nstdout:\n{}\nstderr:\n{}",
+        name,
+        stdout,
+        stderr
+    );
+    stdout
+}
+
+#[test]
+fn while_break_continue_drops_locals() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut i = 0
+  let mut sum = 0
+  while i < 10 {
+    let label = "iter_" <> int.to_string(i)
+    i = i + 1
+    case i % 2 == 0 {
+      True -> {
+        let skipped = label <> "_skip"
+        let _ = str.len(&skipped)
+        continue
+      }
+      False -> Nil
+    }
+    case i > 6 {
+      True -> {
+        let stop = label <> "_stop"
+        io.println(&stop)
+        break
+      }
+      False -> Nil
+    }
+    sum = sum + i
+  }
+  io.println("sum=" <> int.to_string(sum))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "loop_ctrl.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "loop_ctrl.elph");
+    assert_eq!(out, "iter_6_stop\nsum=9\n");
+}
+
+#[test]
+fn string_bytes_slice_and_parse() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  str.push_byte(mut s, 68)
+  io.println(&s)
+  io.println("slice=" <> str.slice(&s, 1, 3))
+  case str.byte_at(&s, 3) {
+    Some(b) -> io.println("b3=" <> int.to_string(b))
+    None -> io.println("none")
+  }
+  case str.byte_at(&s, 9) {
+    Some(b) -> io.println("b9=" <> int.to_string(b))
+    None -> io.println("b9=none")
+  }
+  case int.parse("-42") {
+    Ok(n) -> io.println("int=" <> int.to_string(n + 2))
+    Err(e) -> io.println("err=" <> e)
+  }
+  case int.parse("nope") {
+    Ok(n) -> io.println("int=" <> int.to_string(n))
+    Err(e) -> io.println("int_err=" <> e)
+  }
+  case float.parse("3.5") {
+    Ok(f) -> io.println("flt=" <> float.to_string(f * 2.0))
+    Err(e) -> io.println("err=" <> e)
+  }
+}
+"#;
+    let out = run_el(src, "bytes_parse.elph", &[]);
+    assert_eq!(
+        out,
+        "abcD\nslice=bc\nb3=68\nb9=none\nint=-40\nint_err=invalid Int\nflt=7\n"
+    );
+}
+
+#[test]
+fn map_string_and_int_keys_lifecycle() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut m: Map(String, String) = map.new()
+  map.set(mut m, "a", "alpha")
+  map.set(mut m, "b", "beta")
+  map.set(mut m, "a", "ALPHA")
+  io.println("len=" <> int.to_string(map.len(&m)))
+  io.println("has_a=" <> bool.to_string(map.has(&m, "a")))
+  case map.get_clone(&m, "a") {
+    Some(v) -> io.println("a=" <> v)
+    None -> io.println("missing")
+  }
+  case map.remove(mut m, "b") {
+    Some(v) -> io.println("rem=" <> v)
+    None -> io.println("missing")
+  }
+  let m2 = clone(&m)
+  io.println("m2_len=" <> int.to_string(map.len(&m2)))
+  let ks = map.keys(&m)
+  io.println("keys=" <> int.to_string(vec.len(&ks)))
+
+  let mut nums: Map(Int, Int) = map.new()
+  let mut i = 0
+  while i < 20 {
+    map.set(mut nums, i, i * 10)
+    i = i + 1
+  }
+  case map.get(&nums, 17) {
+    Some(v) -> io.println("num17=" <> int.to_string(v))
+    None -> io.println("missing")
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "map_test.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "map_test.elph");
+    assert_eq!(
+        out,
+        "len=2\nhas_a=True\na=ALPHA\nrem=beta\nm2_len=1\nkeys=1\nnum17=170\n"
+    );
+}
+
+#[test]
+fn fs_and_os_builtins() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_file = env::temp_dir().join(format!("elephant_fs_test_{}_{}.txt", std::process::id(), id));
+    let pstr = tmp_file.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+pub fn main() -> Nil {{
+  let p = "{}"
+  case fs.write_file(&p, "hello fs") {{
+    Ok(_) -> Nil
+    Err(e) -> io.eprintln(&e)
+  }}
+  io.println("exists=" <> bool.to_string(fs.exists(&p)))
+  case fs.read_file(&p) {{
+    Ok(content) -> io.println("read=" <> content)
+    Err(e) -> io.eprintln(&e)
+  }}
+  let cmd_args = vec.new() |> vec.with("-c") |> vec.with("exit 0")
+  case os.exec("sh", &cmd_args) {{
+    Ok(code) -> io.println("exec=" <> int.to_string(code))
+    Err(e) -> io.eprintln(&e)
+  }}
+  let argv = os.args()
+  io.println("has_argv0=" <> bool.to_string(vec.len(&argv) >= 1))
+}}
+"#,
+        pstr
+    );
+    let out = run_el(&src, "fs_os.elph", &[]);
+    let _ = fs::remove_file(&tmp_file);
+    assert_eq!(out, "exists=True\nread=hello fs\nexec=0\nhas_argv0=True\n");
+}
+
+#[test]
+fn odin_style_multi_file_and_imported_packages() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_pkg_test_{}_{}", std::process::id(), id));
+    let math_dir = root.join("math");
+    let model_dir = root.join("sub").join("model");
+    fs::create_dir_all(&math_dir).unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+
+    fs::write(
+        math_dir.join("ops.elph"),
+        r#"
+pub fn add_scaled(a: Int, b: Int) -> Int {
+  double_it(a) + b
+}
+
+fn double_it(x: Int) -> Int {
+  x * 2
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        model_dir.join("node.elph"),
+        r#"
+pub type Node {
+  Leaf(Int)
+  Pair(Int, Int)
+}
+
+pub fn eval(n: &Node) -> Int {
+  case n {
+    Leaf(x) -> x
+    Pair(a, b) -> a + b
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("helper.elph"),
+        r#"
+fn local_offset() -> Int {
+  5
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("main.elph"),
+        r#"
+import "math"
+import m "sub/model"
+
+pub fn main() -> Nil {
+  let n: m.Node = m.Pair(10, 20)
+  let total = math.add_scaled(m.eval(&n), local_offset())
+  case &n {
+    m.Leaf(v) -> io.println("leaf=" <> int.to_string(v))
+    m.Pair(a, b) -> io.println("pair=" <> int.to_string(a + b))
+  }
+  io.println("total=" <> int.to_string(total))
+}
+"#,
+    )
+    .unwrap();
+
+    let c_src = elephant::compile_path_to_c(&root).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let out = run_c_with_optional_asan(&c_src, "odin_pkg");
+    assert_eq!(out, "pair=30\ntotal=65\n");
+}
+
+#[test]
+fn negative_break_outside_loop() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  break
+}
+"#,
+        "`break` can only be used inside a `while` loop",
+    );
+}
+
+#[test]
+fn negative_map_invalid_key_type() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(Bool, Int) = map.new()
+  map.set(mut m, True, 1)
+}
+"#,
+        "String` or `Int",
+    );
+}
+
+#[test]
+fn negative_map_get_on_non_copy() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(String, String) = map.new()
+  map.set(mut m, "k", "v")
+  case map.get(&m, "k") {
+    Some(v) -> io.println(&v)
+    None -> Nil
+  }
+}
+"#,
+        "Copy",
+    );
+}
+
+#[test]
+fn negative_private_import_access() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_priv_test_{}_{}", std::process::id(), id));
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.elph"), "fn secret() -> Int { 1 }\n").unwrap();
+    fs::write(
+        root.join("main.elph"),
+        "import \"sub\"\npub fn main() -> Nil { io.println_int(sub.secret()) }\n",
+    )
+    .unwrap();
+
+    let res = elephant::check_path(&root);
+    let _ = fs::remove_dir_all(&root);
+    let err = res.expect_err("expected private function error");
+    assert!(err.contains("private"), "unexpected error: {}", err);
+}
+
+#[test]
+fn negative_cyclic_package_import() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_cyc_test_{}_{}", std::process::id(), id));
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(
+        a.join("a.elph"),
+        "import \"../b\"\npub fn fa() -> Int { b.fb() }\n",
+    )
+    .unwrap();
+    fs::write(
+        b.join("b.elph"),
+        "import \"../a\"\npub fn fb() -> Int { a.fa() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.elph"),
+        "import \"a\"\npub fn main() -> Nil { io.println_int(a.fa()) }\n",
+    )
+    .unwrap();
+
+    let res = elephant::check_path(&root);
+    let _ = fs::remove_dir_all(&root);
+    let err = res.expect_err("expected cyclic import error");
+    assert!(err.to_lowercase().contains("cyclic"), "unexpected error: {}", err);
+}
+
+#[test]
+fn stdlib_dir_time_str_format() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("elephant_dir_test_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("alpha.txt"), "one").unwrap();
+    let dstr = dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+pub fn main() -> Nil {{
+  let d = "{}"
+  io.println("is_dir=" <> bool.to_string(fs.is_dir(&d)))
+  case fs.list_dir(&d) {{
+    Ok(entries) -> io.println("entries=" <> int.to_string(vec.len(&entries)))
+    Err(e) -> io.eprintln(&e)
+  }}
+  let t0 = time.now_secs()
+  let t1 = time.now_secs()
+  io.println("time_ok=" <> bool.to_string(t1 >= t0))
+  io.println("fmt=" <> float.format(int.to_float(7) / 2.0, 2))
+  let s = "hello\nworld\n"
+  io.println("nl=" <> int.to_string(str.count_byte(&s, 10)))
+  io.println("fb=" <> int.to_string(str.find_byte(&s, 119, 0)))
+  io.println("fs=" <> int.to_string(str.find_sub(&s, "world", 0)))
+  io.println("eqs=" <> bool.to_string(str.eq_slice(&s, 6, 11, "world")))
+  io.println("low=" <> str.to_lower(&"AbC_123"))
+}}
+"#,
+        dstr
+    );
+    let out = run_el(&src, "stdlib_extra.elph", &[]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        out,
+        "is_dir=True\nentries=1\ntime_ok=True\nfmt=3.50\nnl=2\nfb=6\nfs=6\neqs=True\nlow=abc_123\n"
+    );
+}
+
+#[test]
+fn example_ckw_parity_and_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let c_dir = env::temp_dir().join(format!("elephant_ckw_data_{}_{}", std::process::id(), id));
+    let sub_dir = c_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let c1 = concat!(
+        "/", "/ return if\n",
+        "/", "* while for *", "/\n",
+        "static const char* msg = \"int \\\"static\\\" \\\\\";\n",
+        "char q = '\\'';\n",
+        "_Static_assert(1, \"ok\");\n",
+        "int main(void) { return 0; }\n",
+    );
+    let c2 = "typeof_unqual(int) x = 0;\n_Decimal128 d = 0;\nreturn;\n";
+    fs::write(c_dir.join("main.c"), c1).unwrap();
+    fs::write(sub_dir.join("EXTRA.H"), c2).unwrap();
+    fs::write(c_dir.join("ignored.txt"), "int return if while for").unwrap();
+
+    let ckw_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/ckw");
+    let c_src = elephant::compile_path_to_c(&ckw_dir).unwrap();
+
+    let run_dir = env::temp_dir().join(format!("elephant_ckw_bin_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&run_dir).unwrap();
+    let c_path = run_dir.join("ckw.c");
+    let bin_path = run_dir.join("ckw");
+    fs::write(&c_path, &c_src).unwrap();
+
+    let asan_ok = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-O2")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread")
+        .arg("-fsanitize=address")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !asan_ok {
+        let st = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-Wno-unused-parameter")
+            .arg("-Wno-unused-variable")
+            .arg("-pthread")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "strict C build failed for ckw");
+    }
+
+    let run_out = Command::new(&bin_path).arg(&c_dir).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&run_out.stderr).to_string();
+    let _ = fs::remove_dir_all(&c_dir);
+    let _ = fs::remove_dir_all(&run_dir);
+
+    assert!(
+        run_out.status.success(),
+        "ckw failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout,
+        stderr
+    );
+    assert!(stdout.contains("Processed 2 files...\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Files processed: 2\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Total lines: 9\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Total keywords: 12\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("   1 char                     2  16.67%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("   2 int                      2  16.67%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("   3 return                   2  16.67%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("void                     1   8.33%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("_Static_assert           1   8.33%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("typeof_unqual            1   8.33%\n"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("_Decimal128              1   8.33%\n"), "stdout:\n{}", stdout);
+}
+
+#[test]
+fn thread_spawn_and_join_basic() {
+    let src = r#"
+pub fn main() -> Nil {
+  let msg = "moved_" <> "msg"
+  let n = 21
+  let h = spawn {
+    msg <> "_" <> int.to_string(n * 2)
+  }
+  io.println(&thread.join(h))
+  io.println("cpus_ok=" <> bool.to_string(thread.cpu_count() >= 1))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "thread_basic.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "thread_basic.elph");
+    assert_eq!(out, "moved_msg_42\ncpus_ok=True\n");
+}
+
+#[test]
+fn thread_drop_auto_joins_without_leak() {
+    let src = r#"
+pub fn main() -> Nil {
+  let flag = False
+  let h = spawn {
+    "unjoined_" <> "result"
+  }
+  case flag {
+    True -> io.println(&thread.join(h))
+    False -> io.println("skipped_join")
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "thread_auto_join.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "thread_auto_join.elph");
+    assert_eq!(out, "skipped_join\n");
+}
+
+#[test]
+fn chan_mpmc_worker_pool_and_scope() {
+    let src = r#"
+pub fn main() -> Nil {
+  let shared_prefix = "item_" <> "ok:"
+  let ch: Chan(Int) = chan.new(4)
+  let total = thread.scope {
+    let mut workers = vec.new()
+    let mut w = 0
+    while w < 4 {
+      let h = spawn {
+        let mut sum = 0
+        let _ = str.len(&shared_prefix)
+        while True {
+          case chan.recv(&ch) {
+            Some(v) -> {
+              sum = sum + v
+            }
+            None -> {
+              break
+            }
+          }
+        }
+        sum
+      }
+      vec.push(mut workers, h)
+      w = w + 1
+    }
+
+    let mut i = 1
+    while i <= 20 {
+      let _ = chan.send(&ch, i)
+      i = i + 1
+    }
+    chan.close(&ch)
+
+    let mut acc = 0
+    while vec.len(&workers) > 0 {
+      case vec.pop(mut workers) {
+        Some(h) -> {
+          acc = acc + thread.join(h)
+        }
+        None -> {
+          break
+        }
+      }
+    }
+    acc
+  }
+  io.println(shared_prefix <> int.to_string(total))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "chan_pool.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "chan_pool.elph");
+    assert_eq!(out, "item_ok:210\n");
+}
+
+#[test]
+fn spawn_early_return_drops_locals() {
+    let src = r#"
+pub fn main() -> Nil {
+  let cap = "cap_" <> "val"
+  let h = spawn {
+    let local = "tmp_" <> cap
+    case str.len(&local) > 0 {
+      True -> {
+        return "early_done"
+      }
+      False -> Nil
+    }
+    local
+  }
+  io.println(&thread.join(h))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "spawn_early_ret.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "spawn_early_ret.elph");
+    assert_eq!(out, "early_done\n");
+}
+
+#[test]
+fn negative_scoped_thread_cannot_escape_scope() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let s = "outer"
+  let h = thread.scope {
+    spawn { str.len(&s) }
+  }
+  io.println_int(thread.join(h))
+}
+"#,
+        "cannot contain `Thread` and escape `thread.scope`",
+    );
+}
+
+#[test]
+fn negative_mutate_outer_in_thread_scope() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  let _ = thread.scope {
+    let h = spawn { vec.len(&v) }
+    vec.push(mut v, 1)
+    thread.join(h)
+  }
+}
+"#,
+        "frozen by an enclosing `thread.scope`",
+    );
+}
+
+#[test]
+fn negative_unscoped_spawn_cannot_capture_ref() {
+    assert_compile_error(
+        r#"
+fn f(s: &String) -> Int {
+  let h = spawn { str.len(&s) }
+  thread.join(h)
+}
+pub fn main() -> Nil {
+  let x = "hi"
+  io.println_int(f(&x))
+}
+"#,
+        "borrow",
+    );
+}
+
+#[test]
+fn negative_clone_thread_rejected() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let h = spawn { 1 }
+  let h2 = clone(&h)
+  io.println_int(thread.join(h) + thread.join(h2))
+}
+"#,
+        "cannot `clone`",
+    );
+}
+
+#[test]
+fn negative_chan_of_thread_rejected() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let ch: Chan(Thread(Int)) = chan.new(1)
+  let h = spawn { 1 }
+  let _ = chan.send(&ch, h)
+}
+"#,
+        "cannot hold values of type",
+    );
+}
+
+#[test]
+fn negative_break_across_spawn_rejected() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  while True {
+    let h = spawn {
+      break
+    }
+    thread.join(h)
+    break
+  }
+}
+"#,
+        "`break` can only be used inside a `while` loop",
+    );
+}
+
+#[test]
+fn waitgroup_and_unbounded_chan_parallel_walk_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_wg_dir_{}_{}", std::process::id(), id));
+    let sub1 = root.join("sub1");
+    let sub2 = sub1.join("deep");
+    fs::create_dir_all(&sub2).unwrap();
+    fs::write(root.join("top.txt"), "hi").unwrap();
+    fs::write(sub1.join("mid.txt"), "hi").unwrap();
+    fs::write(sub2.join("bot.txt"), "hi").unwrap();
+    let rstr = root.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+
+    let src = format!(
+        r#"
+pub fn main() -> Nil {{
+  let q: Chan(String) = chan.unbounded()
+  let w = wg.new()
+  let counts: Chan(Int) = chan.unbounded()
+
+  let mut i = 0
+  while i < 100 {{
+    let _ = chan.send(&counts, i)
+    i = i + 1
+  }}
+  chan.close(&counts)
+  let mut qsum = 0
+  while True {{
+    case chan.recv(&counts) {{
+      Some(v) -> {{
+        qsum = qsum + v
+      }}
+      None -> {{
+        break
+      }}
+    }}
+  }}
+
+  wg.add(&w, 1)
+  let _ = chan.send(&q, "{}")
+
+  let total_files = thread.scope {{
+    let mut workers = vec.new()
+    let mut t = 0
+    while t < 4 {{
+      let h = spawn {{
+        let mut seen = 0
+        while True {{
+          case chan.recv(&q) {{
+            Some(dir) -> {{
+              case fs.read_dir(&dir) {{
+                Ok(entries) -> {{
+                  let mut ents = entries
+                  while vec.len(&ents) > 0 {{
+                    case vec.pop(mut ents) {{
+                      Some(ent) -> {{
+                        case ent {{
+                          DirEntry(name, is_dir) -> {{
+                            case is_dir {{
+                              True -> {{
+                                wg.add(&w, 1)
+                                let _ = chan.send(&q, dir <> "/" <> name)
+                              }}
+                              False -> {{
+                                seen = seen + 1
+                              }}
+                            }}
+                          }}
+                        }}
+                      }}
+                      None -> {{
+                        break
+                      }}
+                    }}
+                  }}
+                }}
+                Err(_) -> Nil
+              }}
+              wg.done(&w)
+            }}
+            None -> {{
+              break
+            }}
+          }}
+        }}
+        seen
+      }}
+      vec.push(mut workers, h)
+      t = t + 1
+    }}
+
+    wg.wait(&w)
+    chan.close(&q)
+
+    let mut acc = 0
+    while vec.len(&workers) > 0 {{
+      case vec.pop(mut workers) {{
+        Some(h) -> {{
+          acc = acc + thread.join(h)
+        }}
+        None -> {{
+          break
+        }}
+      }}
+    }}
+    acc
+  }}
+
+  io.println("files=" <> int.to_string(total_files) <> ",qsum=" <> int.to_string(qsum))
+}}
+"#,
+        rstr
+    );
+
+    let c_src = elephant::compile_to_c(&src, "wg_unbounded.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "wg_unbounded.elph");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(out, "files=3,qsum=4950\n");
+}

@@ -1,0 +1,1286 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinaryOp, ParamMode, UnaryOp};
+use crate::span::{Diagnostic, Span};
+use crate::types::*;
+
+#[derive(Debug, Clone)]
+pub struct DropTarget {
+    pub id: VarId,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedModule {
+    pub env: TypeEnv,
+    pub functions: Vec<CheckedFn>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedFn {
+    pub is_pub: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub params: Vec<TypedParam>,
+    pub ret_type: Type,
+    pub body: CheckedBlock,
+    pub param_end_drops: Vec<DropTarget>,
+    pub drop_flag_vars: HashSet<VarId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedBlock {
+    pub stmts: Vec<CheckedStmt>,
+    pub tail: Option<Box<CheckedExpr>>,
+    pub end_drops: Vec<DropTarget>,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedStmt {
+    Let {
+        id: VarId,
+        name: String,
+        mutable: bool,
+        ty: Type,
+        value: CheckedExpr,
+        span: Span,
+    },
+    Assign {
+        target_id: VarId,
+        target_name: String,
+        root_mode: ParamMode,
+        fields: Vec<FieldStep>,
+        value: CheckedExpr,
+        pre_drop: Option<DropTarget>,
+        pre_drop_field: Option<Type>,
+        span: Span,
+    },
+    While {
+        cond: CheckedExpr,
+        body: CheckedBlock,
+        span: Span,
+    },
+    Break {
+        drops: Vec<DropTarget>,
+        span: Span,
+    },
+    Continue {
+        drops: Vec<DropTarget>,
+        span: Span,
+    },
+    Return {
+        value: Option<CheckedExpr>,
+        drops: Vec<DropTarget>,
+        span: Span,
+    },
+    Expr {
+        expr: CheckedExpr,
+        drop_result: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedCallArg {
+    pub expr: CheckedExpr,
+    pub pass_mode: ArgPassMode,
+    pub deref_box: bool,
+    pub param_mode: ParamMode,
+    pub drop_temp: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedSpawnCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: CaptureMode,
+    pub moves_outer: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedExpr {
+    pub kind: CheckedExprKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Nil,
+    String(String),
+    Var {
+        id: VarId,
+        name: String,
+        mode: ParamMode,
+        moves_var: bool,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<CheckedExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<CheckedExpr>,
+        rhs: Box<CheckedExpr>,
+        lhs_borrow: Option<ArgPassMode>,
+        rhs_borrow: Option<ArgPassMode>,
+        lhs_drop_temp: bool,
+        rhs_drop_temp: bool,
+    },
+    Call {
+        callee: Callee,
+        args: Vec<CheckedCallArg>,
+    },
+    FieldAccess {
+        target: Box<CheckedExpr>,
+        field_idx: usize,
+        field_name: String,
+        drop_temp_target: bool,
+    },
+    Constructor {
+        type_name: String,
+        type_args: Vec<Type>,
+        variant_idx: usize,
+        variant_name: String,
+        args: Vec<CheckedExpr>,
+    },
+    Case {
+        scrutinee: Box<CheckedExpr>,
+        scrutinee_borrowed: bool,
+        scrutinee_moves_var: Option<VarId>,
+        arms: Vec<CheckedCaseArm>,
+    },
+    Block(CheckedBlock),
+    Spawn {
+        mono_id: u32,
+        captures: Vec<CheckedSpawnCapture>,
+        body: CheckedBlock,
+        capture_end_drops: Vec<DropTarget>,
+        drop_flag_vars: HashSet<VarId>,
+    },
+    ThreadScope {
+        body: CheckedBlock,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedCaseArm {
+    pub pattern: CheckedPattern,
+    pub body: CheckedExpr,
+    pub end_drops: Vec<DropTarget>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedPattern {
+    pub kind: CheckedPatternKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckedPatternKind {
+    Wildcard {
+        drop_temp_id: Option<VarId>,
+    },
+    Var {
+        id: VarId,
+        name: String,
+        mode: ParamMode,
+    },
+    Int(i64),
+    Bool(bool),
+    Nil,
+    Constructor {
+        type_name: String,
+        type_args: Vec<Type>,
+        variant_idx: usize,
+        variant_name: String,
+        args: Vec<CheckedPattern>,
+        borrowed: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum OwnershipState {
+    Owned,
+    Moved(Span),
+    MaybeMoved(Span),
+    SharedBorrow,
+    MutBorrow,
+}
+
+#[derive(Debug, Clone)]
+struct VarState {
+    name: String,
+    ty: Type,
+    mutable: bool,
+    is_copy: bool,
+    state: OwnershipState,
+    frozen_depth: usize,
+    scope_frozen_depth: usize,
+}
+
+pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnostic> {
+    let mut functions = Vec::with_capacity(module.functions.len());
+    for f in &module.functions {
+        let mut bc = BorrowChecker {
+            env: &module.env,
+            vars: HashMap::new(),
+            scopes: Vec::new(),
+            drop_flag_vars: HashSet::new(),
+            while_outer_cutoff: None,
+            loop_scope_depths: Vec::new(),
+            next_synth_id: 100_000,
+        };
+        functions.push(bc.check_fn(f)?);
+    }
+    Ok(CheckedModule {
+        env: module.env.clone(),
+        functions,
+    })
+}
+
+struct BorrowChecker<'a> {
+    env: &'a TypeEnv,
+    vars: HashMap<VarId, VarState>,
+    scopes: Vec<Vec<VarId>>,
+    drop_flag_vars: HashSet<VarId>,
+    while_outer_cutoff: Option<HashSet<VarId>>,
+    loop_scope_depths: Vec<usize>,
+    next_synth_id: u32,
+}
+
+impl<'a> BorrowChecker<'a> {
+    fn fresh_synth_id(&mut self) -> VarId {
+        let id = VarId(self.next_synth_id);
+        self.next_synth_id += 1;
+        id
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn pop_scope_drops(&mut self) -> Vec<DropTarget> {
+        let ids = self.scopes.pop().unwrap_or_default();
+        let mut drops = Vec::new();
+        for id in ids.into_iter().rev() {
+            if let Some(vs) = self.vars.get(&id) {
+                if !vs.is_copy
+                    && matches!(
+                        vs.state,
+                        OwnershipState::Owned | OwnershipState::MaybeMoved(_)
+                    )
+                {
+                    drops.push(DropTarget {
+                        id,
+                        ty: vs.ty.clone(),
+                    });
+                }
+            }
+        }
+        drops
+    }
+
+    fn all_live_drops(&self) -> Vec<DropTarget> {
+        self.live_drops_from_depth(0)
+    }
+
+    fn loop_live_drops(&mut self) -> Vec<DropTarget> {
+        let depth = *self.loop_scope_depths.last().unwrap_or(&0);
+        let drops = self.live_drops_from_depth(depth);
+        for d in &drops {
+            if let Some(vs) = self.vars.get(&d.id) {
+                if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                    self.drop_flag_vars.insert(d.id);
+                }
+            }
+        }
+        drops
+    }
+
+    fn live_drops_from_depth(&self, depth: usize) -> Vec<DropTarget> {
+        let mut drops = Vec::new();
+        for scope in self.scopes[depth..].iter().rev() {
+            for &id in scope.iter().rev() {
+                if let Some(vs) = self.vars.get(&id) {
+                    if !vs.is_copy
+                        && matches!(
+                            vs.state,
+                            OwnershipState::Owned | OwnershipState::MaybeMoved(_)
+                        )
+                    {
+                        drops.push(DropTarget {
+                            id,
+                            ty: vs.ty.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        drops
+    }
+
+    fn add_var(&mut self, id: VarId, name: String, ty: Type, mutable: bool, mode: ParamMode) {
+        let is_copy = self.env.is_copy(&ty);
+        let state = match mode {
+            ParamMode::Owned => OwnershipState::Owned,
+            ParamMode::Ref => OwnershipState::SharedBorrow,
+            ParamMode::Mut => OwnershipState::MutBorrow,
+        };
+        self.vars.insert(
+            id,
+            VarState {
+                name,
+                ty,
+                mutable,
+                is_copy,
+                state,
+                frozen_depth: 0,
+                scope_frozen_depth: 0,
+            },
+        );
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(id);
+        }
+    }
+
+    fn check_fn(&mut self, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
+        self.push_scope();
+        for p in &f.params {
+            self.add_var(
+                p.id,
+                p.name.clone(),
+                p.ty.clone(),
+                p.mode == ParamMode::Mut,
+                p.mode,
+            );
+        }
+        let body = self.check_block(&f.body)?;
+        let param_end_drops = self.pop_scope_drops();
+        Ok(CheckedFn {
+            is_pub: f.is_pub,
+            name: f.name.clone(),
+            type_params: f.type_params.clone(),
+            params: f.params.clone(),
+            ret_type: f.ret_type.clone(),
+            body,
+            param_end_drops,
+            drop_flag_vars: self.drop_flag_vars.clone(),
+            span: f.span,
+        })
+    }
+
+    fn check_block(&mut self, block: &TypedBlock) -> Result<CheckedBlock, Diagnostic> {
+        self.push_scope();
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let mut diverged = false;
+        for s in &block.stmts {
+            let cs = self.check_stmt(s)?;
+            if matches!(
+                cs,
+                CheckedStmt::Return { .. } | CheckedStmt::Break { .. } | CheckedStmt::Continue { .. }
+            ) {
+                diverged = true;
+            }
+            stmts.push(cs);
+        }
+
+        let tail = if let Some(t) = &block.tail {
+            Some(Box::new(self.check_expr_move(t)?))
+        } else {
+            None
+        };
+
+        let end_drops = if diverged {
+            self.scopes.pop();
+            Vec::new()
+        } else {
+            self.pop_scope_drops()
+        };
+
+        Ok(CheckedBlock {
+            stmts,
+            tail,
+            end_drops,
+            ty: block.ty.clone(),
+            span: block.span,
+        })
+    }
+
+    fn check_stmt(&mut self, stmt: &TypedStmt) -> Result<CheckedStmt, Diagnostic> {
+        match stmt {
+            TypedStmt::Let {
+                id,
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let val = self.check_expr_move(value)?;
+                self.add_var(*id, name.clone(), ty.clone(), *mutable, ParamMode::Owned);
+                Ok(CheckedStmt::Let {
+                    id: *id,
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: ty.clone(),
+                    value: val,
+                    span: *span,
+                })
+            }
+            TypedStmt::Assign {
+                target_id,
+                target_name,
+                root_mode,
+                fields,
+                value,
+                span,
+            } => {
+                let val = self.check_expr_move(value)?;
+                if !fields.is_empty() {
+                    self.ensure_var_usable(*target_id, *span)?;
+                }
+                let vs = self.vars.get_mut(target_id).unwrap();
+                if matches!(vs.state, OwnershipState::SharedBorrow) {
+                    return Err(Diagnostic::new(
+                        format!("cannot mutate through shared `&` borrow `{}`", target_name),
+                        *span,
+                    ));
+                }
+                if !vs.mutable {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot mutate immutable variable `{}`; declare it with `let mut`",
+                            target_name
+                        ),
+                        *span,
+                    ));
+                }
+                if vs.frozen_depth > 0 {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot mutate `{}` while it is borrowed by `case &{}`",
+                            target_name, target_name
+                        ),
+                        *span,
+                    ));
+                }
+                if vs.scope_frozen_depth > 0 {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot mutate `{}` while it is frozen by an enclosing `thread.scope`",
+                            target_name
+                        ),
+                        *span,
+                    ));
+                }
+
+                let mut pre_drop = None;
+                let mut pre_drop_field = None;
+                if fields.is_empty() {
+                    if *root_mode == ParamMode::Mut {
+                        if !vs.is_copy {
+                            pre_drop_field = Some(vs.ty.clone());
+                        }
+                    } else {
+                        if !vs.is_copy
+                            && matches!(
+                                vs.state,
+                                OwnershipState::Owned | OwnershipState::MaybeMoved(_)
+                            )
+                        {
+                            if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                                self.drop_flag_vars.insert(*target_id);
+                            }
+                            pre_drop = Some(DropTarget {
+                                id: *target_id,
+                                ty: vs.ty.clone(),
+                            });
+                        }
+                        vs.state = OwnershipState::Owned;
+                    }
+                } else {
+                    let final_ty = fields.last().unwrap().field_ty.clone();
+                    if !self.env.is_copy(&final_ty) {
+                        pre_drop_field = Some(final_ty);
+                    }
+                }
+
+                Ok(CheckedStmt::Assign {
+                    target_id: *target_id,
+                    target_name: target_name.clone(),
+                    root_mode: *root_mode,
+                    fields: fields.clone(),
+                    value: val,
+                    pre_drop,
+                    pre_drop_field,
+                    span: *span,
+                })
+            }
+            TypedStmt::While { cond, body, span } => {
+                let prev_cutoff = self.while_outer_cutoff.clone();
+                let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.while_outer_cutoff = Some(outer_ids);
+
+                let cond_c = self.check_expr_move(cond)?;
+                self.loop_scope_depths.push(self.scopes.len());
+                let body_res = self.check_block(body);
+                self.loop_scope_depths.pop();
+
+                self.while_outer_cutoff = prev_cutoff;
+                let body_c = body_res?;
+                Ok(CheckedStmt::While {
+                    cond: cond_c,
+                    body: body_c,
+                    span: *span,
+                })
+            }
+            TypedStmt::Break(span) => {
+                let drops = self.loop_live_drops();
+                Ok(CheckedStmt::Break {
+                    drops,
+                    span: *span,
+                })
+            }
+            TypedStmt::Continue(span) => {
+                let drops = self.loop_live_drops();
+                Ok(CheckedStmt::Continue {
+                    drops,
+                    span: *span,
+                })
+            }
+            TypedStmt::Return { value, span } => {
+                let val_c = match value {
+                    Some(v) => Some(self.check_expr_move(v)?),
+                    None => None,
+                };
+                let drops = self.all_live_drops();
+                for d in &drops {
+                    if let Some(vs) = self.vars.get(&d.id) {
+                        if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                            self.drop_flag_vars.insert(d.id);
+                        }
+                    }
+                }
+                Ok(CheckedStmt::Return {
+                    value: val_c,
+                    drops,
+                    span: *span,
+                })
+            }
+            TypedStmt::Expr(expr) => {
+                let expr_c = self.check_expr_move(expr)?;
+                let drop_result = !self.env.is_copy(&expr.ty);
+                Ok(CheckedStmt::Expr {
+                    expr: expr_c,
+                    drop_result,
+                })
+            }
+        }
+    }
+
+    fn ensure_var_usable(&self, id: VarId, span: Span) -> Result<(), Diagnostic> {
+        let vs = &self.vars[&id];
+        match &vs.state {
+            OwnershipState::Moved(move_span) => Err(Diagnostic::new(
+                format!("use of moved value `{}`", vs.name),
+                span,
+            )
+            .with_note("value moved here", *move_span)),
+            OwnershipState::MaybeMoved(move_span) => Err(Diagnostic::new(
+                format!("use of partially moved value `{}`", vs.name),
+                span,
+            )
+            .with_note("value may have been moved here", *move_span)),
+            _ => Ok(()),
+        }
+    }
+
+    fn move_var(&mut self, id: VarId, span: Span) -> Result<bool, Diagnostic> {
+        self.ensure_var_usable(id, span)?;
+        let vs = &self.vars[&id];
+        if vs.is_copy {
+            return Ok(false);
+        }
+        match vs.state {
+            OwnershipState::SharedBorrow => {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move owned value `{}` out of a `&` borrow; use `clone(&{})`",
+                        vs.name, vs.name
+                    ),
+                    span,
+                ));
+            }
+            OwnershipState::MutBorrow => {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move owned value `{}` out of a `mut` borrow",
+                        vs.name
+                    ),
+                    span,
+                ));
+            }
+            OwnershipState::Owned => {}
+            OwnershipState::Moved(_) | OwnershipState::MaybeMoved(_) => unreachable!(),
+        }
+        if vs.frozen_depth > 0 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move `{}` while it is borrowed by `case &{}`",
+                    vs.name, vs.name
+                ),
+                span,
+            ));
+        }
+        if vs.scope_frozen_depth > 0 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move `{}` while it is frozen by an enclosing `thread.scope`",
+                    vs.name
+                ),
+                span,
+            ));
+        }
+        if let Some(outer) = &self.while_outer_cutoff {
+            if outer.contains(&id) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move outer variable `{}` inside a `while` loop; borrow it with `&{}` or `mut {}` instead",
+                        vs.name, vs.name, vs.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        self.vars.get_mut(&id).unwrap().state = OwnershipState::Moved(span);
+        Ok(true)
+    }
+
+    fn check_borrow_var(&self, id: VarId, mutable: bool, span: Span) -> Result<(), Diagnostic> {
+        self.ensure_var_usable(id, span)?;
+        let vs = &self.vars[&id];
+        if mutable {
+            if !vs.mutable {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot borrow immutable variable `{}` as `mut`; declare it with `let mut`",
+                        vs.name
+                    ),
+                    span,
+                ));
+            }
+            if matches!(vs.state, OwnershipState::SharedBorrow) {
+                return Err(Diagnostic::new(
+                    format!("cannot borrow `{}` as `mut` because it is a `&` borrow", vs.name),
+                    span,
+                ));
+            }
+            if vs.frozen_depth > 0 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot borrow `{}` as `mut` while it is borrowed by `case &{}`",
+                        vs.name, vs.name
+                    ),
+                    span,
+                ));
+            }
+            if vs.scope_frozen_depth > 0 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot borrow `{}` as `mut` while it is frozen by an enclosing `thread.scope`",
+                        vs.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_expr_move(&mut self, expr: &TypedExpr) -> Result<CheckedExpr, Diagnostic> {
+        let kind = match &expr.kind {
+            TypedExprKind::Int(v) => CheckedExprKind::Int(*v),
+            TypedExprKind::Float(v) => CheckedExprKind::Float(*v),
+            TypedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
+            TypedExprKind::Nil => CheckedExprKind::Nil,
+            TypedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+            TypedExprKind::Var { id, name, mode } => {
+                let moves_var = self.move_var(*id, expr.span)?;
+                CheckedExprKind::Var {
+                    id: *id,
+                    name: name.clone(),
+                    mode: *mode,
+                    moves_var,
+                }
+            }
+            TypedExprKind::Unary { op, expr: inner } => CheckedExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.check_expr_move(inner)?),
+            },
+            TypedExprKind::Binary {
+                op,
+                lhs,
+                rhs,
+                lhs_borrow,
+                rhs_borrow,
+            } => {
+                let lhs_c = self.check_maybe_borrowed_operand(lhs, *lhs_borrow)?;
+                let rhs_c = self.check_maybe_borrowed_operand(rhs, *rhs_borrow)?;
+                let lhs_drop_temp = *lhs_borrow == Some(ArgPassMode::TempBorrow)
+                    && !self.env.is_copy(&lhs.ty);
+                let rhs_drop_temp = *rhs_borrow == Some(ArgPassMode::TempBorrow)
+                    && !self.env.is_copy(&rhs.ty);
+                CheckedExprKind::Binary {
+                    op: *op,
+                    lhs: Box::new(lhs_c),
+                    rhs: Box::new(rhs_c),
+                    lhs_borrow: *lhs_borrow,
+                    rhs_borrow: *rhs_borrow,
+                    lhs_drop_temp,
+                    rhs_drop_temp,
+                }
+            }
+            TypedExprKind::Call { callee, args } => self.check_call(callee, args)?,
+            TypedExprKind::FieldAccess {
+                target,
+                field_idx,
+                field_name,
+            } => {
+                if let Some((root_id, _, _, _)) = extract_typed_place(expr) {
+                    self.ensure_var_usable(root_id, expr.span)?;
+                    if !self.env.is_copy(&expr.ty) {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "cannot move owned field `{}` out of record; borrow it with `&` or use `clone(&...)` or `case`",
+                                field_name
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    return self.check_place_borrowed(expr, false);
+                }
+                if !self.env.is_copy(&expr.ty) {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot move owned field `{}` out of temporary record; use `case` or bind the record first",
+                            field_name
+                        ),
+                        expr.span,
+                    ));
+                }
+                let target_c = self.check_expr_move(target)?;
+                let drop_temp_target = !self.env.is_copy(&target.ty);
+                CheckedExprKind::FieldAccess {
+                    target: Box::new(target_c),
+                    field_idx: *field_idx,
+                    field_name: field_name.clone(),
+                    drop_temp_target,
+                }
+            }
+            TypedExprKind::Constructor {
+                type_name,
+                type_args,
+                variant_idx,
+                variant_name,
+                args,
+            } => {
+                let mut cargs = Vec::with_capacity(args.len());
+                for a in args {
+                    cargs.push(self.check_expr_move(a)?);
+                }
+                CheckedExprKind::Constructor {
+                    type_name: type_name.clone(),
+                    type_args: type_args.clone(),
+                    variant_idx: *variant_idx,
+                    variant_name: variant_name.clone(),
+                    args: cargs,
+                }
+            }
+            TypedExprKind::Case {
+                scrutinee,
+                scrutinee_borrowed,
+                scrutinee_var,
+                arms,
+            } => self.check_case(scrutinee, *scrutinee_borrowed, *scrutinee_var, arms)?,
+            TypedExprKind::Block(b) => CheckedExprKind::Block(self.check_block(b)?),
+            TypedExprKind::Spawn { captures, body } => self.check_spawn(captures, body)?,
+            TypedExprKind::ThreadScope { body } => {
+                let outer_ids: Vec<VarId> = self.vars.keys().copied().collect();
+                for id in &outer_ids {
+                    if let Some(vs) = self.vars.get_mut(id) {
+                        vs.scope_frozen_depth += 1;
+                    }
+                }
+                let body_res = self.check_block(body);
+                for id in &outer_ids {
+                    if let Some(vs) = self.vars.get_mut(id) {
+                        vs.scope_frozen_depth = vs.scope_frozen_depth.saturating_sub(1);
+                    }
+                }
+                CheckedExprKind::ThreadScope { body: body_res? }
+            }
+        };
+        Ok(CheckedExpr {
+            kind,
+            ty: expr.ty.clone(),
+            span: expr.span,
+        })
+    }
+
+    fn check_place_borrowed(
+        &mut self,
+        expr: &TypedExpr,
+        mutable: bool,
+    ) -> Result<CheckedExpr, Diagnostic> {
+        match &expr.kind {
+            TypedExprKind::Var { id, name, mode } => {
+                self.check_borrow_var(*id, mutable, expr.span)?;
+                Ok(CheckedExpr {
+                    kind: CheckedExprKind::Var {
+                        id: *id,
+                        name: name.clone(),
+                        mode: *mode,
+                        moves_var: false,
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                })
+            }
+            TypedExprKind::FieldAccess {
+                target,
+                field_idx,
+                field_name,
+            } => {
+                let target_c = self.check_place_borrowed(target, mutable)?;
+                Ok(CheckedExpr {
+                    kind: CheckedExprKind::FieldAccess {
+                        target: Box::new(target_c),
+                        field_idx: *field_idx,
+                        field_name: field_name.clone(),
+                        drop_temp_target: false,
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                })
+            }
+            _ => Err(Diagnostic::new(
+                "borrow must target a variable or record field",
+                expr.span,
+            )),
+        }
+    }
+
+    fn check_maybe_borrowed_operand(
+        &mut self,
+        expr: &TypedExpr,
+        borrow: Option<ArgPassMode>,
+    ) -> Result<CheckedExpr, Diagnostic> {
+        match borrow {
+            Some(ArgPassMode::BorrowRef) => {
+                if extract_typed_place(expr).is_some() {
+                    self.check_place_borrowed(expr, false)
+                } else {
+                    self.check_expr_move(expr)
+                }
+            }
+            _ => self.check_expr_move(expr),
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Callee,
+        args: &[TypedCallArg],
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum UseKind {
+            Ref,
+            Mut,
+            Move,
+        }
+        let mut seen: Vec<(VarId, Vec<usize>, UseKind, Span, String)> = Vec::new();
+        for a in args {
+            if let Some((id, name, _, path)) = extract_typed_place(&a.expr) {
+                let kind = match a.pass_mode {
+                    ArgPassMode::BorrowMut => UseKind::Mut,
+                    ArgPassMode::BorrowRef => UseKind::Ref,
+                    ArgPassMode::Move => UseKind::Move,
+                    ArgPassMode::TempBorrow => {
+                        if self.env.is_copy(&a.expr.ty) {
+                            continue;
+                        } else {
+                            UseKind::Ref
+                        }
+                    }
+                };
+                for (prev_id, prev_path, prev_kind, prev_span, _) in &seen {
+                    if *prev_id == id
+                        && (path.starts_with(prev_path) || prev_path.starts_with(&path))
+                        && (kind == UseKind::Mut || *prev_kind == UseKind::Mut)
+                    {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "cannot borrow `{}` as `mut` while it or an overlapping field is also used in the same call",
+                                name
+                            ),
+                            a.span,
+                        )
+                        .with_note("conflicting argument here", *prev_span));
+                    }
+                }
+                seen.push((id, path, kind, a.span, name));
+            }
+        }
+
+        let mut cargs = Vec::with_capacity(args.len());
+        for a in args {
+            let expr_c = match a.pass_mode {
+                ArgPassMode::Move | ArgPassMode::TempBorrow => self.check_expr_move(&a.expr)?,
+                ArgPassMode::BorrowRef => {
+                    if extract_typed_place(&a.expr).is_some() {
+                        self.check_place_borrowed(&a.expr, false)?
+                    } else {
+                        self.check_expr_move(&a.expr)?
+                    }
+                }
+                ArgPassMode::BorrowMut => {
+                    if extract_typed_place(&a.expr).is_some() {
+                        self.check_place_borrowed(&a.expr, true)?
+                    } else {
+                        return Err(Diagnostic::new(
+                            "`mut` borrow must target a variable or record field",
+                            a.span,
+                        ));
+                    }
+                }
+            };
+            let drop_temp =
+                a.pass_mode == ArgPassMode::TempBorrow && !self.env.is_copy(&a.expr.ty);
+            cargs.push(CheckedCallArg {
+                expr: expr_c,
+                pass_mode: a.pass_mode,
+                deref_box: a.deref_box,
+                param_mode: a.param_mode,
+                drop_temp,
+                span: a.span,
+            });
+        }
+
+        Ok(CheckedExprKind::Call {
+            callee: callee.clone(),
+            args: cargs,
+        })
+    }
+
+    fn check_spawn(
+        &mut self,
+        captures: &[TypedSpawnCapture],
+        body: &TypedBlock,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let mut checked_captures = Vec::with_capacity(captures.len());
+        let mut capture_mutables = Vec::with_capacity(captures.len());
+        for cap in captures {
+            let (moves_outer, outer_mutable) = match cap.capture_mode {
+                CaptureMode::Move => {
+                    self.ensure_var_usable(cap.outer_id, cap.span)?;
+                    let outer_mutable = self.vars[&cap.outer_id].mutable;
+                    let moves = self.move_var(cap.outer_id, cap.span)?;
+                    (moves, outer_mutable)
+                }
+                CaptureMode::Copy => {
+                    self.ensure_var_usable(cap.outer_id, cap.span)?;
+                    let outer_mutable = self.vars[&cap.outer_id].mutable;
+                    (false, outer_mutable)
+                }
+                CaptureMode::Ref => {
+                    self.check_borrow_var(cap.outer_id, false, cap.span)?;
+                    (false, false)
+                }
+            };
+            capture_mutables.push(outer_mutable);
+            checked_captures.push(CheckedSpawnCapture {
+                outer_id: cap.outer_id,
+                inner_id: cap.inner_id,
+                name: cap.name.clone(),
+                ty: cap.ty.clone(),
+                outer_mode: cap.outer_mode,
+                capture_mode: cap.capture_mode,
+                moves_outer,
+                span: cap.span,
+            });
+        }
+
+        let mut inner_bc = BorrowChecker {
+            env: self.env,
+            vars: HashMap::new(),
+            scopes: Vec::new(),
+            drop_flag_vars: HashSet::new(),
+            while_outer_cutoff: None,
+            loop_scope_depths: Vec::new(),
+            next_synth_id: self.next_synth_id,
+        };
+        inner_bc.push_scope();
+        for (cap, &outer_mutable) in checked_captures.iter().zip(capture_mutables.iter()) {
+            match cap.capture_mode {
+                CaptureMode::Move => {
+                    inner_bc.add_var(
+                        cap.inner_id,
+                        cap.name.clone(),
+                        cap.ty.clone(),
+                        outer_mutable,
+                        ParamMode::Owned,
+                    );
+                }
+                CaptureMode::Copy => {
+                    inner_bc.add_var(
+                        cap.inner_id,
+                        cap.name.clone(),
+                        cap.ty.clone(),
+                        false,
+                        ParamMode::Owned,
+                    );
+                }
+                CaptureMode::Ref => {
+                    inner_bc.add_var(
+                        cap.inner_id,
+                        cap.name.clone(),
+                        cap.ty.clone(),
+                        false,
+                        ParamMode::Ref,
+                    );
+                }
+            }
+        }
+        let body_c = inner_bc.check_block(body)?;
+        let capture_end_drops = inner_bc.pop_scope_drops();
+        let inner_drop_flags = inner_bc.drop_flag_vars;
+        self.next_synth_id = inner_bc.next_synth_id;
+
+        Ok(CheckedExprKind::Spawn {
+            mono_id: 0,
+            captures: checked_captures,
+            body: body_c,
+            capture_end_drops,
+            drop_flag_vars: inner_drop_flags,
+        })
+    }
+
+    fn check_case(
+        &mut self,
+        scrutinee: &TypedExpr,
+        scrutinee_borrowed: bool,
+        scrutinee_var: Option<VarId>,
+        arms: &[TypedCaseArm],
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let mut scrutinee_moves_var = None;
+        let scrut_c = if scrutinee_borrowed {
+            if extract_typed_place(scrutinee).is_some() {
+                self.check_place_borrowed(scrutinee, false)?
+            } else {
+                self.check_expr_move(scrutinee)?
+            }
+        } else {
+            if let TypedExprKind::Var { id, .. } = &scrutinee.kind {
+                if !self.env.is_copy(&scrutinee.ty) {
+                    scrutinee_moves_var = Some(*id);
+                }
+            }
+            self.check_expr_move(scrutinee)?
+        };
+
+        if scrutinee_borrowed {
+            if let Some(vid) = scrutinee_var {
+                if let Some(vs) = self.vars.get_mut(&vid) {
+                    vs.frozen_depth += 1;
+                }
+            }
+        }
+
+        let base_vars = self.vars.clone();
+        let tracked_outer_ids: Vec<VarId> = base_vars.keys().copied().collect();
+
+        let mut arm_results = Vec::with_capacity(arms.len());
+        let mut post_states: Vec<Option<HashMap<VarId, VarState>>> = Vec::with_capacity(arms.len());
+
+        for arm in arms {
+            self.vars = base_vars.clone();
+            self.push_scope();
+            let cpat = self.bind_pattern(&arm.pattern, scrutinee_borrowed)?;
+            let cbody = self.check_expr_move(&arm.body)?;
+            let diverged = expr_diverges(&cbody);
+            let end_drops = if diverged {
+                self.scopes.pop();
+                Vec::new()
+            } else {
+                self.pop_scope_drops()
+            };
+
+            if diverged {
+                post_states.push(None);
+            } else {
+                post_states.push(Some(self.vars.clone()));
+            }
+            arm_results.push(CheckedCaseArm {
+                pattern: cpat,
+                body: cbody,
+                end_drops,
+                span: arm.span,
+            });
+        }
+
+        self.vars = base_vars;
+        let non_div: Vec<&HashMap<VarId, VarState>> =
+            post_states.iter().filter_map(|s| s.as_ref()).collect();
+
+        if !non_div.is_empty() {
+            for id in tracked_outer_ids {
+                let mut any_owned = false;
+                let mut any_moved_span: Option<Span> = None;
+                let mut all_moved = true;
+
+                for st_map in &non_div {
+                    if let Some(vs) = st_map.get(&id) {
+                        match vs.state {
+                            OwnershipState::Owned => {
+                                any_owned = true;
+                                all_moved = false;
+                            }
+                            OwnershipState::Moved(sp) => {
+                                if any_moved_span.is_none() {
+                                    any_moved_span = Some(sp);
+                                }
+                            }
+                            OwnershipState::MaybeMoved(sp) => {
+                                all_moved = false;
+                                if any_moved_span.is_none() {
+                                    any_moved_span = Some(sp);
+                                }
+                            }
+                            OwnershipState::SharedBorrow | OwnershipState::MutBorrow => {
+                                all_moved = false;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(vs) = self.vars.get_mut(&id) {
+                    if all_moved {
+                        if let Some(sp) = any_moved_span {
+                            vs.state = OwnershipState::Moved(sp);
+                        }
+                    } else if any_owned && any_moved_span.is_some() {
+                        vs.state = OwnershipState::MaybeMoved(any_moved_span.unwrap());
+                        self.drop_flag_vars.insert(id);
+                    } else if let Some(sp) = any_moved_span {
+                        if matches!(vs.state, OwnershipState::Owned | OwnershipState::MaybeMoved(_)) {
+                            vs.state = OwnershipState::MaybeMoved(sp);
+                            self.drop_flag_vars.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if scrutinee_borrowed {
+            if let Some(vid) = scrutinee_var {
+                if let Some(vs) = self.vars.get_mut(&vid) {
+                    vs.frozen_depth = vs.frozen_depth.saturating_sub(1);
+                }
+            }
+        }
+
+        Ok(CheckedExprKind::Case {
+            scrutinee: Box::new(scrut_c),
+            scrutinee_borrowed,
+            scrutinee_moves_var,
+            arms: arm_results,
+        })
+    }
+
+    fn bind_pattern(&mut self, pat: &TypedPattern, borrowed: bool) -> Result<CheckedPattern, Diagnostic> {
+        let kind = match &pat.kind {
+            TypedPatternKind::Wildcard => {
+                let drop_temp_id = if !borrowed && !self.env.is_copy(&pat.ty) {
+                    Some(self.fresh_synth_id())
+                } else {
+                    None
+                };
+                CheckedPatternKind::Wildcard { drop_temp_id }
+            }
+            TypedPatternKind::Var { id, name, mode } => {
+                self.add_var(*id, name.clone(), pat.ty.clone(), false, *mode);
+                CheckedPatternKind::Var {
+                    id: *id,
+                    name: name.clone(),
+                    mode: *mode,
+                }
+            }
+            TypedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
+            TypedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
+            TypedPatternKind::Nil => CheckedPatternKind::Nil,
+            TypedPatternKind::Constructor {
+                type_name,
+                type_args,
+                variant_idx,
+                variant_name,
+                args,
+                borrowed: pat_borrowed,
+            } => {
+                let mut cargs = Vec::with_capacity(args.len());
+                for a in args {
+                    cargs.push(self.bind_pattern(a, *pat_borrowed)?);
+                }
+                CheckedPatternKind::Constructor {
+                    type_name: type_name.clone(),
+                    type_args: type_args.clone(),
+                    variant_idx: *variant_idx,
+                    variant_name: variant_name.clone(),
+                    args: cargs,
+                    borrowed: *pat_borrowed,
+                }
+            }
+        };
+        Ok(CheckedPattern {
+            kind,
+            ty: pat.ty.clone(),
+            span: pat.span,
+        })
+    }
+}
+
+fn expr_diverges(expr: &CheckedExpr) -> bool {
+    match &expr.kind {
+        CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => block_diverges(b),
+        CheckedExprKind::Case { arms, .. } => arms.iter().all(|a| expr_diverges(&a.body)),
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &CheckedBlock) -> bool {
+    for s in &block.stmts {
+        if matches!(
+            s,
+            CheckedStmt::Return { .. } | CheckedStmt::Break { .. } | CheckedStmt::Continue { .. }
+        ) {
+            return true;
+        }
+    }
+    if let Some(t) = &block.tail {
+        expr_diverges(t)
+    } else {
+        false
+    }
+}

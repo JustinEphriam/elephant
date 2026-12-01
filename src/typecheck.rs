@@ -1,0 +1,2589 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::*;
+use crate::span::{Diagnostic, Span};
+use crate::types::*;
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    type_params: Vec<String>,
+    params: Vec<(ParamMode, Type)>,
+    ret_type: Type,
+    builtin: Option<BuiltinFn>,
+    require_copy_param: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct BindingInfo {
+    id: VarId,
+    ty: Type,
+    mode: ParamMode,
+}
+
+struct Unifier {
+    next_var: u32,
+    bindings: HashMap<u32, Type>,
+}
+
+impl Unifier {
+    fn new() -> Self {
+        Self {
+            next_var: 0,
+            bindings: HashMap::new(),
+        }
+    }
+
+    fn fresh_var(&mut self) -> Type {
+        let id = self.next_var;
+        self.next_var += 1;
+        Type::Var(id)
+    }
+
+    fn resolve(&mut self, ty: &Type) -> Type {
+        match ty {
+            Type::Var(id) => {
+                if let Some(bound) = self.bindings.get(id).cloned() {
+                    let r = self.resolve(&bound);
+                    self.bindings.insert(*id, r.clone());
+                    r
+                } else {
+                    Type::Var(*id)
+                }
+            }
+            Type::Vec(inner) => Type::Vec(Box::new(self.resolve(inner))),
+            Type::Box(inner) => Type::Box(Box::new(self.resolve(inner))),
+            Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
+            Type::Chan(inner) => Type::Chan(Box::new(self.resolve(inner))),
+            Type::Adt { name, args } => Type::Adt {
+                name: name.clone(),
+                args: args.iter().map(|a| self.resolve(a)).collect(),
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    fn occurs(&mut self, var_id: u32, ty: &Type) -> bool {
+        let r = self.resolve(ty);
+        match r {
+            Type::Var(id) => id == var_id,
+            Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+                self.occurs(var_id, &inner)
+            }
+            Type::Map(k, v) => self.occurs(var_id, &k) || self.occurs(var_id, &v),
+            Type::Adt { args, .. } => args.iter().any(|a| self.occurs(var_id, a)),
+            _ => false,
+        }
+    }
+
+    fn unify(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        let ra = self.resolve(a);
+        let rb = self.resolve(b);
+        match (ra, rb) {
+            (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
+            (Type::Var(x), other) => {
+                if self.occurs(x, &other) {
+                    return Err(Diagnostic::new(
+                        format!("infinite type detected unifying ?t{} with {}", x, other.display()),
+                        span,
+                    ));
+                }
+                self.bindings.insert(x, other);
+                Ok(())
+            }
+            (other, Type::Var(y)) => {
+                if self.occurs(y, &other) {
+                    return Err(Diagnostic::new(
+                        format!("infinite type detected unifying {} with ?t{}", other.display(), y),
+                        span,
+                    ));
+                }
+                self.bindings.insert(y, other);
+                Ok(())
+            }
+            (Type::Int, Type::Int)
+            | (Type::Float, Type::Float)
+            | (Type::Bool, Type::Bool)
+            | (Type::Nil, Type::Nil)
+            | (Type::String, Type::String)
+            | (Type::WaitGroup, Type::WaitGroup) => Ok(()),
+            (Type::Param(p1), Type::Param(p2)) if p1 == p2 => Ok(()),
+            (Type::Vec(i1), Type::Vec(i2)) => self.unify(&i1, &i2, span),
+            (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
+            (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
+            (Type::Chan(i1), Type::Chan(i2)) => self.unify(&i1, &i2, span),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                self.unify(&k1, &k2, span)?;
+                self.unify(&v1, &v2, span)
+            }
+            (
+                Type::Adt { name: n1, args: a1 },
+                Type::Adt { name: n2, args: a2 },
+            ) if n1 == n2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y, span)?;
+                }
+                Ok(())
+            }
+            (x, y) => Err(Diagnostic::new(
+                format!("type mismatch: expected `{}`, found `{}`", x.display(), y.display()),
+                span,
+            )),
+        }
+    }
+}
+
+pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
+    let mut env = TypeEnv::new();
+
+    for td in &module.types {
+        if env.types.contains_key(&td.name)
+            || matches!(
+                td.name.as_str(),
+                "Int"
+                    | "Float"
+                    | "Bool"
+                    | "Nil"
+                    | "String"
+                    | "Vec"
+                    | "Box"
+                    | "Map"
+                    | "Thread"
+                    | "Chan"
+                    | "WaitGroup"
+            )
+        {
+            return Err(Diagnostic::new(
+                format!("type `{}` is already defined", td.name),
+                td.span,
+            ));
+        }
+        let mut seen_params = HashSet::new();
+        for p in &td.type_params {
+            if !seen_params.insert(p.clone()) {
+                return Err(Diagnostic::new(
+                    format!("duplicate type parameter `{}` in type `{}`", p, td.name),
+                    td.span,
+                ));
+            }
+        }
+        env.types.insert(
+            td.name.clone(),
+            TypeSig {
+                name: td.name.clone(),
+                type_params: td.type_params.clone(),
+                variants: Vec::new(),
+                span: td.span,
+            },
+        );
+    }
+
+    for td in &module.types {
+        let param_set: HashSet<String> = td.type_params.iter().cloned().collect();
+        let mut variants = Vec::new();
+        for v in &td.variants {
+            if env.constructors.contains_key(&v.name) {
+                return Err(Diagnostic::new(
+                    format!("constructor `{}` is already defined", v.name),
+                    v.span,
+                ));
+            }
+            let mut field_names = Vec::new();
+            let mut fields = Vec::new();
+            let mut seen_fields = HashSet::new();
+            for f in &v.fields {
+                if let Some(fnm) = &f.name {
+                    if !seen_fields.insert(fnm.clone()) {
+                        return Err(Diagnostic::new(
+                            format!("duplicate field `{}` in variant `{}`", fnm, v.name),
+                            f.span,
+                        ));
+                    }
+                }
+                field_names.push(f.name.clone());
+                fields.push(resolve_type_expr(&f.ty, &env, &param_set)?);
+            }
+            let vidx = variants.len();
+            env.constructors.insert(v.name.clone(), (td.name.clone(), vidx));
+            variants.push(VariantSig {
+                name: v.name.clone(),
+                field_names,
+                fields,
+                span: v.span,
+            });
+        }
+        if let Some(sig) = env.types.get_mut(&td.name) {
+            sig.variants = variants;
+        }
+    }
+
+    env.check_no_direct_cycles()?;
+
+    for td in &module.types {
+        if let Some(sig) = env.types.get(&td.name) {
+            for v in &sig.variants {
+                for f in &v.fields {
+                    check_no_chan_of_thread(f, &env, v.span)?;
+                }
+            }
+        }
+    }
+
+    let mut fns: HashMap<String, FnSig> = HashMap::new();
+    register_builtins(&mut fns);
+
+    for f in &module.functions {
+        if fns.contains_key(&f.name) {
+            return Err(Diagnostic::new(
+                format!("function `{}` is already defined", f.name),
+                f.span,
+            ));
+        }
+        let mut type_params = Vec::new();
+        let mut type_param_set = HashSet::new();
+        for p in &f.params {
+            collect_type_params(&p.ty, &mut type_params, &mut type_param_set);
+        }
+        if let Some(ret) = &f.ret_type {
+            collect_type_params(ret, &mut type_params, &mut type_param_set);
+        }
+
+        let mut params = Vec::new();
+        for p in &f.params {
+            let ty = resolve_type_expr(&p.ty, &env, &type_param_set)?;
+            check_no_chan_of_thread(&ty, &env, p.span)?;
+            params.push((p.mode, ty));
+        }
+        let ret_type = match &f.ret_type {
+            Some(rt) => {
+                let ty = resolve_type_expr(rt, &env, &type_param_set)?;
+                check_no_chan_of_thread(&ty, &env, rt.span)?;
+                ty
+            }
+            None => Type::Nil,
+        };
+        fns.insert(
+            f.name.clone(),
+            FnSig {
+                type_params,
+                params,
+                ret_type,
+                builtin: None,
+                require_copy_param: None,
+            },
+        );
+    }
+
+    let mut checker = Checker {
+        env: &env,
+        fns: &fns,
+        unifier: Unifier::new(),
+        next_var_id: 1,
+        scopes: Vec::new(),
+        current_ret_type: Type::Nil,
+        copy_checks: Vec::new(),
+        map_key_checks: Vec::new(),
+        clone_checks: Vec::new(),
+        chan_elem_checks: Vec::new(),
+        scope_escape_checks: Vec::new(),
+        loop_depth: 0,
+        thread_scope_depth: None,
+        spawn_frames: Vec::new(),
+    };
+
+    let mut typed_fns = Vec::new();
+    for f in &module.functions {
+        let typed = checker.check_function(f)?;
+        typed_fns.push(typed);
+    }
+
+    Ok(TypedModule {
+        env,
+        functions: typed_fns,
+    })
+}
+
+fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let first = te.name.as_bytes().first().copied().unwrap_or(b'A');
+    if first.is_ascii_lowercase() && te.args.is_empty() && te.name != "Nil" {
+        if seen.insert(te.name.clone()) {
+            out.push(te.name.clone());
+        }
+    }
+    for a in &te.args {
+        collect_type_params(a, out, seen);
+    }
+}
+
+fn resolve_type_expr(
+    te: &TypeExpr,
+    env: &TypeEnv,
+    allowed_params: &HashSet<String>,
+) -> Result<Type, Diagnostic> {
+    if let Some(pkg) = &te.module {
+        return Err(Diagnostic::new(
+            format!("unknown package `{}` for type `{}`", pkg, te.name),
+            te.span,
+        ));
+    }
+    let first = te.name.as_bytes().first().copied().unwrap_or(b'A');
+    if first.is_ascii_lowercase() {
+        if !te.args.is_empty() {
+            return Err(Diagnostic::new(
+                format!("type parameter `{}` cannot take type arguments", te.name),
+                te.span,
+            ));
+        }
+        if allowed_params.contains(&te.name) {
+            return Ok(Type::Param(te.name.clone()));
+        }
+        return Err(Diagnostic::new(
+            format!("unknown type parameter `{}`", te.name),
+            te.span,
+        ));
+    }
+
+    match te.name.as_str() {
+        "Int" => expect_arity(te, 0).map(|_| Type::Int),
+        "Float" => expect_arity(te, 0).map(|_| Type::Float),
+        "Bool" => expect_arity(te, 0).map(|_| Type::Bool),
+        "Nil" => expect_arity(te, 0).map(|_| Type::Nil),
+        "String" => expect_arity(te, 0).map(|_| Type::String),
+        "WaitGroup" => expect_arity(te, 0).map(|_| Type::WaitGroup),
+        "Vec" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            Ok(Type::Vec(Box::new(inner)))
+        }
+        "Box" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            Ok(Type::Box(Box::new(inner)))
+        }
+        "Thread" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            Ok(Type::Thread(Box::new(inner)))
+        }
+        "Chan" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            Ok(Type::Chan(Box::new(inner)))
+        }
+        "Map" => {
+            expect_arity(te, 2)?;
+            let key = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            let val = resolve_type_expr(&te.args[1], env, allowed_params)?;
+            if !matches!(key, Type::String | Type::Int | Type::Param(_)) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Map` key type must be `String` or `Int`, found `{}`",
+                        key.display()
+                    ),
+                    te.args[0].span,
+                ));
+            }
+            Ok(Type::Map(Box::new(key), Box::new(val)))
+        }
+        name => {
+            let sig = env.types.get(name).ok_or_else(|| {
+                Diagnostic::new(format!("unknown type `{}`", name), te.span)
+            })?;
+            expect_arity(te, sig.type_params.len())?;
+            let mut args = Vec::new();
+            for a in &te.args {
+                args.push(resolve_type_expr(a, env, allowed_params)?);
+            }
+            Ok(Type::Adt {
+                name: name.to_string(),
+                args,
+            })
+        }
+    }
+}
+
+fn expect_arity(te: &TypeExpr, expected: usize) -> Result<(), Diagnostic> {
+    if te.args.len() != expected {
+        return Err(Diagnostic::new(
+            format!(
+                "type `{}` expects {} type argument(s), found {}",
+                te.name,
+                expected,
+                te.args.len()
+            ),
+            te.span,
+        ));
+    }
+    Ok(())
+}
+
+fn register_builtins(fns: &mut HashMap<String, FnSig>) {
+    let a = || Type::Param("a".into());
+    let k = || Type::Param("k".into());
+    let v = || Type::Param("v".into());
+    let vec_a = || Type::Vec(Box::new(a()));
+    let vec_k = || Type::Vec(Box::new(k()));
+    let box_a = || Type::Box(Box::new(a()));
+    let thread_a = || Type::Thread(Box::new(a()));
+    let chan_a = || Type::Chan(Box::new(a()));
+    let map_kv = || Type::Map(Box::new(k()), Box::new(v()));
+    let opt = |t: Type| Type::Adt {
+        name: "Option".into(),
+        args: vec![t],
+    };
+    let res = |ok: Type, err: Type| Type::Adt {
+        name: "Result".into(),
+        args: vec![ok, err],
+    };
+
+    let mut add = |name: &str,
+                   type_params: Vec<&str>,
+                   params: Vec<(ParamMode, Type)>,
+                   ret_type: Type,
+                   kind: BuiltinFn,
+                   require_copy_param: Option<usize>| {
+        fns.insert(
+            name.into(),
+            FnSig {
+                type_params: type_params.into_iter().map(String::from).collect(),
+                params,
+                ret_type,
+                builtin: Some(kind),
+                require_copy_param,
+            },
+        );
+    };
+
+    add("clone", vec!["a"], vec![(ParamMode::Ref, a())], a(), BuiltinFn::Clone, None);
+
+    add("vec.new", vec!["a"], vec![], vec_a(), BuiltinFn::VecNew, None);
+    add(
+        "vec.push",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, a())],
+        Type::Nil,
+        BuiltinFn::VecPush,
+        None,
+    );
+    add(
+        "vec.with",
+        vec!["a"],
+        vec![(ParamMode::Owned, vec_a()), (ParamMode::Owned, a())],
+        vec_a(),
+        BuiltinFn::VecWith,
+        None,
+    );
+    add(
+        "vec.pop",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a())],
+        opt(a()),
+        BuiltinFn::VecPop,
+        None,
+    );
+    add(
+        "vec.len",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a())],
+        Type::Int,
+        BuiltinFn::VecLen,
+        None,
+    );
+    add(
+        "vec.get",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a()), (ParamMode::Owned, Type::Int)],
+        opt(a()),
+        BuiltinFn::VecGet,
+        Some(0),
+    );
+    add(
+        "vec.get_clone",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a()), (ParamMode::Owned, Type::Int)],
+        opt(a()),
+        BuiltinFn::VecGetClone,
+        None,
+    );
+    add(
+        "vec.set",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, vec_a()),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, a()),
+        ],
+        Type::Nil,
+        BuiltinFn::VecSet,
+        None,
+    );
+
+    add(
+        "box.new",
+        vec!["a"],
+        vec![(ParamMode::Owned, a())],
+        box_a(),
+        BuiltinFn::BoxNew,
+        None,
+    );
+    add(
+        "box.unbox",
+        vec!["a"],
+        vec![(ParamMode::Owned, box_a())],
+        a(),
+        BuiltinFn::BoxUnbox,
+        None,
+    );
+
+    add("str.len", vec![], vec![(ParamMode::Ref, Type::String)], Type::Int, BuiltinFn::StrLen, None);
+    add(
+        "str.concat",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        Type::String,
+        BuiltinFn::StrConcat,
+        None,
+    );
+    add(
+        "str.eq",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::StrEq,
+        None,
+    );
+    add(
+        "str.push",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Ref, Type::String)],
+        Type::Nil,
+        BuiltinFn::StrPush,
+        None,
+    );
+    add(
+        "str.byte_at",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::Int)],
+        opt(Type::Int),
+        BuiltinFn::StrByteAt,
+        None,
+    );
+    add(
+        "str.slice",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::String,
+        BuiltinFn::StrSlice,
+        None,
+    );
+    add(
+        "str.push_byte",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::StrPushByte,
+        None,
+    );
+    add(
+        "str.count_byte",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::Int)],
+        Type::Int,
+        BuiltinFn::StrCountByte,
+        None,
+    );
+    add(
+        "str.find_byte",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::Int,
+        BuiltinFn::StrFindByte,
+        None,
+    );
+    add(
+        "str.find_sub",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::Int,
+        BuiltinFn::StrFindSub,
+        None,
+    );
+    add(
+        "str.eq_slice",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Ref, Type::String),
+        ],
+        Type::Bool,
+        BuiltinFn::StrEqSlice,
+        None,
+    );
+    add(
+        "str.to_lower",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::String,
+        BuiltinFn::StrToLower,
+        None,
+    );
+    add(
+        "str.with_capacity",
+        vec![],
+        vec![(ParamMode::Owned, Type::Int)],
+        Type::String,
+        BuiltinFn::StrWithCapacity,
+        None,
+    );
+    add(
+        "str.eq_slices",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::Bool,
+        BuiltinFn::StrEqSlices,
+        None,
+    );
+
+    add("io.println", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoPrintln, None);
+    add("io.print", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoPrint, None);
+    add("io.eprintln", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoEprintln, None);
+    add("io.println_int", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::IoPrintlnInt, None);
+
+    add("int.to_string", vec![], vec![(ParamMode::Owned, Type::Int)], Type::String, BuiltinFn::IntToString, None);
+    add("int.to_float", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Float, BuiltinFn::IntToFloat, None);
+    add("float.to_string", vec![], vec![(ParamMode::Owned, Type::Float)], Type::String, BuiltinFn::FloatToString, None);
+    add(
+        "float.format",
+        vec![],
+        vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Int)],
+        Type::String,
+        BuiltinFn::FloatFormat,
+        None,
+    );
+    add("bool.to_string", vec![], vec![(ParamMode::Owned, Type::Bool)], Type::String, BuiltinFn::BoolToString, None);
+    add(
+        "int.parse",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        res(Type::Int, Type::String),
+        BuiltinFn::IntParse,
+        None,
+    );
+    add(
+        "float.parse",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        res(Type::Float, Type::String),
+        BuiltinFn::FloatParse,
+        None,
+    );
+
+    add(
+        "fs.read_file",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        res(Type::String, Type::String),
+        BuiltinFn::FsReadFile,
+        None,
+    );
+    add(
+        "fs.read_file_into",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Mut, Type::String)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsReadFileInto,
+        None,
+    );
+    add(
+        "fs.write_file",
+        vec![],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsWriteFile,
+        None,
+    );
+    add(
+        "fs.exists",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::FsExists,
+        None,
+    );
+    add(
+        "fs.is_dir",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::FsIsDir,
+        None,
+    );
+    add(
+        "fs.is_real_dir",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::Bool,
+        BuiltinFn::FsIsRealDir,
+        None,
+    );
+    add(
+        "fs.list_dir",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        res(Type::Vec(Box::new(Type::String)), Type::String),
+        BuiltinFn::FsListDir,
+        None,
+    );
+    add(
+        "fs.read_dir",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        res(
+            Type::Vec(Box::new(Type::Adt {
+                name: "DirEntry".into(),
+                args: vec![],
+            })),
+            Type::String,
+        ),
+        BuiltinFn::FsReadDir,
+        None,
+    );
+    add("time.now_secs", vec![], vec![], Type::Float, BuiltinFn::TimeNowSecs, None);
+
+    add(
+        "os.args",
+        vec![],
+        vec![],
+        Type::Vec(Box::new(Type::String)),
+        BuiltinFn::OsArgs,
+        None,
+    );
+    add(
+        "os.exec",
+        vec![],
+        vec![
+            (ParamMode::Ref, Type::String),
+            (ParamMode::Ref, Type::Vec(Box::new(Type::String))),
+        ],
+        res(Type::Int, Type::String),
+        BuiltinFn::OsExec,
+        None,
+    );
+    add("os.exit", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::OsExit, None);
+
+    add("map.new", vec!["k", "v"], vec![], map_kv(), BuiltinFn::MapNew, None);
+    add(
+        "map.set",
+        vec!["k", "v"],
+        vec![
+            (ParamMode::Mut, map_kv()),
+            (ParamMode::Owned, k()),
+            (ParamMode::Owned, v()),
+        ],
+        Type::Nil,
+        BuiltinFn::MapSet,
+        None,
+    );
+    add(
+        "map.has",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv()), (ParamMode::Ref, k())],
+        Type::Bool,
+        BuiltinFn::MapHas,
+        None,
+    );
+    add(
+        "map.get",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv()), (ParamMode::Ref, k())],
+        opt(v()),
+        BuiltinFn::MapGet,
+        Some(1),
+    );
+    add(
+        "map.get_clone",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv()), (ParamMode::Ref, k())],
+        opt(v()),
+        BuiltinFn::MapGetClone,
+        None,
+    );
+    add(
+        "map.remove",
+        vec!["k", "v"],
+        vec![(ParamMode::Mut, map_kv()), (ParamMode::Ref, k())],
+        opt(v()),
+        BuiltinFn::MapRemove,
+        None,
+    );
+    add(
+        "map.len",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv())],
+        Type::Int,
+        BuiltinFn::MapLen,
+        None,
+    );
+    add(
+        "map.keys",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv())],
+        vec_k(),
+        BuiltinFn::MapKeys,
+        None,
+    );
+
+    add(
+        "thread.join",
+        vec!["a"],
+        vec![(ParamMode::Owned, thread_a())],
+        a(),
+        BuiltinFn::ThreadJoin,
+        None,
+    );
+    add(
+        "thread.cpu_count",
+        vec![],
+        vec![],
+        Type::Int,
+        BuiltinFn::ThreadCpuCount,
+        None,
+    );
+
+    add(
+        "chan.new",
+        vec!["a"],
+        vec![(ParamMode::Owned, Type::Int)],
+        chan_a(),
+        BuiltinFn::ChanNew,
+        None,
+    );
+    add(
+        "chan.unbounded",
+        vec!["a"],
+        vec![],
+        chan_a(),
+        BuiltinFn::ChanUnbounded,
+        None,
+    );
+    add(
+        "chan.send",
+        vec!["a"],
+        vec![(ParamMode::Ref, chan_a()), (ParamMode::Owned, a())],
+        Type::Bool,
+        BuiltinFn::ChanSend,
+        None,
+    );
+    add(
+        "chan.recv",
+        vec!["a"],
+        vec![(ParamMode::Ref, chan_a())],
+        opt(a()),
+        BuiltinFn::ChanRecv,
+        None,
+    );
+    add(
+        "chan.close",
+        vec!["a"],
+        vec![(ParamMode::Ref, chan_a())],
+        Type::Nil,
+        BuiltinFn::ChanClose,
+        None,
+    );
+
+    add(
+        "wg.new",
+        vec![],
+        vec![],
+        Type::WaitGroup,
+        BuiltinFn::WgNew,
+        None,
+    );
+    add(
+        "wg.add",
+        vec![],
+        vec![(ParamMode::Ref, Type::WaitGroup), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::WgAdd,
+        None,
+    );
+    add(
+        "wg.done",
+        vec![],
+        vec![(ParamMode::Ref, Type::WaitGroup)],
+        Type::Nil,
+        BuiltinFn::WgDone,
+        None,
+    );
+    add(
+        "wg.wait",
+        vec![],
+        vec![(ParamMode::Ref, Type::WaitGroup)],
+        Type::Nil,
+        BuiltinFn::WgWait,
+        None,
+    );
+}
+
+struct SpawnFrame {
+    base_scope_depth: usize,
+    enclosing_thread_scope_depth: Option<usize>,
+    captures: Vec<TypedSpawnCapture>,
+    captured_map: HashMap<VarId, BindingInfo>,
+}
+
+struct Checker<'a> {
+    env: &'a TypeEnv,
+    fns: &'a HashMap<String, FnSig>,
+    unifier: Unifier,
+    next_var_id: u32,
+    scopes: Vec<HashMap<String, BindingInfo>>,
+    current_ret_type: Type,
+    copy_checks: Vec<(Type, Span, &'static str)>,
+    map_key_checks: Vec<(Type, Span)>,
+    clone_checks: Vec<(Type, Span)>,
+    chan_elem_checks: Vec<(Type, Span)>,
+    scope_escape_checks: Vec<(Type, Span, &'static str)>,
+    loop_depth: usize,
+    thread_scope_depth: Option<usize>,
+    spawn_frames: Vec<SpawnFrame>,
+}
+
+impl<'a> Checker<'a> {
+    fn fresh_var_id(&mut self) -> VarId {
+        let id = VarId(self.next_var_id);
+        self.next_var_id += 1;
+        id
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn insert_binding(&mut self, name: String, info: BindingInfo) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, info);
+        }
+    }
+
+    fn lookup_binding_with_depth(&self, name: &str) -> Option<(usize, BindingInfo)> {
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some((idx, info.clone()));
+            }
+        }
+        None
+    }
+
+    fn lookup_or_capture_binding(&mut self, name: &str, span: Span) -> Option<BindingInfo> {
+        let (decl_idx, orig_info) = self.lookup_binding_with_depth(name)?;
+        if self.spawn_frames.is_empty() {
+            return Some(orig_info);
+        }
+        let mut cur_info = orig_info;
+        let mut cur_origin_depth = decl_idx;
+        let frame_count = self.spawn_frames.len();
+        for fi in 0..frame_count {
+            let base_depth = self.spawn_frames[fi].base_scope_depth;
+            if cur_origin_depth >= base_depth {
+                continue;
+            }
+            if let Some(existing) = self.spawn_frames[fi].captured_map.get(&cur_info.id).cloned() {
+                cur_info = existing;
+                cur_origin_depth = base_depth;
+                continue;
+            }
+            let resolved_ty = self.unifier.resolve(&cur_info.ty);
+            let is_copy = self.env.is_copy(&resolved_ty);
+            let can_ref = self.spawn_frames[fi]
+                .enclosing_thread_scope_depth
+                .is_some_and(|tsd| cur_origin_depth < tsd);
+            let (capture_mode, inner_mode) = if is_copy {
+                (CaptureMode::Copy, ParamMode::Owned)
+            } else if can_ref {
+                (CaptureMode::Ref, ParamMode::Ref)
+            } else {
+                (CaptureMode::Move, ParamMode::Owned)
+            };
+            let inner_id = self.fresh_var_id();
+            let cap = TypedSpawnCapture {
+                outer_id: cur_info.id,
+                inner_id,
+                name: name.to_string(),
+                ty: cur_info.ty.clone(),
+                outer_mode: cur_info.mode,
+                capture_mode,
+                span,
+            };
+            let inner_info = BindingInfo {
+                id: inner_id,
+                ty: cur_info.ty.clone(),
+                mode: inner_mode,
+            };
+            self.spawn_frames[fi].captures.push(cap);
+            self.spawn_frames[fi]
+                .captured_map
+                .insert(cur_info.id, inner_info.clone());
+            cur_info = inner_info;
+            cur_origin_depth = base_depth;
+        }
+        Some(cur_info)
+    }
+
+    fn check_function(&mut self, f: &FnDef) -> Result<TypedFn, Diagnostic> {
+        self.unifier = Unifier::new();
+        self.scopes.clear();
+        self.copy_checks.clear();
+        self.map_key_checks.clear();
+        self.clone_checks.clear();
+        self.chan_elem_checks.clear();
+        self.scope_escape_checks.clear();
+        self.loop_depth = 0;
+        self.thread_scope_depth = None;
+        self.spawn_frames.clear();
+
+        let sig = self.fns.get(&f.name).unwrap().clone();
+        self.current_ret_type = sig.ret_type.clone();
+        self.push_scope();
+
+        let mut typed_params = Vec::new();
+        let mut param_names = HashSet::new();
+        for (p, (mode, ty)) in f.params.iter().zip(sig.params.iter()) {
+            if !param_names.insert(p.name.clone()) {
+                return Err(Diagnostic::new(
+                    format!("duplicate parameter `{}`", p.name),
+                    p.span,
+                ));
+            }
+            let id = self.fresh_var_id();
+            self.insert_binding(
+                p.name.clone(),
+                BindingInfo {
+                    id,
+                    ty: ty.clone(),
+                    mode: *mode,
+                },
+            );
+            typed_params.push(TypedParam {
+                id,
+                name: p.name.clone(),
+                mode: *mode,
+                ty: ty.clone(),
+                span: p.span,
+            });
+        }
+
+        let mut body = self.check_block(&f.body, Some(&sig.ret_type))?;
+        self.pop_scope();
+
+        for (ty, span, fn_name) in self.copy_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if matches!(resolved, Type::Var(_)) {
+                return Err(Diagnostic::new(
+                    "cannot infer element type here; add a type annotation",
+                    span,
+                ));
+            }
+            if !self.env.is_copy(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`{}` requires a Copy value type, but `{}` is an owned Move type; use `get_clone` instead",
+                        fn_name,
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (kty, span) in self.map_key_checks.clone() {
+            let resolved = self.unifier.resolve(&kty);
+            if matches!(resolved, Type::Var(_)) {
+                return Err(Diagnostic::new(
+                    "cannot infer `Map` key type here; add a type annotation",
+                    span,
+                ));
+            }
+            if !matches!(resolved, Type::String | Type::Int | Type::Param(_)) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Map` key type must be `String` or `Int`, found `{}`",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.clone_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if self.env.contains_thread(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot `clone` value of type `{}` containing `Thread`; threads represent unique join handles",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.chan_elem_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if self.env.contains_thread(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Chan` cannot hold values of type `{}` containing `Thread`",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span, label) in self.scope_escape_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if self.env.contains_thread(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "{} of type `{}` cannot contain `Thread` and escape `thread.scope`",
+                        label,
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        self.resolve_block(&mut body)?;
+
+        Ok(TypedFn {
+            is_pub: f.is_pub,
+            name: f.name.clone(),
+            type_params: sig.type_params,
+            params: typed_params,
+            ret_type: sig.ret_type,
+            body,
+            span: f.span,
+        })
+    }
+
+    fn check_block(
+        &mut self,
+        block: &Block,
+        expected: Option<&Type>,
+    ) -> Result<TypedBlock, Diagnostic> {
+        self.push_scope();
+        let mut stmts = Vec::new();
+        for s in &block.stmts {
+            stmts.push(self.check_stmt(s)?);
+        }
+
+        let (tail, ty) = if let Some(tail_expr) = &block.tail {
+            let te = self.check_expr(tail_expr)?;
+            if let Some(exp) = expected {
+                self.unifier.unify(exp, &te.ty, te.span)?;
+            }
+            let ty = self.unifier.resolve(&te.ty);
+            (Some(Box::new(te)), ty)
+        } else {
+            if let Some(exp) = expected {
+                self.unifier.unify(exp, &Type::Nil, block.span)?;
+            }
+            (None, Type::Nil)
+        };
+
+        self.pop_scope();
+        Ok(TypedBlock {
+            stmts,
+            tail,
+            ty,
+            span: block.span,
+        })
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Result<TypedStmt, Diagnostic> {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let mut val = self.check_expr(value)?;
+                self.reject_raw_borrow_expr(&val)?;
+                if let Some(te) = ty {
+                    let mut allowed = HashSet::new();
+                    let ann = resolve_type_expr_in_fn(te, self.env, &mut allowed)?;
+                    self.unifier.unify(&ann, &val.ty, *span)?;
+                }
+                val.ty = self.unifier.resolve(&val.ty);
+                check_no_chan_of_thread(&val.ty, self.env, *span)?;
+                let id = self.fresh_var_id();
+                self.insert_binding(
+                    name.clone(),
+                    BindingInfo {
+                        id,
+                        ty: val.ty.clone(),
+                        mode: ParamMode::Owned,
+                    },
+                );
+                Ok(TypedStmt::Let {
+                    id,
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: val.ty.clone(),
+                    value: val,
+                    span: *span,
+                })
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let info = self
+                    .lookup_or_capture_binding(&target.root, target.span)
+                    .ok_or_else(|| {
+                        Diagnostic::new(format!("undefined variable `{}`", target.root), target.span)
+                    })?;
+                if info.mode == ParamMode::Ref {
+                    return Err(Diagnostic::new(
+                        format!("cannot mutate through shared `&` borrow `{}`", target.root),
+                        *span,
+                    ));
+                }
+                let mut cur_ty = self.unifier.resolve(&info.ty);
+                let mut steps = Vec::with_capacity(target.fields.len());
+                for field_name in &target.fields {
+                    let (field_idx, field_ty) =
+                        self.env.lookup_record_field(&cur_ty, field_name, target.span)?;
+                    let resolved_fty = self.unifier.resolve(&field_ty);
+                    steps.push(FieldStep {
+                        field_idx,
+                        field_name: field_name.clone(),
+                        field_ty: resolved_fty.clone(),
+                    });
+                    cur_ty = resolved_fty;
+                }
+                let val = self.check_expr(value)?;
+                self.reject_raw_borrow_expr(&val)?;
+                self.unifier.unify(&cur_ty, &val.ty, val.span)?;
+                Ok(TypedStmt::Assign {
+                    target_id: info.id,
+                    target_name: target.root.clone(),
+                    root_mode: info.mode,
+                    fields: steps,
+                    value: val,
+                    span: *span,
+                })
+            }
+            Stmt::While { cond, body, span } => {
+                let cond_t = self.check_expr(cond)?;
+                self.unifier.unify(&Type::Bool, &cond_t.ty, cond_t.span)?;
+                self.loop_depth += 1;
+                let body_res = self.check_block(body, Some(&Type::Nil));
+                self.loop_depth -= 1;
+                let body_t = body_res?;
+                Ok(TypedStmt::While {
+                    cond: cond_t,
+                    body: body_t,
+                    span: *span,
+                })
+            }
+            Stmt::Break(span) => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        "`break` can only be used inside a `while` loop",
+                        *span,
+                    ));
+                }
+                Ok(TypedStmt::Break(*span))
+            }
+            Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        "`continue` can only be used inside a `while` loop",
+                        *span,
+                    ));
+                }
+                Ok(TypedStmt::Continue(*span))
+            }
+            Stmt::Return { value, span } => {
+                let expected = self.current_ret_type.clone();
+                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
+                    self.scope_escape_checks.push((
+                        expected.clone(),
+                        *span,
+                        "early `return` inside `thread.scope`",
+                    ));
+                }
+                let val_t = if let Some(expr) = value {
+                    let e = self.check_expr(expr)?;
+                    self.reject_raw_borrow_expr(&e)?;
+                    self.unifier.unify(&expected, &e.ty, e.span)?;
+                    Some(e)
+                } else {
+                    self.unifier.unify(&expected, &Type::Nil, *span)?;
+                    None
+                };
+                Ok(TypedStmt::Return {
+                    value: val_t,
+                    span: *span,
+                })
+            }
+            Stmt::Expr(expr) => {
+                let e = self.check_expr(expr)?;
+                Ok(TypedStmt::Expr(e))
+            }
+        }
+    }
+
+    fn reject_raw_borrow_expr(&mut self, expr: &TypedExpr) -> Result<(), Diagnostic> {
+        let resolved = self.unifier.resolve(&expr.ty);
+        if self.env.is_copy(&resolved) {
+            return Ok(());
+        }
+        match &expr.kind {
+            TypedExprKind::Var { name, mode, .. } if *mode != ParamMode::Owned => {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move owned value `{}` out of a `{}` borrow; use `clone(&{})` to make an owned copy",
+                        name,
+                        if *mode == ParamMode::Ref { "&" } else { "mut" },
+                        name
+                    ),
+                    expr.span,
+                ));
+            }
+            TypedExprKind::FieldAccess { field_name, .. } => {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move owned field `{}` out of record; borrow it with `&` or use `clone(&...)` or `case`",
+                        field_name
+                    ),
+                    expr.span,
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Int(v) => Ok(TypedExpr {
+                kind: TypedExprKind::Int(*v),
+                ty: Type::Int,
+                span: expr.span,
+            }),
+            ExprKind::Float(v) => Ok(TypedExpr {
+                kind: TypedExprKind::Float(*v),
+                ty: Type::Float,
+                span: expr.span,
+            }),
+            ExprKind::Bool(v) => Ok(TypedExpr {
+                kind: TypedExprKind::Bool(*v),
+                ty: Type::Bool,
+                span: expr.span,
+            }),
+            ExprKind::Nil => Ok(TypedExpr {
+                kind: TypedExprKind::Nil,
+                ty: Type::Nil,
+                span: expr.span,
+            }),
+            ExprKind::String(s) => Ok(TypedExpr {
+                kind: TypedExprKind::String(s.clone()),
+                ty: Type::String,
+                span: expr.span,
+            }),
+            ExprKind::Var(name) => {
+                let info = self.lookup_or_capture_binding(name, expr.span).ok_or_else(|| {
+                    Diagnostic::new(format!("undefined variable `{}`", name), expr.span)
+                })?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Var {
+                        id: info.id,
+                        name: name.clone(),
+                        mode: info.mode,
+                    },
+                    ty: info.ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Borrow { .. } => Err(Diagnostic::new(
+                "borrows (`&` / `mut`) can only appear as function call arguments or `case` scrutinees",
+                expr.span,
+            )),
+            ExprKind::Unary { op, expr: inner } => {
+                let inner_t = self.check_expr(inner)?;
+                match op {
+                    UnaryOp::Not => {
+                        self.unifier.unify(&Type::Bool, &inner_t.ty, inner_t.span)?;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Unary {
+                                op: *op,
+                                expr: Box::new(inner_t),
+                            },
+                            ty: Type::Bool,
+                            span: expr.span,
+                        })
+                    }
+                    UnaryOp::Neg => {
+                        let r = self.unifier.resolve(&inner_t.ty);
+                        match r {
+                            Type::Int | Type::Float => Ok(TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: *op,
+                                    expr: Box::new(inner_t),
+                                },
+                                ty: r,
+                                span: expr.span,
+                            }),
+                            _ => Err(Diagnostic::new(
+                                format!("cannot negate value of type `{}`", r.display()),
+                                expr.span,
+                            )),
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, expr.span),
+            ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
+            ExprKind::FieldAccess { target, field } => {
+                let target_t = self.check_expr(target)?;
+                let resolved_target = self.unifier.resolve(&target_t.ty);
+                let (field_idx, field_ty) =
+                    self.env.lookup_record_field(&resolved_target, field, expr.span)?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::FieldAccess {
+                        target: Box::new(target_t),
+                        field_idx,
+                        field_name: field.clone(),
+                    },
+                    ty: field_ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Constructor { module, name, args } => {
+                if let Some(pkg) = module {
+                    return Err(Diagnostic::new(
+                        format!("unknown package `{}` for constructor `{}`", pkg, name),
+                        expr.span,
+                    ));
+                }
+                self.check_constructor(name, args, expr.span)
+            }
+            ExprKind::Case { scrutinee, arms } => self.check_case(scrutinee, arms, expr.span),
+            ExprKind::Block(block) => {
+                let tb = self.check_block(block, None)?;
+                let ty = tb.ty.clone();
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Block(tb),
+                    ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Spawn(block) => {
+                let prev_ret = self.current_ret_type.clone();
+                let prev_loop = self.loop_depth;
+                let prev_ts = self.thread_scope_depth;
+                let spawn_ret = self.unifier.fresh_var();
+                self.current_ret_type = spawn_ret.clone();
+                self.loop_depth = 0;
+                self.thread_scope_depth = None;
+                self.spawn_frames.push(SpawnFrame {
+                    base_scope_depth: self.scopes.len(),
+                    enclosing_thread_scope_depth: prev_ts,
+                    captures: Vec::new(),
+                    captured_map: HashMap::new(),
+                });
+                let body_res = self.check_block(block, Some(&spawn_ret));
+                let frame = self.spawn_frames.pop().unwrap();
+                self.current_ret_type = prev_ret;
+                self.loop_depth = prev_loop;
+                self.thread_scope_depth = prev_ts;
+                let body = body_res?;
+                let ret_resolved = self.unifier.resolve(&spawn_ret);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Spawn {
+                        captures: frame.captures,
+                        body,
+                    },
+                    ty: Type::Thread(Box::new(ret_resolved)),
+                    span: expr.span,
+                })
+            }
+            ExprKind::ThreadScope(block) => {
+                let prev_ts = self.thread_scope_depth;
+                self.thread_scope_depth = Some(self.scopes.len());
+                let body_res = self.check_block(block, None);
+                self.thread_scope_depth = prev_ts;
+                let tb = body_res?;
+                let ty = tb.ty.clone();
+                self.scope_escape_checks.push((
+                    ty.clone(),
+                    expr.span,
+                    "`thread.scope` result",
+                ));
+                Ok(TypedExpr {
+                    kind: TypedExprKind::ThreadScope { body: tb },
+                    ty,
+                    span: expr.span,
+                })
+            }
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let lhs_t = self.check_expr(lhs)?;
+        let rhs_t = self.check_expr(rhs)?;
+
+        match op {
+            BinaryOp::Concat => {
+                self.unifier.unify(&Type::String, &lhs_t.ty, lhs_t.span)?;
+                self.unifier.unify(&Type::String, &rhs_t.ty, rhs_t.span)?;
+                let lhs_mode = classify_auto_borrow(&lhs_t);
+                let rhs_mode = classify_auto_borrow(&rhs_t);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: Some(lhs_mode),
+                        rhs_borrow: Some(rhs_mode),
+                    },
+                    ty: Type::String,
+                    span,
+                })
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                self.unifier.unify(&Type::Bool, &lhs_t.ty, lhs_t.span)?;
+                self.unifier.unify(&Type::Bool, &rhs_t.ty, rhs_t.span)?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: None,
+                        rhs_borrow: None,
+                    },
+                    ty: Type::Bool,
+                    span,
+                })
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
+                let r = self.unifier.resolve(&lhs_t.ty);
+                match r {
+                    Type::Int | Type::Float | Type::Bool => Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op,
+                            lhs: Box::new(lhs_t),
+                            rhs: Box::new(rhs_t),
+                            lhs_borrow: None,
+                            rhs_borrow: None,
+                        },
+                        ty: Type::Bool,
+                        span,
+                    }),
+                    Type::String => {
+                        let lhs_mode = classify_auto_borrow(&lhs_t);
+                        let rhs_mode = classify_auto_borrow(&rhs_t);
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op,
+                                lhs: Box::new(lhs_t),
+                                rhs: Box::new(rhs_t),
+                                lhs_borrow: Some(lhs_mode),
+                                rhs_borrow: Some(rhs_mode),
+                            },
+                            ty: Type::Bool,
+                            span,
+                        })
+                    }
+                    _ => Err(Diagnostic::new(
+                        format!("`==` / `!=` is not supported for type `{}` in v0.1", r.display()),
+                        span,
+                    )),
+                }
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
+                let r = self.unifier.resolve(&lhs_t.ty);
+                if !matches!(r, Type::Int | Type::Float) {
+                    return Err(Diagnostic::new(
+                        format!("comparison operator requires `Int` or `Float`, found `{}`", r.display()),
+                        span,
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: None,
+                        rhs_borrow: None,
+                    },
+                    ty: Type::Bool,
+                    span,
+                })
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
+                let r = self.unifier.resolve(&lhs_t.ty);
+                if op == BinaryOp::Mod && r != Type::Int {
+                    return Err(Diagnostic::new(
+                        format!("`%` requires `Int`, found `{}`", r.display()),
+                        span,
+                    ));
+                }
+                if !matches!(r, Type::Int | Type::Float) {
+                    return Err(Diagnostic::new(
+                        format!("arithmetic operator requires `Int` or `Float`, found `{}`", r.display()),
+                        span,
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: None,
+                        rhs_borrow: None,
+                    },
+                    ty: r,
+                    span,
+                })
+            }
+        }
+    }
+
+    fn resolve_callee_name(&self, callee: &Expr) -> Result<String, Diagnostic> {
+        match &callee.kind {
+            ExprKind::Var(name) => Ok(name.clone()),
+            ExprKind::FieldAccess { target, field } => {
+                if let ExprKind::Var(mod_name) = &target.kind {
+                    Ok(format!("{}.{}", mod_name, field))
+                } else {
+                    Err(Diagnostic::new("invalid function call target", callee.span))
+                }
+            }
+            _ => Err(Diagnostic::new("invalid function call target", callee.span)),
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let fn_name = self.resolve_callee_name(callee)?;
+        let sig = self
+            .fns
+            .get(&fn_name)
+            .ok_or_else(|| Diagnostic::new(format!("unknown function `{}`", fn_name), callee.span))?
+            .clone();
+
+        if args.len() != sig.params.len() {
+            return Err(Diagnostic::new(
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    fn_name,
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+
+        let mut sub = HashMap::new();
+        let mut inst_vars = Vec::new();
+        for tp in &sig.type_params {
+            let fv = self.unifier.fresh_var();
+            sub.insert(tp.clone(), fv.clone());
+            inst_vars.push(fv);
+        }
+
+        let mut typed_args = Vec::new();
+        for (arg_expr, (param_mode, param_ty_raw)) in args.iter().zip(sig.params.iter()) {
+            let expected_ty = param_ty_raw.substitute(&sub);
+            let typed_arg = self.check_call_arg(arg_expr, *param_mode, &expected_ty)?;
+            typed_args.push(typed_arg);
+        }
+
+        if let Some(idx) = sig.require_copy_param {
+            if let Some(ty) = inst_vars.get(idx) {
+                let label = if sig.builtin == Some(BuiltinFn::MapGet) {
+                    "map.get"
+                } else {
+                    "vec.get"
+                };
+                self.copy_checks.push((ty.clone(), span, label));
+            }
+        }
+        if matches!(
+            sig.builtin,
+            Some(
+                BuiltinFn::MapNew
+                    | BuiltinFn::MapSet
+                    | BuiltinFn::MapHas
+                    | BuiltinFn::MapGet
+                    | BuiltinFn::MapGetClone
+                    | BuiltinFn::MapRemove
+                    | BuiltinFn::MapLen
+                    | BuiltinFn::MapKeys
+            )
+        ) {
+            if let Some(kty) = inst_vars.first() {
+                self.map_key_checks.push((kty.clone(), span));
+            }
+        }
+        if sig.builtin == Some(BuiltinFn::Clone) {
+            if let Some(ty) = inst_vars.first() {
+                self.clone_checks.push((ty.clone(), span));
+            }
+        }
+        if matches!(
+            sig.builtin,
+            Some(
+                BuiltinFn::ChanNew
+                    | BuiltinFn::ChanUnbounded
+                    | BuiltinFn::ChanSend
+                    | BuiltinFn::ChanRecv
+                    | BuiltinFn::ChanClose
+            )
+        ) {
+            if let Some(ety) = inst_vars.first() {
+                self.chan_elem_checks.push((ety.clone(), span));
+            }
+        }
+
+        let ret_ty = sig.ret_type.substitute(&sub);
+        let callee_t = match sig.builtin {
+            Some(kind) => Callee::Builtin {
+                kind,
+                type_args: inst_vars,
+            },
+            None => Callee::User {
+                name: fn_name,
+                type_args: inst_vars,
+            },
+        };
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: callee_t,
+                args: typed_args,
+            },
+            ty: ret_ty,
+            span,
+        })
+    }
+
+    fn check_call_arg(
+        &mut self,
+        arg: &Expr,
+        param_mode: ParamMode,
+        expected_ty: &Type,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        match (param_mode, &arg.kind) {
+            (ParamMode::Owned, ExprKind::Borrow { mutable, .. }) => Err(Diagnostic::new(
+                format!(
+                    "parameter expects an owned value, not a `{}` borrow",
+                    if *mutable { "mut" } else { "&" }
+                ),
+                arg.span,
+            )),
+            (ParamMode::Owned, _) => {
+                let expr_t = self.check_expr(arg)?;
+                self.reject_raw_borrow_expr(&expr_t)?;
+                self.unifier.unify(expected_ty, &expr_t.ty, arg.span)?;
+                Ok(TypedCallArg {
+                    expr: expr_t,
+                    pass_mode: ArgPassMode::Move,
+                    deref_box: false,
+                    param_mode,
+                    span: arg.span,
+                })
+            }
+            (ParamMode::Ref, ExprKind::Borrow { mutable: true, .. }) => Err(Diagnostic::new(
+                "expected `&` shared borrow, found `mut` exclusive borrow",
+                arg.span,
+            )),
+            (ParamMode::Ref, ExprKind::Borrow { mutable: false, inner }) => {
+                let inner_t = self.check_expr(inner)?;
+                let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
+                self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
+                let pass_mode = if extract_typed_place(&inner_t).is_some() {
+                    ArgPassMode::BorrowRef
+                } else {
+                    ArgPassMode::TempBorrow
+                };
+                Ok(TypedCallArg {
+                    expr: inner_t,
+                    pass_mode,
+                    deref_box,
+                    param_mode,
+                    span: arg.span,
+                })
+            }
+            (ParamMode::Ref, _) => {
+                let inner_t = self.check_expr(arg)?;
+                let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
+                self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
+                if let Some((_, name, mode, path)) = extract_typed_place(&inner_t) {
+                    let is_copy = self.env.is_copy(&self.unifier.resolve(&inner_t.ty));
+                    if mode == ParamMode::Owned && !is_copy {
+                        let hint = if path.is_empty() {
+                            format!(
+                                "cannot pass owned variable `{}` to `&` parameter without `&` (write `&{}`)",
+                                name, name
+                            )
+                        } else {
+                            "cannot pass owned record field to `&` parameter without `&`".into()
+                        };
+                        return Err(Diagnostic::new(hint, arg.span));
+                    }
+                    let pass_mode = if mode == ParamMode::Owned {
+                        ArgPassMode::TempBorrow
+                    } else {
+                        ArgPassMode::BorrowRef
+                    };
+                    Ok(TypedCallArg {
+                        expr: inner_t,
+                        pass_mode,
+                        deref_box,
+                        param_mode,
+                        span: arg.span,
+                    })
+                } else {
+                    Ok(TypedCallArg {
+                        expr: inner_t,
+                        pass_mode: ArgPassMode::TempBorrow,
+                        deref_box,
+                        param_mode,
+                        span: arg.span,
+                    })
+                }
+            }
+            (ParamMode::Mut, ExprKind::Borrow { mutable: false, .. }) => Err(Diagnostic::new(
+                "expected `mut` exclusive borrow, found `&` shared borrow",
+                arg.span,
+            )),
+            (ParamMode::Mut, ExprKind::Borrow { mutable: true, inner }) => {
+                let inner_t = self.check_expr(inner)?;
+                let Some((_, _, mode, _)) = extract_typed_place(&inner_t) else {
+                    return Err(Diagnostic::new(
+                        "`mut` borrow must target a variable or record field",
+                        arg.span,
+                    ));
+                };
+                if mode == ParamMode::Ref {
+                    return Err(Diagnostic::new(
+                        "cannot take `mut` borrow from a shared `&` parameter",
+                        arg.span,
+                    ));
+                }
+                let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
+                self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
+                Ok(TypedCallArg {
+                    expr: inner_t,
+                    pass_mode: ArgPassMode::BorrowMut,
+                    deref_box,
+                    param_mode,
+                    span: arg.span,
+                })
+            }
+            (ParamMode::Mut, _) => {
+                let inner_t = self.check_expr(arg)?;
+                if matches!(extract_typed_place(&inner_t), Some((_, _, ParamMode::Mut, _))) {
+                    let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
+                    self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
+                    Ok(TypedCallArg {
+                        expr: inner_t,
+                        pass_mode: ArgPassMode::BorrowMut,
+                        deref_box,
+                        param_mode,
+                        span: arg.span,
+                    })
+                } else {
+                    Err(Diagnostic::new(
+                        "exclusive `mut` parameter requires `mut <place>` at call site",
+                        arg.span,
+                    ))
+                }
+            }
+        }
+    }
+
+    fn maybe_deref_box(&mut self, arg_ty: &Type, expected_ty: &Type) -> (bool, Type) {
+        let r_arg = self.unifier.resolve(arg_ty);
+        let r_exp = self.unifier.resolve(expected_ty);
+        if let Type::Box(inner) = &r_arg {
+            if !matches!(r_exp, Type::Box(_)) {
+                return (true, (**inner).clone());
+            }
+        }
+        (false, r_arg)
+    }
+
+    fn check_constructor(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let (type_name, vidx) = self
+            .env
+            .constructors
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Diagnostic::new(format!("unknown constructor `{}`", name), span))?;
+        let sig = self.env.types.get(&type_name).unwrap();
+        let variant = &sig.variants[vidx];
+        if args.len() != variant.fields.len() {
+            return Err(Diagnostic::new(
+                format!(
+                    "constructor `{}` expects {} argument(s), found {}",
+                    name,
+                    variant.fields.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+
+        let mut sub = HashMap::new();
+        let mut type_args = Vec::new();
+        for tp in &sig.type_params {
+            let fv = self.unifier.fresh_var();
+            sub.insert(tp.clone(), fv.clone());
+            type_args.push(fv);
+        }
+
+        let mut typed_args = Vec::new();
+        for (a, fty) in args.iter().zip(variant.fields.iter()) {
+            let expected = fty.substitute(&sub);
+            let ta = self.check_expr(a)?;
+            self.reject_raw_borrow_expr(&ta)?;
+            self.unifier.unify(&expected, &ta.ty, ta.span)?;
+            typed_args.push(ta);
+        }
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Constructor {
+                type_name,
+                type_args,
+                variant_idx: vidx,
+                variant_name: name.to_string(),
+                args: typed_args,
+            },
+            ty: Type::Adt {
+                name: sig.name.clone(),
+                args: sig.type_params.iter().map(|tp| sub[tp].clone()).collect(),
+            },
+            span,
+        })
+    }
+
+    fn check_case(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[CaseArm],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        if arms.is_empty() {
+            return Err(Diagnostic::new("`case` expression must have at least one arm", span));
+        }
+
+        let (scrut_t, scrut_borrowed, scrut_var) = match &scrutinee.kind {
+            ExprKind::Borrow { mutable: true, .. } => {
+                return Err(Diagnostic::new(
+                    "`case` scrutinee only supports shared borrow `&x` or owned value",
+                    scrutinee.span,
+                ));
+            }
+            ExprKind::Borrow { mutable: false, inner } => {
+                let inner_t = self.check_expr(inner)?;
+                let var = extract_typed_place(&inner_t).map(|(id, ..)| id);
+                (inner_t, true, var)
+            }
+            _ => {
+                let s = self.check_expr(scrutinee)?;
+                let borrowed_var = match extract_typed_place(&s) {
+                    Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
+                    _ => None,
+                };
+                if let Some(vid) = borrowed_var {
+                    (s, true, Some(vid))
+                } else {
+                    (s, false, None)
+                }
+            }
+        };
+
+        let result_ty = self.unifier.fresh_var();
+        let mut typed_arms = Vec::new();
+        for arm in arms {
+            self.push_scope();
+            let typed_pat = self.check_pattern(&arm.pattern, &scrut_t.ty, scrut_borrowed)?;
+            let body_t = self.check_expr(&arm.body)?;
+            self.reject_raw_borrow_expr(&body_t)?;
+            self.unifier.unify(&result_ty, &body_t.ty, body_t.span)?;
+            self.pop_scope();
+            typed_arms.push(TypedCaseArm {
+                pattern: typed_pat,
+                body: body_t,
+                span: arm.span,
+            });
+        }
+
+        self.check_exhaustiveness(&scrut_t.ty, &typed_arms, span)?;
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Case {
+                scrutinee: Box::new(scrut_t),
+                scrutinee_borrowed: scrut_borrowed,
+                scrutinee_var: scrut_var,
+                arms: typed_arms,
+            },
+            ty: result_ty,
+            span,
+        })
+    }
+
+    fn check_pattern(
+        &mut self,
+        pat: &Pattern,
+        expected_ty: &Type,
+        borrowed: bool,
+    ) -> Result<TypedPattern, Diagnostic> {
+        let resolved_exp = self.unifier.resolve(expected_ty);
+        match &pat.kind {
+            PatternKind::Wildcard => Ok(TypedPattern {
+                kind: TypedPatternKind::Wildcard,
+                ty: resolved_exp,
+                span: pat.span,
+            }),
+            PatternKind::Var(name) => {
+                let id = self.fresh_var_id();
+                let mode = if borrowed && !self.env.is_copy(&resolved_exp) {
+                    ParamMode::Ref
+                } else {
+                    ParamMode::Owned
+                };
+                self.insert_binding(
+                    name.clone(),
+                    BindingInfo {
+                        id,
+                        ty: resolved_exp.clone(),
+                        mode,
+                    },
+                );
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Var {
+                        id,
+                        name: name.clone(),
+                        mode,
+                    },
+                    ty: resolved_exp,
+                    span: pat.span,
+                })
+            }
+            PatternKind::Int(v) => {
+                self.unifier.unify(&Type::Int, &resolved_exp, pat.span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Int(*v),
+                    ty: Type::Int,
+                    span: pat.span,
+                })
+            }
+            PatternKind::Bool(v) => {
+                self.unifier.unify(&Type::Bool, &resolved_exp, pat.span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Bool(*v),
+                    ty: Type::Bool,
+                    span: pat.span,
+                })
+            }
+            PatternKind::Nil => {
+                self.unifier.unify(&Type::Nil, &resolved_exp, pat.span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Nil,
+                    ty: Type::Nil,
+                    span: pat.span,
+                })
+            }
+            PatternKind::Constructor { module, name, args } => {
+                if let Some(pkg) = module {
+                    return Err(Diagnostic::new(
+                        format!("unknown package `{}` for constructor `{}`", pkg, name),
+                        pat.span,
+                    ));
+                }
+                let (type_name, vidx) = self
+                    .env
+                    .constructors
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::new(format!("unknown constructor `{}` in pattern", name), pat.span)
+                    })?;
+                let sig = self.env.types.get(&type_name).unwrap();
+                let variant = &sig.variants[vidx];
+                if args.len() != variant.fields.len() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "constructor `{}` expects {} field(s), found {}",
+                            name,
+                            variant.fields.len(),
+                            args.len()
+                        ),
+                        pat.span,
+                    ));
+                }
+
+                let mut sub = HashMap::new();
+                let mut type_args = Vec::new();
+                for tp in &sig.type_params {
+                    let fv = self.unifier.fresh_var();
+                    sub.insert(tp.clone(), fv.clone());
+                    type_args.push(fv);
+                }
+
+                let adt_ty = Type::Adt {
+                    name: sig.name.clone(),
+                    args: type_args.clone(),
+                };
+                self.unifier.unify(&adt_ty, &resolved_exp, pat.span)?;
+
+                let mut typed_args = Vec::new();
+                for (sub_pat, fty) in args.iter().zip(variant.fields.iter()) {
+                    let concrete_fty = fty.substitute(&sub);
+                    typed_args.push(self.check_pattern(sub_pat, &concrete_fty, borrowed)?);
+                }
+
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Constructor {
+                        type_name,
+                        type_args,
+                        variant_idx: vidx,
+                        variant_name: name.to_string(),
+                        args: typed_args,
+                        borrowed,
+                    },
+                    ty: self.unifier.resolve(&adt_ty),
+                    span: pat.span,
+                })
+            }
+        }
+    }
+
+    fn check_exhaustiveness(
+        &mut self,
+        scrut_ty: &Type,
+        arms: &[TypedCaseArm],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let r = self.unifier.resolve(scrut_ty);
+        let has_catchall = arms.iter().any(|a| {
+            matches!(
+                a.pattern.kind,
+                TypedPatternKind::Wildcard | TypedPatternKind::Var { .. }
+            )
+        });
+        if has_catchall {
+            return Ok(());
+        }
+
+        match r {
+            Type::Bool => {
+                let mut seen_true = false;
+                let mut seen_false = false;
+                for a in arms {
+                    match a.pattern.kind {
+                        TypedPatternKind::Bool(true) => seen_true = true,
+                        TypedPatternKind::Bool(false) => seen_false = true,
+                        _ => {}
+                    }
+                }
+                if !seen_true || !seen_false {
+                    return Err(Diagnostic::new(
+                        "non-exhaustive `case` on `Bool`: missing `True` or `False`",
+                        span,
+                    ));
+                }
+                Ok(())
+            }
+            Type::Nil => {
+                if arms.iter().any(|a| matches!(a.pattern.kind, TypedPatternKind::Nil)) {
+                    Ok(())
+                } else {
+                    Err(Diagnostic::new("non-exhaustive `case` on `Nil`", span))
+                }
+            }
+            Type::Adt { name, .. } => {
+                let sig = self.env.types.get(&name).unwrap();
+                let mut covered = vec![false; sig.variants.len()];
+                for a in arms {
+                    if let TypedPatternKind::Constructor {
+                        variant_idx, args, ..
+                    } = &a.pattern.kind
+                    {
+                        let irrefutable_args = args.iter().all(|sub| {
+                            matches!(
+                                sub.kind,
+                                TypedPatternKind::Wildcard | TypedPatternKind::Var { .. }
+                            )
+                        });
+                        if irrefutable_args {
+                            covered[*variant_idx] = true;
+                        }
+                    }
+                }
+                let missing: Vec<&str> = sig
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !covered[*i])
+                    .map(|(_, v)| v.name.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "non-exhaustive `case` on `{}`: missing pattern(s) {}",
+                            name,
+                            missing.join(", ")
+                        ),
+                        span,
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(Diagnostic::new(
+                format!(
+                    "non-exhaustive `case` on `{}`: add a wildcard `_ -> ...` arm",
+                    r.display()
+                ),
+                span,
+            )),
+        }
+    }
+
+    fn resolve_ty_strict(&mut self, ty: &Type, span: Span) -> Result<Type, Diagnostic> {
+        let r = self.unifier.resolve(ty);
+        if contains_unresolved_var(&r) {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot infer concrete type (got `{}`); add a type annotation",
+                    r.display()
+                ),
+                span,
+            ));
+        }
+        Ok(r)
+    }
+
+    fn resolve_block(&mut self, block: &mut TypedBlock) -> Result<(), Diagnostic> {
+        for s in &mut block.stmts {
+            self.resolve_stmt(s)?;
+        }
+        if let Some(tail) = &mut block.tail {
+            self.resolve_expr(tail)?;
+        }
+        block.ty = self.resolve_ty_strict(&block.ty, block.span)?;
+        Ok(())
+    }
+
+    fn resolve_stmt(&mut self, stmt: &mut TypedStmt) -> Result<(), Diagnostic> {
+        match stmt {
+            TypedStmt::Let { ty, value, span, .. } => {
+                self.resolve_expr(value)?;
+                *ty = self.resolve_ty_strict(ty, *span)?;
+            }
+            TypedStmt::Assign { fields, value, span, .. } => {
+                for step in fields {
+                    step.field_ty = self.resolve_ty_strict(&step.field_ty, *span)?;
+                }
+                self.resolve_expr(value)?;
+            }
+            TypedStmt::While { cond, body, .. } => {
+                self.resolve_expr(cond)?;
+                self.resolve_block(body)?;
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            TypedStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.resolve_expr(v)?;
+                }
+            }
+            TypedStmt::Expr(e) => self.resolve_expr(e)?,
+        }
+        Ok(())
+    }
+
+    fn resolve_expr(&mut self, expr: &mut TypedExpr) -> Result<(), Diagnostic> {
+        match &mut expr.kind {
+            TypedExprKind::Int(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::Nil
+            | TypedExprKind::String(_)
+            | TypedExprKind::Var { .. } => {}
+            TypedExprKind::Unary { expr: inner, .. } => self.resolve_expr(inner)?,
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.resolve_expr(lhs)?;
+                self.resolve_expr(rhs)?;
+            }
+            TypedExprKind::Call { callee, args } => {
+                for a in args {
+                    self.resolve_expr(&mut a.expr)?;
+                }
+                match callee {
+                    Callee::User { type_args, .. } | Callee::Builtin { type_args, .. } => {
+                        for ta in type_args {
+                            *ta = self.resolve_ty_strict(ta, expr.span)?;
+                        }
+                    }
+                }
+            }
+            TypedExprKind::FieldAccess { target, .. } => {
+                self.resolve_expr(target)?;
+            }
+            TypedExprKind::Constructor {
+                type_args, args, ..
+            } => {
+                for ta in type_args {
+                    *ta = self.resolve_ty_strict(ta, expr.span)?;
+                }
+                for a in args {
+                    self.resolve_expr(a)?;
+                }
+            }
+            TypedExprKind::Case {
+                scrutinee, arms, ..
+            } => {
+                self.resolve_expr(scrutinee)?;
+                for arm in arms {
+                    self.resolve_pattern(&mut arm.pattern)?;
+                    self.resolve_expr(&mut arm.body)?;
+                }
+            }
+            TypedExprKind::Block(b) => self.resolve_block(b)?,
+            TypedExprKind::Spawn { captures, body } => {
+                self.resolve_block(body)?;
+                let mut to_owned = HashSet::new();
+                for cap in captures {
+                    cap.ty = self.resolve_ty_strict(&cap.ty, cap.span)?;
+                    if self.env.is_copy(&cap.ty) && cap.capture_mode != CaptureMode::Copy {
+                        cap.capture_mode = CaptureMode::Copy;
+                        to_owned.insert(cap.inner_id);
+                    }
+                }
+                if !to_owned.is_empty() {
+                    fix_owned_modes_in_block(body, &to_owned);
+                }
+            }
+            TypedExprKind::ThreadScope { body } => self.resolve_block(body)?,
+        }
+        expr.ty = self.resolve_ty_strict(&expr.ty, expr.span)?;
+        Ok(())
+    }
+
+    fn resolve_pattern(&mut self, pat: &mut TypedPattern) -> Result<(), Diagnostic> {
+        pat.ty = self.resolve_ty_strict(&pat.ty, pat.span)?;
+        if let TypedPatternKind::Constructor {
+            type_args, args, ..
+        } = &mut pat.kind
+        {
+            for ta in type_args {
+                *ta = self.resolve_ty_strict(ta, pat.span)?;
+            }
+            for a in args {
+                self.resolve_pattern(a)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_type_expr_in_fn(
+    te: &TypeExpr,
+    env: &TypeEnv,
+    allowed_params: &mut HashSet<String>,
+) -> Result<Type, Diagnostic> {
+    collect_type_params(te, &mut Vec::new(), allowed_params);
+    resolve_type_expr(te, env, allowed_params)
+}
+
+fn contains_unresolved_var(ty: &Type) -> bool {
+    match ty {
+        Type::Var(_) => true,
+        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+            contains_unresolved_var(inner)
+        }
+        Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
+        Type::Adt { args, .. } => args.iter().any(contains_unresolved_var),
+        _ => false,
+    }
+}
+
+fn check_no_chan_of_thread(ty: &Type, env: &TypeEnv, span: Span) -> Result<(), Diagnostic> {
+    let mut visiting = HashSet::new();
+    check_no_chan_of_thread_inner(ty, env, span, &mut visiting)
+}
+
+fn check_no_chan_of_thread_inner(
+    ty: &Type,
+    env: &TypeEnv,
+    span: Span,
+    visiting: &mut HashSet<String>,
+) -> Result<(), Diagnostic> {
+    match ty {
+        Type::Chan(inner) => {
+            if env.contains_thread(inner) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Chan` cannot hold values of type `{}` containing `Thread`",
+                        inner.display()
+                    ),
+                    span,
+                ));
+            }
+            check_no_chan_of_thread_inner(inner, env, span, visiting)
+        }
+        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) => {
+            check_no_chan_of_thread_inner(inner, env, span, visiting)
+        }
+        Type::Map(k, v) => {
+            check_no_chan_of_thread_inner(k, env, span, visiting)?;
+            check_no_chan_of_thread_inner(v, env, span, visiting)
+        }
+        Type::Adt { name, args } => {
+            for a in args {
+                check_no_chan_of_thread_inner(a, env, span, visiting)?;
+            }
+            if !visiting.insert(name.clone()) {
+                return Ok(());
+            }
+            if let Some(sig) = env.types.get(name) {
+                let sub: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                for v in &sig.variants {
+                    for f in &v.fields {
+                        let cf = f.substitute(&sub);
+                        check_no_chan_of_thread_inner(&cf, env, span, visiting)?;
+                    }
+                }
+            }
+            visiting.remove(name);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
+    for s in &mut block.stmts {
+        match s {
+            TypedStmt::Let { value, .. } => fix_owned_modes_in_expr(value, to_owned),
+            TypedStmt::Assign { value, .. } => fix_owned_modes_in_expr(value, to_owned),
+            TypedStmt::While { cond, body, .. } => {
+                fix_owned_modes_in_expr(cond, to_owned);
+                fix_owned_modes_in_block(body, to_owned);
+            }
+            TypedStmt::Return { value: Some(v), .. } => fix_owned_modes_in_expr(v, to_owned),
+            TypedStmt::Expr(e) => fix_owned_modes_in_expr(e, to_owned),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        fix_owned_modes_in_expr(tail, to_owned);
+    }
+}
+
+fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
+    match &mut expr.kind {
+        TypedExprKind::Var { id, mode, .. } => {
+            if to_owned.contains(id) {
+                *mode = ParamMode::Owned;
+            }
+        }
+        TypedExprKind::Unary { expr: inner, .. } => fix_owned_modes_in_expr(inner, to_owned),
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            fix_owned_modes_in_expr(lhs, to_owned);
+            fix_owned_modes_in_expr(rhs, to_owned);
+        }
+        TypedExprKind::Call { args, .. } => {
+            for a in args {
+                fix_owned_modes_in_expr(&mut a.expr, to_owned);
+            }
+        }
+        TypedExprKind::FieldAccess { target, .. } => fix_owned_modes_in_expr(target, to_owned),
+        TypedExprKind::Constructor { args, .. } => {
+            for a in args {
+                fix_owned_modes_in_expr(a, to_owned);
+            }
+        }
+        TypedExprKind::Case {
+            scrutinee, arms, ..
+        } => {
+            fix_owned_modes_in_expr(scrutinee, to_owned);
+            for arm in arms {
+                fix_owned_modes_in_expr(&mut arm.body, to_owned);
+            }
+        }
+        TypedExprKind::Block(b) | TypedExprKind::ThreadScope { body: b } => {
+            fix_owned_modes_in_block(b, to_owned);
+        }
+        TypedExprKind::Spawn { body, .. } => {
+            fix_owned_modes_in_block(body, to_owned);
+        }
+        _ => {}
+    }
+}
+
+fn classify_auto_borrow(expr: &TypedExpr) -> ArgPassMode {
+    if extract_typed_place(expr).is_some() {
+        ArgPassMode::BorrowRef
+    } else {
+        ArgPassMode::TempBorrow
+    }
+}

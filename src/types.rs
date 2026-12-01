@@ -1,0 +1,657 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinaryOp, ParamMode, UnaryOp};
+use crate::span::{Diagnostic, Span};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VarId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    Nil,
+    String,
+    Vec(Box<Type>),
+    Box(Box<Type>),
+    Map(Box<Type>, Box<Type>),
+    Thread(Box<Type>),
+    Chan(Box<Type>),
+    WaitGroup,
+    Adt { name: String, args: Vec<Type> },
+    Param(String),
+    Var(u32),
+}
+
+impl Type {
+    pub fn display(&self) -> String {
+        match self {
+            Type::Int => "Int".into(),
+            Type::Float => "Float".into(),
+            Type::Bool => "Bool".into(),
+            Type::Nil => "Nil".into(),
+            Type::String => "String".into(),
+            Type::Vec(inner) => format!("Vec({})", inner.display()),
+            Type::Box(inner) => format!("Box({})", inner.display()),
+            Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
+            Type::Thread(inner) => format!("Thread({})", inner.display()),
+            Type::Chan(inner) => format!("Chan({})", inner.display()),
+            Type::WaitGroup => "WaitGroup".into(),
+            Type::Adt { name, args } => {
+                if args.is_empty() {
+                    name.clone()
+                } else {
+                    let parts: Vec<String> = args.iter().map(|a| a.display()).collect();
+                    format!("{}({})", name, parts.join(", "))
+                }
+            }
+            Type::Param(p) => p.clone(),
+            Type::Var(id) => format!("?t{}", id),
+        }
+    }
+
+    pub fn substitute(&self, map: &HashMap<String, Type>) -> Type {
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::String | Type::WaitGroup | Type::Var(_) => {
+                self.clone()
+            }
+            Type::Vec(inner) => Type::Vec(Box::new(inner.substitute(map))),
+            Type::Box(inner) => Type::Box(Box::new(inner.substitute(map))),
+            Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
+            Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
+            Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
+            Type::Adt { name, args } => Type::Adt {
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute(map)).collect(),
+            },
+            Type::Param(p) => map.get(p).cloned().unwrap_or_else(|| self.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantSig {
+    pub name: String,
+    pub field_names: Vec<Option<String>>,
+    pub fields: Vec<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeSig {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<VariantSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeEnv {
+    pub types: HashMap<String, TypeSig>,
+    pub constructors: HashMap<String, (String, usize)>,
+}
+
+impl TypeEnv {
+    pub fn new() -> Self {
+        let mut env = Self {
+            types: HashMap::new(),
+            constructors: HashMap::new(),
+        };
+        env.insert_builtin_adts();
+        env
+    }
+
+    fn insert_builtin_adts(&mut self) {
+        let option = TypeSig {
+            name: "Option".into(),
+            type_params: vec!["a".into()],
+            variants: vec![
+                VariantSig {
+                    name: "Some".into(),
+                    field_names: vec![None],
+                    fields: vec![Type::Param("a".into())],
+                    span: Span::default(),
+                },
+                VariantSig {
+                    name: "None".into(),
+                    field_names: vec![],
+                    fields: vec![],
+                    span: Span::default(),
+                },
+            ],
+            span: Span::default(),
+        };
+        let result = TypeSig {
+            name: "Result".into(),
+            type_params: vec!["ok".into(), "err".into()],
+            variants: vec![
+                VariantSig {
+                    name: "Ok".into(),
+                    field_names: vec![None],
+                    fields: vec![Type::Param("ok".into())],
+                    span: Span::default(),
+                },
+                VariantSig {
+                    name: "Err".into(),
+                    field_names: vec![None],
+                    fields: vec![Type::Param("err".into())],
+                    span: Span::default(),
+                },
+            ],
+            span: Span::default(),
+        };
+        let dir_entry = TypeSig {
+            name: "DirEntry".into(),
+            type_params: vec![],
+            variants: vec![VariantSig {
+                name: "DirEntry".into(),
+                field_names: vec![Some("name".into()), Some("is_dir".into())],
+                fields: vec![Type::String, Type::Bool],
+                span: Span::default(),
+            }],
+            span: Span::default(),
+        };
+        for sig in [option, result, dir_entry] {
+            for (idx, v) in sig.variants.iter().enumerate() {
+                self.constructors.insert(v.name.clone(), (sig.name.clone(), idx));
+            }
+            self.types.insert(sig.name.clone(), sig);
+        }
+    }
+
+    pub fn is_copy(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_copy_inner(ty, &mut visiting)
+    }
+
+    pub fn contains_thread(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.contains_thread_inner(ty, &mut visiting)
+    }
+
+    fn contains_thread_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Thread(_) => true,
+            Type::Vec(inner) | Type::Box(inner) | Type::Chan(inner) => {
+                self.contains_thread_inner(inner, visiting)
+            }
+            Type::Map(k, v) => {
+                self.contains_thread_inner(k, visiting) || self.contains_thread_inner(v, visiting)
+            }
+            Type::Adt { name, args } => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let mut found = args.iter().any(|a| self.contains_thread_inner(a, visiting));
+                if !found {
+                    if let Some(sig) = self.types.get(name) {
+                        let sub: HashMap<String, Type> = sig
+                            .type_params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        found = sig.variants.iter().any(|v| {
+                            v.fields.iter().any(|f| {
+                                let concrete = f.substitute(&sub);
+                                self.contains_thread_inner(&concrete, visiting)
+                            })
+                        });
+                    }
+                }
+                visiting.remove(name);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    pub fn lookup_record_field(
+        &self,
+        ty: &Type,
+        field: &str,
+        span: Span,
+    ) -> Result<(usize, Type), Diagnostic> {
+        let Type::Adt { name, args } = ty else {
+            return Err(Diagnostic::new(
+                format!("type `{}` has no field `{}`", ty.display(), field),
+                span,
+            ));
+        };
+        let sig = self.types.get(name).ok_or_else(|| {
+            Diagnostic::new(format!("unknown type `{}`", name), span)
+        })?;
+        if sig.variants.len() != 1 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot access field `{}` on multi-variant type `{}`; use `case` instead",
+                    field, name
+                ),
+                span,
+            ));
+        }
+        let variant = &sig.variants[0];
+        let Some(idx) = variant
+            .field_names
+            .iter()
+            .position(|fnm| fnm.as_deref() == Some(field))
+        else {
+            return Err(Diagnostic::new(
+                format!("record `{}` has no field `{}`", name, field),
+                span,
+            ));
+        };
+        let sub: HashMap<String, Type> = sig
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        Ok((idx, variant.fields[idx].substitute(&sub)))
+    }
+
+    fn is_copy_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Nil => true,
+            Type::String
+            | Type::Vec(_)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::WaitGroup
+            | Type::Param(_)
+            | Type::Var(_) => false,
+            Type::Adt { name, args } => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let res = if let Some(sig) = self.types.get(name) {
+                    let sub: HashMap<String, Type> = sig
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    sig.variants.iter().all(|v| {
+                        v.fields.iter().all(|f| {
+                            let concrete = f.substitute(&sub);
+                            self.is_copy_inner(&concrete, visiting)
+                        })
+                    })
+                } else {
+                    false
+                };
+                visiting.remove(name);
+                res
+            }
+        }
+    }
+
+    pub fn check_no_direct_cycles(&self) -> Result<(), Diagnostic> {
+        let mut state: HashMap<String, u8> = HashMap::new();
+        for (name, sig) in &self.types {
+            if state.get(name).copied().unwrap_or(0) == 0 {
+                self.dfs_cycle(name, sig.span, &mut state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dfs_cycle(
+        &self,
+        name: &str,
+        origin_span: Span,
+        state: &mut HashMap<String, u8>,
+    ) -> Result<(), Diagnostic> {
+        state.insert(name.to_string(), 1);
+        if let Some(sig) = self.types.get(name) {
+            for v in &sig.variants {
+                for f in &v.fields {
+                    self.check_field_cycle(f, v.span, origin_span, state)?;
+                }
+            }
+        }
+        state.insert(name.to_string(), 2);
+        Ok(())
+    }
+
+    fn check_field_cycle(
+        &self,
+        ty: &Type,
+        field_span: Span,
+        origin_span: Span,
+        state: &mut HashMap<String, u8>,
+    ) -> Result<(), Diagnostic> {
+        match ty {
+            Type::Box(_) | Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => Ok(()),
+            Type::Adt { name, args } => {
+                match state.get(name).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "recursive type `{}` has infinite size without indirection; wrap recursive fields in `Box(...)`",
+                                name
+                            ),
+                            field_span,
+                        )
+                        .with_note("type defined here", origin_span));
+                    }
+                    0 => {
+                        let next_span = self.types.get(name).map(|s| s.span).unwrap_or(field_span);
+                        self.dfs_cycle(name, next_span, state)?;
+                    }
+                    _ => {}
+                }
+                for a in args {
+                    self.check_field_cycle(a, field_span, origin_span, state)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinFn {
+    Clone,
+    VecNew,
+    VecPush,
+    VecWith,
+    VecPop,
+    VecLen,
+    VecGet,
+    VecGetClone,
+    VecSet,
+    BoxNew,
+    BoxUnbox,
+    StrLen,
+    StrConcat,
+    StrEq,
+    StrPush,
+    StrByteAt,
+    StrSlice,
+    StrPushByte,
+    StrCountByte,
+    StrFindByte,
+    StrFindSub,
+    StrEqSlice,
+    StrToLower,
+    StrWithCapacity,
+    StrEqSlices,
+    IoPrintln,
+    IoPrint,
+    IoEprintln,
+    IoPrintlnInt,
+    IntToString,
+    IntToFloat,
+    FloatToString,
+    FloatFormat,
+    BoolToString,
+    IntParse,
+    FloatParse,
+    FsReadFile,
+    FsReadFileInto,
+    FsWriteFile,
+    FsExists,
+    FsIsDir,
+    FsIsRealDir,
+    FsListDir,
+    FsReadDir,
+    TimeNowSecs,
+    OsArgs,
+    OsExec,
+    OsExit,
+    MapNew,
+    MapSet,
+    MapHas,
+    MapGet,
+    MapGetClone,
+    MapRemove,
+    MapLen,
+    MapKeys,
+    ThreadJoin,
+    ThreadCpuCount,
+    ChanNew,
+    ChanUnbounded,
+    ChanSend,
+    ChanRecv,
+    ChanClose,
+    WgNew,
+    WgAdd,
+    WgDone,
+    WgWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    Copy,
+    Move,
+    Ref,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedSpawnCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: CaptureMode,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Callee {
+    User { name: String, type_args: Vec<Type> },
+    Builtin { kind: BuiltinFn, type_args: Vec<Type> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgPassMode {
+    Move,
+    BorrowRef,
+    BorrowMut,
+    TempBorrow,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedCallArg {
+    pub expr: TypedExpr,
+    pub pass_mode: ArgPassMode,
+    pub deref_box: bool,
+    pub param_mode: ParamMode,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedParam {
+    pub id: VarId,
+    pub name: String,
+    pub mode: ParamMode,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedFn {
+    pub is_pub: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub params: Vec<TypedParam>,
+    pub ret_type: Type,
+    pub body: TypedBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedModule {
+    pub env: TypeEnv,
+    pub functions: Vec<TypedFn>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedBlock {
+    pub stmts: Vec<TypedStmt>,
+    pub tail: Option<Box<TypedExpr>>,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldStep {
+    pub field_idx: usize,
+    pub field_name: String,
+    pub field_ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedStmt {
+    Let {
+        id: VarId,
+        name: String,
+        mutable: bool,
+        ty: Type,
+        value: TypedExpr,
+        span: Span,
+    },
+    Assign {
+        target_id: VarId,
+        target_name: String,
+        root_mode: ParamMode,
+        fields: Vec<FieldStep>,
+        value: TypedExpr,
+        span: Span,
+    },
+    While {
+        cond: TypedExpr,
+        body: TypedBlock,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+    Return {
+        value: Option<TypedExpr>,
+        span: Span,
+    },
+    Expr(TypedExpr),
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedExpr {
+    pub kind: TypedExprKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Nil,
+    String(String),
+    Var {
+        id: VarId,
+        name: String,
+        mode: ParamMode,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<TypedExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
+        lhs_borrow: Option<ArgPassMode>,
+        rhs_borrow: Option<ArgPassMode>,
+    },
+    Call {
+        callee: Callee,
+        args: Vec<TypedCallArg>,
+    },
+    FieldAccess {
+        target: Box<TypedExpr>,
+        field_idx: usize,
+        field_name: String,
+    },
+    Constructor {
+        type_name: String,
+        type_args: Vec<Type>,
+        variant_idx: usize,
+        variant_name: String,
+        args: Vec<TypedExpr>,
+    },
+    Case {
+        scrutinee: Box<TypedExpr>,
+        scrutinee_borrowed: bool,
+        scrutinee_var: Option<VarId>,
+        arms: Vec<TypedCaseArm>,
+    },
+    Block(TypedBlock),
+    Spawn {
+        captures: Vec<TypedSpawnCapture>,
+        body: TypedBlock,
+    },
+    ThreadScope {
+        body: TypedBlock,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedCaseArm {
+    pub pattern: TypedPattern,
+    pub body: TypedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedPattern {
+    pub kind: TypedPatternKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedPatternKind {
+    Wildcard,
+    Var {
+        id: VarId,
+        name: String,
+        mode: ParamMode,
+    },
+    Int(i64),
+    Bool(bool),
+    Nil,
+    Constructor {
+        type_name: String,
+        type_args: Vec<Type>,
+        variant_idx: usize,
+        variant_name: String,
+        args: Vec<TypedPattern>,
+        borrowed: bool,
+    },
+}
+
+pub fn extract_typed_place(expr: &TypedExpr) -> Option<(VarId, String, ParamMode, Vec<usize>)> {
+    let mut rev_path = Vec::new();
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            TypedExprKind::Var { id, name, mode } => {
+                rev_path.reverse();
+                return Some((*id, name.clone(), *mode, rev_path));
+            }
+            TypedExprKind::FieldAccess {
+                target, field_idx, ..
+            } => {
+                rev_path.push(*field_idx);
+                cur = target;
+            }
+            _ => return None,
+        }
+    }
+}

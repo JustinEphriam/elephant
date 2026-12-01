@@ -1,0 +1,198 @@
+pub type ParseResult {
+  ParseResult(
+    keyword_counts: Vec(Int),
+    total_keywords: Int,
+    lines_processed: Int,
+  )
+}
+
+pub type WorkerResult {
+  WorkerResult(
+    parse: ParseResult,
+    files_found: Int,
+    files_processed: Int,
+  )
+}
+
+pub fn new_parse_result() -> ParseResult {
+  let mut counts = vec.new()
+  let mut i = 0
+  while i < keyword_count() {
+    vec.push(mut counts, 0)
+    i = i + 1
+  }
+  ParseResult(counts, 0, 0)
+}
+
+pub fn new_worker_result() -> WorkerResult {
+  WorkerResult(new_parse_result(), 0, 0)
+}
+
+pub fn merge_parse_result(dst: mut ParseResult, src: &ParseResult) -> Nil {
+  let mut i = 0
+  let n = vec.len(&dst.keyword_counts)
+  while i < n {
+    let a = vec_get_int(&dst.keyword_counts, i, 0)
+    let b = vec_get_int(&src.keyword_counts, i, 0)
+    vec.set(mut dst.keyword_counts, i, a + b)
+    i = i + 1
+  }
+  dst.total_keywords = dst.total_keywords + src.total_keywords
+  dst.lines_processed = dst.lines_processed + src.lines_processed
+}
+
+pub fn merge_worker_result(dst: mut WorkerResult, src: &WorkerResult) -> Nil {
+  merge_parse_result(mut dst.parse, &src.parse)
+  dst.files_found = dst.files_found + src.files_found
+  dst.files_processed = dst.files_processed + src.files_processed
+}
+
+pub fn skip_literal(content: &String, start_idx: Int, quote: Int) -> Int {
+  let content_len = str.len(content)
+  let mut i = start_idx
+  while i < content_len {
+    case byte_at_or(content, i, 0) == quote {
+      True -> {
+        let mut escapes = 0
+        let mut j = i
+        while j > 0 && byte_at_or(content, j - 1, 0) == 92 {
+          escapes = escapes + 1
+          j = j - 1
+        }
+        case escapes % 2 == 0 {
+          True -> {
+            return i + 1
+          }
+          False -> Nil
+        }
+      }
+      False -> Nil
+    }
+    i = i + 1
+  }
+  content_len
+}
+
+pub fn parse_content_into(content: &String, tables: &Tables, result: mut ParseResult) -> Nil {
+  let content_len = str.len(content)
+  result.lines_processed = result.lines_processed + str.count_byte(content, 10)
+
+  let mut i = 0
+  while i < content_len {
+    while i < content_len && vec_get_int(&tables.token_kind, byte_at_or(content, i, 0), 0) == 0 {
+      i = i + 1
+    }
+    case i >= content_len {
+      True -> {
+        break
+      }
+      False -> Nil
+    }
+
+    let tk = vec_get_int(&tables.token_kind, byte_at_or(content, i, 0), 0)
+    case tk {
+      1 -> {
+        let start = i
+        i = i + 1
+        while i < content_len && vec_get_bool(&tables.ident_cont, byte_at_or(content, i, 0)) {
+          i = i + 1
+        }
+        let n = i - start
+        case n >= 2 && n <= 14 {
+          True -> {
+            let h = kw_hash(byte_at_or(content, start, 0), byte_at_or(content, i - 1, 0), n)
+            let id = vec_get_int(&tables.kw_table, h, unknown_id())
+            case id != unknown_id() {
+              True -> {
+                let off = vec_get_int(&tables.kw_offsets, id, 0)
+                let kw_len = vec_get_int(&tables.kw_lens, id, 0)
+                case n == kw_len && str.eq_slices(content, start, &tables.kw_blob, off, n) {
+                  True -> {
+                    let prev = vec_get_int(&result.keyword_counts, id, 0)
+                    vec.set(mut result.keyword_counts, id, prev + 1)
+                    result.total_keywords = result.total_keywords + 1
+                  }
+                  False -> Nil
+                }
+              }
+              False -> Nil
+            }
+          }
+          False -> Nil
+        }
+      }
+      2 -> {
+        case i + 1 < content_len {
+          True -> {
+            let next_b = byte_at_or(content, i + 1, 0)
+            case next_b == 47 {
+              True -> {
+                let nl = str.find_byte(content, 10, i + 2)
+                case nl < 0 {
+                  True -> {
+                    i = content_len
+                  }
+                  False -> {
+                    i = nl + 1
+                  }
+                }
+                continue
+              }
+              False -> {
+                case next_b == 42 {
+                  True -> {
+                    let end_c = str.find_sub(content, "*/", i + 2)
+                    case end_c < 0 {
+                      True -> {
+                        i = content_len
+                      }
+                      False -> {
+                        i = end_c + 2
+                      }
+                    }
+                    continue
+                  }
+                  False -> Nil
+                }
+              }
+            }
+          }
+          False -> Nil
+        }
+        i = i + 1
+      }
+      3 -> {
+        i = skip_literal(content, i + 1, 34)
+      }
+      _ -> {
+        i = skip_literal(content, i + 1, 39)
+      }
+    }
+  }
+}
+
+pub fn parse_content(content: &String, tables: &Tables) -> ParseResult {
+  let mut result = new_parse_result()
+  parse_content_into(content, tables, mut result)
+  result
+}
+
+pub fn analyze_file_into(path: &String, tables: &Tables, buf: mut String, acc: mut ParseResult) -> Bool {
+  case fs.read_file_into(path, mut buf) {
+    Ok(_) -> {
+      parse_content_into(&buf, tables, mut acc)
+      True
+    }
+    Err(_) -> False
+  }
+}
+
+pub fn analyze_file(path: &String, tables: &Tables, acc: mut ParseResult) -> Bool {
+  case fs.read_file(path) {
+    Ok(content) -> {
+      parse_content_into(&content, tables, mut acc)
+      True
+    }
+    Err(_) -> False
+  }
+}
