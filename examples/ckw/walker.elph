@@ -1,14 +1,16 @@
+const CHUNK_SIZE = 64
+
 fn lower_ascii(b: Int) -> Int {
   if b >= 65 && b <= 90 { b + 32 } else { b }
 }
 
-pub fn is_c_file(path: &String) -> Bool {
-  let len = str.len(path)
+pub fn is_c_file_view(path: StrView) -> Bool {
+  let len = view.len(path)
   let mut slash_idx = -1
   let mut dot_idx = -1
   let mut i = len - 1
   while i >= 0 {
-    let b = byte_at_or(path, i, 0)
+    let b = path[i]
     if b == 47 {
       slash_idx = i
       break
@@ -24,21 +26,21 @@ pub fn is_c_file(path: &String) -> Bool {
   let ext_len = len - dot_idx
   case ext_len {
     2 -> {
-      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
+      let c1 = lower_ascii(path[dot_idx + 1])
       c1 == 99 || c1 == 104
     }
     3 -> {
-      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
-      let c2 = lower_ascii(byte_at_or(path, dot_idx + 2, 0))
+      let c1 = lower_ascii(path[dot_idx + 1])
+      let c2 = lower_ascii(path[dot_idx + 2])
       c1 == 99 && c2 == 99
     }
     4 -> {
-      let c1 = lower_ascii(byte_at_or(path, dot_idx + 1, 0))
+      let c1 = lower_ascii(path[dot_idx + 1])
       if c1 != 99 && c1 != 104 {
         False
       } else {
-        let c2 = lower_ascii(byte_at_or(path, dot_idx + 2, 0))
-        let c3 = lower_ascii(byte_at_or(path, dot_idx + 3, 0))
+        let c2 = lower_ascii(path[dot_idx + 2])
+        let c3 = lower_ascii(path[dot_idx + 3])
         (c2 == 112 && c3 == 112) || (c2 == 120 && c3 == 120) || (c2 == 43 && c3 == 43)
       }
     }
@@ -46,12 +48,16 @@ pub fn is_c_file(path: &String) -> Bool {
   }
 }
 
+pub fn is_c_file(path: &String) -> Bool {
+  is_c_file_view(str.as_view(path))
+}
+
 pub fn join_path(dir: &String, name: &String) -> String {
   let len = str.len(dir)
-  if len > 0 && byte_at_or(dir, len - 1, 0) == 47 {
-    dir <> name
+  if len > 0 && dir[len - 1] == 47 {
+    "{dir}{name}"
   } else {
-    dir <> "/" <> name
+    "{dir}/{name}"
   }
 }
 
@@ -96,7 +102,7 @@ pub fn walk_to_chan(dir_path: &String, jobs: &Chan(Vec(String))) -> Result(Nil, 
     }
     while vec.len(&dir_files) > 0 {
       let mut chunk = vec.new()
-      for _ in 0..64 {
+      for _ in 0..CHUNK_SIZE {
         let p = case vec.pop(mut dir_files) {
           Some(path) -> path
           None -> break
@@ -120,24 +126,21 @@ pub fn walk_worker(
       Some(d) -> d
       None -> break
     }
+    defer wg.done(walk_wg)
     case fs.read_dir(&cur_dir) {
       Ok(entries) -> {
         let mut dir_files = vec.new()
         for ent in entries {
-          case ent {
-            DirEntry(name, is_dir) -> {
-              if is_dir {
-                wg.add(walk_wg, 1)
-                let _ = chan.send(dirs, join_path(&cur_dir, &name))
-              } else if is_c_file(&name) {
-                vec.push(mut dir_files, join_path(&cur_dir, &name))
-              }
-            }
+          if ent.is_dir {
+            wg.add(walk_wg, 1)
+            let _ = chan.send(dirs, join_path(&cur_dir, &ent.name))
+          } else if is_c_file(&ent.name) {
+            vec.push(mut dir_files, join_path(&cur_dir, &ent.name))
           }
         }
         while vec.len(&dir_files) > 0 {
           let mut chunk = vec.new()
-          for _ in 0..64 {
+          for _ in 0..CHUNK_SIZE {
             let p = case vec.pop(mut dir_files) {
               Some(path) -> path
               None -> break
@@ -151,6 +154,5 @@ pub fn walk_worker(
         let _ = chan.send(walk_errs, e)
       }
     }
-    wg.done(walk_wg)
   }
 }

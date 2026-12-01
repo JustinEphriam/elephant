@@ -1,6 +1,6 @@
 pub type ParseResult {
   ParseResult(
-    keyword_counts: Vec(Int),
+    keyword_counts: [Int; KEYWORD_COUNT],
     total_keywords: Int,
     lines_processed: Int,
   )
@@ -15,23 +15,24 @@ pub type WorkerResult {
 }
 
 pub fn new_parse_result() -> ParseResult {
-  let mut counts = vec.new()
-  for _ in 0..keyword_count() {
-    vec.push(mut counts, 0)
-  }
-  ParseResult(counts, 0, 0)
+  ParseResult(
+    keyword_counts: [0; KEYWORD_COUNT],
+    total_keywords: 0,
+    lines_processed: 0,
+  )
 }
 
 pub fn new_worker_result() -> WorkerResult {
-  WorkerResult(new_parse_result(), 0, 0)
+  WorkerResult(
+    parse: new_parse_result(),
+    files_found: 0,
+    files_processed: 0,
+  )
 }
 
 pub fn merge_parse_result(dst: mut ParseResult, src: &ParseResult) -> Nil {
-  let n = vec.len(&dst.keyword_counts)
-  for i in 0..n {
-    let a = vec_get_int(&dst.keyword_counts, i, 0)
-    let b = vec_get_int(&src.keyword_counts, i, 0)
-    vec.set(mut dst.keyword_counts, i, a + b)
+  for i in 0..KEYWORD_COUNT {
+    dst.keyword_counts[i] += src.keyword_counts[i]
   }
   dst.total_keywords += src.total_keywords
   dst.lines_processed += src.lines_processed
@@ -43,14 +44,14 @@ pub fn merge_worker_result(dst: mut WorkerResult, src: &WorkerResult) -> Nil {
   dst.files_processed += src.files_processed
 }
 
-pub fn skip_literal(content: &String, start_idx: Int, quote: Int) -> Int {
-  let content_len = str.len(content)
+pub fn skip_literal(content: StrView, start_idx: Int, quote: Int) -> Int {
+  let content_len = view.len(content)
   let mut i = start_idx
   while i < content_len {
-    if byte_at_or(content, i, 0) == quote {
+    if content[i] == quote {
       let mut escapes = 0
       let mut j = i
-      while j > 0 && byte_at_or(content, j - 1, 0) == 92 {
+      while j > 0 && content[j - 1] == 92 {
         escapes += 1
         j -= 1
       }
@@ -64,36 +65,36 @@ pub fn skip_literal(content: &String, start_idx: Int, quote: Int) -> Int {
 }
 
 pub fn parse_content_into(content: &String, tables: &Tables, result: mut ParseResult) -> Nil {
-  let content_len = str.len(content)
+  let content_view = str.as_view(content)
+  let content_len = view.len(content_view)
   result.lines_processed += str.count_byte(content, 10)
 
   let mut i = 0
   while i < content_len {
-    while i < content_len && vec_get_int(&tables.token_kind, byte_at_or(content, i, 0), 0) == 0 {
+    while i < content_len && tables.token_kind[content_view[i]] == TOK_NONE {
       i += 1
     }
     if i >= content_len {
       break
     }
 
-    let tk = vec_get_int(&tables.token_kind, byte_at_or(content, i, 0), 0)
+    let tk = tables.token_kind[content_view[i]]
     case tk {
       1 -> {
         let start = i
         i += 1
-        while i < content_len && vec_get_bool(&tables.ident_cont, byte_at_or(content, i, 0)) {
+        while i < content_len && tables.ident_cont[content_view[i]] {
           i += 1
         }
         let n = i - start
         if n >= 2 && n <= 14 {
-          let h = kw_hash(byte_at_or(content, start, 0), byte_at_or(content, i - 1, 0), n)
-          let id = vec_get_int(&tables.kw_table, h, unknown_id())
-          if id != unknown_id() {
-            let off = vec_get_int(&tables.kw_offsets, id, 0)
-            let kw_len = vec_get_int(&tables.kw_lens, id, 0)
-            if n == kw_len && str.eq_slices(content, start, &tables.kw_blob, off, n) {
-              let prev = vec_get_int(&result.keyword_counts, id, 0)
-              vec.set(mut result.keyword_counts, id, prev + 1)
+          let h = kw_hash(content_view[start], content_view[i - 1], n)
+          let id = tables.kw_table[h]
+          if id != UNKNOWN_ID {
+            let off = tables.kw_offsets[id]
+            let kw_len = tables.kw_lens[id]
+            if n == kw_len && view.slice(content_view, start, i) == str.view(&tables.kw_blob, off, off + n) {
+              result.keyword_counts[id] += 1
               result.total_keywords += 1
             }
           }
@@ -101,10 +102,12 @@ pub fn parse_content_into(content: &String, tables: &Tables, result: mut ParseRe
       }
       2 -> {
         if i + 1 < content_len {
-          let next_b = byte_at_or(content, i + 1, 0)
+          let next_b = content_view[i + 1]
           if next_b == 47 {
-            let nl = str.find_byte(content, 10, i + 2)
-            i = if nl < 0 { content_len } else { nl + 1 }
+            i = case view.find_byte(content_view, i + 2, 10) {
+              Some(nl) -> nl + 1
+              None -> content_len
+            }
             continue
           } else if next_b == 42 {
             let end_c = str.find_sub(content, "*/", i + 2)
@@ -115,10 +118,10 @@ pub fn parse_content_into(content: &String, tables: &Tables, result: mut ParseRe
         i += 1
       }
       3 -> {
-        i = skip_literal(content, i + 1, 34)
+        i = skip_literal(content_view, i + 1, 34)
       }
       _ -> {
-        i = skip_literal(content, i + 1, 39)
+        i = skip_literal(content_view, i + 1, 39)
       }
     }
   }
