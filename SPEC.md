@@ -175,10 +175,10 @@ while i < 5 {
 ```
 - Outer Move variables may be borrowed (`&x` or `mut x`) inside a `while` loop, but **cannot be moved** out across loop iterations.
 - Loop-local Move variables are dropped at the end of every iteration.
-- `break` and `continue` exit or advance the innermost `while` loop, automatically dropping all live loop-local Move variables before jumping.
+- `break` and `continue` are diverging expressions (`Never`) that exit or advance the innermost loop, automatically dropping all live loop-local Move variables before jumping. They can appear directly as `case` arm bodies (`None -> break`, `None -> continue`).
 
 ### 5.3 `return`
-`return expr` (or `return` for `Nil`) exits the current function after evaluating `expr` and dropping all still-live local Move variables across all enclosing scopes.
+`return expr` (or `return` for `Nil`) is a diverging expression (`Never`) that exits the current function after evaluating `expr` and dropping all still-live local Move variables across all enclosing scopes. It can be used directly in `case` arm bodies (`Err(e) -> return Err(e)`).
 
 ### 5.4 Pipe Operator (`|>`)
 `a |> f(b)` desugars to `f(a, b)` and `a |> f` desugars to `f(a)`. Works seamlessly with owned move pipelines (`vec.new() |> vec.with(1) |> vec.with(2)`).

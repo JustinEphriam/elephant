@@ -322,17 +322,6 @@ impl Parser {
                 TokenKind::While => {
                     stmts.push(self.parse_while_stmt()?);
                 }
-                TokenKind::Break => {
-                    let bspan = self.advance().span;
-                    stmts.push(Stmt::Break(bspan));
-                }
-                TokenKind::Continue => {
-                    let cspan = self.advance().span;
-                    stmts.push(Stmt::Continue(cspan));
-                }
-                TokenKind::Return => {
-                    stmts.push(self.parse_return_stmt()?);
-                }
                 _ => {
                     let expr = self.parse_expr(0)?;
                     if self.eat(&TokenKind::Eq) {
@@ -388,20 +377,6 @@ impl Parser {
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(Stmt::While { cond, body, span })
-    }
-
-    fn parse_return_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        let start = self.expect(&TokenKind::Return, "`return`")?.span;
-        let value = if self.check(&TokenKind::RBrace) || self.peek().newline_before {
-            None
-        } else {
-            Some(self.parse_expr(0)?)
-        };
-        let end = value.as_ref().map(|e| e.span).unwrap_or(start);
-        Ok(Stmt::Return {
-            value,
-            span: start.merge(end),
-        })
     }
 
     fn infix_bp(&self, tok: &Token) -> Option<(u8, u8)> {
@@ -746,6 +721,38 @@ impl Parser {
                 Ok(Expr {
                     kind: ExprKind::Spawn(block),
                     span,
+                })
+            }
+            TokenKind::Break => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::Break,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Continue => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::Continue,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Return => {
+                self.advance();
+                let value = if self.check(&TokenKind::RBrace)
+                    || self.check(&TokenKind::Comma)
+                    || self.check(&TokenKind::RParen)
+                    || self.check(&TokenKind::Eof)
+                    || self.peek().newline_before
+                {
+                    None
+                } else {
+                    Some(Box::new(self.parse_expr(0)?))
+                };
+                let end = value.as_ref().map(|e| e.span).unwrap_or(tok.span);
+                Ok(Expr {
+                    kind: ExprKind::Return(value),
+                    span: tok.span.merge(end),
                 })
             }
             TokenKind::Case => self.parse_case_expr(),

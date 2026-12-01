@@ -103,12 +103,6 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
-    Return {
-        value: Option<Expr>,
-        span: Span,
-    },
     Expr(Expr),
 }
 
@@ -183,6 +177,9 @@ pub enum ExprKind {
     Block(Block),
     Spawn(Block),
     ThreadScope(Block),
+    Break,
+    Continue,
+    Return(Option<Box<Expr>>),
 }
 
 #[derive(Debug, Clone)]

@@ -41,6 +41,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Float => "Float".into(),
         Type::Bool => "Bool".into(),
         Type::Nil => "Nil".into(),
+        Type::Never => "Never".into(),
         Type::String => "String".into(),
         Type::WaitGroup => "WaitGroup".into(),
         Type::Vec(inner) => format!("Vec__{}", mangle_type(inner)),
@@ -66,7 +67,7 @@ pub fn c_type_name(ty: &Type) -> String {
         Type::Int => "int64_t".into(),
         Type::Float => "double".into(),
         Type::Bool => "bool".into(),
-        Type::Nil => "ElNil".into(),
+        Type::Nil | Type::Never => "ElNil".into(),
         Type::String => "ElString".into(),
         Type::WaitGroup => "ElWaitGroup".into(),
         Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
@@ -252,12 +253,6 @@ fn collect_from_block(
             CheckedStmt::While { cond, body, .. } => {
                 collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
                 collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
-            }
-            CheckedStmt::Break { .. } | CheckedStmt::Continue { .. } => {}
-            CheckedStmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
-                }
             }
             CheckedStmt::Expr { expr, .. } => {
                 collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
@@ -555,6 +550,9 @@ fn collect_from_expr(
                 drop_flag_vars: drop_flag_vars.clone(),
             });
         }
+        CheckedExprKind::Return { value: Some(v), .. } => {
+            collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
         _ => {}
     }
 }
@@ -691,19 +689,6 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
         CheckedStmt::While { cond, body, span } => CheckedStmt::While {
             cond: subst_expr(cond, sub),
             body: subst_block(body, sub),
-            span: *span,
-        },
-        CheckedStmt::Break { drops, span } => CheckedStmt::Break {
-            drops: subst_drops(drops, sub),
-            span: *span,
-        },
-        CheckedStmt::Continue { drops, span } => CheckedStmt::Continue {
-            drops: subst_drops(drops, sub),
-            span: *span,
-        },
-        CheckedStmt::Return { value, drops, span } => CheckedStmt::Return {
-            value: value.as_ref().map(|v| subst_expr(v, sub)),
-            drops: subst_drops(drops, sub),
             span: *span,
         },
         CheckedStmt::Expr { expr, drop_result } => CheckedStmt::Expr {
@@ -846,6 +831,16 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
             body: subst_block(body, sub),
             capture_end_drops: subst_drops(capture_end_drops, sub),
             drop_flag_vars: drop_flag_vars.clone(),
+        },
+        CheckedExprKind::Break { drops } => CheckedExprKind::Break {
+            drops: subst_drops(drops, sub),
+        },
+        CheckedExprKind::Continue { drops } => CheckedExprKind::Continue {
+            drops: subst_drops(drops, sub),
+        },
+        CheckedExprKind::Return { value, drops } => CheckedExprKind::Return {
+            value: value.as_ref().map(|v| Box::new(subst_expr(v, sub))),
+            drops: subst_drops(drops, sub),
         },
     };
     CheckedExpr {

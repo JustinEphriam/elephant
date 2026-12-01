@@ -10,7 +10,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - `for item in &vec` / `for entry in &entries`: zero-copy read-only iteration that freezes the container for the loop body (matching `case &x` rules).
   - `for item in vec`: consuming iteration moving elements out cleanly.
   - `for i in 0..n`: indexed iteration without manual `i = i + 1` hazards around `continue`.
-- [ ] **Diverging control flow as expressions (`break`, `continue`, `return`)**
+- [x] **Diverging control flow as expressions (`break`, `continue`, `return`)**
   - Allow `None -> break`, `None -> continue`, and `Err(e) -> return Err(e)` directly as `case` arm bodies without wrapping in `{ ... }`.
   - Add a `!` / `Never` diverging type so diverging expressions unify with any branch type.
 - [ ] **Error propagation (`?` or `try`)**

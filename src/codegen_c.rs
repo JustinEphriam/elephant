@@ -14,6 +14,7 @@ pub fn generate_c(prog: &MonoProgram) -> String {
         out: String::new(),
         tmp_counter: 0,
         value_type_set: prog.value_types.iter().cloned().collect(),
+        active_temps: Vec::new(),
     };
     g.emit_program();
     g.out
@@ -24,6 +25,7 @@ struct Codegen<'a> {
     out: String,
     tmp_counter: u32,
     value_type_set: HashSet<Type>,
+    active_temps: Vec<(String, Type)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -1135,7 +1137,7 @@ impl<'a> Codegen<'a> {
 
     fn c_drop_stmt(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil => String::new(),
+            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
             Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
@@ -1147,7 +1149,7 @@ impl<'a> Codegen<'a> {
 
     fn c_clone_expr(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil => format!("(*({}))", ptr_expr),
+            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
             Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
@@ -1217,13 +1219,15 @@ impl<'a> Codegen<'a> {
             &mut body_buf,
             1,
         );
-        if sp.ret_type != Type::Nil {
-            writeln!(body_buf, "    __state->result = {};", tail_expr).unwrap();
-        } else {
-            let _ = tail_expr;
-            writeln!(body_buf, "    __state->result = el_nil();").unwrap();
+        if !block_diverges(&sp.body) {
+            if sp.ret_type != Type::Nil && sp.ret_type != Type::Never {
+                writeln!(body_buf, "    __state->result = {};", tail_expr).unwrap();
+            } else {
+                let _ = tail_expr;
+                writeln!(body_buf, "    __state->result = el_nil();").unwrap();
+            }
+            self.emit_drops(&sp.capture_end_drops, &sp.drop_flag_vars, &mut body_buf, 1);
         }
-        self.emit_drops(&sp.capture_end_drops, &sp.drop_flag_vars, &mut body_buf, 1);
         writeln!(body_buf, "    return NULL;").unwrap();
 
         self.out.push_str(&body_buf);
@@ -1243,7 +1247,18 @@ impl<'a> Codegen<'a> {
         let tail_expr =
             self.emit_block_contents(&f.body, &f.drop_flag_vars, None, &mut body_buf, 1);
 
-        if f.ret_type != Type::Nil {
+        if block_diverges(&f.body) {
+            if f.ret_type == Type::Nil || f.ret_type == Type::Never {
+                writeln!(body_buf, "    return el_nil();").unwrap();
+            } else {
+                writeln!(
+                    body_buf,
+                    "    {} __fn_ret = {{0}};\n    return __fn_ret;",
+                    c_type_name(&f.ret_type)
+                )
+                .unwrap();
+            }
+        } else if f.ret_type != Type::Nil && f.ret_type != Type::Never {
             writeln!(body_buf, "    {} __fn_ret = {};", c_type_name(&f.ret_type), tail_expr)
                 .unwrap();
             self.emit_drops(&f.param_end_drops, &f.drop_flag_vars, &mut body_buf, 1);
@@ -1261,6 +1276,16 @@ impl<'a> Codegen<'a> {
     fn indent(buf: &mut String, depth: usize) {
         for _ in 0..depth {
             buf.push_str("    ");
+        }
+    }
+
+    fn emit_active_temp_drops(&self, buf: &mut String, depth: usize) {
+        for (tname, tty) in self.active_temps.iter().rev() {
+            let d = self.c_drop_stmt(tty, &format!("&{}", tname));
+            if !d.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", d).unwrap();
+            }
         }
     }
 
@@ -1310,6 +1335,9 @@ impl<'a> Codegen<'a> {
         }
         if let Some(tail) = &block.tail {
             let val = self.emit_expr(tail, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(tail) {
+                return "el_nil()".to_string();
+            }
             Self::indent(buf, depth);
             writeln!(buf, "{} {} = {};", c_type_name(&block.ty), res_var, val).unwrap();
             self.emit_drops(&block.end_drops, drop_flags, buf, depth);
@@ -1331,6 +1359,15 @@ impl<'a> Codegen<'a> {
         match stmt {
             CheckedStmt::Let { id, ty, value, .. } => {
                 let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(value) {
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} v_{} = {{0}};", c_type_name(ty), id.0).unwrap();
+                    if drop_flags.contains(id) {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
+                    }
+                    return true;
+                }
                 Self::indent(buf, depth);
                 writeln!(buf, "{} v_{} = {};", c_type_name(ty), id.0, val).unwrap();
                 if drop_flags.contains(id) {
@@ -1349,6 +1386,9 @@ impl<'a> Codegen<'a> {
                 ..
             } => {
                 let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(value) {
+                    return true;
+                }
                 let tmp = self.fresh_tmp();
                 Self::indent(buf, depth);
                 writeln!(buf, "{} {} = {};", c_type_name(&value.ty), tmp, val).unwrap();
@@ -1389,57 +1429,20 @@ impl<'a> Codegen<'a> {
                 Self::indent(buf, depth);
                 writeln!(buf, "while (1) {{").unwrap();
                 let cval = self.emit_expr(cond, drop_flags, ret_sink, buf, depth + 1);
-                Self::indent(buf, depth + 1);
-                writeln!(buf, "if (!({})) break;", cval).unwrap();
-                let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                if !expr_diverges(cond) {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if (!({})) break;", cval).unwrap();
+                    let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                }
                 Self::indent(buf, depth);
                 writeln!(buf, "}}").unwrap();
                 false
             }
-            CheckedStmt::Break { drops, .. } => {
-                self.emit_drops(drops, drop_flags, buf, depth);
-                Self::indent(buf, depth);
-                writeln!(buf, "break;").unwrap();
-                true
-            }
-            CheckedStmt::Continue { drops, .. } => {
-                self.emit_drops(drops, drop_flags, buf, depth);
-                Self::indent(buf, depth);
-                writeln!(buf, "continue;").unwrap();
-                true
-            }
-            CheckedStmt::Return { value, drops, .. } => {
-                if let Some(v) = value {
-                    let rval = self.emit_expr(v, drop_flags, ret_sink, buf, depth);
-                    let rtmp = self.fresh_tmp();
-                    Self::indent(buf, depth);
-                    writeln!(buf, "{} {} = {};", c_type_name(&v.ty), rtmp, rval).unwrap();
-                    self.emit_drops(drops, drop_flags, buf, depth);
-                    if let Some(sink) = ret_sink {
-                        Self::indent(buf, depth);
-                        writeln!(buf, "{} = {};", sink, rtmp).unwrap();
-                        Self::indent(buf, depth);
-                        writeln!(buf, "return NULL;").unwrap();
-                    } else {
-                        Self::indent(buf, depth);
-                        writeln!(buf, "return {};", rtmp).unwrap();
-                    }
-                } else {
-                    self.emit_drops(drops, drop_flags, buf, depth);
-                    if let Some(sink) = ret_sink {
-                        Self::indent(buf, depth);
-                        writeln!(buf, "{} = el_nil();", sink).unwrap();
-                        Self::indent(buf, depth);
-                        writeln!(buf, "return NULL;").unwrap();
-                    } else {
-                        Self::indent(buf, depth);
-                        writeln!(buf, "return el_nil();").unwrap();
-                    }
-                }
-                true
-            }
             CheckedStmt::Expr { expr, drop_result } => {
                 let val = self.emit_expr(expr, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(expr) {
+                    return true;
+                }
                 if *drop_result && !self.prog.env.is_copy(&expr.ty) {
                     let tmp = self.fresh_tmp();
                     Self::indent(buf, depth);
@@ -1501,6 +1504,9 @@ impl<'a> Codegen<'a> {
             }
             CheckedExprKind::Unary { op, expr: inner } => {
                 let iv = self.emit_expr(inner, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(inner) {
+                    return "el_nil()".into();
+                }
                 match op {
                     UnaryOp::Neg => format!("(-({}))", iv),
                     UnaryOp::Not => format!("(!({}))", iv),
@@ -1518,19 +1524,26 @@ impl<'a> Codegen<'a> {
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let res = self.fresh_tmp();
                     let lv = self.emit_expr(lhs, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(lhs) {
+                        return "el_nil()".into();
+                    }
                     Self::indent(buf, depth);
                     if *op == BinaryOp::And {
                         writeln!(buf, "bool {} = false;\n{}if ({}) {{", res, "    ".repeat(depth), lv).unwrap();
                         let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth + 1);
-                        Self::indent(buf, depth + 1);
-                        writeln!(buf, "{} = {};", res, rv).unwrap();
+                        if !expr_diverges(rhs) {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{} = {};", res, rv).unwrap();
+                        }
                         Self::indent(buf, depth);
                         writeln!(buf, "}}").unwrap();
                     } else {
                         writeln!(buf, "bool {} = true;\n{}if (!({})) {{", res, "    ".repeat(depth), lv).unwrap();
                         let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth + 1);
-                        Self::indent(buf, depth + 1);
-                        writeln!(buf, "{} = {};", res, rv).unwrap();
+                        if !expr_diverges(rhs) {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{} = {};", res, rv).unwrap();
+                        }
                         Self::indent(buf, depth);
                         writeln!(buf, "}}").unwrap();
                     }
@@ -1538,9 +1551,23 @@ impl<'a> Codegen<'a> {
                 }
 
                 if *op == BinaryOp::Concat || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && lhs.ty == Type::String) {
+                    let temp_mark = self.active_temps.len();
                     let mut post_drops = Vec::new();
                     let lptr = self.emit_borrowed_operand(lhs, *lhs_borrow, *lhs_drop_temp, drop_flags, ret_sink, buf, depth, &mut post_drops);
+                    if expr_diverges(lhs) {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    if *lhs_drop_temp && !self.prog.env.is_copy(&lhs.ty) {
+                        if let Some((tname, tty)) = post_drops.last() {
+                            self.active_temps.push((tname.clone(), tty.clone()));
+                        }
+                    }
                     let rptr = self.emit_borrowed_operand(rhs, *rhs_borrow, *rhs_drop_temp, drop_flags, ret_sink, buf, depth, &mut post_drops);
+                    self.active_temps.truncate(temp_mark);
+                    if expr_diverges(rhs) {
+                        return "el_nil()".into();
+                    }
                     let res = self.fresh_tmp();
                     Self::indent(buf, depth);
                     match op {
@@ -1560,7 +1587,13 @@ impl<'a> Codegen<'a> {
                 }
 
                 let lv = self.emit_expr(lhs, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(lhs) {
+                    return "el_nil()".into();
+                }
                 let rv = self.emit_expr(rhs, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(rhs) {
+                    return "el_nil()".into();
+                }
                 let cop = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
@@ -1590,6 +1623,9 @@ impl<'a> Codegen<'a> {
                     return val;
                 }
                 let tval = self.emit_expr(target, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(target) {
+                    return "el_nil()".into();
+                }
                 let ttmp = self.fresh_tmp();
                 Self::indent(buf, depth);
                 writeln!(buf, "{} {} = {};", c_type_name(&target.ty), ttmp, tval).unwrap();
@@ -1613,10 +1649,25 @@ impl<'a> Codegen<'a> {
                 args,
                 ..
             } => {
+                let temp_mark = self.active_temps.len();
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_vals.push(self.emit_expr(a, drop_flags, ret_sink, buf, depth));
+                    let val = self.emit_expr(a, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(a) {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    if !self.prog.env.is_copy(&a.ty) {
+                        let tmp = self.fresh_tmp();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} {} = {};", c_type_name(&a.ty), tmp, val).unwrap();
+                        self.active_temps.push((tmp.clone(), a.ty.clone()));
+                        arg_vals.push(tmp);
+                    } else {
+                        arg_vals.push(val);
+                    }
                 }
+                self.active_temps.truncate(temp_mark);
                 let adt_ty = Type::Adt {
                     name: type_name.clone(),
                     args: type_args.clone(),
@@ -1669,15 +1720,66 @@ impl<'a> Codegen<'a> {
             CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
                 let res = self.fresh_tmp();
                 Self::indent(buf, depth);
-                writeln!(buf, "{} {};", c_type_name(&expr.ty), res).unwrap();
+                writeln!(buf, "{} {} = {{0}};", c_type_name(&expr.ty), res).unwrap();
                 Self::indent(buf, depth);
                 writeln!(buf, "{{").unwrap();
                 let val = self.emit_block_contents(b, drop_flags, ret_sink, buf, depth + 1);
-                Self::indent(buf, depth + 1);
-                writeln!(buf, "{} = {};", res, val).unwrap();
+                if !block_diverges(b) {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", res, val).unwrap();
+                }
                 Self::indent(buf, depth);
                 writeln!(buf, "}}").unwrap();
                 res
+            }
+            CheckedExprKind::Break { drops } => {
+                self.emit_active_temp_drops(buf, depth);
+                self.emit_drops(drops, drop_flags, buf, depth);
+                Self::indent(buf, depth);
+                writeln!(buf, "break;").unwrap();
+                "el_nil()".into()
+            }
+            CheckedExprKind::Continue { drops } => {
+                self.emit_active_temp_drops(buf, depth);
+                self.emit_drops(drops, drop_flags, buf, depth);
+                Self::indent(buf, depth);
+                writeln!(buf, "continue;").unwrap();
+                "el_nil()".into()
+            }
+            CheckedExprKind::Return { value, drops } => {
+                if let Some(v) = value {
+                    let rval = self.emit_expr(v, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(v) {
+                        return "el_nil()".into();
+                    }
+                    let rtmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", c_type_name(&v.ty), rtmp, rval).unwrap();
+                    self.emit_active_temp_drops(buf, depth);
+                    self.emit_drops(drops, drop_flags, buf, depth);
+                    if let Some(sink) = ret_sink {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} = {};", sink, rtmp).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return NULL;").unwrap();
+                    } else {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return {};", rtmp).unwrap();
+                    }
+                } else {
+                    self.emit_active_temp_drops(buf, depth);
+                    self.emit_drops(drops, drop_flags, buf, depth);
+                    if let Some(sink) = ret_sink {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} = el_nil();", sink).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return NULL;").unwrap();
+                    } else {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "return el_nil();").unwrap();
+                    }
+                }
+                "el_nil()".into()
             }
             CheckedExprKind::Spawn {
                 mono_id, captures, ..
@@ -1792,6 +1894,9 @@ impl<'a> Codegen<'a> {
             }
         }
         let val = self.emit_expr(expr, drop_flags, ret_sink, buf, depth);
+        if expr_diverges(expr) {
+            return "NULL".into();
+        }
         let tmp = self.fresh_tmp();
         Self::indent(buf, depth);
         writeln!(buf, "{} {} = {};", c_type_name(&expr.ty), tmp, val).unwrap();
@@ -1811,19 +1916,40 @@ impl<'a> Codegen<'a> {
         buf: &mut String,
         depth: usize,
     ) -> String {
+        let temp_mark = self.active_temps.len();
         let mut post_drops: Vec<(String, Type)> = Vec::new();
         let mut c_args: Vec<String> = Vec::with_capacity(args.len());
 
         for a in args {
             let carg = match a.pass_mode {
-                ArgPassMode::Move => self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth),
+                ArgPassMode::Move => {
+                    let val = self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(&a.expr) {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    if !self.prog.env.is_copy(&a.expr.ty) {
+                        let tmp = self.fresh_tmp();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} {} = {};", c_type_name(&a.expr.ty), tmp, val).unwrap();
+                        self.active_temps.push((tmp.clone(), a.expr.ty.clone()));
+                        tmp
+                    } else {
+                        val
+                    }
+                }
                 ArgPassMode::TempBorrow => {
                     let val = self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(&a.expr) {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
                     let tmp = self.fresh_tmp();
                     Self::indent(buf, depth);
                     writeln!(buf, "{} {} = {};", c_type_name(&a.expr.ty), tmp, val).unwrap();
                     if a.drop_temp {
                         post_drops.push((tmp.clone(), a.expr.ty.clone()));
+                        self.active_temps.push((tmp.clone(), a.expr.ty.clone()));
                     }
                     if a.deref_box {
                         if let Type::Box(inner) = &a.expr.ty {
@@ -1860,6 +1986,7 @@ impl<'a> Codegen<'a> {
             };
             c_args.push(carg);
         }
+        self.active_temps.truncate(temp_mark);
 
         let call_str = match callee {
             Callee::User { name, type_args } => {
@@ -2108,6 +2235,9 @@ impl<'a> Codegen<'a> {
                 ptr
             } else {
                 let val = self.emit_expr(scrutinee, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(scrutinee) {
+                    return "el_nil()".into();
+                }
                 let tmp = self.fresh_tmp();
                 Self::indent(buf, depth);
                 writeln!(buf, "{} {} = {};", c_type_name(&scrutinee.ty), tmp, val).unwrap();
@@ -2118,15 +2248,23 @@ impl<'a> Codegen<'a> {
             }
         } else {
             let val = self.emit_expr(scrutinee, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(scrutinee) {
+                return "el_nil()".into();
+            }
             let tmp = self.fresh_tmp();
             Self::indent(buf, depth);
             writeln!(buf, "{} {} = {};", c_type_name(&scrutinee.ty), tmp, val).unwrap();
             tmp
         };
 
+        let temp_mark = self.active_temps.len();
+        if let Some((tname, tty)) = &temp_scrut_drop {
+            self.active_temps.push((tname.clone(), tty.clone()));
+        }
+
         let res = self.fresh_tmp();
         Self::indent(buf, depth);
-        writeln!(buf, "{} {};", c_type_name(res_ty), res).unwrap();
+        writeln!(buf, "{} {} = {{0}};", c_type_name(res_ty), res).unwrap();
 
         let last_idx = arms.len() - 1;
         for (idx, arm) in arms.iter().enumerate() {
@@ -2152,13 +2290,16 @@ impl<'a> Codegen<'a> {
                 depth + 1,
             );
             let body_val = self.emit_expr(&arm.body, drop_flags, ret_sink, buf, depth + 1);
-            Self::indent(buf, depth + 1);
-            writeln!(buf, "{} = {};", res, body_val).unwrap();
-            self.emit_drops(&arm.end_drops, drop_flags, buf, depth + 1);
+            if !expr_diverges(&arm.body) {
+                Self::indent(buf, depth + 1);
+                writeln!(buf, "{} = {};", res, body_val).unwrap();
+                self.emit_drops(&arm.end_drops, drop_flags, buf, depth + 1);
+            }
 
             Self::indent(buf, depth);
             writeln!(buf, "}}").unwrap();
         }
+        self.active_temps.truncate(temp_mark);
 
         if let Some((tname, tty)) = temp_scrut_drop {
             let d = self.c_drop_stmt(&tty, &format!("&{}", tname));

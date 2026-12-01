@@ -12,6 +12,7 @@ pub enum Type {
     Float,
     Bool,
     Nil,
+    Never,
     String,
     Vec(Box<Type>),
     Box(Box<Type>),
@@ -31,6 +32,7 @@ impl Type {
             Type::Float => "Float".into(),
             Type::Bool => "Bool".into(),
             Type::Nil => "Nil".into(),
+            Type::Never => "Never".into(),
             Type::String => "String".into(),
             Type::Vec(inner) => format!("Vec({})", inner.display()),
             Type::Box(inner) => format!("Box({})", inner.display()),
@@ -53,7 +55,14 @@ impl Type {
 
     pub fn substitute(&self, map: &HashMap<String, Type>) -> Type {
         match self {
-            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::String | Type::WaitGroup | Type::Var(_) => {
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::String
+            | Type::WaitGroup
+            | Type::Var(_) => {
                 self.clone()
             }
             Type::Vec(inner) => Type::Vec(Box::new(inner.substitute(map))),
@@ -253,7 +262,7 @@ impl TypeEnv {
 
     fn is_copy_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Nil => true,
+            Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => true,
             Type::String
             | Type::Vec(_)
             | Type::Box(_)
@@ -530,12 +539,6 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
-    Return {
-        value: Option<TypedExpr>,
-        span: Span,
-    },
     Expr(TypedExpr),
 }
 
@@ -599,6 +602,9 @@ pub enum TypedExprKind {
     ThreadScope {
         body: TypedBlock,
     },
+    Break,
+    Continue,
+    Return(Option<Box<TypedExpr>>),
 }
 
 #[derive(Debug, Clone)]

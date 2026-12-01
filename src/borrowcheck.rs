@@ -63,19 +63,6 @@ pub enum CheckedStmt {
         body: CheckedBlock,
         span: Span,
     },
-    Break {
-        drops: Vec<DropTarget>,
-        span: Span,
-    },
-    Continue {
-        drops: Vec<DropTarget>,
-        span: Span,
-    },
-    Return {
-        value: Option<CheckedExpr>,
-        drops: Vec<DropTarget>,
-        span: Span,
-    },
     Expr {
         expr: CheckedExpr,
         drop_result: bool,
@@ -170,6 +157,16 @@ pub enum CheckedExprKind {
     },
     ThreadScope {
         body: CheckedBlock,
+    },
+    Break {
+        drops: Vec<DropTarget>,
+    },
+    Continue {
+        drops: Vec<DropTarget>,
+    },
+    Return {
+        value: Option<Box<CheckedExpr>>,
+        drops: Vec<DropTarget>,
     },
 }
 
@@ -388,17 +385,18 @@ impl<'a> BorrowChecker<'a> {
         let mut diverged = false;
         for s in &block.stmts {
             let cs = self.check_stmt(s)?;
-            if matches!(
-                cs,
-                CheckedStmt::Return { .. } | CheckedStmt::Break { .. } | CheckedStmt::Continue { .. }
-            ) {
+            if stmt_diverges(&cs) {
                 diverged = true;
             }
             stmts.push(cs);
         }
 
         let tail = if let Some(t) = &block.tail {
-            Some(Box::new(self.check_expr_move(t)?))
+            let ct = self.check_expr_move(t)?;
+            if expr_diverges(&ct) {
+                diverged = true;
+            }
+            Some(Box::new(ct))
         } else {
             None
         };
@@ -547,42 +545,9 @@ impl<'a> BorrowChecker<'a> {
                     span: *span,
                 })
             }
-            TypedStmt::Break(span) => {
-                let drops = self.loop_live_drops();
-                Ok(CheckedStmt::Break {
-                    drops,
-                    span: *span,
-                })
-            }
-            TypedStmt::Continue(span) => {
-                let drops = self.loop_live_drops();
-                Ok(CheckedStmt::Continue {
-                    drops,
-                    span: *span,
-                })
-            }
-            TypedStmt::Return { value, span } => {
-                let val_c = match value {
-                    Some(v) => Some(self.check_expr_move(v)?),
-                    None => None,
-                };
-                let drops = self.all_live_drops();
-                for d in &drops {
-                    if let Some(vs) = self.vars.get(&d.id) {
-                        if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
-                            self.drop_flag_vars.insert(d.id);
-                        }
-                    }
-                }
-                Ok(CheckedStmt::Return {
-                    value: val_c,
-                    drops,
-                    span: *span,
-                })
-            }
             TypedStmt::Expr(expr) => {
                 let expr_c = self.check_expr_move(expr)?;
-                let drop_result = !self.env.is_copy(&expr.ty);
+                let drop_result = !self.env.is_copy(&expr.ty) && !expr_diverges(&expr_c);
                 Ok(CheckedStmt::Expr {
                     expr: expr_c,
                     drop_result,
@@ -831,6 +796,30 @@ impl<'a> BorrowChecker<'a> {
                     }
                 }
                 CheckedExprKind::ThreadScope { body: body_res? }
+            }
+            TypedExprKind::Break => CheckedExprKind::Break {
+                drops: self.loop_live_drops(),
+            },
+            TypedExprKind::Continue => CheckedExprKind::Continue {
+                drops: self.loop_live_drops(),
+            },
+            TypedExprKind::Return(value) => {
+                let val_c = match value {
+                    Some(v) => Some(Box::new(self.check_expr_move(v)?)),
+                    None => None,
+                };
+                let drops = self.all_live_drops();
+                for d in &drops {
+                    if let Some(vs) = self.vars.get(&d.id) {
+                        if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                            self.drop_flag_vars.insert(d.id);
+                        }
+                    }
+                }
+                CheckedExprKind::Return {
+                    value: val_c,
+                    drops,
+                }
             }
         };
         Ok(CheckedExpr {
@@ -1261,20 +1250,39 @@ impl<'a> BorrowChecker<'a> {
     }
 }
 
-fn expr_diverges(expr: &CheckedExpr) -> bool {
+pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
     match &expr.kind {
+        CheckedExprKind::Break { .. }
+        | CheckedExprKind::Continue { .. }
+        | CheckedExprKind::Return { .. } => true,
         CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => block_diverges(b),
-        CheckedExprKind::Case { arms, .. } => arms.iter().all(|a| expr_diverges(&a.body)),
+        CheckedExprKind::Case {
+            scrutinee, arms, ..
+        } => expr_diverges(scrutinee) || arms.iter().all(|a| expr_diverges(&a.body)),
+        CheckedExprKind::Unary { expr: inner, .. }
+        | CheckedExprKind::FieldAccess { target: inner, .. } => expr_diverges(inner),
+        CheckedExprKind::Binary { op, lhs, rhs, .. } => {
+            expr_diverges(lhs)
+                || (!matches!(op, BinaryOp::And | BinaryOp::Or) && expr_diverges(rhs))
+        }
+        CheckedExprKind::Call { args, .. } => args.iter().any(|a| expr_diverges(&a.expr)),
+        CheckedExprKind::Constructor { args, .. } => args.iter().any(expr_diverges),
         _ => false,
     }
 }
 
-fn block_diverges(block: &CheckedBlock) -> bool {
+pub(crate) fn stmt_diverges(stmt: &CheckedStmt) -> bool {
+    match stmt {
+        CheckedStmt::Let { value, .. }
+        | CheckedStmt::Assign { value, .. }
+        | CheckedStmt::Expr { expr: value, .. } => expr_diverges(value),
+        CheckedStmt::While { cond, .. } => expr_diverges(cond),
+    }
+}
+
+pub(crate) fn block_diverges(block: &CheckedBlock) -> bool {
     for s in &block.stmts {
-        if matches!(
-            s,
-            CheckedStmt::Return { .. } | CheckedStmt::Break { .. } | CheckedStmt::Continue { .. }
-        ) {
+        if stmt_diverges(s) {
             return true;
         }
     }

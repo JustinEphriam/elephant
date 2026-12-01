@@ -80,6 +80,7 @@ impl Unifier {
         let ra = self.resolve(a);
         let rb = self.resolve(b);
         match (ra, rb) {
+            (Type::Never, _) | (_, Type::Never) => Ok(()),
             (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
             (Type::Var(x), other) => {
                 if self.occurs(x, &other) {
@@ -1199,8 +1200,13 @@ impl<'a> Checker<'a> {
     ) -> Result<TypedBlock, Diagnostic> {
         self.push_scope();
         let mut stmts = Vec::new();
+        let mut stmts_diverge = false;
         for s in &block.stmts {
-            stmts.push(self.check_stmt(s)?);
+            let ts = self.check_stmt(s)?;
+            if typed_stmt_diverges(&ts) {
+                stmts_diverge = true;
+            }
+            stmts.push(ts);
         }
 
         let (tail, ty) = if let Some(tail_expr) = &block.tail {
@@ -1208,13 +1214,18 @@ impl<'a> Checker<'a> {
             if let Some(exp) = expected {
                 self.unifier.unify(exp, &te.ty, te.span)?;
             }
-            let ty = self.unifier.resolve(&te.ty);
+            let ty = if stmts_diverge || typed_expr_diverges(&te) {
+                Type::Never
+            } else {
+                self.unifier.resolve(&te.ty)
+            };
             (Some(Box::new(te)), ty)
         } else {
+            let block_ty = if stmts_diverge { Type::Never } else { Type::Nil };
             if let Some(exp) = expected {
-                self.unifier.unify(exp, &Type::Nil, block.span)?;
+                self.unifier.unify(exp, &block_ty, block.span)?;
             }
-            (None, Type::Nil)
+            (None, block_ty)
         };
 
         self.pop_scope();
@@ -1313,47 +1324,6 @@ impl<'a> Checker<'a> {
                 Ok(TypedStmt::While {
                     cond: cond_t,
                     body: body_t,
-                    span: *span,
-                })
-            }
-            Stmt::Break(span) => {
-                if self.loop_depth == 0 {
-                    return Err(Diagnostic::new(
-                        "`break` can only be used inside a `while` loop",
-                        *span,
-                    ));
-                }
-                Ok(TypedStmt::Break(*span))
-            }
-            Stmt::Continue(span) => {
-                if self.loop_depth == 0 {
-                    return Err(Diagnostic::new(
-                        "`continue` can only be used inside a `while` loop",
-                        *span,
-                    ));
-                }
-                Ok(TypedStmt::Continue(*span))
-            }
-            Stmt::Return { value, span } => {
-                let expected = self.current_ret_type.clone();
-                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
-                    self.scope_escape_checks.push((
-                        expected.clone(),
-                        *span,
-                        "early `return` inside `thread.scope`",
-                    ));
-                }
-                let val_t = if let Some(expr) = value {
-                    let e = self.check_expr(expr)?;
-                    self.reject_raw_borrow_expr(&e)?;
-                    self.unifier.unify(&expected, &e.ty, e.span)?;
-                    Some(e)
-                } else {
-                    self.unifier.unify(&expected, &Type::Nil, *span)?;
-                    None
-                };
-                Ok(TypedStmt::Return {
-                    value: val_t,
                     span: *span,
                 })
             }
@@ -1457,7 +1427,7 @@ impl<'a> Checker<'a> {
                     UnaryOp::Neg => {
                         let r = self.unifier.resolve(&inner_t.ty);
                         match r {
-                            Type::Int | Type::Float => Ok(TypedExpr {
+                            Type::Int | Type::Float | Type::Never => Ok(TypedExpr {
                                 kind: TypedExprKind::Unary {
                                     op: *op,
                                     expr: Box::new(inner_t),
@@ -1557,6 +1527,56 @@ impl<'a> Checker<'a> {
                     span: expr.span,
                 })
             }
+            ExprKind::Break => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        "`break` can only be used inside a `while` loop",
+                        expr.span,
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Break,
+                    ty: Type::Never,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Continue => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        "`continue` can only be used inside a `while` loop",
+                        expr.span,
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Continue,
+                    ty: Type::Never,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Return(value) => {
+                let expected = self.current_ret_type.clone();
+                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
+                    self.scope_escape_checks.push((
+                        expected.clone(),
+                        expr.span,
+                        "early `return` inside `thread.scope`",
+                    ));
+                }
+                let val_t = if let Some(val_expr) = value {
+                    let e = self.check_expr(val_expr)?;
+                    self.reject_raw_borrow_expr(&e)?;
+                    self.unifier.unify(&expected, &e.ty, e.span)?;
+                    Some(Box::new(e))
+                } else {
+                    self.unifier.unify(&expected, &Type::Nil, expr.span)?;
+                    None
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Return(val_t),
+                    ty: Type::Never,
+                    span: expr.span,
+                })
+            }
         }
     }
 
@@ -1607,7 +1627,7 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 match r {
-                    Type::Int | Type::Float | Type::Bool => Ok(TypedExpr {
+                    Type::Int | Type::Float | Type::Bool | Type::Never => Ok(TypedExpr {
                         kind: TypedExprKind::Binary {
                             op,
                             lhs: Box::new(lhs_t),
@@ -1642,7 +1662,7 @@ impl<'a> Checker<'a> {
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
-                if !matches!(r, Type::Int | Type::Float) {
+                if !matches!(r, Type::Int | Type::Float | Type::Never) {
                     return Err(Diagnostic::new(
                         format!("comparison operator requires `Int` or `Float`, found `{}`", r.display()),
                         span,
@@ -1663,13 +1683,13 @@ impl<'a> Checker<'a> {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
-                if op == BinaryOp::Mod && r != Type::Int {
+                if op == BinaryOp::Mod && !matches!(r, Type::Int | Type::Never) {
                     return Err(Diagnostic::new(
                         format!("`%` requires `Int`, found `{}`", r.display()),
                         span,
                     ));
                 }
-                if !matches!(r, Type::Int | Type::Float) {
+                if !matches!(r, Type::Int | Type::Float | Type::Never) {
                     return Err(Diagnostic::new(
                         format!("arithmetic operator requires `Int` or `Float`, found `{}`", r.display()),
                         span,
@@ -2073,6 +2093,12 @@ impl<'a> Checker<'a> {
 
         self.check_exhaustiveness(&scrut_t.ty, &typed_arms, span)?;
 
+        let final_ty = if typed_arms.iter().all(|a| typed_expr_diverges(&a.body)) {
+            Type::Never
+        } else {
+            result_ty
+        };
+
         Ok(TypedExpr {
             kind: TypedExprKind::Case {
                 scrutinee: Box::new(scrut_t),
@@ -2080,7 +2106,7 @@ impl<'a> Checker<'a> {
                 scrutinee_var: scrut_var,
                 arms: typed_arms,
             },
-            ty: result_ty,
+            ty: final_ty,
             span,
         })
     }
@@ -2337,12 +2363,6 @@ impl<'a> Checker<'a> {
                 self.resolve_expr(cond)?;
                 self.resolve_block(body)?;
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
-            TypedStmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    self.resolve_expr(v)?;
-                }
-            }
             TypedStmt::Expr(e) => self.resolve_expr(e)?,
         }
         Ok(())
@@ -2411,6 +2431,9 @@ impl<'a> Checker<'a> {
                 }
             }
             TypedExprKind::ThreadScope { body } => self.resolve_block(body)?,
+            TypedExprKind::Break | TypedExprKind::Continue => {}
+            TypedExprKind::Return(Some(v)) => self.resolve_expr(v)?,
+            TypedExprKind::Return(None) => {}
         }
         expr.ty = self.resolve_ty_strict(&expr.ty, expr.span)?;
         Ok(())
@@ -2522,9 +2545,7 @@ fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
                 fix_owned_modes_in_expr(cond, to_owned);
                 fix_owned_modes_in_block(body, to_owned);
             }
-            TypedStmt::Return { value: Some(v), .. } => fix_owned_modes_in_expr(v, to_owned),
             TypedStmt::Expr(e) => fix_owned_modes_in_expr(e, to_owned),
-            _ => {}
         }
     }
     if let Some(tail) = &mut block.tail {
@@ -2569,8 +2590,51 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
         TypedExprKind::Spawn { body, .. } => {
             fix_owned_modes_in_block(body, to_owned);
         }
+        TypedExprKind::Return(Some(v)) => {
+            fix_owned_modes_in_expr(v, to_owned);
+        }
         _ => {}
     }
+}
+
+fn typed_expr_diverges(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Break | TypedExprKind::Continue | TypedExprKind::Return(_) => true,
+        TypedExprKind::Block(b) | TypedExprKind::ThreadScope { body: b } => typed_block_diverges(b),
+        TypedExprKind::Case {
+            scrutinee, arms, ..
+        } => typed_expr_diverges(scrutinee) || arms.iter().all(|a| typed_expr_diverges(&a.body)),
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::FieldAccess { target: inner, .. } => typed_expr_diverges(inner),
+        TypedExprKind::Binary { op, lhs, rhs, .. } => {
+            typed_expr_diverges(lhs)
+                || (!matches!(op, BinaryOp::And | BinaryOp::Or) && typed_expr_diverges(rhs))
+        }
+        TypedExprKind::Call { args, .. } => args.iter().any(|a| typed_expr_diverges(&a.expr)),
+        TypedExprKind::Constructor { args, .. } => args.iter().any(typed_expr_diverges),
+        _ => false,
+    }
+}
+
+fn typed_stmt_diverges(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } | TypedStmt::Expr(value) => {
+            typed_expr_diverges(value)
+        }
+        TypedStmt::While { cond, .. } => typed_expr_diverges(cond),
+    }
+}
+
+fn typed_block_diverges(block: &TypedBlock) -> bool {
+    for s in &block.stmts {
+        if typed_stmt_diverges(s) {
+            return true;
+        }
+    }
+    block
+        .tail
+        .as_ref()
+        .is_some_and(|t| typed_expr_diverges(t))
 }
 
 fn is_irrefutable_pattern(pat: &TypedPattern, env: &TypeEnv) -> bool {

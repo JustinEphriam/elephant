@@ -597,15 +597,6 @@ impl<'a> Rewriter<'a> {
                 body: self.rewrite_block(body)?,
                 span: *span,
             }),
-            Stmt::Break(span) => Ok(Stmt::Break(*span)),
-            Stmt::Continue(span) => Ok(Stmt::Continue(*span)),
-            Stmt::Return { value, span } => Ok(Stmt::Return {
-                value: match value {
-                    Some(v) => Some(self.rewrite_expr(v)?),
-                    None => None,
-                },
-                span: *span,
-            }),
             Stmt::Expr(e) => Ok(Stmt::Expr(self.rewrite_expr(e)?)),
         }
     }
@@ -680,6 +671,12 @@ impl<'a> Rewriter<'a> {
             ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b)?),
             ExprKind::Spawn(b) => ExprKind::Spawn(self.rewrite_block(b)?),
             ExprKind::ThreadScope(b) => ExprKind::ThreadScope(self.rewrite_block(b)?),
+            ExprKind::Break => ExprKind::Break,
+            ExprKind::Continue => ExprKind::Continue,
+            ExprKind::Return(v) => ExprKind::Return(match v {
+                Some(inner) => Some(Box::new(self.rewrite_expr(inner)?)),
+                None => None,
+            }),
         };
         Ok(Expr {
             kind,
@@ -824,13 +821,6 @@ fn shift_block_spans(b: &mut Block, off: usize) {
                 shift_expr_spans(cond, off);
                 shift_block_spans(body, off);
             }
-            Stmt::Break(span) | Stmt::Continue(span) => shift_span(span, off),
-            Stmt::Return { value, span } => {
-                shift_span(span, off);
-                if let Some(v) = value {
-                    shift_expr_spans(v, off);
-                }
-            }
             Stmt::Expr(e) => shift_expr_spans(e, off),
         }
     }
@@ -872,6 +862,7 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
         ExprKind::Block(b) | ExprKind::Spawn(b) | ExprKind::ThreadScope(b) => {
             shift_block_spans(b, off);
         }
+        ExprKind::Return(Some(v)) => shift_expr_spans(v, off),
         _ => {}
     }
 }

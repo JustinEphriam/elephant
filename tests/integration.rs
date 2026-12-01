@@ -1453,3 +1453,95 @@ pub fn main() -> Nil {
         "missing pattern(s) Some",
     );
 }
+
+#[test]
+fn diverging_case_arms_and_never_unification_asan() {
+    let src = r#"
+fn parse_positive(s: &String) -> Result(Int, String) {
+  let prefix = "checked_" <> clone(s)
+  let n = case int.parse(s) {
+    Err(_) -> return Err("bad:" <> prefix)
+    Ok(v) -> v
+  }
+  case n > 0 {
+    False -> return Err("nonpos:" <> int.to_string(n))
+    True -> Ok(n)
+  }
+}
+
+fn loop_cases() -> Int {
+  let mut v = vec.new()
+  vec.push(mut v, Some("first" <> "_s"))
+  vec.push(mut v, None)
+  vec.push(mut v, Some("second" <> "_s"))
+  vec.push(mut v, None)
+
+  let mut sum_len = 0
+  let mut idx = 0
+  while idx < vec.len(&v) {
+    let cur = vec.get_clone(&v, idx)
+    idx = idx + 1
+    let item = case cur {
+      None -> break
+      Some(inner) -> case inner {
+        None -> continue
+        Some(s) -> s
+      }
+    }
+    sum_len = sum_len + str.len(&item)
+  }
+
+  let mut items = vec.new()
+  vec.push(mut items, "aa" <> "_1")
+  vec.push(mut items, "bbb" <> "_2")
+  let mut popped_len = 0
+  while True {
+    let next = case vec.pop(mut items) {
+      Some(s) -> s
+      None -> break
+    }
+    popped_len = popped_len + str.len(&next)
+  }
+
+  sum_len * 100 + popped_len
+}
+
+fn always_returns(flag: Bool) -> Int {
+  case flag {
+    True -> return 11
+    False -> return 22
+  }
+}
+
+fn arg_eval_temp_drop_on_return() -> Int {
+  let s = "outer_" <> "str"
+  let _ = str.concat(&("tmp_" <> s), return 77)
+  0
+}
+
+pub fn main() -> Nil {
+  let r1 = parse_positive(&"42")
+  let r2 = parse_positive(&"nope")
+  let r3 = parse_positive(&"-5")
+  case r1 {
+    Ok(n) -> io.println_int(n)
+    Err(e) -> io.println(&e)
+  }
+  case r2 {
+    Ok(n) -> io.println_int(n)
+    Err(e) -> io.println(&e)
+  }
+  case r3 {
+    Ok(n) -> io.println_int(n)
+    Err(e) -> io.println(&e)
+  }
+  io.println_int(loop_cases())
+  io.println_int(always_returns(True))
+  io.println_int(always_returns(False))
+  io.println_int(arg_eval_temp_drop_on_return())
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "diverging_exprs.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "diverging_exprs.elph");
+    assert_eq!(out, "42\nbad:checked_nope\nnonpos:-5\n1509\n11\n22\n77\n");
+}
