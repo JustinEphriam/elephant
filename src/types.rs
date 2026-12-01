@@ -434,6 +434,9 @@ pub enum BuiltinFn {
     WgAdd,
     WgDone,
     WgWait,
+    Debug,
+    Echo,
+    Display,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

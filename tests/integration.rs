@@ -2679,3 +2679,156 @@ fn source_line_directives_single_and_package() {
     assert_eq!(pkg_out, "42\n");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn debug_echo_and_string_interpolation_asan() {
+    let src = r#"
+type User {
+  User(name: String, age: Int)
+}
+
+type Tree(a) {
+  Leaf
+  Node(value: a, left: Box(Tree(a)), right: Box(Tree(a)))
+}
+
+fn make_str() -> String {
+  "gen_" <> "val"
+}
+
+fn show_generic(x: &a) -> String {
+  "v={x}"
+}
+
+fn maybe_err(fail: Bool) -> Result(Int, String) {
+  if fail {
+    Err("nope")
+  } else {
+    Ok(7)
+  }
+}
+
+fn interp_try(fail: Bool) -> Result(String, String) {
+  Ok("head={make_str()}:num={maybe_err(fail)?}:tail")
+}
+
+pub fn main() -> Nil {
+  let s = "hi\n\"x\""
+  let v = vec.new() |> vec.with(1) |> vec.with(2)
+  let mut m = map.new()
+  map.set(mut m, "k", 9)
+  let u = User(name: "Ada", age: 30)
+  let t = Node(value: 1, left: box.new(Leaf), right: box.new(Node(value: 2, left: box.new(Leaf), right: box.new(Leaf))))
+  let opt: Option(Int) = Some(5)
+  let none_v: Option(Int) = None
+
+  echo(&u)
+  io.println(debug(&42))
+  io.println(debug(&2.5))
+  io.println(debug(&True))
+  io.println(debug(&Nil))
+  io.println(debug(&s))
+  io.println(debug(&v))
+  io.println(debug(&m))
+  io.println(debug(&t))
+  io.println(debug(&opt) <> "|" <> debug(&none_v))
+
+  let name = "Ada_" <> "L"
+  let a = 3
+  let b = 4
+  let msg = "hello {name}! sum={a + b} user={u.name}:{u.age} whole={u} fn={make_str()}"
+  io.println(&msg)
+  io.println(&name)
+  io.println(&show_generic(&99))
+  io.println(&show_generic(&"abc"))
+
+  let nested = "outer={if True { "in={a}" } else { "no" }} esc={{x}} \{y\}"
+  io.println(&nested)
+
+  case interp_try(True) {
+    Ok(r) -> io.println(&r)
+    Err(e) -> io.println("err=" <> e)
+  }
+  case interp_try(False) {
+    Ok(r) -> io.println(&r)
+    Err(e) -> io.println("err=" <> e)
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "debug_interp.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "debug_interp.elph");
+    assert_eq!(
+        out,
+        "User(name: \"Ada\", age: 30)\n\
+42\n\
+2.5\n\
+True\n\
+Nil\n\
+\"hi\\n\\\"x\\\"\"\n\
+[1, 2]\n\
+{\"k\": 9}\n\
+Node(value: 1, left: Box(Leaf), right: Box(Node(value: 2, left: Box(Leaf), right: Box(Leaf))))\n\
+Some(5)|None\n\
+hello Ada_L! sum=7 user=Ada:30 whole=User(name: \"Ada\", age: 30) fn=gen_val\n\
+Ada_L\n\
+v=99\n\
+v=abc\n\
+outer=in=3 esc={x} {y}\n\
+err=nope\n\
+head=gen_val:num=7:tail\n"
+    );
+}
+
+#[test]
+fn negative_interp_empty() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = "{}"
+}
+"#,
+        "empty interpolation",
+    );
+}
+
+#[test]
+fn negative_interp_unterminated() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = "{1 + 2"
+}
+"#,
+        "unterminated interpolation",
+    );
+}
+
+#[test]
+fn negative_interp_unmatched_close() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = "a}b"
+}
+"#,
+        "unmatched `}`",
+    );
+}
+
+#[test]
+fn negative_interp_use_after_move() {
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let s = "hi_" <> "1"
+  take(s)
+  let _ = "{s}"
+}
+"#,
+        "use of moved value",
+    );
+}

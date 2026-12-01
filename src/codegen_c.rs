@@ -158,6 +158,14 @@ impl<'a> Codegen<'a> {
             let cname = c_type_name(ty);
             writeln!(self.out, "static inline void {}_drop({}* p);", cname, cname).unwrap();
             writeln!(self.out, "static inline {} {}_clone(const {}* p);", cname, cname, cname).unwrap();
+            writeln!(
+                self.out,
+                "static inline void {}_debug_into(ElString* out, const {}* p);",
+                cname, cname
+            )
+            .unwrap();
+            writeln!(self.out, "static inline ElString {}_debug(const {}* p);", cname, cname)
+                .unwrap();
             if let Type::Vec(inner) = ty {
                 self.emit_vec_decls(inner, &cname);
             }
@@ -176,6 +184,14 @@ impl<'a> Codegen<'a> {
             let iname = c_type_name(inner);
             writeln!(self.out, "static inline void {}_drop({}* p);", bname, bname).unwrap();
             writeln!(self.out, "static inline {} {}_clone(const {}* p);", bname, bname, bname).unwrap();
+            writeln!(
+                self.out,
+                "static inline void {}_debug_into(ElString* out, const {}* p);",
+                bname, bname
+            )
+            .unwrap();
+            writeln!(self.out, "static inline ElString {}_debug(const {}* p);", bname, bname)
+                .unwrap();
             writeln!(self.out, "static inline {} {}_new({} val);", bname, bname, iname).unwrap();
             writeln!(self.out, "static inline {} {}_unbox({} b);", iname, bname, bname).unwrap();
         }
@@ -204,6 +220,12 @@ impl<'a> Codegen<'a> {
         }
         for inner in &self.prog.box_types {
             self.emit_box_impls(inner);
+        }
+        for ty in &self.prog.value_types {
+            self.emit_type_debug(ty);
+        }
+        for inner in &self.prog.box_types {
+            self.emit_box_debug(inner);
         }
         self.emit_stdlib_wrappers();
 
@@ -1121,6 +1143,152 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_debug_wrapper(&mut self, cname: &str) {
+        writeln!(
+            self.out,
+            "static inline ElString {}_debug(const {}* p) {{\n    ElString out = el_string_with_capacity(32);\n    {}_debug_into(&out, p);\n    return out;\n}}",
+            cname, cname, cname
+        )
+        .unwrap();
+    }
+
+    fn emit_box_debug(&mut self, inner: &Type) {
+        let bname = format!("El_Box__{}", mangle_type(inner));
+        writeln!(
+            self.out,
+            "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p || !(*p)) {{ el_string_push_cstr(out, \"Box(NULL)\"); return; }}\n    el_string_push_cstr(out, \"Box(\");\n    {};\n    el_string_push_cstr(out, \")\");\n}}",
+            bname,
+            bname,
+            self.c_debug_into_stmt(inner, "out", "*p")
+        )
+        .unwrap();
+        self.emit_debug_wrapper(&bname);
+    }
+
+    fn emit_type_debug(&mut self, ty: &Type) {
+        let cname = c_type_name(ty);
+        match ty {
+            Type::Vec(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}",
+                    cname,
+                    cname,
+                    self.c_debug_into_stmt(inner, "out", "&p->data[i]")
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Map(k, v) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"{{}}\"); return; }}\n    el_string_push_cstr(out, \"{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            {};\n            el_string_push_cstr(out, \": \");\n            {};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}",
+                    cname,
+                    cname,
+                    self.c_debug_into_stmt(k, "out", "&p->keys[i]"),
+                    self.c_debug_into_stmt(v, "out", "&p->vals[i]")
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Chan(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Chan>\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Thread(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Thread>\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Adt { name, args } => {
+                let sig = self.prog.env.types.get(name).unwrap().clone();
+                let sub: std::collections::HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;",
+                    cname, cname
+                )
+                .unwrap();
+                if sig.variants.len() == 1 {
+                    self.emit_variant_debug(&sig.variants[0], &sub, None);
+                } else {
+                    writeln!(self.out, "    switch (p->tag) {{").unwrap();
+                    for (vi, v) in sig.variants.iter().enumerate() {
+                        writeln!(self.out, "        case {}: {{", vi).unwrap();
+                        self.emit_variant_debug(v, &sub, Some(vi));
+                        writeln!(self.out, "            break;\n        }}").unwrap();
+                    }
+                    writeln!(self.out, "        default: break;\n    }}").unwrap();
+                }
+                writeln!(self.out, "}}").unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_variant_debug(
+        &mut self,
+        v: &VariantSig,
+        sub: &std::collections::HashMap<String, Type>,
+        variant_idx: Option<usize>,
+    ) {
+        let indent = if variant_idx.is_some() { "            " } else { "    " };
+        if v.fields.is_empty() {
+            writeln!(
+                self.out,
+                "{}el_string_push_cstr(out, {});",
+                indent,
+                c_string_literal(&v.name)
+            )
+            .unwrap();
+            return;
+        }
+        writeln!(
+            self.out,
+            "{}el_string_push_cstr(out, {});",
+            indent,
+            c_string_literal(&format!("{}(", v.name))
+        )
+        .unwrap();
+        for (fi, f) in v.fields.iter().enumerate() {
+            if fi > 0 {
+                writeln!(self.out, "{}el_string_push_cstr(out, \", \");", indent).unwrap();
+            }
+            if let Some(Some(fname)) = v.field_names.get(fi) {
+                writeln!(
+                    self.out,
+                    "{}el_string_push_cstr(out, {});",
+                    indent,
+                    c_string_literal(&format!("{}: ", fname))
+                )
+                .unwrap();
+            }
+            let cf = f.substitute(sub);
+            let fptr = match variant_idx {
+                Some(vi) => format!("&p->data.v{}.f{}", vi, fi),
+                None => format!("&p->f{}", fi),
+            };
+            let stmt = self.c_debug_into_stmt(&cf, "out", &fptr);
+            writeln!(self.out, "{}{};", indent, stmt).unwrap();
+        }
+        writeln!(self.out, "{}el_string_push_cstr(out, \")\");", indent).unwrap();
+    }
+
     fn emit_stdlib_wrappers(&mut self) {
         if self.has_option(&Type::Int) {
             writeln!(
@@ -1207,6 +1375,36 @@ impl<'a> Codegen<'a> {
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
             Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
                 format!("{}_drop({})", c_type_name(ty), ptr_expr)
+            }
+            Type::Param(_) | Type::Var(_) => unreachable!(),
+        }
+    }
+
+    fn c_debug_into_stmt(&self, ty: &Type, out_ptr: &str, val_ptr: &str) -> String {
+        match ty {
+            Type::Int => format!("el_debug_append_int({}, *({}))", out_ptr, val_ptr),
+            Type::Float => format!("el_debug_append_float({}, *({}))", out_ptr, val_ptr),
+            Type::Bool => format!("el_debug_append_bool({}, *({}))", out_ptr, val_ptr),
+            Type::Nil | Type::Never => format!("el_debug_append_nil({})", out_ptr),
+            Type::String => format!("el_debug_append_string({}, {})", out_ptr, val_ptr),
+            Type::WaitGroup => format!("el_string_push_cstr({}, \"<WaitGroup>\")", out_ptr),
+            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+                format!("{}_debug_into({}, {})", c_type_name(ty), out_ptr, val_ptr)
+            }
+            Type::Param(_) | Type::Var(_) => unreachable!(),
+        }
+    }
+
+    fn c_debug_expr(&self, ty: &Type, val_ptr: &str) -> String {
+        match ty {
+            Type::Int => format!("el_debug_int({})", val_ptr),
+            Type::Float => format!("el_debug_float({})", val_ptr),
+            Type::Bool => format!("el_debug_bool({})", val_ptr),
+            Type::Nil | Type::Never => format!("el_debug_nil({})", val_ptr),
+            Type::String => format!("el_debug_string({})", val_ptr),
+            Type::WaitGroup => format!("el_debug_wg({})", val_ptr),
+            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+                format!("{}_debug({})", c_type_name(ty), val_ptr)
             }
             Type::Param(_) | Type::Var(_) => unreachable!(),
         }
@@ -2557,6 +2755,15 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::WgAdd => format!("el_wg_add({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::WgDone => format!("el_wg_done({})", c_args[0]),
                 BuiltinFn::WgWait => format!("el_wg_wait({})", c_args[0]),
+                BuiltinFn::Debug => self.c_debug_expr(&type_args[0], &c_args[0]),
+                BuiltinFn::Echo => format!("el_echo_finish({})", self.c_debug_expr(&type_args[0], &c_args[0])),
+                BuiltinFn::Display => {
+                    if type_args[0] == Type::String {
+                        format!("el_string_clone({})", c_args[0])
+                    } else {
+                        self.c_debug_expr(&type_args[0], &c_args[0])
+                    }
+                }
                 BuiltinFn::MemSwap => {
                     let cty = c_type_name(&type_args[0]);
                     let p0 = self.fresh_tmp();

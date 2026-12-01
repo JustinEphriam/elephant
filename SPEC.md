@@ -10,6 +10,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 
 - **File extension**: `.elph`
 - **Comments**: Line comments begin with `//` and extend to the end of the line.
+- **Strings & Interpolation**: String literals support escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` as well as `{{`/`}}` for literal braces. Unescaped `{expr}` interpolates values without moving variables (`"files={n}"` prints `String` directly and formats other types structurally).
 - **Identifiers**:
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
@@ -220,6 +221,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 ## 6. Standard Built-ins (v0.1)
 
 - `clone(x: &a) -> a`
+- `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
+- `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
 - **Memory movement (`mem`)**:
   - `mem.swap(a: mut a, b: mut a) -> Nil` *(swaps two non-overlapping `mut` places without cloning)*
   - `mem.replace(place: mut a, val: a) -> a` *(replaces `place` with `val` and returns the previous value)*

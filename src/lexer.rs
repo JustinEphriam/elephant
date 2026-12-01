@@ -29,6 +29,7 @@ pub enum TokenKind {
     IntLit(i64),
     FloatLit(f64),
     StringLit(String),
+    StringInterp(Vec<StringPart>),
 
     LParen,
     RParen,
@@ -65,6 +66,12 @@ pub enum TokenKind {
     PercentEq,
 
     Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StringPart {
+    Lit(String),
+    Expr { src: String, offset: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +114,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if b == b'"' {
             i += 1;
             let mut s = String::new();
+            let mut parts: Vec<StringPart> = Vec::new();
+            let mut has_interp = false;
             let mut closed = false;
             while i < len {
                 let ch = source[i..].chars().next().unwrap();
@@ -130,12 +139,86 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         b'r' => s.push('\r'),
                         b'\\' => s.push('\\'),
                         b'"' => s.push('"'),
+                        b'{' => s.push('{'),
+                        b'}' => s.push('}'),
                         other => {
                             return Err(Diagnostic::new(
                                 format!("unknown escape sequence '\\{}'", other as char),
                                 Span::new(i - 2, i),
                             ));
                         }
+                    }
+                } else if ch == '{' {
+                    if i + 1 < len && bytes[i + 1] == b'{' {
+                        s.push('{');
+                        i += 2;
+                    } else {
+                        has_interp = true;
+                        if !s.is_empty() {
+                            parts.push(StringPart::Lit(std::mem::take(&mut s)));
+                        }
+                        let open_pos = i;
+                        i += 1;
+                        let expr_start = i;
+                        let mut depth = 1usize;
+                        let mut in_str = false;
+                        while i < len && depth > 0 {
+                            let b_inner = bytes[i];
+                            if in_str {
+                                if b_inner == b'\\' && i + 1 < len {
+                                    i += 2;
+                                    continue;
+                                }
+                                if b_inner == b'"' {
+                                    in_str = false;
+                                }
+                                i += 1;
+                            } else if b_inner == b'"' {
+                                in_str = true;
+                                i += 1;
+                            } else if b_inner == b'{' {
+                                depth += 1;
+                                i += 1;
+                            } else if b_inner == b'}' {
+                                depth -= 1;
+                                if depth > 0 {
+                                    i += 1;
+                                }
+                            } else {
+                                if b_inner == b'\n' {
+                                    newline_before = true;
+                                }
+                                i += 1;
+                            }
+                        }
+                        if depth > 0 {
+                            return Err(Diagnostic::new(
+                                "unterminated interpolation `{...}` in string literal",
+                                Span::new(open_pos, i),
+                            ));
+                        }
+                        let raw = &source[expr_start..i];
+                        i += 1;
+                        if raw.trim().is_empty() {
+                            return Err(Diagnostic::new(
+                                "empty interpolation `{}` in string literal",
+                                Span::new(open_pos, i),
+                            ));
+                        }
+                        parts.push(StringPart::Expr {
+                            src: raw.to_string(),
+                            offset: expr_start,
+                        });
+                    }
+                } else if ch == '}' {
+                    if i + 1 < len && bytes[i + 1] == b'}' {
+                        s.push('}');
+                        i += 2;
+                    } else {
+                        return Err(Diagnostic::new(
+                            "unmatched `}` in string literal; escape with `}}` or `\\}`",
+                            Span::new(i, i + 1),
+                        ));
                     }
                 } else {
                     if ch == '\n' {
@@ -151,8 +234,16 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     Span::new(start, i),
                 ));
             }
+            let kind = if has_interp {
+                if !s.is_empty() {
+                    parts.push(StringPart::Lit(s));
+                }
+                TokenKind::StringInterp(parts)
+            } else {
+                TokenKind::StringLit(s)
+            };
             tokens.push(Token {
-                kind: TokenKind::StringLit(s),
+                kind,
                 span: Span::new(start, i),
                 newline_before,
             });

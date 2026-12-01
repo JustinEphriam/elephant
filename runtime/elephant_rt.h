@@ -594,4 +594,95 @@ static inline bool el_dirent_is_dir(const char* dir_path, size_t dir_len, const 
     return is_d;
 }
 
+static inline void el_string_push_cstr(ElString* s, const char* cstr) {
+    size_t clen = strlen(cstr);
+    if (clen == 0) return;
+    size_t new_len = s->len + clen;
+    if (new_len + 1 > s->cap) {
+        size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
+        while (new_cap < new_len + 1) new_cap *= 2;
+        char* buf = (char*)realloc(s->data, new_cap);
+        if (!buf) el_panic("out of memory");
+        s->data = buf;
+        s->cap = new_cap;
+    }
+    memcpy(s->data + s->len, cstr, clen);
+    s->len = new_len;
+    s->data[s->len] = '\0';
+}
+
+static inline void el_debug_append_int(ElString* out, int64_t n) {
+    char buf[32];
+    int written = snprintf(buf, sizeof(buf), "%lld", (long long)n);
+    if (written < 0) el_panic("snprintf failed");
+    el_string_push_cstr(out, buf);
+}
+
+static inline void el_debug_append_float(ElString* out, double f) {
+    char buf[64];
+    int written = snprintf(buf, sizeof(buf), "%g", f);
+    if (written < 0) el_panic("snprintf failed");
+    el_string_push_cstr(out, buf);
+}
+
+static inline void el_debug_append_bool(ElString* out, bool b) {
+    el_string_push_cstr(out, b ? "True" : "False");
+}
+
+static inline void el_debug_append_nil(ElString* out) {
+    el_string_push_cstr(out, "Nil");
+}
+
+static inline void el_debug_append_string(ElString* out, const ElString* s) {
+    el_string_push_byte(out, '"');
+    if (s && s->data) {
+        for (size_t i = 0; i < s->len; i++) {
+            unsigned char ch = (unsigned char)s->data[i];
+            switch (ch) {
+                case '"': el_string_push_cstr(out, "\\\""); break;
+                case '\\': el_string_push_cstr(out, "\\\\"); break;
+                case '\n': el_string_push_cstr(out, "\\n"); break;
+                case '\t': el_string_push_cstr(out, "\\t"); break;
+                case '\r': el_string_push_cstr(out, "\\r"); break;
+                default: el_string_push_byte(out, (int64_t)ch); break;
+            }
+        }
+    }
+    el_string_push_byte(out, '"');
+}
+
+static inline ElString el_debug_int(const int64_t* p) {
+    return el_int_to_string(*p);
+}
+
+static inline ElString el_debug_float(const double* p) {
+    return el_float_to_string(*p);
+}
+
+static inline ElString el_debug_bool(const bool* p) {
+    return el_bool_to_string(*p);
+}
+
+static inline ElString el_debug_nil(const ElNil* p) {
+    (void)p;
+    return el_string_from_cstr("Nil");
+}
+
+static inline ElString el_debug_string(const ElString* s) {
+    ElString out = { NULL, 0, 0 };
+    el_debug_append_string(&out, s);
+    return out;
+}
+
+static inline ElString el_debug_wg(const ElWaitGroup* p) {
+    (void)p;
+    return el_string_from_cstr("<WaitGroup>");
+}
+
+static inline ElNil el_echo_finish(ElString s) {
+    el_io_println(&s);
+    el_string_drop(&s);
+    return el_nil();
+}
+
 #endif

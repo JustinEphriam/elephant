@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{self, StringPart, Token, TokenKind};
 use crate::span::{Diagnostic, Span};
 
 pub struct Parser {
@@ -835,6 +835,39 @@ impl Parser {
                 self.advance();
                 Ok(Expr {
                     kind: ExprKind::String(s),
+                    span: tok.span,
+                })
+            }
+            TokenKind::StringInterp(parts) => {
+                self.advance();
+                let mut ast_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        StringPart::Lit(s) => ast_parts.push(InterpPart::Lit(s)),
+                        StringPart::Expr { src, offset } => {
+                            let mut sub_tokens = lexer::lex(&src).map_err(|mut d| {
+                                d.span.start += offset;
+                                d.span.end += offset;
+                                d
+                            })?;
+                            for t in &mut sub_tokens {
+                                t.span.start += offset;
+                                t.span.end += offset;
+                            }
+                            let mut sub = Parser::new(sub_tokens);
+                            let e = sub.parse_expr(0)?;
+                            if !sub.check(&TokenKind::Eof) {
+                                return Err(Diagnostic::new(
+                                    "unexpected token inside string interpolation",
+                                    sub.peek().span,
+                                ));
+                            }
+                            ast_parts.push(InterpPart::Expr(e));
+                        }
+                    }
+                }
+                Ok(Expr {
+                    kind: ExprKind::StringInterp(ast_parts),
                     span: tok.span,
                 })
             }

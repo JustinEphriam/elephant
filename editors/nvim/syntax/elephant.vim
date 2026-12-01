@@ -12,7 +12,7 @@ syn keyword elephantBoolean      True False
 syn keyword elephantNil          Nil
 syn keyword elephantBuiltinType  Int Float Bool String Vec Box Map Thread Chan WaitGroup DirEntry Option Result
 syn keyword elephantBuiltinCtor  Some None Ok Err DirEntry
-syn keyword elephantBuiltin      clone
+syn keyword elephantBuiltin      clone debug echo
 
 syn match elephantModule "\v<(vec|box|str|io|int|float|bool|fs|os|map|time|thread|chan|wg|mem)>\ze\."
 
@@ -27,7 +27,7 @@ syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*>"
 syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&+\-*/%!=<>?]"
 syn match elephantDelimiter "[{}()\[\],:.]"
 
-syn match  elephantEscape contained "\\[ntr\\\"]"
+syn match  elephantEscape contained "\\[ntr\\\"{}]"
 syn region elephantString start=+"+ skip=+\\\\\|\\"+ end=+"+ contains=elephantEscape
 
 syn keyword elephantTodo contained TODO FIXME NOTE XXX

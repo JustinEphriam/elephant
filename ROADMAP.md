@@ -36,7 +36,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Support labeled construction (`User(name: "Ada", age: 30)`) and partial matching (`User(name:, ..)`) to prevent field-order bugs when multiple fields share a type.
 - [x] **`defer` statements**
   - Scope-exit protocol cleanup (`defer wg.done(&w)`, `defer chan.close(&jobs)`) executing in reverse order before early returns, complementing RAII memory drops.
-- [ ] **Compiler-derived `debug(&x)` / `echo` & string interpolation**
+- [x] **Compiler-derived `debug(&x)` / `echo` & string interpolation**
   - Monomorphized structural pretty-printing (`debug(&x) -> String`) for any type, plus concise string interpolation (`"files={n}"`).
 
 ## 2. Runtime & Standard Library

@@ -714,6 +714,16 @@ impl<'a> Rewriter<'a> {
             ExprKind::Bool(v) => ExprKind::Bool(*v),
             ExprKind::Nil => ExprKind::Nil,
             ExprKind::String(s) => ExprKind::String(s.clone()),
+            ExprKind::StringInterp(parts) => {
+                let mut rparts = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p {
+                        InterpPart::Lit(s) => rparts.push(InterpPart::Lit(s.clone())),
+                        InterpPart::Expr(e) => rparts.push(InterpPart::Expr(self.rewrite_expr(e)?)),
+                    }
+                }
+                ExprKind::StringInterp(rparts)
+            }
             ExprKind::Var(v) => {
                 if !self.is_local(v) {
                     if let Some((_, mangled)) = self.packages[self.current_pkg].consts.get(v) {
@@ -1083,6 +1093,13 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
             shift_block_spans(b, off);
         }
         ExprKind::Return(Some(v)) => shift_expr_spans(v, off),
+        ExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    shift_expr_spans(e, off);
+                }
+            }
+        }
         _ => {}
     }
 }

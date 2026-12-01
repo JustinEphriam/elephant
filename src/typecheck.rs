@@ -996,6 +996,23 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         BuiltinFn::WgWait,
         None,
     );
+
+    add(
+        "debug",
+        vec!["a"],
+        vec![(ParamMode::Ref, a())],
+        Type::String,
+        BuiltinFn::Debug,
+        None,
+    );
+    add(
+        "echo",
+        vec!["a"],
+        vec![(ParamMode::Ref, a())],
+        Type::Nil,
+        BuiltinFn::Echo,
+        None,
+    );
 }
 
 struct SpawnFrame {
@@ -1526,6 +1543,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, expr.span),
+            ExprKind::StringInterp(parts) => self.check_string_interp(parts, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::FieldAccess { target, field } => {
                 let target_t = self.check_expr(target)?;
@@ -1680,6 +1698,94 @@ impl<'a> Checker<'a> {
                 })
             }
         }
+    }
+
+    fn check_string_interp(
+        &mut self,
+        parts: &[InterpPart],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let mut typed_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                InterpPart::Lit(s) => {
+                    typed_parts.push(TypedExpr {
+                        kind: TypedExprKind::String(s.clone()),
+                        ty: Type::String,
+                        span,
+                    });
+                }
+                InterpPart::Expr(e) => {
+                    let inner_expr = match &e.kind {
+                        ExprKind::Borrow { mutable: true, .. } => {
+                            return Err(Diagnostic::new(
+                                "cannot use `mut` borrow inside string interpolation",
+                                e.span,
+                            ));
+                        }
+                        ExprKind::Borrow {
+                            mutable: false,
+                            inner,
+                        } => inner.as_ref(),
+                        _ => e,
+                    };
+                    let inner_t = self.check_expr(inner_expr)?;
+                    let arg_ty = self.unifier.fresh_var();
+                    let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, &arg_ty);
+                    let r_eff = self.unifier.resolve(&effective_ty);
+                    let disp_ty = if r_eff == Type::Never {
+                        Type::Nil
+                    } else {
+                        self.unifier.unify(&arg_ty, &r_eff, e.span)?;
+                        arg_ty
+                    };
+                    let pass_mode = if extract_typed_place(&inner_t).is_some() {
+                        ArgPassMode::BorrowRef
+                    } else {
+                        ArgPassMode::TempBorrow
+                    };
+                    typed_parts.push(TypedExpr {
+                        kind: TypedExprKind::Call {
+                            callee: Callee::Builtin {
+                                kind: BuiltinFn::Display,
+                                type_args: vec![disp_ty],
+                            },
+                            args: vec![TypedCallArg {
+                                expr: inner_t,
+                                pass_mode,
+                                deref_box,
+                                param_mode: ParamMode::Ref,
+                                span: e.span,
+                            }],
+                        },
+                        ty: Type::String,
+                        span: e.span,
+                    });
+                }
+            }
+        }
+        let mut iter = typed_parts.into_iter();
+        let Some(mut acc) = iter.next() else {
+            return Ok(TypedExpr {
+                kind: TypedExprKind::String(String::new()),
+                ty: Type::String,
+                span,
+            });
+        };
+        for next in iter {
+            acc = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op: BinaryOp::Concat,
+                    lhs: Box::new(acc),
+                    rhs: Box::new(next),
+                    lhs_borrow: Some(ArgPassMode::TempBorrow),
+                    rhs_borrow: Some(ArgPassMode::TempBorrow),
+                },
+                ty: Type::String,
+                span,
+            };
+        }
+        Ok(acc)
     }
 
     fn check_binary(
