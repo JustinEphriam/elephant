@@ -539,6 +539,25 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
+    ForRange {
+        var_id: VarId,
+        var_name: String,
+        start: TypedExpr,
+        end: TypedExpr,
+        body: TypedBlock,
+        span: Span,
+    },
+    ForVec {
+        var_id: VarId,
+        var_name: String,
+        var_mode: ParamMode,
+        elem_ty: Type,
+        iter: TypedExpr,
+        borrowed: bool,
+        iter_var: Option<VarId>,
+        body: TypedBlock,
+        span: Span,
+    },
     Expr(TypedExpr),
 }
 

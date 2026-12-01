@@ -322,6 +322,9 @@ impl Parser {
                 TokenKind::While => {
                     stmts.push(self.parse_while_stmt()?);
                 }
+                TokenKind::For => {
+                    stmts.push(self.parse_for_stmt()?);
+                }
                 _ => {
                     let expr = self.parse_expr(0)?;
                     if self.eat(&TokenKind::Eq) {
@@ -377,6 +380,28 @@ impl Parser {
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(Stmt::While { cond, body, span })
+    }
+
+    fn parse_for_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.expect(&TokenKind::For, "`for`")?.span;
+        let (var, var_span) = self.expect_ident("loop variable")?;
+        self.expect(&TokenKind::In, "`in`")?;
+        let first = self.parse_expr(0)?;
+        let iter = if self.eat(&TokenKind::DotDot) {
+            let end = self.parse_expr(0)?;
+            ForIter::Range { start: first, end }
+        } else {
+            ForIter::Collection(first)
+        };
+        let body = self.parse_block()?;
+        let span = start.merge(body.span);
+        Ok(Stmt::For {
+            var,
+            var_span,
+            iter,
+            body,
+            span,
+        })
     }
 
     fn infix_bp(&self, tok: &Token) -> Option<(u8, u8)> {

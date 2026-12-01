@@ -322,7 +322,7 @@ pub fn main() -> Nil {
   }
 }
 "#,
-        "while",
+        "loop",
     );
 }
 
@@ -842,7 +842,7 @@ pub fn main() -> Nil {
   break
 }
 "#,
-        "`break` can only be used inside a `while` loop",
+        "`break` can only be used inside a loop",
     );
 }
 
@@ -1261,7 +1261,7 @@ pub fn main() -> Nil {
   }
 }
 "#,
-        "`break` can only be used inside a `while` loop",
+        "`break` can only be used inside a loop",
     );
 }
 
@@ -1657,5 +1657,171 @@ pub fn main() -> Nil {
 }
 "#,
         "use of partially moved value `s`",
+    );
+}
+
+#[test]
+fn for_loops_range_borrowed_and_owned_asan() {
+    let src = r#"
+fn make_strings(prefix: &String, count: Int) -> Vec(String) {
+  let mut out = vec.new()
+  for i in 0..count {
+    vec.push(mut out, clone(prefix) <> "_" <> int.to_string(i))
+  }
+  out
+}
+
+fn take_str(s: String) -> Int {
+  str.len(&s)
+}
+
+fn nested_early_return(stop_at: &String) -> Int {
+  let outer = make_strings(&"out", 4)
+  let mut total = 0
+  for o in outer {
+    let inner = make_strings(&"in", 4)
+    for x in inner {
+      total = total + str.len(&x)
+      if str.eq(&x, stop_at) {
+        return total + str.len(&o)
+      }
+    }
+  }
+  total
+}
+
+fn sum_borrowed(nums: &Vec(Int)) -> Int {
+  let mut acc = 0
+  for n in nums {
+    acc = acc + n
+  }
+  acc
+}
+
+pub fn main() -> Nil {
+  let mut range_sum = 0
+  for i in 0..8 {
+    if i == 2 {
+      continue
+    }
+    if i == 6 {
+      break
+    }
+    range_sum = range_sum + i
+  }
+
+  let mut nums = vec.new()
+  for i in 1..5 {
+    vec.push(mut nums, i * 10)
+  }
+  let mut nsum = 0
+  for n in &nums {
+    nsum = nsum + n
+  }
+  let reborrow_sum = sum_borrowed(&nums)
+
+  let words = make_strings(&"w", 4)
+  let mut lens = 0
+  for w in &words {
+    lens = lens + str.len(w)
+  }
+  let mut temp_lens = 0
+  for w in &make_strings(&"t", 3) {
+    temp_lens = temp_lens + str.len(w)
+  }
+
+  let mut consumed = 0
+  for w in words {
+    if w == "w_1" {
+      continue
+    }
+    if w == "w_2" {
+      consumed = consumed + take_str(w)
+      break
+    }
+    if w == "w_0" {
+      consumed = consumed + take_str(w)
+    }
+  }
+
+  let mut wild_count = 0
+  for _ in make_strings(&"wild", 3) {
+    wild_count = wild_count + 1
+  }
+
+  let early = nested_early_return(&"in_1")
+  io.println(
+    int.to_string(range_sum)
+      <> ","
+      <> int.to_string(nsum)
+      <> ","
+      <> int.to_string(reborrow_sum)
+      <> ","
+      <> int.to_string(lens)
+      <> ","
+      <> int.to_string(temp_lens)
+      <> ","
+      <> int.to_string(consumed)
+      <> ","
+      <> int.to_string(wild_count)
+      <> ","
+      <> int.to_string(early),
+  )
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "for_loops.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "for_loops.elph");
+    assert_eq!(out, "13,100,100,12,9,6,3,13\n");
+}
+
+#[test]
+fn negative_mutate_frozen_vec_in_for_borrow() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, "a")
+  for x in &v {
+    vec.push(mut v, clone(x))
+  }
+}
+"#,
+        "borrowed by a `for` loop",
+    );
+}
+
+#[test]
+fn negative_use_after_owned_for() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, "a")
+  for x in v {
+    io.println(&x)
+  }
+  io.println_int(vec.len(&v))
+}
+"#,
+        "use of moved value `v`",
+    );
+}
+
+#[test]
+fn negative_move_outer_in_for() {
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let s = "outer"
+  for i in 0..2 {
+    take(s)
+  }
+}
+"#,
+        "cannot move outer variable `s` inside a loop",
     );
 }

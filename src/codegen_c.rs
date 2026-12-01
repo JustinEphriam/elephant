@@ -1300,15 +1300,42 @@ impl<'a> Codegen<'a> {
             if self.prog.env.is_copy(&d.ty) {
                 continue;
             }
-            let stmt = self.c_drop_stmt(&d.ty, &format!("&v_{}", d.id.0));
-            if stmt.is_empty() {
-                continue;
-            }
-            Self::indent(buf, depth);
-            if drop_flags.contains(&d.id) {
-                writeln!(buf, "if (!v_{}__moved) {{ {}; }}", d.id.0, stmt).unwrap();
-            } else {
-                writeln!(buf, "{};", stmt).unwrap();
+            match &d.kind {
+                DropKind::Var => {
+                    let stmt = self.c_drop_stmt(&d.ty, &format!("&v_{}", d.id.0));
+                    if stmt.is_empty() {
+                        continue;
+                    }
+                    Self::indent(buf, depth);
+                    if drop_flags.contains(&d.id) {
+                        writeln!(buf, "if (!v_{}__moved) {{ {}; }}", d.id.0, stmt).unwrap();
+                    } else {
+                        writeln!(buf, "{};", stmt).unwrap();
+                    }
+                }
+                DropKind::OwnedVecSlice { idx_id, elem_ty } => {
+                    let elem_drop = if self.prog.env.is_copy(elem_ty) {
+                        String::new()
+                    } else {
+                        self.c_drop_stmt(elem_ty, &format!("&v_{}.data[__el_k]", d.id.0))
+                    };
+                    Self::indent(buf, depth);
+                    if elem_drop.is_empty() {
+                        writeln!(
+                            buf,
+                            "free(v_{}.data); v_{}.data = NULL; v_{}.len = 0; v_{}.cap = 0;",
+                            d.id.0, d.id.0, d.id.0, d.id.0
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            buf,
+                            "{{ for (size_t __el_k = v_{}; __el_k < v_{}.len; __el_k++) {{ {}; }} free(v_{}.data); v_{}.data = NULL; v_{}.len = 0; v_{}.cap = 0; }}",
+                            idx_id.0, d.id.0, elem_drop, d.id.0, d.id.0, d.id.0, d.id.0
+                        )
+                        .unwrap();
+                    }
+                }
             }
         }
     }
@@ -1436,6 +1463,134 @@ impl<'a> Codegen<'a> {
                 }
                 Self::indent(buf, depth);
                 writeln!(buf, "}}").unwrap();
+                false
+            }
+            CheckedStmt::ForRange {
+                var_id,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let sval = self.emit_expr(start, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(start) {
+                    return true;
+                }
+                let stmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "int64_t {} = {};", stmp, sval).unwrap();
+                let eval = self.emit_expr(end, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(end) {
+                    return true;
+                }
+                let etmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "int64_t {} = {};", etmp, eval).unwrap();
+                Self::indent(buf, depth);
+                writeln!(
+                    buf,
+                    "for (int64_t v_{} = {}; v_{} < {}; v_{}++) {{",
+                    var_id.0, stmp, var_id.0, etmp, var_id.0
+                )
+                .unwrap();
+                let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                Self::indent(buf, depth);
+                writeln!(buf, "}}").unwrap();
+                false
+            }
+            CheckedStmt::ForVec {
+                var_id,
+                var_mode,
+                elem_ty,
+                iter,
+                borrowed,
+                iter_id,
+                idx_id,
+                body,
+                item_end_drops,
+                outer_drops,
+                ..
+            } => {
+                let elem_cty = c_type_name(elem_ty);
+                if *borrowed {
+                    let vec_ptr = if let Some(tid) = iter_id {
+                        let ival = self.emit_expr(iter, drop_flags, ret_sink, buf, depth);
+                        if expr_diverges(iter) {
+                            return true;
+                        }
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{} v_{} = {};", c_type_name(&iter.ty), tid.0, ival).unwrap();
+                        format!("&v_{}", tid.0)
+                    } else {
+                        Self::place_ptr_expr(iter).expect("borrowed for place")
+                    };
+                    let vp = self.fresh_tmp();
+                    let iv = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", c_type_name(&iter.ty), vp, vec_ptr)
+                        .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "for (size_t {} = 0; {} < {}->len; {}++) {{",
+                        iv, iv, vp, iv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    if *var_mode == ParamMode::Ref {
+                        writeln!(
+                            buf,
+                            "const {}* v_{} = &{}->data[{}];",
+                            elem_cty, var_id.0, vp, iv
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            buf,
+                            "{} v_{} = {}->data[{}];",
+                            elem_cty, var_id.0, vp, iv
+                        )
+                        .unwrap();
+                    }
+                    let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    self.emit_drops(outer_drops, drop_flags, buf, depth);
+                } else {
+                    let it_id = iter_id.expect("owned for iter_id");
+                    let ix_id = idx_id.expect("owned for idx_id");
+                    let ival = self.emit_expr(iter, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(iter) {
+                        return true;
+                    }
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} v_{} = {};", c_type_name(&iter.ty), it_id.0, ival)
+                        .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "size_t v_{} = 0;", ix_id.0).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "while (v_{} < v_{}.len) {{", ix_id.0, it_id.0).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} v_{} = v_{}.data[v_{}];",
+                        elem_cty, var_id.0, it_id.0, ix_id.0
+                    )
+                    .unwrap();
+                    if drop_flags.contains(var_id) {
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "bool v_{}__moved = false;", var_id.0).unwrap();
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "v_{}++;", ix_id.0).unwrap();
+                    let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                    if !block_diverges(body) {
+                        self.emit_drops(item_end_drops, drop_flags, buf, depth + 1);
+                    }
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    self.emit_drops(outer_drops, drop_flags, buf, depth);
+                }
                 false
             }
             CheckedStmt::Expr { expr, drop_result } => {

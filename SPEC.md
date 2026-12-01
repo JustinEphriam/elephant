@@ -14,10 +14,11 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
 - **Keywords**:
-  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+  `pub`, `fn`, `type`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - String concatenation: `<>`
+  - Range: `..`
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
@@ -169,22 +170,37 @@ Within a single call expression:
   - Move fields bind as shared borrows (`&FieldType`).
   - While inside the arms of `case &x`, `x` is **frozen** (cannot be moved, mutated, or borrowed as `mut`).
 
-### 5.2 `while` Loops
+### 5.3 `while` and `for` Loops
 ```gleam
 let mut i = 0
 while i < 5 {
   vec.push(mut nums, i)
   i = i + 1
 }
+
+for j in 0..5 {
+  vec.push(mut nums, j)
+}
+
+for item in &items {
+  io.println(item)
+}
+
+for owned in items {
+  consume(owned)
+}
 ```
-- Outer Move variables may be borrowed (`&x` or `mut x`) inside a `while` loop, but **cannot be moved** out across loop iterations.
+- `for i in start..end`: half-open integer range (`start <= i < end`). `continue` advances to the next integer safely.
+- `for item in &vec`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing `vec` against mutation, moves, or `mut` borrows for the loop body.
+- `for item in vec`: consuming iteration moving elements out one by one; any unvisited elements are automatically dropped on `break` or early `return`.
+- Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops, but **cannot be moved** out across loop iterations.
 - Loop-local Move variables are dropped at the end of every iteration.
 - `break` and `continue` are diverging expressions (`Never`) that exit or advance the innermost loop, automatically dropping all live loop-local Move variables before jumping. They can appear directly as `case` arm bodies (`None -> break`, `None -> continue`).
 
-### 5.3 `return`
+### 5.4 `return`
 `return expr` (or `return` for `Nil`) is a diverging expression (`Never`) that exits the current function after evaluating `expr` and dropping all still-live local Move variables across all enclosing scopes. It can be used directly in `case` arm bodies (`Err(e) -> return Err(e)`).
 
-### 5.4 Pipe Operator (`|>`)
+### 5.5 Pipe Operator (`|>`)
 `a |> f(b)` desugars to `f(a, b)` and `a |> f` desugars to `f(a)`. Works seamlessly with owned move pipelines (`vec.new() |> vec.with(1) |> vec.with(2)`).
 
 ---

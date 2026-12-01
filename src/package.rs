@@ -597,6 +597,34 @@ impl<'a> Rewriter<'a> {
                 body: self.rewrite_block(body)?,
                 span: *span,
             }),
+            Stmt::For {
+                var,
+                var_span,
+                iter,
+                body,
+                span,
+            } => {
+                let riter = match iter {
+                    ForIter::Range { start, end } => ForIter::Range {
+                        start: self.rewrite_expr(start)?,
+                        end: self.rewrite_expr(end)?,
+                    },
+                    ForIter::Collection(expr) => ForIter::Collection(self.rewrite_expr(expr)?),
+                };
+                self.push_scope();
+                if var != "_" {
+                    self.add_local(var);
+                }
+                let rbody = self.rewrite_block(body)?;
+                self.pop_scope();
+                Ok(Stmt::For {
+                    var: var.clone(),
+                    var_span: *var_span,
+                    iter: riter,
+                    body: rbody,
+                    span: *span,
+                })
+            }
             Stmt::Expr(e) => Ok(Stmt::Expr(self.rewrite_expr(e)?)),
         }
     }
@@ -836,6 +864,24 @@ fn shift_block_spans(b: &mut Block, off: usize) {
             Stmt::While { cond, body, span } => {
                 shift_span(span, off);
                 shift_expr_spans(cond, off);
+                shift_block_spans(body, off);
+            }
+            Stmt::For {
+                var_span,
+                iter,
+                body,
+                span,
+                ..
+            } => {
+                shift_span(var_span, off);
+                shift_span(span, off);
+                match iter {
+                    ForIter::Range { start, end } => {
+                        shift_expr_spans(start, off);
+                        shift_expr_spans(end, off);
+                    }
+                    ForIter::Collection(expr) => shift_expr_spans(expr, off),
+                }
                 shift_block_spans(body, off);
             }
             Stmt::Expr(e) => shift_expr_spans(e, off),

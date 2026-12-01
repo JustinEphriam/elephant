@@ -7,7 +7,7 @@ syn case match
 syn keyword elephantStorage      pub mut
 syn keyword elephantKeyword      fn type let return import spawn
 syn keyword elephantConditional  case if else
-syn keyword elephantRepeat       while break continue
+syn keyword elephantRepeat       while for in break continue
 syn keyword elephantBoolean      True False
 syn keyword elephantNil          Nil
 syn keyword elephantBuiltinType  Int Float Bool String Vec Box Map Thread Chan WaitGroup DirEntry Option Result
@@ -24,7 +24,7 @@ syn match elephantType "\v<[A-Z][a-zA-Z0-9_]*>"
 syn match elephantNumber "\v<\d[0-9_]*>"
 syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*>"
 
-syn match elephantOperator  "\v\|\>|\-\>|\<\>|\=\=|\!\=|\<\=|\>\=|\&\&|\|\||[&+\-*/%!=<>]"
+syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\=\=|\!\=|\<\=|\>\=|\&\&|\|\||[&+\-*/%!=<>]"
 syn match elephantDelimiter "[{}()\[\],:.]"
 
 syn match  elephantEscape contained "\\[ntr\\\"]"

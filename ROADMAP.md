@@ -6,7 +6,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 
 - [x] **`if` / `else` expressions**
   - Replace verbose `case cond { True -> ... False -> Nil }` boilerplate with `if cond { ... } else { ... }` (and `if cond { ... }` evaluating to `Nil` when `else` is omitted).
-- [ ] **`for` loops (borrowed, owned, and ranges)**
+- [x] **`for` loops (borrowed, owned, and ranges)**
   - `for item in &vec` / `for entry in &entries`: zero-copy read-only iteration that freezes the container for the loop body (matching `case &x` rules).
   - `for item in vec`: consuming iteration moving elements out cleanly.
   - `for i in 0..n`: indexed iteration without manual `i = i + 1` hazards around `continue`.

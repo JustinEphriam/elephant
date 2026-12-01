@@ -1327,6 +1327,13 @@ impl<'a> Checker<'a> {
                     span: *span,
                 })
             }
+            Stmt::For {
+                var,
+                var_span,
+                iter,
+                body,
+                span,
+            } => self.check_for(var, *var_span, iter, body, *span),
             Stmt::Expr(expr) => {
                 let e = self.check_expr(expr)?;
                 Ok(TypedStmt::Expr(e))
@@ -1535,7 +1542,7 @@ impl<'a> Checker<'a> {
             ExprKind::Break => {
                 if self.loop_depth == 0 {
                     return Err(Diagnostic::new(
-                        "`break` can only be used inside a `while` loop",
+                        "`break` can only be used inside a loop",
                         expr.span,
                     ));
                 }
@@ -1548,7 +1555,7 @@ impl<'a> Checker<'a> {
             ExprKind::Continue => {
                 if self.loop_depth == 0 {
                     return Err(Diagnostic::new(
-                        "`continue` can only be used inside a `while` loop",
+                        "`continue` can only be used inside a loop",
                         expr.span,
                     ));
                 }
@@ -2044,6 +2051,121 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn check_for(
+        &mut self,
+        var: &str,
+        _var_span: Span,
+        iter: &ForIter,
+        body: &Block,
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        match iter {
+            ForIter::Range { start, end } => {
+                let start_t = self.check_expr(start)?;
+                self.unifier.unify(&Type::Int, &start_t.ty, start_t.span)?;
+                let end_t = self.check_expr(end)?;
+                self.unifier.unify(&Type::Int, &end_t.ty, end_t.span)?;
+
+                let var_id = self.fresh_var_id();
+                self.push_scope();
+                if var != "_" {
+                    self.insert_binding(
+                        var.to_string(),
+                        BindingInfo {
+                            id: var_id,
+                            ty: Type::Int,
+                            mode: ParamMode::Owned,
+                        },
+                    );
+                }
+                self.loop_depth += 1;
+                let body_res = self.check_block(body, Some(&Type::Nil));
+                self.loop_depth -= 1;
+                self.pop_scope();
+                let body_t = body_res?;
+                Ok(TypedStmt::ForRange {
+                    var_id,
+                    var_name: var.to_string(),
+                    start: start_t,
+                    end: end_t,
+                    body: body_t,
+                    span,
+                })
+            }
+            ForIter::Collection(iter_expr) => {
+                let elem_ty = self.unifier.fresh_var();
+                let expected_vec = Type::Vec(Box::new(elem_ty.clone()));
+                let (iter_t, borrowed, iter_var) = match &iter_expr.kind {
+                    ExprKind::Borrow { mutable: true, .. } => {
+                        return Err(Diagnostic::new(
+                            "`for` loop only supports `&vec` (borrowed) or `vec` (owned), not `mut`",
+                            iter_expr.span,
+                        ));
+                    }
+                    ExprKind::Borrow {
+                        mutable: false,
+                        inner,
+                    } => {
+                        let it = self.check_expr(inner)?;
+                        self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                        let iv = extract_typed_place(&it).map(|(id, ..)| id);
+                        (it, true, iv)
+                    }
+                    _ => {
+                        let it = self.check_expr(iter_expr)?;
+                        self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                        let borrowed_var = match extract_typed_place(&it) {
+                            Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
+                            _ => None,
+                        };
+                        if let Some(vid) = borrowed_var {
+                            (it, true, Some(vid))
+                        } else {
+                            (it, false, None)
+                        }
+                    }
+                };
+
+                let resolved_elem = self.unifier.resolve(&elem_ty);
+                let var_mode = if borrowed && !self.env.is_copy(&resolved_elem) {
+                    ParamMode::Ref
+                } else {
+                    ParamMode::Owned
+                };
+
+                let var_id = self.fresh_var_id();
+                self.push_scope();
+                if var != "_" {
+                    self.insert_binding(
+                        var.to_string(),
+                        BindingInfo {
+                            id: var_id,
+                            ty: resolved_elem.clone(),
+                            mode: var_mode,
+                        },
+                    );
+                }
+                self.loop_depth += 1;
+                let body_res = self.check_block(body, Some(&Type::Nil));
+                self.loop_depth -= 1;
+                self.pop_scope();
+                let body_t = body_res?;
+
+                Ok(TypedStmt::ForVec {
+                    var_id,
+                    var_name: var.to_string(),
+                    var_mode,
+                    elem_ty: resolved_elem,
+                    iter: iter_t,
+                    borrowed,
+                    iter_var,
+                    body: body_t,
+                    span,
+                })
+            }
+        }
+    }
+
     fn check_if(
         &mut self,
         cond: &Expr,
@@ -2416,6 +2538,32 @@ impl<'a> Checker<'a> {
                 self.resolve_expr(cond)?;
                 self.resolve_block(body)?;
             }
+            TypedStmt::ForRange {
+                start, end, body, ..
+            } => {
+                self.resolve_expr(start)?;
+                self.resolve_expr(end)?;
+                self.resolve_block(body)?;
+            }
+            TypedStmt::ForVec {
+                var_id,
+                var_mode,
+                elem_ty,
+                iter,
+                borrowed,
+                body,
+                span,
+                ..
+            } => {
+                self.resolve_expr(iter)?;
+                *elem_ty = self.resolve_ty_strict(elem_ty, *span)?;
+                self.resolve_block(body)?;
+                if *borrowed && self.env.is_copy(elem_ty) && *var_mode == ParamMode::Ref {
+                    *var_mode = ParamMode::Owned;
+                    let set = HashSet::from([*var_id]);
+                    fix_owned_modes_in_block(body, &set);
+                }
+            }
             TypedStmt::Expr(e) => self.resolve_expr(e)?,
         }
         Ok(())
@@ -2609,6 +2757,17 @@ fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
                 fix_owned_modes_in_expr(cond, to_owned);
                 fix_owned_modes_in_block(body, to_owned);
             }
+            TypedStmt::ForRange {
+                start, end, body, ..
+            } => {
+                fix_owned_modes_in_expr(start, to_owned);
+                fix_owned_modes_in_expr(end, to_owned);
+                fix_owned_modes_in_block(body, to_owned);
+            }
+            TypedStmt::ForVec { iter, body, .. } => {
+                fix_owned_modes_in_expr(iter, to_owned);
+                fix_owned_modes_in_block(body, to_owned);
+            }
             TypedStmt::Expr(e) => fix_owned_modes_in_expr(e, to_owned),
         }
     }
@@ -2706,6 +2865,10 @@ fn typed_stmt_diverges(stmt: &TypedStmt) -> bool {
             typed_expr_diverges(value)
         }
         TypedStmt::While { cond, .. } => typed_expr_diverges(cond),
+        TypedStmt::ForRange { start, end, .. } => {
+            typed_expr_diverges(start) || typed_expr_diverges(end)
+        }
+        TypedStmt::ForVec { iter, .. } => typed_expr_diverges(iter),
     }
 }
 

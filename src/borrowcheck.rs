@@ -5,9 +5,16 @@ use crate::span::{Diagnostic, Span};
 use crate::types::*;
 
 #[derive(Debug, Clone)]
+pub enum DropKind {
+    Var,
+    OwnedVecSlice { idx_id: VarId, elem_ty: Type },
+}
+
+#[derive(Debug, Clone)]
 pub struct DropTarget {
     pub id: VarId,
     pub ty: Type,
+    pub kind: DropKind,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +68,28 @@ pub enum CheckedStmt {
     While {
         cond: CheckedExpr,
         body: CheckedBlock,
+        span: Span,
+    },
+    ForRange {
+        var_id: VarId,
+        var_name: String,
+        start: CheckedExpr,
+        end: CheckedExpr,
+        body: CheckedBlock,
+        span: Span,
+    },
+    ForVec {
+        var_id: VarId,
+        var_name: String,
+        var_mode: ParamMode,
+        elem_ty: Type,
+        iter: CheckedExpr,
+        borrowed: bool,
+        iter_id: Option<VarId>,
+        idx_id: Option<VarId>,
+        body: CheckedBlock,
+        item_end_drops: Vec<DropTarget>,
+        outer_drops: Vec<DropTarget>,
         span: Span,
     },
     Expr {
@@ -230,7 +259,18 @@ struct VarState {
     is_copy: bool,
     state: OwnershipState,
     frozen_depth: usize,
+    for_frozen_depth: usize,
     scope_frozen_depth: usize,
+}
+
+enum ScopeEntry {
+    Var(VarId),
+    OwnedVecSlice {
+        iter_id: VarId,
+        idx_id: VarId,
+        vec_ty: Type,
+        elem_ty: Type,
+    },
 }
 
 pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnostic> {
@@ -241,7 +281,7 @@ pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnos
             vars: HashMap::new(),
             scopes: Vec::new(),
             drop_flag_vars: HashSet::new(),
-            while_outer_cutoff: None,
+            loop_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
             next_synth_id: 100_000,
         };
@@ -256,9 +296,9 @@ pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnos
 struct BorrowChecker<'a> {
     env: &'a TypeEnv,
     vars: HashMap<VarId, VarState>,
-    scopes: Vec<Vec<VarId>>,
+    scopes: Vec<Vec<ScopeEntry>>,
     drop_flag_vars: HashSet<VarId>,
-    while_outer_cutoff: Option<HashSet<VarId>>,
+    loop_outer_cutoff: Option<HashSet<VarId>>,
     loop_scope_depths: Vec<usize>,
     next_synth_id: u32,
 }
@@ -274,22 +314,47 @@ impl<'a> BorrowChecker<'a> {
         self.scopes.push(Vec::new());
     }
 
-    fn pop_scope_drops(&mut self) -> Vec<DropTarget> {
-        let ids = self.scopes.pop().unwrap_or_default();
-        let mut drops = Vec::new();
-        for id in ids.into_iter().rev() {
-            if let Some(vs) = self.vars.get(&id) {
+    fn entry_to_drop(&self, entry: &ScopeEntry) -> Option<DropTarget> {
+        match entry {
+            ScopeEntry::Var(id) => {
+                let vs = self.vars.get(id)?;
                 if !vs.is_copy
                     && matches!(
                         vs.state,
                         OwnershipState::Owned | OwnershipState::MaybeMoved(_)
                     )
                 {
-                    drops.push(DropTarget {
-                        id,
+                    Some(DropTarget {
+                        id: *id,
                         ty: vs.ty.clone(),
-                    });
+                        kind: DropKind::Var,
+                    })
+                } else {
+                    None
                 }
+            }
+            ScopeEntry::OwnedVecSlice {
+                iter_id,
+                idx_id,
+                vec_ty,
+                elem_ty,
+            } => Some(DropTarget {
+                id: *iter_id,
+                ty: vec_ty.clone(),
+                kind: DropKind::OwnedVecSlice {
+                    idx_id: *idx_id,
+                    elem_ty: elem_ty.clone(),
+                },
+            }),
+        }
+    }
+
+    fn pop_scope_drops(&mut self) -> Vec<DropTarget> {
+        let entries = self.scopes.pop().unwrap_or_default();
+        let mut drops = Vec::new();
+        for entry in entries.iter().rev() {
+            if let Some(d) = self.entry_to_drop(entry) {
+                drops.push(d);
             }
         }
         drops
@@ -303,9 +368,11 @@ impl<'a> BorrowChecker<'a> {
         let depth = *self.loop_scope_depths.last().unwrap_or(&0);
         let drops = self.live_drops_from_depth(depth);
         for d in &drops {
-            if let Some(vs) = self.vars.get(&d.id) {
-                if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
-                    self.drop_flag_vars.insert(d.id);
+            if matches!(d.kind, DropKind::Var) {
+                if let Some(vs) = self.vars.get(&d.id) {
+                    if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                        self.drop_flag_vars.insert(d.id);
+                    }
                 }
             }
         }
@@ -315,19 +382,9 @@ impl<'a> BorrowChecker<'a> {
     fn live_drops_from_depth(&self, depth: usize) -> Vec<DropTarget> {
         let mut drops = Vec::new();
         for scope in self.scopes[depth..].iter().rev() {
-            for &id in scope.iter().rev() {
-                if let Some(vs) = self.vars.get(&id) {
-                    if !vs.is_copy
-                        && matches!(
-                            vs.state,
-                            OwnershipState::Owned | OwnershipState::MaybeMoved(_)
-                        )
-                    {
-                        drops.push(DropTarget {
-                            id,
-                            ty: vs.ty.clone(),
-                        });
-                    }
+            for entry in scope.iter().rev() {
+                if let Some(d) = self.entry_to_drop(entry) {
+                    drops.push(d);
                 }
             }
         }
@@ -350,11 +407,12 @@ impl<'a> BorrowChecker<'a> {
                 is_copy,
                 state,
                 frozen_depth: 0,
+                for_frozen_depth: 0,
                 scope_frozen_depth: 0,
             },
         );
         if let Some(scope) = self.scopes.last_mut() {
-            scope.push(id);
+            scope.push(ScopeEntry::Var(id));
         }
     }
 
@@ -480,6 +538,15 @@ impl<'a> BorrowChecker<'a> {
                         *span,
                     ));
                 }
+                if vs.for_frozen_depth > 0 {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot mutate `{}` while it is borrowed by a `for` loop",
+                            target_name
+                        ),
+                        *span,
+                    ));
+                }
                 if vs.scope_frozen_depth > 0 {
                     return Err(Diagnostic::new(
                         format!(
@@ -510,6 +577,7 @@ impl<'a> BorrowChecker<'a> {
                             pre_drop = Some(DropTarget {
                                 id: *target_id,
                                 ty: vs.ty.clone(),
+                                kind: DropKind::Var,
                             });
                         }
                         vs.state = OwnershipState::Owned;
@@ -533,20 +601,157 @@ impl<'a> BorrowChecker<'a> {
                 })
             }
             TypedStmt::While { cond, body, span } => {
-                let prev_cutoff = self.while_outer_cutoff.clone();
+                let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
-                self.while_outer_cutoff = Some(outer_ids);
+                self.loop_outer_cutoff = Some(outer_ids);
 
                 let cond_c = self.check_expr_move(cond)?;
                 self.loop_scope_depths.push(self.scopes.len());
                 let body_res = self.check_block(body);
                 self.loop_scope_depths.pop();
 
-                self.while_outer_cutoff = prev_cutoff;
+                self.loop_outer_cutoff = prev_cutoff;
                 let body_c = body_res?;
                 Ok(CheckedStmt::While {
                     cond: cond_c,
                     body: body_c,
+                    span: *span,
+                })
+            }
+            TypedStmt::ForRange {
+                var_id,
+                var_name,
+                start,
+                end,
+                body,
+                span,
+            } => {
+                let start_c = self.check_expr_move(start)?;
+                let end_c = self.check_expr_move(end)?;
+                let prev_cutoff = self.loop_outer_cutoff.clone();
+                let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.loop_outer_cutoff = Some(outer_ids);
+
+                self.loop_scope_depths.push(self.scopes.len());
+                self.push_scope();
+                self.add_var(
+                    *var_id,
+                    var_name.clone(),
+                    Type::Int,
+                    false,
+                    ParamMode::Owned,
+                );
+                let body_res = self.check_block(body);
+                let _ = self.pop_scope_drops();
+                self.loop_scope_depths.pop();
+
+                self.loop_outer_cutoff = prev_cutoff;
+                let body_c = body_res?;
+                Ok(CheckedStmt::ForRange {
+                    var_id: *var_id,
+                    var_name: var_name.clone(),
+                    start: start_c,
+                    end: end_c,
+                    body: body_c,
+                    span: *span,
+                })
+            }
+            TypedStmt::ForVec {
+                var_id,
+                var_name,
+                var_mode,
+                elem_ty,
+                iter,
+                borrowed,
+                iter_var,
+                body,
+                span,
+            } => {
+                let mut iter_id = None;
+                let mut idx_id = None;
+                let iter_c = if *borrowed {
+                    if extract_typed_place(iter).is_some() {
+                        self.check_place_borrowed(iter, false)?
+                    } else {
+                        let ic = self.check_expr_move(iter)?;
+                        let tid = self.fresh_synth_id();
+                        iter_id = Some(tid);
+                        ic
+                    }
+                } else {
+                    let ic = self.check_expr_move(iter)?;
+                    iter_id = Some(self.fresh_synth_id());
+                    idx_id = Some(self.fresh_synth_id());
+                    ic
+                };
+
+                self.push_scope();
+                if *borrowed {
+                    if let Some(tid) = iter_id {
+                        self.add_var(
+                            tid,
+                            "__for_tmp".into(),
+                            iter.ty.clone(),
+                            false,
+                            ParamMode::Owned,
+                        );
+                    }
+                    if let Some(vid) = iter_var {
+                        if let Some(vs) = self.vars.get_mut(vid) {
+                            vs.for_frozen_depth += 1;
+                        }
+                    }
+                } else if let (Some(it_id), Some(ix_id)) = (iter_id, idx_id) {
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.push(ScopeEntry::OwnedVecSlice {
+                            iter_id: it_id,
+                            idx_id: ix_id,
+                            vec_ty: iter.ty.clone(),
+                            elem_ty: elem_ty.clone(),
+                        });
+                    }
+                }
+
+                let prev_cutoff = self.loop_outer_cutoff.clone();
+                let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.loop_outer_cutoff = Some(outer_ids);
+
+                self.loop_scope_depths.push(self.scopes.len());
+                self.push_scope();
+                self.add_var(
+                    *var_id,
+                    var_name.clone(),
+                    elem_ty.clone(),
+                    false,
+                    *var_mode,
+                );
+                let body_res = self.check_block(body);
+                let item_end_drops = self.pop_scope_drops();
+                self.loop_scope_depths.pop();
+
+                self.loop_outer_cutoff = prev_cutoff;
+                if *borrowed {
+                    if let Some(vid) = iter_var {
+                        if let Some(vs) = self.vars.get_mut(vid) {
+                            vs.for_frozen_depth = vs.for_frozen_depth.saturating_sub(1);
+                        }
+                    }
+                }
+                let outer_drops = self.pop_scope_drops();
+
+                let body_c = body_res?;
+                Ok(CheckedStmt::ForVec {
+                    var_id: *var_id,
+                    var_name: var_name.clone(),
+                    var_mode: *var_mode,
+                    elem_ty: elem_ty.clone(),
+                    iter: iter_c,
+                    borrowed: *borrowed,
+                    iter_id,
+                    idx_id,
+                    body: body_c,
+                    item_end_drops,
+                    outer_drops,
                     span: *span,
                 })
             }
@@ -615,6 +820,15 @@ impl<'a> BorrowChecker<'a> {
                 span,
             ));
         }
+        if vs.for_frozen_depth > 0 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move `{}` while it is borrowed by a `for` loop",
+                    vs.name
+                ),
+                span,
+            ));
+        }
         if vs.scope_frozen_depth > 0 {
             return Err(Diagnostic::new(
                 format!(
@@ -624,11 +838,11 @@ impl<'a> BorrowChecker<'a> {
                 span,
             ));
         }
-        if let Some(outer) = &self.while_outer_cutoff {
+        if let Some(outer) = &self.loop_outer_cutoff {
             if outer.contains(&id) {
                 return Err(Diagnostic::new(
                     format!(
-                        "cannot move outer variable `{}` inside a `while` loop; borrow it with `&{}` or `mut {}` instead",
+                        "cannot move outer variable `{}` inside a loop; borrow it with `&{}` or `mut {}` instead",
                         vs.name, vs.name, vs.name
                     ),
                     span,
@@ -663,6 +877,15 @@ impl<'a> BorrowChecker<'a> {
                     format!(
                         "cannot borrow `{}` as `mut` while it is borrowed by `case &{}`",
                         vs.name, vs.name
+                    ),
+                    span,
+                ));
+            }
+            if vs.for_frozen_depth > 0 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot borrow `{}` as `mut` while it is borrowed by a `for` loop",
+                        vs.name
                     ),
                     span,
                 ));
@@ -1027,7 +1250,7 @@ impl<'a> BorrowChecker<'a> {
             vars: HashMap::new(),
             scopes: Vec::new(),
             drop_flag_vars: HashSet::new(),
-            while_outer_cutoff: None,
+            loop_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
             next_synth_id: self.next_synth_id,
         };
@@ -1343,6 +1566,10 @@ pub(crate) fn stmt_diverges(stmt: &CheckedStmt) -> bool {
         | CheckedStmt::Assign { value, .. }
         | CheckedStmt::Expr { expr: value, .. } => expr_diverges(value),
         CheckedStmt::While { cond, .. } => expr_diverges(cond),
+        CheckedStmt::ForRange { start, end, .. } => {
+            expr_diverges(start) || expr_diverges(end)
+        }
+        CheckedStmt::ForVec { iter, .. } => expr_diverges(iter),
     }
 }
 

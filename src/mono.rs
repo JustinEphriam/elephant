@@ -254,6 +254,23 @@ fn collect_from_block(
                 collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
                 collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
             }
+            CheckedStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_from_expr(start, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(end, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+            CheckedStmt::ForVec {
+                elem_ty,
+                iter,
+                body,
+                ..
+            } => {
+                collect_type(elem_ty, env, seen);
+                collect_from_expr(iter, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
             CheckedStmt::Expr { expr, .. } => {
                 collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
             }
@@ -645,6 +662,13 @@ fn subst_drops(drops: &[DropTarget], sub: &HashMap<String, Type>) -> Vec<DropTar
         .map(|d| DropTarget {
             id: d.id,
             ty: d.ty.substitute(sub),
+            kind: match &d.kind {
+                DropKind::Var => DropKind::Var,
+                DropKind::OwnedVecSlice { idx_id, elem_ty } => DropKind::OwnedVecSlice {
+                    idx_id: *idx_id,
+                    elem_ty: elem_ty.substitute(sub),
+                },
+            },
         })
         .collect()
 }
@@ -701,6 +725,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             pre_drop: pre_drop.as_ref().map(|d| DropTarget {
                 id: d.id,
                 ty: d.ty.substitute(sub),
+                kind: DropKind::Var,
             }),
             pre_drop_field: pre_drop_field.as_ref().map(|t| t.substitute(sub)),
             span: *span,
@@ -708,6 +733,48 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
         CheckedStmt::While { cond, body, span } => CheckedStmt::While {
             cond: subst_expr(cond, sub),
             body: subst_block(body, sub),
+            span: *span,
+        },
+        CheckedStmt::ForRange {
+            var_id,
+            var_name,
+            start,
+            end,
+            body,
+            span,
+        } => CheckedStmt::ForRange {
+            var_id: *var_id,
+            var_name: var_name.clone(),
+            start: subst_expr(start, sub),
+            end: subst_expr(end, sub),
+            body: subst_block(body, sub),
+            span: *span,
+        },
+        CheckedStmt::ForVec {
+            var_id,
+            var_name,
+            var_mode,
+            elem_ty,
+            iter,
+            borrowed,
+            iter_id,
+            idx_id,
+            body,
+            item_end_drops,
+            outer_drops,
+            span,
+        } => CheckedStmt::ForVec {
+            var_id: *var_id,
+            var_name: var_name.clone(),
+            var_mode: *var_mode,
+            elem_ty: elem_ty.substitute(sub),
+            iter: subst_expr(iter, sub),
+            borrowed: *borrowed,
+            iter_id: *iter_id,
+            idx_id: *idx_id,
+            body: subst_block(body, sub),
+            item_end_drops: subst_drops(item_end_drops, sub),
+            outer_drops: subst_drops(outer_drops, sub),
             span: *span,
         },
         CheckedStmt::Expr { expr, drop_result } => CheckedStmt::Expr {

@@ -85,6 +85,12 @@ pub struct AssignTarget {
 }
 
 #[derive(Debug, Clone)]
+pub enum ForIter {
+    Range { start: Expr, end: Expr },
+    Collection(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Let {
         name: String,
@@ -100,6 +106,13 @@ pub enum Stmt {
     },
     While {
         cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    For {
+        var: String,
+        var_span: Span,
+        iter: ForIter,
         body: Block,
         span: Span,
     },

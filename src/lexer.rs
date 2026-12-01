@@ -12,6 +12,8 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
     Break,
     Continue,
     Return,
@@ -33,6 +35,7 @@ pub enum TokenKind {
     Comma,
     Colon,
     Dot,
+    DotDot,
     Arrow,
     Pipe,
     Concat,
@@ -200,6 +203,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
                 "break" => TokenKind::Break,
                 "continue" => TokenKind::Continue,
                 "return" => TokenKind::Return,
@@ -227,6 +232,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             None
         };
         let two_kind = match two {
+            Some(b"..") => Some(TokenKind::DotDot),
             Some(b"->") => Some(TokenKind::Arrow),
             Some(b"|>") => Some(TokenKind::Pipe),
             Some(b"<>") => Some(TokenKind::Concat),
