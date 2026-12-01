@@ -2219,12 +2219,9 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<(), Diagnostic> {
         let r = self.unifier.resolve(scrut_ty);
-        let has_catchall = arms.iter().any(|a| {
-            matches!(
-                a.pattern.kind,
-                TypedPatternKind::Wildcard | TypedPatternKind::Var { .. }
-            )
-        });
+        let has_catchall = arms
+            .iter()
+            .any(|a| is_irrefutable_pattern(&a.pattern, self.env));
         if has_catchall {
             return Ok(());
         }
@@ -2263,12 +2260,8 @@ impl<'a> Checker<'a> {
                         variant_idx, args, ..
                     } = &a.pattern.kind
                     {
-                        let irrefutable_args = args.iter().all(|sub| {
-                            matches!(
-                                sub.kind,
-                                TypedPatternKind::Wildcard | TypedPatternKind::Var { .. }
-                            )
-                        });
+                        let irrefutable_args =
+                            args.iter().all(|sub| is_irrefutable_pattern(sub, self.env));
                         if irrefutable_args {
                             covered[*variant_idx] = true;
                         }
@@ -2577,6 +2570,21 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
             fix_owned_modes_in_block(body, to_owned);
         }
         _ => {}
+    }
+}
+
+fn is_irrefutable_pattern(pat: &TypedPattern, env: &TypeEnv) -> bool {
+    match &pat.kind {
+        TypedPatternKind::Wildcard | TypedPatternKind::Var { .. } | TypedPatternKind::Nil => true,
+        TypedPatternKind::Constructor {
+            type_name, args, ..
+        } => {
+            env.types
+                .get(type_name)
+                .is_some_and(|sig| sig.variants.len() == 1)
+                && args.iter().all(|sub| is_irrefutable_pattern(sub, env))
+        }
+        TypedPatternKind::Int(_) | TypedPatternKind::Bool(_) => false,
     }
 }
 

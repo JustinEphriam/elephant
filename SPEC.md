@@ -158,6 +158,7 @@ Within a single call expression:
 
 ### 5.1 `case` Expressions
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
+- Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` covers `Some(_)` without a two-level `case`).
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
   - `Copy` fields bind as owned copies.

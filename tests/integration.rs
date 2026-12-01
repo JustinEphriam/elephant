@@ -1383,3 +1383,73 @@ pub fn main() -> Nil {{
     let _ = fs::remove_dir_all(&root);
     assert_eq!(out, "files=3,qsum=4950\n");
 }
+
+#[test]
+fn nested_irrefutable_single_variant_case_asan() {
+    let src = r#"
+type Inner {
+  Inner(label: String, count: Int)
+}
+
+type Outer {
+  Outer(inner: Inner, flag: Bool)
+}
+
+pub fn main() -> Nil {
+  let e1: Option(DirEntry) = Some(DirEntry("alpha" <> ".c", False))
+  case e1 {
+    Some(DirEntry(name, is_dir)) -> {
+      io.println(name <> ":" <> bool.to_string(is_dir))
+    }
+    None -> io.println("none")
+  }
+
+  let e2: Option(DirEntry) = Some(DirEntry("ignored" <> "_name", True))
+  case e2 {
+    Some(DirEntry(_, is_dir)) -> {
+      io.println("wild=" <> bool.to_string(is_dir))
+    }
+    None -> io.println("none")
+  }
+
+  let e3: Option(DirEntry) = Some(DirEntry("borrowed" <> "_entry", False))
+  case &e3 {
+    Some(DirEntry(name, is_dir)) -> {
+      io.println("ref=" <> clone(name) <> ":" <> bool.to_string(is_dir))
+    }
+    None -> io.println("none")
+  }
+
+  let o: Option(Outer) = Some(Outer(Inner("deep" <> "_val", 42), True))
+  case o {
+    Some(Outer(Inner(label, count), flag)) -> {
+      io.println(label <> "=" <> int.to_string(count) <> ":" <> bool.to_string(flag))
+    }
+    None -> io.println("none")
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "nested_single_variant.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "nested_single_variant.elph");
+    assert_eq!(
+        out,
+        "alpha.c:False\nwild=True\nref=borrowed_entry:False\ndeep_val=42:True\n"
+    );
+}
+
+#[test]
+fn negative_nested_multi_variant_not_exhaustive() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let x: Option(Option(Int)) = Some(Some(1))
+  let n = case x {
+    Some(Some(v)) -> v
+    None -> 0
+  }
+  io.println_int(n)
+}
+"#,
+        "missing pattern(s) Some",
+    );
+}
