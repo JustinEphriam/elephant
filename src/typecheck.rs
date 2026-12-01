@@ -57,6 +57,13 @@ impl Unifier {
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
             Type::Chan(inner) => Type::Chan(Box::new(self.resolve(inner))),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|(m, t)| (*m, self.resolve(t)))
+                    .collect(),
+                ret: Box::new(self.resolve(ret)),
+            },
             Type::Adt { name, args } => Type::Adt {
                 name: name.clone(),
                 args: args.iter().map(|a| self.resolve(a)).collect(),
@@ -78,6 +85,10 @@ impl Unifier {
                 self.occurs(var_id, &inner)
             }
             Type::Map(k, v) => self.occurs(var_id, &k) || self.occurs(var_id, &v),
+            Type::Fn { params, ret } => {
+                params.iter().any(|(_, t)| self.occurs(var_id, t))
+                    || self.occurs(var_id, &ret)
+            }
             Type::Adt { args, .. } => args.iter().any(|a| self.occurs(var_id, a)),
             _ => false,
         }
@@ -126,6 +137,23 @@ impl Unifier {
             (Type::Map(k1, v1), Type::Map(k2, v2)) => {
                 self.unify(&k1, &k2, span)?;
                 self.unify(&v1, &v2, span)
+            }
+            (
+                Type::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Type::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|((m1, _), (m2, _))| m1 == m2) =>
+            {
+                for ((_, t1), (_, t2)) in p1.iter().zip(p2.iter()) {
+                    self.unify(t1, t2, span)?;
+                }
+                self.unify(&r1, &r2, span)
             }
             (
                 Type::Adt { name: n1, args: a1 },
@@ -317,10 +345,10 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         let mut params = Vec::new();
         for p in &f.params {
             let ty = resolve_type_expr(&p.ty, &env, &consts, &type_param_set)?;
-            if p.mode != ParamMode::Owned && ty.is_view() {
+            if p.mode != ParamMode::Owned && ty.is_second_class() {
                 return Err(Diagnostic::new(
                     format!(
-                        "view type `{}` is already a borrow; pass it by value without `&` or `mut`",
+                        "second-class type `{}` is already a borrow; pass it by value without `&` or `mut`",
                         ty.display()
                     ),
                     p.span,
@@ -376,6 +404,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         in_defer: false,
         thread_scope_depth: None,
         spawn_frames: Vec::new(),
+        closure_frames: Vec::new(),
     };
 
     let mut typed_fns = Vec::new();
@@ -391,7 +420,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
 }
 
 fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<String>) {
-    if te.array_len.is_none() {
+    if te.array_len.is_none() && te.fn_sig.is_none() {
         let first = te.name.as_bytes().first().copied().unwrap_or(b'A');
         if first.is_ascii_lowercase() && te.args.is_empty() && te.name != "Nil" {
             if seen.insert(te.name.clone()) {
@@ -401,6 +430,12 @@ fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<
     }
     for a in &te.args {
         collect_type_params(a, out, seen);
+    }
+    if let Some((fparams, fret)) = &te.fn_sig {
+        for (_, pty) in fparams {
+            collect_type_params(pty, out, seen);
+        }
+        collect_type_params(fret, out, seen);
     }
 }
 
@@ -468,6 +503,36 @@ fn resolve_type_expr(
         }
         let n = resolve_array_len(alen, consts, te.span)?;
         return Ok(Type::Array(Box::new(elem), n));
+    }
+    if let Some((fparams, fret)) = &te.fn_sig {
+        let mut params = Vec::with_capacity(fparams.len());
+        for (mode, pte) in fparams {
+            let pty = resolve_type_expr(pte, env, consts, allowed_params)?;
+            if *mode != ParamMode::Owned && pty.is_second_class() {
+                return Err(Diagnostic::new(
+                    format!(
+                        "second-class type `{}` is already a borrow; pass it by value without `&` or `mut`",
+                        pty.display()
+                    ),
+                    pte.span,
+                ));
+            }
+            params.push((*mode, pty));
+        }
+        let ret = resolve_type_expr(fret, env, consts, allowed_params)?;
+        if ret.contains_second_class() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot return second-class type `{}` from a closure",
+                    ret.display()
+                ),
+                fret.span,
+            ));
+        }
+        return Ok(Type::Fn {
+            params,
+            ret: Box::new(ret),
+        });
     }
     if let Some(pkg) = &te.module {
         return Err(Diagnostic::new(
@@ -715,6 +780,23 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         ],
         Type::Nil,
         BuiltinFn::VecSet,
+        None,
+    );
+    add(
+        "vec.sort_by",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, vec_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a()), (ParamMode::Ref, a())],
+                    ret: Box::new(Type::Int),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::VecSortBy,
         None,
     );
     add(
@@ -1342,6 +1424,13 @@ struct SpawnFrame {
     captured_map: HashMap<VarId, BindingInfo>,
 }
 
+struct ClosureFrame {
+    base_scope_depth: usize,
+    mutated_names: HashSet<String>,
+    captures: Vec<TypedClosureCapture>,
+    captured_map: HashMap<VarId, BindingInfo>,
+}
+
 struct Checker<'a> {
     env: &'a TypeEnv,
     fns: &'a HashMap<String, FnSig>,
@@ -1360,6 +1449,7 @@ struct Checker<'a> {
     in_defer: bool,
     thread_scope_depth: Option<usize>,
     spawn_frames: Vec<SpawnFrame>,
+    closure_frames: Vec<ClosureFrame>,
 }
 
 impl<'a> Checker<'a> {
@@ -1394,55 +1484,113 @@ impl<'a> Checker<'a> {
 
     fn lookup_or_capture_binding(&mut self, name: &str, span: Span) -> Option<BindingInfo> {
         let (decl_idx, orig_info) = self.lookup_binding_with_depth(name)?;
-        if self.spawn_frames.is_empty() {
+        if self.spawn_frames.is_empty() && self.closure_frames.is_empty() {
             return Some(orig_info);
         }
         let mut cur_info = orig_info;
         let mut cur_origin_depth = decl_idx;
-        let frame_count = self.spawn_frames.len();
-        for fi in 0..frame_count {
-            let base_depth = self.spawn_frames[fi].base_scope_depth;
-            if cur_origin_depth >= base_depth {
-                continue;
-            }
-            if let Some(existing) = self.spawn_frames[fi].captured_map.get(&cur_info.id).cloned() {
-                cur_info = existing;
+        let mut si = 0usize;
+        let mut ci = 0usize;
+        while si < self.spawn_frames.len() || ci < self.closure_frames.len() {
+            let take_spawn = match (self.spawn_frames.get(si), self.closure_frames.get(ci)) {
+                (Some(sf), Some(cf)) => sf.base_scope_depth <= cf.base_scope_depth,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_spawn {
+                let base_depth = self.spawn_frames[si].base_scope_depth;
+                if cur_origin_depth >= base_depth {
+                    si += 1;
+                    continue;
+                }
+                if let Some(existing) = self.spawn_frames[si].captured_map.get(&cur_info.id).cloned()
+                {
+                    cur_info = existing;
+                    cur_origin_depth = base_depth;
+                    si += 1;
+                    continue;
+                }
+                let resolved_ty = self.unifier.resolve(&cur_info.ty);
+                let is_copy = self.env.is_copy(&resolved_ty);
+                let can_ref = self.spawn_frames[si]
+                    .enclosing_thread_scope_depth
+                    .is_some_and(|tsd| cur_origin_depth < tsd);
+                let (capture_mode, inner_mode) = if is_copy {
+                    (CaptureMode::Copy, ParamMode::Owned)
+                } else if can_ref {
+                    (CaptureMode::Ref, ParamMode::Ref)
+                } else {
+                    (CaptureMode::Move, ParamMode::Owned)
+                };
+                let inner_id = self.fresh_var_id();
+                let cap = TypedSpawnCapture {
+                    outer_id: cur_info.id,
+                    inner_id,
+                    name: name.to_string(),
+                    ty: cur_info.ty.clone(),
+                    outer_mode: cur_info.mode,
+                    capture_mode,
+                    span,
+                };
+                let inner_info = BindingInfo {
+                    id: inner_id,
+                    ty: cur_info.ty.clone(),
+                    mode: inner_mode,
+                };
+                self.spawn_frames[si].captures.push(cap);
+                self.spawn_frames[si]
+                    .captured_map
+                    .insert(cur_info.id, inner_info.clone());
+                cur_info = inner_info;
                 cur_origin_depth = base_depth;
-                continue;
-            }
-            let resolved_ty = self.unifier.resolve(&cur_info.ty);
-            let is_copy = self.env.is_copy(&resolved_ty);
-            let can_ref = self.spawn_frames[fi]
-                .enclosing_thread_scope_depth
-                .is_some_and(|tsd| cur_origin_depth < tsd);
-            let (capture_mode, inner_mode) = if is_copy {
-                (CaptureMode::Copy, ParamMode::Owned)
-            } else if can_ref {
-                (CaptureMode::Ref, ParamMode::Ref)
+                si += 1;
             } else {
-                (CaptureMode::Move, ParamMode::Owned)
-            };
-            let inner_id = self.fresh_var_id();
-            let cap = TypedSpawnCapture {
-                outer_id: cur_info.id,
-                inner_id,
-                name: name.to_string(),
-                ty: cur_info.ty.clone(),
-                outer_mode: cur_info.mode,
-                capture_mode,
-                span,
-            };
-            let inner_info = BindingInfo {
-                id: inner_id,
-                ty: cur_info.ty.clone(),
-                mode: inner_mode,
-            };
-            self.spawn_frames[fi].captures.push(cap);
-            self.spawn_frames[fi]
-                .captured_map
-                .insert(cur_info.id, inner_info.clone());
-            cur_info = inner_info;
-            cur_origin_depth = base_depth;
+                let base_depth = self.closure_frames[ci].base_scope_depth;
+                if cur_origin_depth >= base_depth {
+                    ci += 1;
+                    continue;
+                }
+                if let Some(existing) = self.closure_frames[ci]
+                    .captured_map
+                    .get(&cur_info.id)
+                    .cloned()
+                {
+                    cur_info = existing;
+                    cur_origin_depth = base_depth;
+                    ci += 1;
+                    continue;
+                }
+                let resolved_ty = self.unifier.resolve(&cur_info.ty);
+                let is_mut = resolved_ty.is_fn() || self.closure_frames[ci].mutated_names.contains(name);
+                let (capture_mode, inner_mode) = if is_mut {
+                    (ClosureCaptureMode::Mut, ParamMode::Mut)
+                } else {
+                    (ClosureCaptureMode::Ref, ParamMode::Ref)
+                };
+                let inner_id = self.fresh_var_id();
+                let cap = TypedClosureCapture {
+                    outer_id: cur_info.id,
+                    inner_id,
+                    name: name.to_string(),
+                    ty: cur_info.ty.clone(),
+                    outer_mode: cur_info.mode,
+                    capture_mode,
+                    span,
+                };
+                let inner_info = BindingInfo {
+                    id: inner_id,
+                    ty: cur_info.ty.clone(),
+                    mode: inner_mode,
+                };
+                self.closure_frames[ci].captures.push(cap);
+                self.closure_frames[ci]
+                    .captured_map
+                    .insert(cur_info.id, inner_info.clone());
+                cur_info = inner_info;
+                cur_origin_depth = base_depth;
+                ci += 1;
+            }
         }
         Some(cur_info)
     }
@@ -1459,6 +1607,7 @@ impl<'a> Checker<'a> {
         self.loop_depth = 0;
         self.thread_scope_depth = None;
         self.spawn_frames.clear();
+        self.closure_frames.clear();
 
         let sig = self.fns.get(&f.name).unwrap().clone();
         self.current_ret_type = sig.ret_type.clone();
@@ -1661,10 +1810,16 @@ impl<'a> Checker<'a> {
                     self.unifier.unify(&ann, &val.ty, *span)?;
                 }
                 val.ty = self.unifier.resolve(&val.ty);
-                if *mutable && val.ty.contains_view() {
+                if val.ty.is_fn() {
+                    return Err(Diagnostic::new(
+                        "closures are second-class and can only be passed directly as function call arguments",
+                        *span,
+                    ));
+                }
+                if *mutable && val.ty.contains_second_class() {
                     return Err(Diagnostic::new(
                         format!(
-                            "cannot declare mutable binding of second-class view type `{}`",
+                            "cannot declare mutable binding of second-class type `{}`",
                             val.ty.display()
                         ),
                         *span,
@@ -1959,6 +2114,10 @@ impl<'a> Checker<'a> {
                 })
             }
             ExprKind::Spawn(block) => self.check_spawn_expr(block, expr.span),
+            ExprKind::Closure { .. } => Err(Diagnostic::new(
+                "closures can only be passed directly as function call arguments",
+                expr.span,
+            )),
             ExprKind::ThreadScope(block) => self.check_thread_scope_expr(block, expr.span),
             ExprKind::Break => {
                 if self.loop_depth == 0 {
@@ -2456,6 +2615,9 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        if let Some(res) = self.try_check_closure_var_call(callee, args, span)? {
+            return Ok(res);
+        }
         let fn_name = self.resolve_callee_name(callee)?;
         if fn_name == "arr.as_slice" || fn_name == "arr.slice" {
             return self.check_arr_slice_call(&fn_name, args, span);
@@ -2493,6 +2655,76 @@ impl<'a> Checker<'a> {
             typed_args.push(typed_arg);
         }
 
+        self.record_call_checks(&sig, &inst_vars, span);
+
+        let ret_ty = sig.ret_type.substitute(&sub);
+        let callee_t = match sig.builtin {
+            Some(kind) => Callee::Builtin {
+                kind,
+                type_args: inst_vars,
+            },
+            None => Callee::User {
+                name: fn_name,
+                type_args: inst_vars,
+            },
+        };
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: callee_t,
+                args: typed_args,
+            },
+            ty: ret_ty,
+            span,
+        })
+    }
+
+    fn try_check_closure_var_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, Diagnostic> {
+        let ExprKind::Var(var_name) = &callee.kind else {
+            return Ok(None);
+        };
+        let Some(info) = self.lookup_or_capture_binding(var_name, callee.span) else {
+            return Ok(None);
+        };
+        let resolved_cal = self.unifier.resolve(&info.ty);
+        let Type::Fn { params, ret } = resolved_cal else {
+            return Ok(None);
+        };
+        if args.len() != params.len() {
+            return Err(Diagnostic::new(
+                format!(
+                    "closure `{}` expects {} argument(s), found {}",
+                    var_name,
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut typed_args = Vec::with_capacity(args.len());
+        for (arg_expr, (pmode, pty)) in args.iter().zip(params.iter()) {
+            typed_args.push(self.check_call_arg(arg_expr, *pmode, pty)?);
+        }
+        Ok(Some(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::ClosureVar {
+                    id: info.id,
+                    name: var_name.clone(),
+                    mode: info.mode,
+                },
+                args: typed_args,
+            },
+            ty: *ret,
+            span,
+        }))
+    }
+
+    fn record_call_checks(&mut self, sig: &FnSig, inst_vars: &[Type], span: Span) {
         if let Some(idx) = sig.require_copy_param {
             if let Some(ty) = inst_vars.get(idx) {
                 let label = match sig.builtin {
@@ -2505,9 +2737,7 @@ impl<'a> Checker<'a> {
         }
         let check_no_views = match sig.builtin {
             None => true,
-            Some(
-                BuiltinFn::Debug | BuiltinFn::Echo | BuiltinFn::Display,
-            ) => false,
+            Some(BuiltinFn::Debug | BuiltinFn::Echo | BuiltinFn::Display) => false,
             Some(_) => !inst_vars.is_empty(),
         };
         if check_no_views {
@@ -2518,7 +2748,7 @@ impl<'a> Checker<'a> {
                 Some(BuiltinFn::MemReplace) => "mem.replace",
                 Some(_) => "container or slice operation",
             };
-            for tv in &inst_vars {
+            for tv in inst_vars {
                 self.no_view_checks.push((tv.clone(), span, label));
             }
         }
@@ -2558,27 +2788,6 @@ impl<'a> Checker<'a> {
                 self.chan_elem_checks.push((ety.clone(), span));
             }
         }
-
-        let ret_ty = sig.ret_type.substitute(&sub);
-        let callee_t = match sig.builtin {
-            Some(kind) => Callee::Builtin {
-                kind,
-                type_args: inst_vars,
-            },
-            None => Callee::User {
-                name: fn_name,
-                type_args: inst_vars,
-            },
-        };
-
-        Ok(TypedExpr {
-            kind: TypedExprKind::Call {
-                callee: callee_t,
-                args: typed_args,
-            },
-            ty: ret_ty,
-            span,
-        })
     }
 
     fn check_arr_slice_call(
@@ -2650,6 +2859,9 @@ impl<'a> Checker<'a> {
                 ),
                 arg.span,
             )),
+            (ParamMode::Owned, ExprKind::Closure { params, ret_type, body }) => {
+                self.check_closure_expr(params, ret_type.as_ref(), body, expected_ty, arg.span)
+            }
             (ParamMode::Owned, _) => {
                 let expr_t = self.check_expr(arg)?;
                 self.reject_raw_borrow_expr(&expr_t)?;
@@ -2662,11 +2874,25 @@ impl<'a> Checker<'a> {
                     span: arg.span,
                 })
             }
-            (ParamMode::Ref, ExprKind::Borrow { mutable: true, .. }) => Err(Diagnostic::new(
+            (ParamMode::Ref, _) => self.check_ref_call_arg(arg, expected_ty),
+            (ParamMode::Mut, _) => self.check_mut_call_arg(arg, expected_ty),
+        }
+    }
+
+    fn check_ref_call_arg(
+        &mut self,
+        arg: &Expr,
+        expected_ty: &Type,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        match &arg.kind {
+            ExprKind::Borrow { mutable: true, .. } => Err(Diagnostic::new(
                 "expected `&` shared borrow, found `mut` exclusive borrow",
                 arg.span,
             )),
-            (ParamMode::Ref, ExprKind::Borrow { mutable: false, inner }) => {
+            ExprKind::Borrow {
+                mutable: false,
+                inner,
+            } => {
                 let inner_t = self.check_expr(inner)?;
                 let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
                 self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
@@ -2679,11 +2905,11 @@ impl<'a> Checker<'a> {
                     expr: inner_t,
                     pass_mode,
                     deref_box,
-                    param_mode,
+                    param_mode: ParamMode::Ref,
                     span: arg.span,
                 })
             }
-            (ParamMode::Ref, _) => {
+            _ => {
                 let inner_t = self.check_expr(arg)?;
                 let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
                 self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
@@ -2709,7 +2935,7 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode,
                         deref_box,
-                        param_mode,
+                        param_mode: ParamMode::Ref,
                         span: arg.span,
                     })
                 } else {
@@ -2717,16 +2943,28 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode: ArgPassMode::TempBorrow,
                         deref_box,
-                        param_mode,
+                        param_mode: ParamMode::Ref,
                         span: arg.span,
                     })
                 }
             }
-            (ParamMode::Mut, ExprKind::Borrow { mutable: false, .. }) => Err(Diagnostic::new(
+        }
+    }
+
+    fn check_mut_call_arg(
+        &mut self,
+        arg: &Expr,
+        expected_ty: &Type,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        match &arg.kind {
+            ExprKind::Borrow { mutable: false, .. } => Err(Diagnostic::new(
                 "expected `mut` exclusive borrow, found `&` shared borrow",
                 arg.span,
             )),
-            (ParamMode::Mut, ExprKind::Borrow { mutable: true, inner }) => {
+            ExprKind::Borrow {
+                mutable: true,
+                inner,
+            } => {
                 let inner_t = self.check_expr(inner)?;
                 let Some((_, _, mode, _)) = extract_typed_place(&inner_t) else {
                     return Err(Diagnostic::new(
@@ -2746,11 +2984,11 @@ impl<'a> Checker<'a> {
                     expr: inner_t,
                     pass_mode: ArgPassMode::BorrowMut,
                     deref_box,
-                    param_mode,
+                    param_mode: ParamMode::Mut,
                     span: arg.span,
                 })
             }
-            (ParamMode::Mut, _) => {
+            _ => {
                 let inner_t = self.check_expr(arg)?;
                 if matches!(extract_typed_place(&inner_t), Some((_, _, ParamMode::Mut, _))) {
                     let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
@@ -2759,7 +2997,7 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode: ArgPassMode::BorrowMut,
                         deref_box,
-                        param_mode,
+                        param_mode: ParamMode::Mut,
                         span: arg.span,
                     })
                 } else {
@@ -2781,6 +3019,156 @@ impl<'a> Checker<'a> {
             }
         }
         (false, r_arg)
+    }
+
+    fn check_closure_expr(
+        &mut self,
+        params: &[ClosureParam],
+        ret_type: Option<&TypeExpr>,
+        body: &Block,
+        expected_ty: &Type,
+        span: Span,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        let resolved_expected = self.unifier.resolve(expected_ty);
+        let Type::Fn {
+            params: exp_params,
+            ret: exp_ret,
+        } = resolved_expected
+        else {
+            return Err(Diagnostic::new(
+                format!(
+                    "closure cannot be passed for parameter of type `{}`",
+                    resolved_expected.display()
+                ),
+                span,
+            ));
+        };
+        if params.len() != exp_params.len() {
+            return Err(Diagnostic::new(
+                format!(
+                    "closure expects {} parameter(s), found {}",
+                    exp_params.len(),
+                    params.len()
+                ),
+                span,
+            ));
+        }
+
+        let mut mutated_names = HashSet::new();
+        let initial_shadowed: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        collect_mutated_vars_in_block(body, &initial_shadowed, &mut mutated_names);
+
+        let prev_ret = self.current_ret_type.clone();
+        let prev_loop = self.loop_depth;
+        let prev_in_defer = self.in_defer;
+        let prev_ts = self.thread_scope_depth;
+        self.current_ret_type = (*exp_ret).clone();
+        self.loop_depth = 0;
+        self.in_defer = false;
+        self.thread_scope_depth = None;
+
+        self.closure_frames.push(ClosureFrame {
+            base_scope_depth: self.scopes.len(),
+            mutated_names,
+            captures: Vec::new(),
+            captured_map: HashMap::new(),
+        });
+        self.push_scope();
+
+        let mut typed_params = Vec::with_capacity(params.len());
+        let mut seen_names = HashSet::new();
+        for (cp, (exp_mode, exp_pty)) in params.iter().zip(exp_params.iter()) {
+            if !seen_names.insert(cp.name.clone()) {
+                self.pop_scope();
+                self.closure_frames.pop();
+                self.current_ret_type = prev_ret;
+                self.loop_depth = prev_loop;
+                self.in_defer = prev_in_defer;
+                self.thread_scope_depth = prev_ts;
+                return Err(Diagnostic::new(
+                    format!("duplicate closure parameter `{}`", cp.name),
+                    cp.span,
+                ));
+            }
+            if let Some(te) = &cp.ty {
+                let cp_mode = cp.mode.unwrap_or(ParamMode::Owned);
+                if cp_mode != *exp_mode {
+                    self.pop_scope();
+                    self.closure_frames.pop();
+                    self.current_ret_type = prev_ret;
+                    self.loop_depth = prev_loop;
+                    self.in_defer = prev_in_defer;
+                    self.thread_scope_depth = prev_ts;
+                    return Err(Diagnostic::new(
+                        format!(
+                            "closure parameter `{}` mode mismatch with expected function signature",
+                            cp.name
+                        ),
+                        cp.span,
+                    ));
+                }
+                let mut allowed = HashSet::new();
+                let ann = resolve_type_expr_in_fn(te, self.env, self.consts, &mut allowed)?;
+                self.unifier.unify(exp_pty, &ann, cp.span)?;
+            }
+            let pid = self.fresh_var_id();
+            let pty = self.unifier.resolve(exp_pty);
+            self.insert_binding(
+                cp.name.clone(),
+                BindingInfo {
+                    id: pid,
+                    ty: pty.clone(),
+                    mode: *exp_mode,
+                },
+            );
+            typed_params.push(TypedParam {
+                id: pid,
+                name: cp.name.clone(),
+                mode: *exp_mode,
+                ty: pty,
+                span: cp.span,
+            });
+        }
+
+        if let Some(rte) = ret_type {
+            let mut allowed = HashSet::new();
+            let ann_ret = resolve_type_expr_in_fn(rte, self.env, self.consts, &mut allowed)?;
+            self.unifier.unify(&exp_ret, &ann_ret, rte.span)?;
+        }
+
+        let body_res = self.check_block(body, Some(&exp_ret));
+        self.pop_scope();
+        let frame = self.closure_frames.pop().unwrap();
+        self.current_ret_type = prev_ret;
+        self.loop_depth = prev_loop;
+        self.in_defer = prev_in_defer;
+        self.thread_scope_depth = prev_ts;
+
+        let typed_body = body_res?;
+        let final_ret = self.unifier.resolve(&exp_ret);
+        let final_params: Vec<(ParamMode, Type)> = typed_params
+            .iter()
+            .map(|p| (p.mode, self.unifier.resolve(&p.ty)))
+            .collect();
+        Ok(TypedCallArg {
+            expr: TypedExpr {
+                kind: TypedExprKind::Closure {
+                    captures: frame.captures,
+                    params: typed_params,
+                    ret_type: final_ret.clone(),
+                    body: typed_body,
+                },
+                ty: Type::Fn {
+                    params: final_params,
+                    ret: Box::new(final_ret),
+                },
+                span,
+            },
+            pass_mode: ArgPassMode::Move,
+            deref_box: false,
+            param_mode: ParamMode::Owned,
+            span,
+        })
     }
 
     fn resolve_ctor_slots<'b>(
@@ -3664,6 +4052,7 @@ impl<'a> Checker<'a> {
                             *ta = self.resolve_ty_strict(ta, expr.span)?;
                         }
                     }
+                    Callee::ClosureVar { .. } => {}
                 }
             }
             TypedExprKind::ArrayLit { elem_ty, elems } => {
@@ -3737,6 +4126,21 @@ impl<'a> Checker<'a> {
                     fix_owned_modes_in_block(body, &to_owned);
                 }
             }
+            TypedExprKind::Closure {
+                captures,
+                params,
+                ret_type,
+                body,
+            } => {
+                for cap in captures {
+                    cap.ty = self.resolve_ty_strict(&cap.ty, cap.span)?;
+                }
+                for p in params {
+                    p.ty = self.resolve_ty_strict(&p.ty, p.span)?;
+                }
+                *ret_type = self.resolve_ty_strict(ret_type, expr.span)?;
+                self.resolve_block(body)?;
+            }
             TypedExprKind::ThreadScope { body } => self.resolve_block(body)?,
             TypedExprKind::Break | TypedExprKind::Continue => {}
             TypedExprKind::Return(Some(v)) => self.resolve_expr(v)?,
@@ -3783,6 +4187,9 @@ fn contains_unresolved_var(ty: &Type) -> bool {
         | Type::Thread(inner)
         | Type::Chan(inner) => contains_unresolved_var(inner),
         Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
+        Type::Fn { params, ret } => {
+            params.iter().any(|(_, t)| contains_unresolved_var(t)) || contains_unresolved_var(ret)
+        }
         Type::Adt { args, .. } => args.iter().any(contains_unresolved_var),
         _ => false,
     }
@@ -3943,13 +4350,187 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
         TypedExprKind::Block(b) | TypedExprKind::ThreadScope { body: b } => {
             fix_owned_modes_in_block(b, to_owned);
         }
-        TypedExprKind::Spawn { body, .. } => {
+        TypedExprKind::Spawn { body, .. } | TypedExprKind::Closure { body, .. } => {
             fix_owned_modes_in_block(body, to_owned);
         }
         TypedExprKind::Return(Some(v)) => {
             fix_owned_modes_in_expr(v, to_owned);
         }
         _ => {}
+    }
+}
+
+fn collect_mutated_vars_in_block(
+    block: &Block,
+    outer_shadowed: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    let mut shadowed = outer_shadowed.clone();
+    for s in &block.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_mutated_vars_in_expr(value, &shadowed, out);
+                shadowed.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                if !shadowed.contains(&target.root) {
+                    out.insert(target.root.clone());
+                }
+                for step in &target.steps {
+                    if let PlaceStep::Index(idx) = step {
+                        collect_mutated_vars_in_expr(idx, &shadowed, out);
+                    }
+                }
+                collect_mutated_vars_in_expr(value, &shadowed, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_mutated_vars_in_expr(cond, &shadowed, out);
+                collect_mutated_vars_in_block(body, &shadowed, out);
+            }
+            Stmt::For {
+                var, iter, body, ..
+            } => {
+                match iter {
+                    ForIter::Range { start, end } => {
+                        collect_mutated_vars_in_expr(start, &shadowed, out);
+                        collect_mutated_vars_in_expr(end, &shadowed, out);
+                    }
+                    ForIter::Collection(c) => {
+                        collect_mutated_vars_in_expr(c, &shadowed, out);
+                    }
+                }
+                let mut inner_shadowed = shadowed.clone();
+                inner_shadowed.insert(var.clone());
+                collect_mutated_vars_in_block(body, &inner_shadowed, out);
+            }
+            Stmt::Defer { expr, .. } | Stmt::Expr(expr) => {
+                collect_mutated_vars_in_expr(expr, &shadowed, out);
+            }
+        }
+    }
+    if let Some(t) = &block.tail {
+        collect_mutated_vars_in_expr(t, &shadowed, out);
+    }
+}
+
+fn collect_pattern_bound_names(pat: &Pattern, out: &mut HashSet<String>) {
+    match &pat.kind {
+        PatternKind::Var(name) => {
+            out.insert(name.clone());
+        }
+        PatternKind::Constructor { args, .. } => {
+            for a in args {
+                collect_pattern_bound_names(&a.pattern, out);
+            }
+        }
+        PatternKind::Wildcard | PatternKind::Int(_) | PatternKind::Bool(_) | PatternKind::Nil => {}
+    }
+}
+
+fn expr_place_root(mut expr: &Expr) -> Option<&str> {
+    loop {
+        match &expr.kind {
+            ExprKind::Var(name) => return Some(name.as_str()),
+            ExprKind::FieldAccess { target, .. } | ExprKind::Index { target, .. } => {
+                expr = target;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn collect_mutated_vars_in_expr(
+    expr: &Expr,
+    shadowed: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Borrow { mutable, inner } => {
+            if *mutable {
+                if let Some(root) = expr_place_root(inner) {
+                    if !shadowed.contains(root) {
+                        out.insert(root.to_string());
+                    }
+                }
+            }
+            collect_mutated_vars_in_expr(inner, shadowed, out);
+        }
+        ExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    collect_mutated_vars_in_expr(e, shadowed, out);
+                }
+            }
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                collect_mutated_vars_in_expr(e, shadowed, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, .. } => collect_mutated_vars_in_expr(value, shadowed, out),
+        ExprKind::Index { target, index } => {
+            collect_mutated_vars_in_expr(target, shadowed, out);
+            collect_mutated_vars_in_expr(index, shadowed, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::FieldAccess { target: inner, .. } => {
+            collect_mutated_vars_in_expr(inner, shadowed, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_mutated_vars_in_expr(lhs, shadowed, out);
+            collect_mutated_vars_in_expr(rhs, shadowed, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_mutated_vars_in_expr(callee, shadowed, out);
+            for a in args {
+                collect_mutated_vars_in_expr(a, shadowed, out);
+            }
+        }
+        ExprKind::Constructor { args, .. } => {
+            for a in args {
+                collect_mutated_vars_in_expr(&a.value, shadowed, out);
+            }
+        }
+        ExprKind::Case { scrutinee, arms } => {
+            collect_mutated_vars_in_expr(scrutinee, shadowed, out);
+            for arm in arms {
+                let mut inner_shadowed = shadowed.clone();
+                collect_pattern_bound_names(&arm.pattern, &mut inner_shadowed);
+                collect_mutated_vars_in_expr(&arm.body, &inner_shadowed, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_mutated_vars_in_expr(cond, shadowed, out);
+            collect_mutated_vars_in_block(then_branch, shadowed, out);
+            if let Some(eb) = else_branch {
+                collect_mutated_vars_in_expr(eb, shadowed, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Spawn(b) | ExprKind::ThreadScope(b) => {
+            collect_mutated_vars_in_block(b, shadowed, out);
+        }
+        ExprKind::Closure { params, body, .. } => {
+            let mut inner_shadowed = shadowed.clone();
+            for p in params {
+                inner_shadowed.insert(p.name.clone());
+            }
+            collect_mutated_vars_in_block(body, &inner_shadowed, out);
+        }
+        ExprKind::Return(Some(v)) => collect_mutated_vars_in_expr(v, shadowed, out),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::String(_)
+        | ExprKind::Var(_)
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Return(None) => {}
     }
 }
 

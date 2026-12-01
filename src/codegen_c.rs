@@ -152,6 +152,9 @@ impl<'a> Codegen<'a> {
         for sp in &self.prog.spawns {
             self.emit_spawn_arg_def(sp);
         }
+        for cl in &self.prog.closures {
+            self.emit_closure_env_def(cl);
+        }
         self.out.push('\n');
 
         for ty in &self.prog.value_types {
@@ -207,6 +210,9 @@ impl<'a> Codegen<'a> {
         for sp in &self.prog.spawns {
             writeln!(self.out, "static void* {}_entry(void* raw);", sp.c_name).unwrap();
         }
+        for cl in &self.prog.closures {
+            writeln!(self.out, "{};", self.closure_fn_signature(cl)).unwrap();
+        }
         self.out.push('\n');
 
         for ty in &self.prog.value_types {
@@ -243,6 +249,9 @@ impl<'a> Codegen<'a> {
 
         for sp in &self.prog.spawns {
             self.emit_spawn_fn(sp);
+        }
+        for cl in &self.prog.closures {
+            self.emit_closure_fn(cl);
         }
         for f in &self.prog.functions {
             self.emit_fn(f);
@@ -299,6 +308,25 @@ impl<'a> Codegen<'a> {
             Type::Thread(_) => {
                 writeln!(self.out, "struct {} {{ {}_State* state; }};", cname, cname).unwrap();
             }
+            Type::Fn { params, ret } => {
+                let mut plist = vec!["void*".to_string()];
+                for (m, t) in params {
+                    let cty = c_type_name(t);
+                    plist.push(match m {
+                        ParamMode::Owned => cty,
+                        ParamMode::Ref => format!("const {}*", cty),
+                        ParamMode::Mut => format!("{}*", cty),
+                    });
+                }
+                writeln!(
+                    self.out,
+                    "struct {} {{ void* env; {} (*call)({}); }};",
+                    cname,
+                    c_type_name(ret),
+                    plist.join(", ")
+                )
+                .unwrap();
+            }
             Type::Adt { name, args } => {
                 let sig = self.prog.env.types.get(name).unwrap();
                 let sub = sig
@@ -349,6 +377,25 @@ impl<'a> Codegen<'a> {
             }
             _ => {}
         }
+    }
+
+    fn emit_closure_env_def(&mut self, cl: &crate::mono::MonoClosure) {
+        if cl.captures.is_empty() {
+            return;
+        }
+        writeln!(self.out, "typedef struct {{").unwrap();
+        for (i, cap) in cl.captures.iter().enumerate() {
+            let cty = c_type_name(&cap.ty);
+            match cap.capture_mode {
+                ClosureCaptureMode::Ref => {
+                    writeln!(self.out, "    const {}* cap_{};", cty, i).unwrap();
+                }
+                ClosureCaptureMode::Mut => {
+                    writeln!(self.out, "    {}* cap_{};", cty, i).unwrap();
+                }
+            }
+        }
+        writeln!(self.out, "}} {}_env;", cl.c_name).unwrap();
     }
 
     fn emit_chan_inner_def(&mut self, inner: &Type, cname: &str) {
@@ -576,7 +623,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.out, "    return out;\n}}").unwrap();
                 }
             }
-            Type::Slice(_) => {
+            Type::Slice(_) | Type::Fn { .. } => {
                 writeln!(
                     self.out,
                     "static inline void {}_drop({}* p) {{\n    (void)p;\n}}",
@@ -876,6 +923,22 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
+        let cmp_ty = Type::Fn {
+            params: vec![
+                (ParamMode::Ref, inner.clone()),
+                (ParamMode::Ref, inner.clone()),
+            ],
+            ret: Box::new(Type::Int),
+        };
+        if self.value_type_set.contains(&cmp_ty) {
+            let cmp_cname = c_type_name(&cmp_ty);
+            writeln!(
+                self.out,
+                "static inline ElNil {}_sort_by({}* v, {} cmp);",
+                vname, vname, cmp_cname
+            )
+            .unwrap();
+        }
     }
 
     fn emit_array_decls(&mut self, inner: &Type, _len: usize, cname: &str) {
@@ -1140,6 +1203,22 @@ impl<'a> Codegen<'a> {
                 opt_name,
                 opt_name,
                 self.c_clone_expr(inner, "&v->data[idx]")
+            )
+            .unwrap();
+        }
+        let cmp_ty = Type::Fn {
+            params: vec![
+                (ParamMode::Ref, inner.clone()),
+                (ParamMode::Ref, inner.clone()),
+            ],
+            ret: Box::new(Type::Int),
+        };
+        if self.value_type_set.contains(&cmp_ty) {
+            let cmp_cname = c_type_name(&cmp_ty);
+            writeln!(
+                self.out,
+                "static inline ElNil {}_sort_by({}* v, {} cmp) {{\n    size_t n = v->len;\n    if (n < 2) return el_nil();\n    size_t start = n / 2;\n    size_t end = n;\n    while (end > 1) {{\n        if (start > 0) {{\n            start--;\n        }} else {{\n            end--;\n            {} tmp = v->data[end];\n            v->data[end] = v->data[0];\n            v->data[0] = tmp;\n        }}\n        size_t root = start;\n        while (2 * root + 1 < end) {{\n            size_t child = 2 * root + 1;\n            if (child + 1 < end && cmp.call(cmp.env, &v->data[child], &v->data[child + 1]) < 0) {{\n                child++;\n            }}\n            if (cmp.call(cmp.env, &v->data[root], &v->data[child]) < 0) {{\n                {} tmp = v->data[root];\n                v->data[root] = v->data[child];\n                v->data[child] = tmp;\n                root = child;\n            }} else {{\n                break;\n            }}\n        }}\n    }}\n    return el_nil();\n}}",
+                vname, vname, cmp_cname, c_inner, c_inner
             )
             .unwrap();
         }
@@ -1546,6 +1625,15 @@ impl<'a> Codegen<'a> {
                 .unwrap();
                 self.emit_debug_wrapper(&cname);
             }
+            Type::Fn { .. } => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<fn>\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
             Type::Adt { name, args } => {
                 let sig = self.prog.env.types.get(name).unwrap().clone();
                 let sub: std::collections::HashMap<String, Type> = sig
@@ -1723,7 +1811,8 @@ impl<'a> Codegen<'a> {
             | Type::Nil
             | Type::Never
             | Type::StrView
-            | Type::Slice(_) => String::new(),
+            | Type::Slice(_)
+            | Type::Fn { .. } => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
             Type::Vec(_)
@@ -1755,6 +1844,7 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Thread(_)
             | Type::Chan(_)
+            | Type::Fn { .. }
             | Type::Adt { .. } => {
                 format!("{}_debug_into({}, {})", c_type_name(ty), out_ptr, val_ptr)
             }
@@ -1778,6 +1868,7 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Thread(_)
             | Type::Chan(_)
+            | Type::Fn { .. }
             | Type::Adt { .. } => {
                 format!("{}_debug({})", c_type_name(ty), val_ptr)
             }
@@ -1793,7 +1884,8 @@ impl<'a> Codegen<'a> {
             | Type::Nil
             | Type::Never
             | Type::StrView
-            | Type::Slice(_) => format!("(*({}))", ptr_expr),
+            | Type::Slice(_)
+            | Type::Fn { .. } => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
             Type::Vec(_)
@@ -1889,6 +1981,96 @@ impl<'a> Codegen<'a> {
             );
         }
         writeln!(body_buf, "    return NULL;").unwrap();
+
+        self.out.push_str(&body_buf);
+        self.out.push_str("}\n\n");
+    }
+
+    fn closure_fn_signature(&self, cl: &crate::mono::MonoClosure) -> String {
+        let ret = c_type_name(&cl.ret_type);
+        let mut params = vec!["void* __raw_env".to_string()];
+        for p in &cl.params {
+            let cty = c_type_name(&p.ty);
+            params.push(match p.mode {
+                ParamMode::Owned => format!("{} v_{}", cty, p.id.0),
+                ParamMode::Ref => format!("const {}* v_{}", cty, p.id.0),
+                ParamMode::Mut => format!("{}* v_{}", cty, p.id.0),
+            });
+        }
+        format!("static {} {}({})", ret, cl.c_name, params.join(", "))
+    }
+
+    fn emit_closure_fn(&mut self, cl: &crate::mono::MonoClosure) {
+        self.last_line = None;
+        let mut head = String::new();
+        self.emit_line_directive(cl.body.span, &mut head);
+        self.out.push_str(&head);
+        writeln!(self.out, "{} {{", self.closure_fn_signature(cl)).unwrap();
+        let mut body_buf = String::new();
+
+        if cl.captures.is_empty() {
+            writeln!(body_buf, "    (void)__raw_env;").unwrap();
+        } else {
+            writeln!(body_buf, "    {}_env* __env = ({}_env*)__raw_env;", cl.c_name, cl.c_name)
+                .unwrap();
+            for (i, cap) in cl.captures.iter().enumerate() {
+                let cty = c_type_name(&cap.ty);
+                match cap.capture_mode {
+                    ClosureCaptureMode::Ref => {
+                        writeln!(
+                            body_buf,
+                            "    const {}* v_{} = __env->cap_{};",
+                            cty, cap.inner_id.0, i
+                        )
+                        .unwrap();
+                    }
+                    ClosureCaptureMode::Mut => {
+                        writeln!(
+                            body_buf,
+                            "    {}* v_{} = __env->cap_{};",
+                            cty, cap.inner_id.0, i
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+
+        for p in &cl.params {
+            if p.mode == ParamMode::Owned && cl.drop_flag_vars.contains(&p.id) {
+                writeln!(body_buf, "    bool v_{}__moved = false;", p.id.0).unwrap();
+            }
+        }
+
+        let tail_expr =
+            self.emit_block_contents(&cl.body, &cl.drop_flag_vars, None, &mut body_buf, 1);
+
+        if block_diverges(&cl.body) {
+            if cl.ret_type == Type::Nil || cl.ret_type == Type::Never {
+                writeln!(body_buf, "    return el_nil();").unwrap();
+            } else {
+                writeln!(
+                    body_buf,
+                    "    {} __fn_ret = {{0}};\n    return __fn_ret;",
+                    c_type_name(&cl.ret_type)
+                )
+                .unwrap();
+            }
+        } else if cl.ret_type != Type::Nil && cl.ret_type != Type::Never {
+            writeln!(
+                body_buf,
+                "    {} __fn_ret = {};",
+                c_type_name(&cl.ret_type),
+                tail_expr
+            )
+            .unwrap();
+            self.emit_drops(&cl.param_end_drops, &cl.drop_flag_vars, None, &mut body_buf, 1);
+            writeln!(body_buf, "    return __fn_ret;").unwrap();
+        } else {
+            let _ = tail_expr;
+            self.emit_drops(&cl.param_end_drops, &cl.drop_flag_vars, None, &mut body_buf, 1);
+            writeln!(body_buf, "    return el_nil();").unwrap();
+        }
 
         self.out.push_str(&body_buf);
         self.out.push_str("}\n\n");
@@ -2944,6 +3126,9 @@ impl<'a> Codegen<'a> {
                 writeln!(buf, "{} {} = {{ {} }};", tname, res_var, st_var).unwrap();
                 res_var
             }
+            CheckedExprKind::Closure {
+                mono_id, captures, ..
+            } => self.emit_closure_expr(*mono_id, captures, &expr.ty, buf, depth),
             CheckedExprKind::ArrayLit { elems, .. } => {
                 self.emit_array_lit_expr(&expr.ty, elems, drop_flags, ret_sink, buf, depth)
             }
@@ -3038,6 +3223,39 @@ impl<'a> Codegen<'a> {
             }
         }
         res
+    }
+
+    fn emit_closure_expr(
+        &mut self,
+        mono_id: u32,
+        captures: &[CheckedClosureCapture],
+        fn_ty: &Type,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let cname = format!("el_clos_{}", mono_id);
+        let fn_cty = c_type_name(fn_ty);
+        let res_var = self.fresh_tmp();
+        if captures.is_empty() {
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {{ NULL, {} }};", fn_cty, res_var, cname).unwrap();
+        } else {
+            let env_var = self.fresh_tmp();
+            let mut fields = Vec::with_capacity(captures.len());
+            for (i, cap) in captures.iter().enumerate() {
+                let ptr_expr = if cap.outer_mode == ParamMode::Owned {
+                    format!("&v_{}", cap.outer_id.0)
+                } else {
+                    format!("v_{}", cap.outer_id.0)
+                };
+                fields.push(format!(".cap_{} = {}", i, ptr_expr));
+            }
+            Self::indent(buf, depth);
+            writeln!(buf, "{}_env {} = {{ {} }};", cname, env_var, fields.join(", ")).unwrap();
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {{ &{}, {} }};", fn_cty, res_var, env_var, cname).unwrap();
+        }
+        res_var
     }
 
     fn emit_array_lit_expr(
@@ -3507,6 +3725,18 @@ impl<'a> Codegen<'a> {
             Callee::User { name, type_args } => {
                 format!("{}({})", mangle_fn_name(name, type_args), c_args.join(", "))
             }
+            Callee::ClosureVar { id, mode, .. } => {
+                let fexpr = if *mode == ParamMode::Owned {
+                    format!("v_{}", id.0)
+                } else {
+                    format!("(*v_{})", id.0)
+                };
+                if c_args.is_empty() {
+                    format!("{}.call({}.env)", fexpr, fexpr)
+                } else {
+                    format!("{}.call({}.env, {})", fexpr, fexpr, c_args.join(", "))
+                }
+            }
             Callee::Builtin { kind, type_args } => match kind {
                 BuiltinFn::Clone => self.c_clone_expr(&type_args[0], &c_args[0]),
                 BuiltinFn::VecNew => {
@@ -3544,6 +3774,11 @@ impl<'a> Codegen<'a> {
                 ),
                 BuiltinFn::VecSet => format!(
                     "{}_set({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::VecSortBy => format!(
+                    "{}_sort_by({})",
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
                     c_args.join(", ")
                 ),

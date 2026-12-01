@@ -158,6 +158,11 @@ Within a single call expression:
 - An immutable `let` binding or a `&T` parameter cannot be borrowed as `mut`.
 - A Move value cannot be moved out of a `&T` or `mut T` borrow.
 
+### 4.3 Second-Class Closures
+Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(a: &Int) -> Int { ... }`) are permitted strictly as function-call arguments where a `fn(...) -> ...` parameter type is expected:
+- Closures capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
+- Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed outer variable with another argument in the same call.
+
 ---
 
 ## 5. Control Flow & Pattern Matching
@@ -239,6 +244,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.set(v: mut Vec(a), idx: Int, item: a) -> Nil`
   - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
   - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
+  - `vec.sort_by(v: mut Vec(a), cmp: fn(&a, &a) -> Int) -> Nil` *(in-place sort; negative `< 0` orders first)*
 - **Arrays (`arr`)**:
   - `arr.as_slice(a: &[T; N]) -> Slice(T)`
   - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`

@@ -38,6 +38,17 @@ pub struct CheckedFn {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckedClosureCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: ClosureCaptureMode,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedBlock {
     pub stmts: Vec<CheckedStmt>,
     pub tail: Option<Box<CheckedExpr>>,
@@ -230,6 +241,15 @@ pub enum CheckedExprKind {
         captures: Vec<CheckedSpawnCapture>,
         body: CheckedBlock,
         capture_end_drops: Vec<DropTarget>,
+        drop_flag_vars: HashSet<VarId>,
+    },
+    Closure {
+        mono_id: u32,
+        captures: Vec<CheckedClosureCapture>,
+        params: Vec<TypedParam>,
+        ret_type: Type,
+        body: CheckedBlock,
+        param_end_drops: Vec<DropTarget>,
         drop_flag_vars: HashSet<VarId>,
     },
     ThreadScope {
@@ -1265,47 +1285,7 @@ impl<'a> BorrowChecker<'a> {
                 index,
                 index_borrow,
                 kind,
-            } => {
-                if *kind == IndexKind::StringByte {
-                    let (target_c, drop_temp_target) = if extract_typed_place(target).is_some() {
-                        (self.check_place_borrowed(target, false)?, false)
-                    } else {
-                        (self.check_expr_move(target)?, true)
-                    };
-                    let idx_c = self.check_expr_move(index)?;
-                    CheckedExprKind::Index {
-                        target: Box::new(target_c),
-                        index: Box::new(idx_c),
-                        index_borrow: *index_borrow,
-                        index_drop_temp: false,
-                        kind: *kind,
-                        drop_temp_target,
-                    }
-                } else {
-                    if !self.env.is_copy(&expr.ty) {
-                        return Err(Diagnostic::new(
-                            "cannot move owned element out of container; borrow with `&...` or use `clone(&...)` or `case &...`",
-                            expr.span,
-                        ));
-                    }
-                    if extract_typed_place(expr).is_some() {
-                        return self.check_place_borrowed(expr, false);
-                    }
-                    let target_c = self.check_expr_move(target)?;
-                    let drop_temp_target = !self.env.is_copy(&target.ty);
-                    let idx_c = self.check_maybe_borrowed_operand(index, *index_borrow)?;
-                    let index_drop_temp = *index_borrow == Some(ArgPassMode::TempBorrow)
-                        && !self.env.is_copy(&index.ty);
-                    CheckedExprKind::Index {
-                        target: Box::new(target_c),
-                        index: Box::new(idx_c),
-                        index_borrow: *index_borrow,
-                        index_drop_temp,
-                        kind: *kind,
-                        drop_temp_target,
-                    }
-                }
-            }
+            } => return self.check_index_move(expr, target, index, *index_borrow, *kind),
             TypedExprKind::Var { id, name, mode } => {
                 let moves_var = self.move_var(*id, expr.span)?;
                 CheckedExprKind::Var {
@@ -1323,104 +1303,27 @@ impl<'a> BorrowChecker<'a> {
                 expr: inner,
                 kind,
                 ret_type,
-            } => {
-                let inner_c = self.check_expr_move(inner)?;
-                let early_drops = self.all_live_drops();
-                for d in &early_drops {
-                    if matches!(d.kind, DropKind::Var) {
-                        if let Some(vs) = self.vars.get(&d.id) {
-                            if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
-                                self.drop_flag_vars.insert(d.id);
-                            }
-                        }
-                    }
-                }
-                CheckedExprKind::Try {
-                    expr: Box::new(inner_c),
-                    kind: *kind,
-                    ret_type: ret_type.clone(),
-                    early_drops,
-                }
-            }
+            } => self.check_try_move(inner, *kind, ret_type)?,
             TypedExprKind::Binary {
                 op,
                 lhs,
                 rhs,
                 lhs_borrow,
                 rhs_borrow,
-            } => {
-                let lhs_c = self.check_maybe_borrowed_operand(lhs, *lhs_borrow)?;
-                let rhs_c = self.check_maybe_borrowed_operand(rhs, *rhs_borrow)?;
-                let lhs_drop_temp = *lhs_borrow == Some(ArgPassMode::TempBorrow)
-                    && !self.env.is_copy(&lhs.ty);
-                let rhs_drop_temp = *rhs_borrow == Some(ArgPassMode::TempBorrow)
-                    && !self.env.is_copy(&rhs.ty);
-                CheckedExprKind::Binary {
-                    op: *op,
-                    lhs: Box::new(lhs_c),
-                    rhs: Box::new(rhs_c),
-                    lhs_borrow: *lhs_borrow,
-                    rhs_borrow: *rhs_borrow,
-                    lhs_drop_temp,
-                    rhs_drop_temp,
-                }
-            }
-            TypedExprKind::Call { callee, args } => self.check_call(callee, args)?,
+            } => self.check_binary_move(*op, lhs, rhs, *lhs_borrow, *rhs_borrow)?,
+            TypedExprKind::Call { callee, args } => self.check_call(callee, args, expr.span)?,
             TypedExprKind::FieldAccess {
                 target,
                 field_idx,
                 field_name,
-            } => {
-                if let Some((root_id, _, _, _)) = extract_typed_place(expr) {
-                    self.ensure_var_usable(root_id, expr.span)?;
-                    if !self.env.is_copy(&expr.ty) {
-                        return Err(Diagnostic::new(
-                            format!(
-                                "cannot move owned field `{}` out of record; borrow it with `&` or use `clone(&...)` or `case`",
-                                field_name
-                            ),
-                            expr.span,
-                        ));
-                    }
-                    return self.check_place_borrowed(expr, false);
-                }
-                if !self.env.is_copy(&expr.ty) {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "cannot move owned field `{}` out of temporary record; use `case` or bind the record first",
-                            field_name
-                        ),
-                        expr.span,
-                    ));
-                }
-                let target_c = self.check_expr_move(target)?;
-                let drop_temp_target = !self.env.is_copy(&target.ty);
-                CheckedExprKind::FieldAccess {
-                    target: Box::new(target_c),
-                    field_idx: *field_idx,
-                    field_name: field_name.clone(),
-                    drop_temp_target,
-                }
-            }
+            } => return self.check_field_access_move(expr, target, *field_idx, field_name),
             TypedExprKind::Constructor {
                 type_name,
                 type_args,
                 variant_idx,
                 variant_name,
                 args,
-            } => {
-                let mut cargs = Vec::with_capacity(args.len());
-                for a in args {
-                    cargs.push(self.check_expr_move(a)?);
-                }
-                CheckedExprKind::Constructor {
-                    type_name: type_name.clone(),
-                    type_args: type_args.clone(),
-                    variant_idx: *variant_idx,
-                    variant_name: variant_name.clone(),
-                    args: cargs,
-                }
-            }
+            } => self.check_constructor_move(type_name, type_args, *variant_idx, variant_name, args)?,
             TypedExprKind::Case {
                 scrutinee,
                 scrutinee_borrowed,
@@ -1434,6 +1337,12 @@ impl<'a> BorrowChecker<'a> {
             } => self.check_if(cond, then_branch, else_branch.as_deref())?,
             TypedExprKind::Block(b) => CheckedExprKind::Block(self.check_block(b)?),
             TypedExprKind::Spawn { captures, body } => self.check_spawn(captures, body)?,
+            TypedExprKind::Closure {
+                captures,
+                params,
+                ret_type,
+                body,
+            } => self.check_closure(captures, params, ret_type, body)?,
             TypedExprKind::ThreadScope { body } => {
                 let outer_ids: Vec<VarId> = self.vars.keys().copied().collect();
                 for id in &outer_ids {
@@ -1578,11 +1487,178 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
-    fn check_call(
+    fn check_index_move(
         &mut self,
+        expr: &TypedExpr,
+        target: &TypedExpr,
+        index: &TypedExpr,
+        index_borrow: Option<ArgPassMode>,
+        kind: IndexKind,
+    ) -> Result<CheckedExpr, Diagnostic> {
+        let ek = if matches!(kind, IndexKind::StringByte | IndexKind::StrViewByte) {
+            let (target_c, drop_temp_target) = if extract_typed_place(target).is_some() {
+                (self.check_place_borrowed(target, false)?, false)
+            } else {
+                (self.check_expr_move(target)?, true)
+            };
+            let idx_c = self.check_expr_move(index)?;
+            CheckedExprKind::Index {
+                target: Box::new(target_c),
+                index: Box::new(idx_c),
+                index_borrow,
+                index_drop_temp: false,
+                kind,
+                drop_temp_target,
+            }
+        } else {
+            if !self.env.is_copy(&expr.ty) {
+                return Err(Diagnostic::new(
+                    "cannot move owned element out of container; borrow with `&...` or use `clone(&...)` or `case &...`",
+                    expr.span,
+                ));
+            }
+            if extract_typed_place(expr).is_some() {
+                return self.check_place_borrowed(expr, false);
+            }
+            let target_c = self.check_expr_move(target)?;
+            let drop_temp_target = !self.env.is_copy(&target.ty);
+            let idx_c = self.check_maybe_borrowed_operand(index, index_borrow)?;
+            let index_drop_temp =
+                index_borrow == Some(ArgPassMode::TempBorrow) && !self.env.is_copy(&index.ty);
+            CheckedExprKind::Index {
+                target: Box::new(target_c),
+                index: Box::new(idx_c),
+                index_borrow,
+                index_drop_temp,
+                kind,
+                drop_temp_target,
+            }
+        };
+        Ok(CheckedExpr {
+            kind: ek,
+            ty: expr.ty.clone(),
+            span: expr.span,
+        })
+    }
+
+    fn check_try_move(
+        &mut self,
+        inner: &TypedExpr,
+        kind: TryKind,
+        ret_type: &Type,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let inner_c = self.check_expr_move(inner)?;
+        let early_drops = self.all_live_drops();
+        for d in &early_drops {
+            if matches!(d.kind, DropKind::Var) {
+                if let Some(vs) = self.vars.get(&d.id) {
+                    if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                        self.drop_flag_vars.insert(d.id);
+                    }
+                }
+            }
+        }
+        Ok(CheckedExprKind::Try {
+            expr: Box::new(inner_c),
+            kind,
+            ret_type: ret_type.clone(),
+            early_drops,
+        })
+    }
+
+    fn check_binary_move(
+        &mut self,
+        op: BinaryOp,
+        lhs: &TypedExpr,
+        rhs: &TypedExpr,
+        lhs_borrow: Option<ArgPassMode>,
+        rhs_borrow: Option<ArgPassMode>,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let lhs_c = self.check_maybe_borrowed_operand(lhs, lhs_borrow)?;
+        let rhs_c = self.check_maybe_borrowed_operand(rhs, rhs_borrow)?;
+        let lhs_drop_temp = lhs_borrow == Some(ArgPassMode::TempBorrow) && !self.env.is_copy(&lhs.ty);
+        let rhs_drop_temp = rhs_borrow == Some(ArgPassMode::TempBorrow) && !self.env.is_copy(&rhs.ty);
+        Ok(CheckedExprKind::Binary {
+            op,
+            lhs: Box::new(lhs_c),
+            rhs: Box::new(rhs_c),
+            lhs_borrow,
+            rhs_borrow,
+            lhs_drop_temp,
+            rhs_drop_temp,
+        })
+    }
+
+    fn check_constructor_move(
+        &mut self,
+        type_name: &str,
+        type_args: &[Type],
+        variant_idx: usize,
+        variant_name: &str,
+        args: &[TypedExpr],
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let mut cargs = Vec::with_capacity(args.len());
+        for a in args {
+            cargs.push(self.check_expr_move(a)?);
+        }
+        Ok(CheckedExprKind::Constructor {
+            type_name: type_name.to_string(),
+            type_args: type_args.to_vec(),
+            variant_idx,
+            variant_name: variant_name.to_string(),
+            args: cargs,
+        })
+    }
+
+    fn check_field_access_move(
+        &mut self,
+        expr: &TypedExpr,
+        target: &TypedExpr,
+        field_idx: usize,
+        field_name: &str,
+    ) -> Result<CheckedExpr, Diagnostic> {
+        if let Some((root_id, _, _, _)) = extract_typed_place(expr) {
+            self.ensure_var_usable(root_id, expr.span)?;
+            if !self.env.is_copy(&expr.ty) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move owned field `{}` out of record; borrow it with `&` or use `clone(&...)` or `case`",
+                        field_name
+                    ),
+                    expr.span,
+                ));
+            }
+            return self.check_place_borrowed(expr, false);
+        }
+        if !self.env.is_copy(&expr.ty) {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move owned field `{}` out of temporary record; use `case` or bind the record first",
+                    field_name
+                ),
+                expr.span,
+            ));
+        }
+        let target_c = self.check_expr_move(target)?;
+        let drop_temp_target = !self.env.is_copy(&target.ty);
+        Ok(CheckedExpr {
+            kind: CheckedExprKind::FieldAccess {
+                target: Box::new(target_c),
+                field_idx,
+                field_name: field_name.to_string(),
+                drop_temp_target,
+            },
+            ty: expr.ty.clone(),
+            span: expr.span,
+        })
+    }
+
+    fn check_call_aliasing(
+        &self,
         callee: &Callee,
         args: &[TypedCallArg],
-    ) -> Result<CheckedExprKind, Diagnostic> {
+        call_span: Span,
+    ) -> Result<(), Diagnostic> {
         if let Callee::Builtin { kind, .. } = callee {
             if matches!(
                 kind,
@@ -1638,7 +1714,40 @@ impl<'a> BorrowChecker<'a> {
             seen.push((id, path, kind, span, name));
             Ok(())
         };
+        if let Callee::ClosureVar { id, name, .. } = callee {
+            self.ensure_var_usable(*id, call_span)?;
+            check_and_push(*id, Vec::new(), UseKind::Mut, call_span, name.clone())?;
+        }
         for a in args {
+            if let TypedExprKind::Closure { captures, .. } = &a.expr.kind {
+                for cap in captures {
+                    let uk = match cap.capture_mode {
+                        ClosureCaptureMode::Mut => UseKind::Mut,
+                        ClosureCaptureMode::Ref => UseKind::Ref,
+                    };
+                    check_and_push(cap.outer_id, Vec::new(), uk, cap.span, cap.name.clone())?;
+                    if cap.ty.is_view() {
+                        if let Some(sources) = self.view_sources.get(&cap.outer_id) {
+                            for (src_id, src_path, src_name) in sources {
+                                check_and_push(
+                                    *src_id,
+                                    src_path.clone(),
+                                    UseKind::Ref,
+                                    cap.span,
+                                    src_name.clone(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if a.expr.ty.is_fn() {
+                if let TypedExprKind::Var { id, name, .. } = &a.expr.kind {
+                    check_and_push(*id, Vec::new(), UseKind::Mut, a.span, name.clone())?;
+                }
+                continue;
+            }
             if a.expr.ty.is_view() {
                 for (src_id, src_path, src_name) in self.collect_view_sources(&a.expr) {
                     check_and_push(src_id, src_path, UseKind::Ref, a.span, src_name)?;
@@ -1666,6 +1775,16 @@ impl<'a> BorrowChecker<'a> {
                 check_and_push(id, path, kind, a.span, name)?;
             }
         }
+        Ok(())
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Callee,
+        args: &[TypedCallArg],
+        call_span: Span,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        self.check_call_aliasing(callee, args, call_span)?;
 
         let mut cargs = Vec::with_capacity(args.len());
         for a in args {
@@ -1799,6 +1918,77 @@ impl<'a> BorrowChecker<'a> {
             captures: checked_captures,
             body: body_c,
             capture_end_drops,
+            drop_flag_vars: inner_drop_flags,
+        })
+    }
+
+    fn check_closure(
+        &mut self,
+        captures: &[TypedClosureCapture],
+        params: &[TypedParam],
+        ret_type: &Type,
+        body: &TypedBlock,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let mut checked_captures = Vec::with_capacity(captures.len());
+        for cap in captures {
+            let is_mut = cap.capture_mode == ClosureCaptureMode::Mut;
+            if is_mut && cap.ty.is_fn() {
+                self.ensure_var_usable(cap.outer_id, cap.span)?;
+            } else {
+                self.check_borrow_var(cap.outer_id, is_mut, cap.span)?;
+            }
+            checked_captures.push(CheckedClosureCapture {
+                outer_id: cap.outer_id,
+                inner_id: cap.inner_id,
+                name: cap.name.clone(),
+                ty: cap.ty.clone(),
+                outer_mode: cap.outer_mode,
+                capture_mode: cap.capture_mode,
+                span: cap.span,
+            });
+        }
+
+        let mut inner_bc = BorrowChecker {
+            env: self.env,
+            vars: HashMap::new(),
+            scopes: Vec::new(),
+            drop_flag_vars: HashSet::new(),
+            loop_outer_cutoff: None,
+            defer_outer_cutoff: None,
+            loop_scope_depths: Vec::new(),
+            view_sources: HashMap::new(),
+            current_depth: 0,
+            next_synth_id: self.next_synth_id,
+        };
+        inner_bc.push_scope();
+        for cap in &checked_captures {
+            let (mutable, mode) = match cap.capture_mode {
+                ClosureCaptureMode::Mut => (true, ParamMode::Mut),
+                ClosureCaptureMode::Ref => (false, ParamMode::Ref),
+            };
+            inner_bc.add_var(cap.inner_id, cap.name.clone(), cap.ty.clone(), mutable, mode);
+        }
+        for p in params {
+            inner_bc.add_var(
+                p.id,
+                p.name.clone(),
+                p.ty.clone(),
+                p.mode == ParamMode::Mut,
+                p.mode,
+            );
+        }
+        let body_c = inner_bc.check_block(body)?;
+        let param_end_drops = inner_bc.pop_scope_drops();
+        let inner_drop_flags = inner_bc.drop_flag_vars;
+        self.next_synth_id = inner_bc.next_synth_id;
+
+        Ok(CheckedExprKind::Closure {
+            mono_id: 0,
+            captures: checked_captures,
+            params: params.to_vec(),
+            ret_type: ret_type.clone(),
+            body: body_c,
+            param_end_drops,
             drop_flag_vars: inner_drop_flags,
         })
     }
@@ -2184,7 +2374,10 @@ fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
             collect_used_vars_in_expr(lhs, out);
             collect_used_vars_in_expr(rhs, out);
         }
-        CheckedExprKind::Call { args, .. } => {
+        CheckedExprKind::Call { callee, args } => {
+            if let Callee::ClosureVar { id, .. } = callee {
+                out.insert(*id);
+            }
             for a in args {
                 collect_used_vars_in_expr(&a.expr, out);
             }
@@ -2218,6 +2411,12 @@ fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
             collect_used_vars_in_block(b, out);
         }
         CheckedExprKind::Spawn { captures, body, .. } => {
+            for cap in captures {
+                out.insert(cap.outer_id);
+            }
+            collect_used_vars_in_block(body, out);
+        }
+        CheckedExprKind::Closure { captures, body, .. } => {
             for cap in captures {
                 out.insert(cap.outer_id);
             }

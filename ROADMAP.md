@@ -22,7 +22,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Second-class contiguous views (`ptr + len`) usable strictly as function parameters (never stored in structs or returned), enabling zero-copy lexing/parsing down call chains with zero `'a` lifetimes.
 - [x] **Ownership movement helpers (`mem.swap`, `mem.replace`)**
   - `mem.swap(mut a, mut b)` and `mem.replace(mut place, new_val) -> old_val` to swap/extract owned Move values out of `mut` bindings or struct fields without cloning.
-- [ ] **Second-class (non-escaping) closures**
+- [x] **Second-class (non-escaping) closures**
   - Inline anonymous functions (`fn(a, b) { ... }`) permitted as function-call arguments only (e.g., `vec.sort_by(mut v, fn(a, b) { ... })`), able to borrow `&` / `mut` outer locals with zero heap allocation and zero lifetimes.
 - [ ] **Compile-time interfaces / constraints (`Eq`, `Hash`, `Ord`)**
   - Simple structural or declared constraints so generic algorithms (`sort`, custom `Map` keys) work cleanly on user-defined types.

@@ -365,6 +365,53 @@ impl Parser {
                 name: "__Array".to_string(),
                 args: vec![elem],
                 array_len: Some(len),
+                fn_sig: None,
+                span: start.merge(end),
+            });
+        }
+
+        if self.check(&TokenKind::Fn) {
+            let start = self.advance().span;
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::RParen) {
+                let mode = if self.eat(&TokenKind::Amp) {
+                    ParamMode::Ref
+                } else if self.eat(&TokenKind::Mut) {
+                    ParamMode::Mut
+                } else {
+                    ParamMode::Owned
+                };
+                let pty = self.parse_type_expr()?;
+                params.push((mode, pty));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let rparen = self.expect(&TokenKind::RParen, "`)`")?.span;
+            let (ret, end) = if self.eat(&TokenKind::Arrow) {
+                let rty = self.parse_type_expr()?;
+                let rspan = rty.span;
+                (rty, rspan)
+            } else {
+                (
+                    TypeExpr {
+                        module: None,
+                        name: "Nil".to_string(),
+                        args: Vec::new(),
+                        array_len: None,
+                        fn_sig: None,
+                        span: rparen,
+                    },
+                    rparen,
+                )
+            };
+            return Ok(TypeExpr {
+                module: None,
+                name: "__Fn".to_string(),
+                args: Vec::new(),
+                array_len: None,
+                fn_sig: Some((params, Box::new(ret))),
                 span: start.merge(end),
             });
         }
@@ -413,6 +460,7 @@ impl Parser {
             name,
             args,
             array_len: None,
+            fn_sig: None,
             span: start.merge(end),
         })
     }
@@ -1066,11 +1114,60 @@ impl Parser {
             }
             TokenKind::Case => self.parse_case_expr(),
             TokenKind::If => self.parse_if_expr(),
+            TokenKind::Fn => self.parse_closure_expr(),
             other => Err(Diagnostic::new(
                 format!("unexpected token {:?} in expression", other),
                 tok.span,
             )),
         }
+    }
+
+    fn parse_closure_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) {
+            let (pname, pstart) = self.expect_ident("closure parameter name")?;
+            let (mode, ty, pspan) = if self.eat(&TokenKind::Colon) {
+                let m = if self.eat(&TokenKind::Amp) {
+                    ParamMode::Ref
+                } else if self.eat(&TokenKind::Mut) {
+                    ParamMode::Mut
+                } else {
+                    ParamMode::Owned
+                };
+                let t = self.parse_type_expr()?;
+                let sp = pstart.merge(t.span);
+                (Some(m), Some(t), sp)
+            } else {
+                (None, None, pstart)
+            };
+            params.push(ClosureParam {
+                name: pname,
+                mode,
+                ty,
+                span: pspan,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        let ret_type = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let end = body.span;
+        Ok(Expr {
+            kind: ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            },
+            span: start.merge(end),
+        })
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr, Diagnostic> {

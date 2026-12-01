@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::ast::ParamMode;
 use crate::borrowcheck::*;
 use crate::span::{Diagnostic, Span};
 use crate::types::*;
@@ -28,12 +29,26 @@ pub struct MonoSpawn {
 }
 
 #[derive(Debug, Clone)]
+pub struct MonoClosure {
+    pub id: u32,
+    pub c_name: String,
+    pub fn_ty: Type,
+    pub captures: Vec<CheckedClosureCapture>,
+    pub params: Vec<TypedParam>,
+    pub ret_type: Type,
+    pub body: CheckedBlock,
+    pub param_end_drops: Vec<DropTarget>,
+    pub drop_flag_vars: HashSet<VarId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MonoProgram {
     pub env: TypeEnv,
     pub value_types: Vec<Type>,
     pub box_types: Vec<Type>,
     pub functions: Vec<MonoFn>,
     pub spawns: Vec<MonoSpawn>,
+    pub closures: Vec<MonoClosure>,
 }
 
 pub fn mangle_type(ty: &Type) -> String {
@@ -53,6 +68,20 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
         Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
         Type::Chan(inner) => format!("Chan__{}", mangle_type(inner)),
+        Type::Fn { params, ret } => {
+            let parts: Vec<String> = params
+                .iter()
+                .map(|(m, t)| {
+                    let pfx = match m {
+                        ParamMode::Owned => "O",
+                        ParamMode::Ref => "R",
+                        ParamMode::Mut => "M",
+                    };
+                    format!("{}_{}", pfx, mangle_type(t))
+                })
+                .collect();
+            format!("Fn__{}__Ret__{}", parts.join("__"), mangle_type(ret))
+        }
         Type::Adt { name, args } => {
             if args.is_empty() {
                 name.clone()
@@ -82,6 +111,7 @@ pub fn c_type_name(ty: &Type) -> String {
         | Type::Map(_, _)
         | Type::Thread(_)
         | Type::Chan(_)
+        | Type::Fn { .. }
         | Type::Adt { .. } => {
             format!("El_{}", mangle_type(ty))
         }
@@ -124,6 +154,8 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
     let mut mono_fns: Vec<MonoFn> = Vec::new();
     let mut spawns: Vec<MonoSpawn> = Vec::new();
     let mut next_spawn_id: u32 = 0;
+    let mut closures: Vec<MonoClosure> = Vec::new();
+    let mut next_closure_id: u32 = 0;
     let mut seen_types: HashSet<Type> = HashSet::new();
 
     visited_fns.insert(("main".into(), vec![]));
@@ -167,6 +199,8 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
             &mut queue,
             &mut spawns,
             &mut next_spawn_id,
+            &mut closures,
+            &mut next_closure_id,
         );
 
         mono_fns.push(MonoFn {
@@ -192,6 +226,7 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
             | Type::Map(_, _)
             | Type::Thread(_)
             | Type::Chan(_)
+            | Type::Fn { .. }
             | Type::Adt { .. } => {
                 raw_value_types.push(ty.clone())
             }
@@ -201,6 +236,7 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
     box_types.sort_by_key(mangle_type);
     raw_value_types.sort_by_key(mangle_type);
     spawns.sort_by_key(|s| s.id);
+    closures.sort_by_key(|c| c.id);
 
     let value_types = topo_sort_value_types(&raw_value_types, &module.env);
 
@@ -210,6 +246,7 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
         box_types,
         functions: mono_fns,
         spawns,
+        closures,
     })
 }
 
@@ -229,6 +266,12 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
         Type::Map(k, v) => {
             collect_type(k, env, seen);
             collect_type(v, env, seen);
+        }
+        Type::Fn { params, ret } => {
+            for (_, pty) in params {
+                collect_type(pty, env, seen);
+            }
+            collect_type(ret, env, seen);
         }
         Type::Adt { name, args } => {
             for a in args {
@@ -260,10 +303,22 @@ fn collect_from_drops(
     queue: &mut VecDeque<(String, Vec<Type>)>,
     spawns: &mut Vec<MonoSpawn>,
     next_spawn_id: &mut u32,
+    closures: &mut Vec<MonoClosure>,
+    next_closure_id: &mut u32,
 ) {
     for d in drops {
         if let DropKind::Defer { expr, .. } = &mut d.kind {
-            collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                expr,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
     }
 }
@@ -276,13 +331,25 @@ fn collect_from_block(
     queue: &mut VecDeque<(String, Vec<Type>)>,
     spawns: &mut Vec<MonoSpawn>,
     next_spawn_id: &mut u32,
+    closures: &mut Vec<MonoClosure>,
+    next_closure_id: &mut u32,
 ) {
     collect_type(&block.ty, env, seen);
     for s in &mut block.stmts {
         match s {
             CheckedStmt::Let { ty, value, .. } => {
                 collect_type(ty, env, seen);
-                collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    value,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
             CheckedStmt::Assign { steps, value, .. } => {
                 for step in steps {
@@ -306,22 +373,84 @@ fn collect_from_block(
                                 queue,
                                 spawns,
                                 next_spawn_id,
+                                closures,
+                                next_closure_id,
                             );
                         }
                     }
                 }
-                collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    value,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
             CheckedStmt::While { cond, body, .. } => {
-                collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
-                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    cond,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
+                collect_from_block(
+                    body,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
             CheckedStmt::ForRange {
                 start, end, body, ..
             } => {
-                collect_from_expr(start, env, seen, visited_fns, queue, spawns, next_spawn_id);
-                collect_from_expr(end, env, seen, visited_fns, queue, spawns, next_spawn_id);
-                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    start,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
+                collect_from_expr(
+                    end,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
+                collect_from_block(
+                    body,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
             CheckedStmt::ForVec {
                 elem_ty,
@@ -330,16 +459,56 @@ fn collect_from_block(
                 ..
             } => {
                 collect_type(elem_ty, env, seen);
-                collect_from_expr(iter, env, seen, visited_fns, queue, spawns, next_spawn_id);
-                collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    iter,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
+                collect_from_block(
+                    body,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
             CheckedStmt::Expr { expr, .. } => {
-                collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    expr,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
         }
     }
     if let Some(t) = &mut block.tail {
-        collect_from_expr(t, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        collect_from_expr(
+            t,
+            env,
+            seen,
+            visited_fns,
+            queue,
+            spawns,
+            next_spawn_id,
+            closures,
+            next_closure_id,
+        );
     }
     collect_from_drops(
         &mut block.end_drops,
@@ -349,9 +518,12 @@ fn collect_from_block(
         queue,
         spawns,
         next_spawn_id,
+        closures,
+        next_closure_id,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_from_expr(
     expr: &mut CheckedExpr,
     env: &TypeEnv,
@@ -360,12 +532,24 @@ fn collect_from_expr(
     queue: &mut VecDeque<(String, Vec<Type>)>,
     spawns: &mut Vec<MonoSpawn>,
     next_spawn_id: &mut u32,
+    closures: &mut Vec<MonoClosure>,
+    next_closure_id: &mut u32,
 ) {
     collect_type(&expr.ty, env, seen);
     let expr_ty = expr.ty.clone();
     match &mut expr.kind {
         CheckedExprKind::Unary { expr: inner, .. } => {
-            collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                inner,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Try {
             expr: inner,
@@ -374,7 +558,17 @@ fn collect_from_expr(
             ..
         } => {
             collect_type(ret_type, env, seen);
-            collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                inner,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
             collect_from_drops(
                 early_drops,
                 env,
@@ -383,11 +577,33 @@ fn collect_from_expr(
                 queue,
                 spawns,
                 next_spawn_id,
+                closures,
+                next_closure_id,
             );
         }
         CheckedExprKind::Binary { lhs, rhs, .. } => {
-            collect_from_expr(lhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
-            collect_from_expr(rhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                lhs,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
+            collect_from_expr(
+                rhs,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Call { callee, args } => {
             for a in args {
@@ -399,9 +615,12 @@ fn collect_from_expr(
                     queue,
                     spawns,
                     next_spawn_id,
+                    closures,
+                    next_closure_id,
                 );
             }
             match callee {
+                Callee::ClosureVar { .. } => {}
                 Callee::User { name, type_args } => {
                     for ta in type_args.iter() {
                         collect_type(ta, env, seen);
@@ -425,12 +644,23 @@ fn collect_from_expr(
                             | BuiltinFn::VecGet
                             | BuiltinFn::VecGetClone
                             | BuiltinFn::VecSet
+                            | BuiltinFn::VecSortBy
                             | BuiltinFn::VecAsSlice
                             | BuiltinFn::VecSlice
                     ) && !type_args.is_empty()
                     {
                         let vty = Type::Vec(Box::new(type_args[0].clone()));
                         collect_type(&vty, env, seen);
+                        if matches!(kind, BuiltinFn::VecSortBy) {
+                            let cmp_ty = Type::Fn {
+                                params: vec![
+                                    (ParamMode::Ref, type_args[0].clone()),
+                                    (ParamMode::Ref, type_args[0].clone()),
+                                ],
+                                ret: Box::new(Type::Int),
+                            };
+                            collect_type(&cmp_ty, env, seen);
+                        }
                         if matches!(
                             kind,
                             BuiltinFn::VecPop | BuiltinFn::VecGet | BuiltinFn::VecGetClone
@@ -632,23 +862,83 @@ fn collect_from_expr(
         CheckedExprKind::ArrayLit { elem_ty, elems } => {
             collect_type(elem_ty, env, seen);
             for e in elems {
-                collect_from_expr(e, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    e,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
         }
         CheckedExprKind::ArrayRepeat { elem_ty, value, .. } => {
             collect_type(elem_ty, env, seen);
-            collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                value,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Index { target, index, .. } => {
-            collect_from_expr(target, env, seen, visited_fns, queue, spawns, next_spawn_id);
-            collect_from_expr(index, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                target,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
+            collect_from_expr(
+                index,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::FieldAccess { target, .. } => {
-            collect_from_expr(target, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                target,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Constructor { args, .. } => {
             for a in args {
-                collect_from_expr(a, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    a,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
         }
         CheckedExprKind::Case {
@@ -662,6 +952,8 @@ fn collect_from_expr(
                 queue,
                 spawns,
                 next_spawn_id,
+                closures,
+                next_closure_id,
             );
             for arm in arms {
                 collect_from_pattern(&arm.pattern, env, seen);
@@ -673,6 +965,8 @@ fn collect_from_expr(
                     queue,
                     spawns,
                     next_spawn_id,
+                    closures,
+                    next_closure_id,
                 );
                 collect_from_drops(
                     &mut arm.end_drops,
@@ -682,6 +976,8 @@ fn collect_from_expr(
                     queue,
                     spawns,
                     next_spawn_id,
+                    closures,
+                    next_closure_id,
                 );
             }
         }
@@ -690,7 +986,17 @@ fn collect_from_expr(
             then_branch,
             else_branch,
         } => {
-            collect_from_expr(cond, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(
+                cond,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
             collect_from_block(
                 then_branch,
                 env,
@@ -699,13 +1005,35 @@ fn collect_from_expr(
                 queue,
                 spawns,
                 next_spawn_id,
+                closures,
+                next_closure_id,
             );
             if let Some(eb) = else_branch {
-                collect_from_expr(eb, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    eb,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
         }
         CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
-            collect_from_block(b, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_block(
+                b,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Spawn {
             mono_id,
@@ -725,7 +1053,17 @@ fn collect_from_expr(
                 collect_type(&c.ty, env, seen);
             }
             collect_type(&ret_type, env, seen);
-            collect_from_block(body, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_block(
+                body,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
             spawns.push(MonoSpawn {
                 id,
                 c_name: format!("el_spawn_{}", id),
@@ -736,14 +1074,86 @@ fn collect_from_expr(
                 drop_flag_vars: drop_flag_vars.clone(),
             });
         }
+        CheckedExprKind::Closure {
+            mono_id,
+            captures,
+            params,
+            ret_type,
+            body,
+            param_end_drops,
+            drop_flag_vars,
+        } => {
+            let id = *next_closure_id;
+            *next_closure_id += 1;
+            *mono_id = id;
+            for c in captures.iter() {
+                collect_type(&c.ty, env, seen);
+            }
+            for p in params.iter() {
+                collect_type(&p.ty, env, seen);
+            }
+            collect_type(ret_type, env, seen);
+            collect_from_block(
+                body,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
+            closures.push(MonoClosure {
+                id,
+                c_name: format!("el_clos_{}", id),
+                fn_ty: expr_ty,
+                captures: captures.clone(),
+                params: params.clone(),
+                ret_type: ret_type.clone(),
+                body: body.clone(),
+                param_end_drops: param_end_drops.clone(),
+                drop_flag_vars: drop_flag_vars.clone(),
+            });
+        }
         CheckedExprKind::Break { drops } | CheckedExprKind::Continue { drops } => {
-            collect_from_drops(drops, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_drops(
+                drops,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         CheckedExprKind::Return { value, drops } => {
             if let Some(v) = value {
-                collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
+                collect_from_expr(
+                    v,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                    closures,
+                    next_closure_id,
+                );
             }
-            collect_from_drops(drops, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_drops(
+                drops,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+                closures,
+                next_closure_id,
+            );
         }
         _ => {}
     }
@@ -780,6 +1190,16 @@ fn topo_visit(
     state.insert(ty.clone(), 1);
     match ty {
         Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Fn { params, ret } => {
+            for (_, pty) in params {
+                if all.contains(pty) {
+                    topo_visit(pty, all, env, state, order);
+                }
+            }
+            if all.contains(ret.as_ref()) {
+                topo_visit(ret, all, env, state, order);
+            }
+        }
         Type::Slice(elem) => {
             if matches!(
                 elem.as_ref(),
@@ -1089,6 +1509,11 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
                     kind: *kind,
                     type_args: type_args.iter().map(|t| t.substitute(sub)).collect(),
                 },
+                Callee::ClosureVar { id, name, mode } => Callee::ClosureVar {
+                    id: *id,
+                    name: name.clone(),
+                    mode: *mode,
+                },
             },
             args: args
                 .iter()
@@ -1181,6 +1606,43 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
                 .collect(),
             body: subst_block(body, sub),
             capture_end_drops: subst_drops(capture_end_drops, sub),
+            drop_flag_vars: drop_flag_vars.clone(),
+        },
+        CheckedExprKind::Closure {
+            mono_id,
+            captures,
+            params,
+            ret_type,
+            body,
+            param_end_drops,
+            drop_flag_vars,
+        } => CheckedExprKind::Closure {
+            mono_id: *mono_id,
+            captures: captures
+                .iter()
+                .map(|c| CheckedClosureCapture {
+                    outer_id: c.outer_id,
+                    inner_id: c.inner_id,
+                    name: c.name.clone(),
+                    ty: c.ty.substitute(sub),
+                    outer_mode: c.outer_mode,
+                    capture_mode: c.capture_mode,
+                    span: c.span,
+                })
+                .collect(),
+            params: params
+                .iter()
+                .map(|p| TypedParam {
+                    id: p.id,
+                    name: p.name.clone(),
+                    mode: p.mode,
+                    ty: p.ty.substitute(sub),
+                    span: p.span,
+                })
+                .collect(),
+            ret_type: ret_type.substitute(sub),
+            body: subst_block(body, sub),
+            param_end_drops: subst_drops(param_end_drops, sub),
             drop_flag_vars: drop_flag_vars.clone(),
         },
         CheckedExprKind::Break { drops } => CheckedExprKind::Break {

@@ -57,7 +57,7 @@ pub struct FnDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ParamMode {
     Owned,
     Ref,
@@ -88,6 +88,15 @@ pub struct TypeExpr {
     pub name: String,
     pub args: Vec<TypeExpr>,
     pub array_len: Option<ArrayLen>,
+    pub fn_sig: Option<(Vec<(ParamMode, TypeExpr)>, Box<TypeExpr>)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureParam {
+    pub name: String,
+    pub mode: Option<ParamMode>,
+    pub ty: Option<TypeExpr>,
     pub span: Span,
 }
 
@@ -243,6 +252,11 @@ pub enum ExprKind {
     Block(Block),
     Spawn(Block),
     ThreadScope(Block),
+    Closure {
+        params: Vec<ClosureParam>,
+        ret_type: Option<TypeExpr>,
+        body: Block,
+    },
     Break,
     Continue,
     Return(Option<Box<Expr>>),

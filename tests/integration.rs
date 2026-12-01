@@ -3309,3 +3309,258 @@ pub fn main() -> Nil {
         "immutable `Slice`",
     );
 }
+
+#[test]
+fn second_class_closures_and_sort_by_asan() {
+    let c_src = elephant::compile_to_c(
+        r#"
+type Person {
+  Person(name: String, age: Int)
+}
+
+fn map_vec(v: &Vec(a), f: fn(&a) -> b) -> Vec(b) {
+  let mut out = vec.new()
+  for item in v {
+    vec.push(mut out, f(item))
+  }
+  out
+}
+
+fn filter_vec(v: &Vec(Int), pred: fn(Int) -> Bool) -> Vec(Int) {
+  let mut out = vec.new()
+  for x in v {
+    if pred(x) {
+      vec.push(mut out, x)
+    }
+  }
+  out
+}
+
+fn for_each_mut(v: mut Vec(Int), f: fn(mut Int) -> Nil) -> Nil {
+  let mut i = 0
+  while i < vec.len(&v) {
+    f(mut v[i])
+    i += 1
+  }
+}
+
+fn forward_apply(x: Int, f: fn(Int) -> Int) -> Int {
+  call_twice(x, fn(n) { f(n) })
+}
+
+fn call_twice(x: Int, g: fn(Int) -> Int) -> Int {
+  g(g(x))
+}
+
+fn each_token(s: StrView, f: fn(StrView) -> Nil) -> Nil {
+  let mut i = 0
+  let mut start = 0
+  while i <= view.len(s) {
+    let at_sep = if i == view.len(s) { True } else { s[i] == 44 }
+    if at_sep {
+      f(view.slice(s, start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+}
+
+pub fn main() -> Nil {
+  let mut nums = vec.new() |> vec.with(5) |> vec.with(1) |> vec.with(4) |> vec.with(2) |> vec.with(3)
+  let mut cmp_count = 0
+  vec.sort_by(mut nums, fn(a, b) {
+    cmp_count += 1
+    if a < b { return -1 }
+    if a > b { return 1 }
+    0
+  })
+
+  for_each_mut(mut nums, fn(x: mut Int) {
+    x += 10
+  })
+
+  let evens = filter_vec(&nums, fn(x) { x % 2 == 0 })
+
+  let mut people = vec.new()
+  vec.push(mut people, Person(name: "Zoe", age: 30))
+  vec.push(mut people, Person(name: "Ada", age: 25))
+  vec.push(mut people, Person(name: "Bob", age: 40))
+  vec.sort_by(mut people, fn(a, b) { b.age - a.age })
+
+  let names = map_vec(&people, fn(p) { clone(&p.name) })
+  let piped = 3 |> forward_apply(fn(n) { n * 2 + 1 })
+
+  let csv = "red,green,blue"
+  let mut toks = vec.new()
+  each_token(str.as_view(&csv), fn(tok) {
+    vec.push(mut toks, view.to_string(tok))
+  })
+
+  io.println("nums=" <> int.to_string(nums[0]) <> "," <> int.to_string(nums[4]) <> "|cmps=" <> int.to_string(cmp_count) <> "|evens=" <> int.to_string(vec.len(&evens)))
+  io.println("people=" <> names[0] <> "," <> names[1] <> "," <> names[2] <> "|piped=" <> int.to_string(piped))
+  io.println("csv=" <> int.to_string(vec.len(&toks)) <> ":" <> toks[1])
+}
+"#,
+        "closures.elph",
+    )
+    .unwrap();
+    let out = run_c_with_optional_asan(&c_src, "second_class_closures_and_sort_by_asan");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("nums=11,15|cmps="));
+    assert!(lines[0].ends_with("|evens=2"));
+    assert_eq!(lines[1], "people=Bob,Zoe,Ada|piped=15");
+    assert_eq!(lines[2], "csv=3:green");
+}
+
+#[test]
+fn negative_closure_let_binding_rejected() {
+    assert_compile_error(
+        r#"
+fn run(f: fn(Int) -> Int) -> Int { f(1) }
+
+pub fn main() -> Nil {
+  let _f = fn(x: Int) -> Int { x + 1 }
+}
+"#,
+        "function call arguments",
+    );
+}
+
+#[test]
+fn negative_closure_return_type_rejected() {
+    assert_compile_error(
+        r#"
+fn bad() -> fn(Int) -> Int {
+  bad()
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "cannot return second-class",
+    );
+}
+
+#[test]
+fn negative_closure_in_struct_rejected() {
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad(cb: fn() -> Nil)
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "cannot be stored in a type field",
+    );
+}
+
+#[test]
+fn negative_closure_mut_aliasing_with_arg() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(2) |> vec.with(1)
+  vec.sort_by(mut v, fn(a, b) {
+    let _ = vec.len(&v)
+    a - b
+  })
+}
+"#,
+        "cannot borrow `v` as `mut`",
+    );
+}
+
+#[test]
+fn negative_closure_mut_mut_aliasing() {
+    assert_compile_error(
+        r#"
+fn both(a: fn() -> Nil, b: fn() -> Nil) -> Nil {
+  a()
+  b()
+}
+
+pub fn main() -> Nil {
+  let mut n = 0
+  both(fn() { n += 1 }, fn() { n += 2 })
+}
+"#,
+        "cannot borrow `n` as `mut`",
+    );
+}
+
+#[test]
+fn negative_closure_move_outer_rejected() {
+    assert_compile_error(
+        r#"
+fn run(f: fn() -> Nil) -> Nil { f() }
+fn take(s: String) -> Nil { let _ = s }
+
+pub fn main() -> Nil {
+  let s = "owned"
+  run(fn() {
+    take(s)
+  })
+}
+"#,
+        "cannot move",
+    );
+}
+
+#[test]
+fn negative_closure_capture_immutable_as_mut() {
+    assert_compile_error(
+        r#"
+fn run(f: fn() -> Nil) -> Nil { f() }
+
+pub fn main() -> Nil {
+  let n = 0
+  run(fn() {
+    n += 1
+  })
+}
+"#,
+        "immutable variable `n`",
+    );
+}
+
+#[test]
+fn negative_closure_param_aliasing() {
+    assert_compile_error(
+        r#"
+fn both(a: fn() -> Nil, b: fn() -> Nil) -> Nil {
+  a()
+  b()
+}
+
+fn relay(f: fn() -> Nil) -> Nil {
+  both(f, f)
+}
+
+pub fn main() -> Nil {
+  relay(fn() { Nil })
+}
+"#,
+        "cannot borrow `f` as `mut`",
+    );
+}
+
+#[test]
+fn negative_closure_break_across_boundary() {
+    assert_compile_error(
+        r#"
+fn run(f: fn() -> Nil) -> Nil { f() }
+
+pub fn main() -> Nil {
+  while True {
+    run(fn() { break })
+  }
+}
+"#,
+        "`break`",
+    );
+}

@@ -22,6 +22,10 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     Thread(Box<Type>),
     Chan(Box<Type>),
+    Fn {
+        params: Vec<(ParamMode, Type)>,
+        ret: Box<Type>,
+    },
     WaitGroup,
     Adt { name: String, args: Vec<Type> },
     Param(String),
@@ -45,6 +49,17 @@ impl Type {
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
             Type::Thread(inner) => format!("Thread({})", inner.display()),
             Type::Chan(inner) => format!("Chan({})", inner.display()),
+            Type::Fn { params, ret } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|(m, t)| match m {
+                        ParamMode::Owned => t.display(),
+                        ParamMode::Ref => format!("&{}", t.display()),
+                        ParamMode::Mut => format!("mut {}", t.display()),
+                    })
+                    .collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.display())
+            }
             Type::WaitGroup => "WaitGroup".into(),
             Type::Adt { name, args } => {
                 if args.is_empty() {
@@ -63,16 +78,28 @@ impl Type {
         matches!(self, Type::StrView | Type::Slice(_))
     }
 
+    pub fn is_fn(&self) -> bool {
+        matches!(self, Type::Fn { .. })
+    }
+
+    pub fn is_second_class(&self) -> bool {
+        self.is_view() || self.is_fn()
+    }
+
     pub fn contains_view(&self) -> bool {
+        self.contains_second_class()
+    }
+
+    pub fn contains_second_class(&self) -> bool {
         match self {
-            Type::StrView | Type::Slice(_) => true,
+            Type::StrView | Type::Slice(_) | Type::Fn { .. } => true,
             Type::Vec(inner)
             | Type::Array(inner, _)
             | Type::Box(inner)
             | Type::Thread(inner)
-            | Type::Chan(inner) => inner.contains_view(),
-            Type::Map(k, v) => k.contains_view() || v.contains_view(),
-            Type::Adt { args, .. } => args.iter().any(|a| a.contains_view()),
+            | Type::Chan(inner) => inner.contains_second_class(),
+            Type::Map(k, v) => k.contains_second_class() || v.contains_second_class(),
+            Type::Adt { args, .. } => args.iter().any(|a| a.contains_second_class()),
             Type::Int
             | Type::Float
             | Type::Bool
@@ -105,6 +132,13 @@ impl Type {
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
             Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|(m, t)| (*m, t.substitute(map)))
+                    .collect(),
+                ret: Box::new(ret.substitute(map)),
+            },
             Type::Adt { name, args } => Type::Adt {
                 name: name.clone(),
                 args: args.iter().map(|a| a.substitute(map)).collect(),
@@ -307,7 +341,8 @@ impl TypeEnv {
             | Type::Nil
             | Type::Never
             | Type::StrView
-            | Type::Slice(_) => true,
+            | Type::Slice(_)
+            | Type::Fn { .. } => true,
             Type::Array(inner, _) => self.is_copy_inner(inner, visiting),
             Type::String
             | Type::Vec(_)
@@ -423,6 +458,7 @@ pub enum BuiltinFn {
     VecGet,
     VecGetClone,
     VecSet,
+    VecSortBy,
     VecAsSlice,
     VecSlice,
     ArrAsSlice,
@@ -525,10 +561,28 @@ pub struct TypedSpawnCapture {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosureCaptureMode {
+    Ref,
+    Mut,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedClosureCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: ClosureCaptureMode,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub enum Callee {
     User { name: String, type_args: Vec<Type> },
     Builtin { kind: BuiltinFn, type_args: Vec<Type> },
+    ClosureVar { id: VarId, name: String, mode: ParamMode },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,6 +805,12 @@ pub enum TypedExprKind {
     Block(TypedBlock),
     Spawn {
         captures: Vec<TypedSpawnCapture>,
+        body: TypedBlock,
+    },
+    Closure {
+        captures: Vec<TypedClosureCapture>,
+        params: Vec<TypedParam>,
+        ret_type: Type,
         body: TypedBlock,
     },
     ThreadScope {

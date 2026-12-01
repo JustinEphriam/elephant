@@ -548,8 +548,20 @@ impl<'a> Rewriter<'a> {
         for a in &te.args {
             args.push(self.rewrite_type_expr(a)?);
         }
+        let fn_sig = if let Some((fparams, fret)) = &te.fn_sig {
+            let mut rparams = Vec::with_capacity(fparams.len());
+            for (pmode, pty) in fparams {
+                rparams.push((*pmode, self.rewrite_type_expr(pty)?));
+            }
+            let rret = Box::new(self.rewrite_type_expr(fret)?);
+            Some((rparams, rret))
+        } else {
+            None
+        };
         let (name, array_len) = if let Some(alen) = &te.array_len {
             (te.name.clone(), Some(self.rewrite_array_len(alen)?))
+        } else if fn_sig.is_some() {
+            (te.name.clone(), None)
         } else {
             (self.resolve_type_name(te)?, None)
         };
@@ -558,6 +570,7 @@ impl<'a> Rewriter<'a> {
             name,
             args,
             array_len,
+            fn_sig,
             span: te.span,
         })
     }
@@ -898,6 +911,38 @@ impl<'a> Rewriter<'a> {
             ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b)?),
             ExprKind::Spawn(b) => ExprKind::Spawn(self.rewrite_block(b)?),
             ExprKind::ThreadScope(b) => ExprKind::ThreadScope(self.rewrite_block(b)?),
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => {
+                let mut rparams = Vec::with_capacity(params.len());
+                self.locals.push(HashSet::new());
+                for p in params {
+                    let rty = match &p.ty {
+                        Some(t) => Some(self.rewrite_type_expr(t)?),
+                        None => None,
+                    };
+                    self.add_local(&p.name);
+                    rparams.push(ClosureParam {
+                        name: p.name.clone(),
+                        mode: p.mode,
+                        ty: rty,
+                        span: p.span,
+                    });
+                }
+                let rret = match ret_type {
+                    Some(t) => Some(self.rewrite_type_expr(t)?),
+                    None => None,
+                };
+                let rbody_res = self.rewrite_block(body);
+                self.locals.pop();
+                ExprKind::Closure {
+                    params: rparams,
+                    ret_type: rret,
+                    body: rbody_res?,
+                }
+            }
             ExprKind::Break => ExprKind::Break,
             ExprKind::Continue => ExprKind::Continue,
             ExprKind::Return(v) => ExprKind::Return(match v {
@@ -1050,6 +1095,12 @@ fn shift_type_expr_spans(te: &mut TypeExpr, off: usize) {
     if let Some(alen) = &mut te.array_len {
         shift_array_len_spans(alen, off);
     }
+    if let Some((fparams, fret)) = &mut te.fn_sig {
+        for (_, pty) in fparams {
+            shift_type_expr_spans(pty, off);
+        }
+        shift_type_expr_spans(fret, off);
+    }
 }
 
 fn shift_block_spans(b: &mut Block, off: usize) {
@@ -1177,6 +1228,22 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
         ExprKind::Index { target, index } => {
             shift_expr_spans(target, off);
             shift_expr_spans(index, off);
+        }
+        ExprKind::Closure {
+            params,
+            ret_type,
+            body,
+        } => {
+            for p in params {
+                shift_span(&mut p.span, off);
+                if let Some(ty) = &mut p.ty {
+                    shift_type_expr_spans(ty, off);
+                }
+            }
+            if let Some(rt) = ret_type {
+                shift_type_expr_spans(rt, off);
+            }
+            shift_block_spans(body, off);
         }
         _ => {}
     }
