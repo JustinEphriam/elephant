@@ -3,17 +3,14 @@ pub fn main() -> Nil {
   let tables = init_tables()
 
   let args = os.args()
-  case vec.len(&args) < 2 {
-    True -> {
-      let prog = case vec.get_clone(&args, 0) {
-        Some(p) -> p
-        None -> "ckw"
-      }
-      io.println("Usage: " <> prog <> " <file_or_directory>")
-      io.println("Analyzes C keyword frequencies in source files")
-      os.exit(1)
+  if vec.len(&args) < 2 {
+    let prog = case vec.get_clone(&args, 0) {
+      Some(p) -> p
+      None -> "ckw"
     }
-    False -> Nil
+    io.println("Usage: " <> prog <> " <file_or_directory>")
+    io.println("Analyzes C keyword frequencies in source files")
+    os.exit(1)
   }
 
   let target = case vec.get_clone(&args, 1) {
@@ -21,133 +18,78 @@ pub fn main() -> Nil {
     None -> ""
   }
 
-  case fs.exists(&target) {
-    False -> {
-      io.eprintln("Error: Cannot access " <> target)
-      os.exit(1)
-    }
-    True -> Nil
+  if !fs.exists(&target) {
+    io.eprintln("Error: Cannot access " <> target)
+    os.exit(1)
   }
 
   let is_directory = fs.is_dir(&target)
-  case is_directory {
-    False -> {
-      case is_c_file(&target) {
-        False -> {
-          io.eprintln("Error: " <> target <> " is not a C source file")
-          os.exit(1)
-        }
-        True -> Nil
-      }
-    }
-    True -> Nil
+  if !is_directory && !is_c_file(&target) {
+    io.eprintln("Error: " <> target <> " is not a C source file")
+    os.exit(1)
   }
 
-  let mut num_workers = thread.cpu_count()
-  case is_directory {
-    False -> {
-      num_workers = 1
-    }
-    True -> Nil
-  }
+  let num_workers = if is_directory { thread.cpu_count() } else { 1 }
 
   let jobs: Chan(Vec(String)) = chan.new(256)
   let dirs: Chan(String) = chan.unbounded()
   let walk_errs: Chan(String) = chan.unbounded()
   let walk_wg = wg.new()
 
-  case is_directory {
-    True -> {
-      wg.add(&walk_wg, 1)
-      let _ = chan.send(&dirs, clone(&target))
-    }
-    False -> Nil
+  if is_directory {
+    wg.add(&walk_wg, 1)
+    let _ = chan.send(&dirs, clone(&target))
   }
 
   let totals = thread.scope {
     let mut handles = vec.new()
-    let mut wi = 0
-    while wi < num_workers {
+    for _ in 0..num_workers {
       let h = spawn {
         let mut local = new_worker_result()
         let mut buf = str.with_capacity(65536)
         while True {
-          case chan.recv(&jobs) {
-            Some(batch) -> {
-              let mut b = batch
-              while vec.len(&b) > 0 {
-                case vec.pop(mut b) {
-                  Some(p) -> {
-                    local.files_found = local.files_found + 1
-                    case analyze_file_into(&p, &tables, mut buf, mut local.parse) {
-                      True -> {
-                        local.files_processed = local.files_processed + 1
-                      }
-                      False -> Nil
-                    }
-                  }
-                  None -> {
-                    break
-                  }
-                }
-              }
-            }
-            None -> {
-              break
+          let batch = case chan.recv(&jobs) {
+            Some(b) -> b
+            None -> break
+          }
+          for p in batch {
+            local.files_found = local.files_found + 1
+            if analyze_file_into(&p, &tables, mut buf, mut local.parse) {
+              local.files_processed = local.files_processed + 1
             }
           }
         }
         local
       }
       vec.push(mut handles, h)
-      wi = wi + 1
     }
 
-    case is_directory {
-      True -> {
-        let mut walkers = vec.new()
-        let mut k = 0
-        while k < num_workers {
-          let wh = spawn {
-            walk_worker(&dirs, &jobs, &walk_wg, &walk_errs)
-          }
-          vec.push(mut walkers, wh)
-          k = k + 1
+    if is_directory {
+      let mut walkers = vec.new()
+      for _ in 0..num_workers {
+        let wh = spawn {
+          walk_worker(&dirs, &jobs, &walk_wg, &walk_errs)
         }
-        wg.wait(&walk_wg)
-        chan.close(&dirs)
-        while vec.len(&walkers) > 0 {
-          case vec.pop(mut walkers) {
-            Some(wh) -> {
-              let _ = thread.join(wh)
-            }
-            None -> {
-              break
-            }
-          }
-        }
+        vec.push(mut walkers, wh)
       }
-      False -> {
-        let mut single = vec.new()
-        vec.push(mut single, clone(&target))
-        let _ = chan.send(&jobs, single)
-        chan.close(&dirs)
+      wg.wait(&walk_wg)
+      chan.close(&dirs)
+      for wh in walkers {
+        let _ = thread.join(wh)
       }
+    } else {
+      let mut single = vec.new()
+      vec.push(mut single, clone(&target))
+      let _ = chan.send(&jobs, single)
+      chan.close(&dirs)
     }
     chan.close(&jobs)
     chan.close(&walk_errs)
 
     let mut merged = new_worker_result()
-    while vec.len(&handles) > 0 {
-      case vec.pop(mut handles) {
-        Some(h) -> {
-          let w = thread.join(h)
-          merge_worker_result(mut merged, &w)
-        }
-        None -> {
-          break
-        }
-      }
+    for h in handles {
+      let w = thread.join(h)
+      merge_worker_result(mut merged, &w)
     }
 
     merged
@@ -161,12 +103,9 @@ pub fn main() -> Nil {
     None -> Nil
   }
 
-  case totals.files_found == 0 {
-    True -> {
-      io.println("No C source files found")
-      os.exit(1)
-    }
-    False -> Nil
+  if totals.files_found == 0 {
+    io.println("No C source files found")
+    os.exit(1)
   }
 
   let processing_time = time.now_secs() - start_time
