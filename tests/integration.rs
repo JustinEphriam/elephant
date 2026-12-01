@@ -2292,3 +2292,146 @@ pub fn main() -> Nil {
         "arithmetic operator requires",
     );
 }
+
+#[test]
+fn named_record_construction_and_partial_patterns_asan() {
+    let src = r#"
+type User {
+  User(name: String, age: Int, role: String)
+}
+
+type Expr {
+  Lit(value: Int)
+  Add(left: Box(Expr), right: Box(Expr))
+}
+
+fn eval(e: &Expr) -> Int {
+  case e {
+    Lit(value:) -> value
+    Add(right:, left:) -> eval(left) + eval(right)
+  }
+}
+
+pub fn main() -> Nil {
+  let u1 = User(age: 30, name: "Ada_" <> "L", role: "eng_" <> "lead")
+
+  let name = "Grace_" <> "H"
+  let age = 42
+  let role = "admiral_" <> "core"
+  let u2 = User(name:, age:, role:)
+
+  let u3 = "Bob" |> User(role: "ops_" <> "1", age: 40)
+
+  let e = Add(
+    right: box.new(Lit(value: 7)),
+    left: box.new(Lit(value: 35)),
+  )
+
+  let r1 = case &u1 {
+    User(age: 30, name:, ..) -> clone(name)
+    User(..) -> "other"
+  }
+
+  let r2 = case u2 {
+    User(name:, ..) -> name
+  }
+
+  let opt_u = Some(u3)
+  let r3 = case opt_u {
+    Some(User(role:, ..)) -> role
+    None -> "none"
+  }
+
+  io.println(r1 <> "|" <> r2 <> "|" <> r3 <> "|" <> int.to_string(eval(&e)))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "named_ctor_pat.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "named_ctor_pat.elph");
+    assert_eq!(out, "Ada_L|Grace_H|ops_1|42\n");
+}
+
+#[test]
+fn negative_named_ctor_unknown_field() {
+    assert_compile_error(
+        r#"
+type Pair {
+  Pair(a: Int, b: Int)
+}
+
+pub fn main() -> Nil {
+  let _ = Pair(a: 1, c: 2)
+}
+"#,
+        "has no field",
+    );
+}
+
+#[test]
+fn negative_named_ctor_duplicate_field() {
+    assert_compile_error(
+        r#"
+type Pair {
+  Pair(a: Int, b: Int)
+}
+
+pub fn main() -> Nil {
+  let _ = Pair(a: 1, a: 2)
+}
+"#,
+        "duplicate field",
+    );
+}
+
+#[test]
+fn negative_named_ctor_missing_field() {
+    assert_compile_error(
+        r#"
+type Pair {
+  Pair(a: Int, b: Int)
+}
+
+pub fn main() -> Nil {
+  let _ = Pair(a: 1)
+}
+"#,
+        "missing field",
+    );
+}
+
+#[test]
+fn negative_partial_pattern_missing_rest() {
+    assert_compile_error(
+        r#"
+type Pair {
+  Pair(a: Int, b: Int)
+}
+
+pub fn main() -> Nil {
+  let p = Pair(a: 1, b: 2)
+  let _ = case p {
+    Pair(a:) -> a
+  }
+}
+"#,
+        "missing field",
+    );
+}
+
+#[test]
+fn negative_partial_pattern_rest_not_last() {
+    assert_compile_error(
+        r#"
+type Pair {
+  Pair(a: Int, b: Int)
+}
+
+pub fn main() -> Nil {
+  let p = Pair(a: 1, b: 2)
+  let _ = case p {
+    Pair(.., a:) -> a
+  }
+}
+"#,
+        "`..` must be the last element",
+    );
+}

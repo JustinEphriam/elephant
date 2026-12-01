@@ -2056,10 +2056,116 @@ impl<'a> Checker<'a> {
         (false, r_arg)
     }
 
+    fn resolve_ctor_slots<'b>(
+        ctor_name: &str,
+        variant: &VariantSig,
+        labels: impl Iterator<Item = (Option<&'b (String, Span)>, Span)>,
+        arg_count: usize,
+        allow_omitted: bool,
+        is_pattern: bool,
+        span: Span,
+    ) -> Result<(Vec<usize>, Vec<Option<usize>>), Diagnostic> {
+        let items: Vec<(Option<&'b (String, Span)>, Span)> = labels.collect();
+        let any_labeled = items.iter().any(|(lbl, _)| lbl.is_some());
+        if !any_labeled && !allow_omitted && arg_count != variant.fields.len() {
+            let noun = if is_pattern { "field(s)" } else { "argument(s)" };
+            return Err(Diagnostic::new(
+                format!(
+                    "constructor `{}` expects {} {}, found {}",
+                    ctor_name,
+                    variant.fields.len(),
+                    noun,
+                    arg_count
+                ),
+                span,
+            ));
+        }
+        let mut arg_to_field = Vec::with_capacity(items.len());
+        let mut field_to_arg = vec![None; variant.fields.len()];
+        let mut seen_labeled = false;
+        let mut pos_idx = 0usize;
+        for (arg_idx, (label, item_span)) in items.iter().enumerate() {
+            let field_idx = if let Some((lbl, lbl_span)) = label {
+                seen_labeled = true;
+                let idx = variant
+                    .field_names
+                    .iter()
+                    .position(|fnm| fnm.as_deref() == Some(lbl.as_str()))
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            format!("constructor `{}` has no field `{}`", ctor_name, lbl),
+                            *lbl_span,
+                        )
+                    })?;
+                if field_to_arg[idx].is_some() {
+                    let ctx = if is_pattern { "pattern for" } else { "constructor" };
+                    return Err(Diagnostic::new(
+                        format!("duplicate field `{}` in {} `{}`", lbl, ctx, ctor_name),
+                        *lbl_span,
+                    ));
+                }
+                idx
+            } else {
+                if seen_labeled {
+                    let msg = if is_pattern {
+                        "positional field pattern cannot follow a labeled field pattern"
+                    } else {
+                        "positional argument cannot follow a labeled argument"
+                    };
+                    return Err(Diagnostic::new(msg, *item_span));
+                }
+                if pos_idx >= variant.fields.len() {
+                    let msg = if is_pattern {
+                        format!(
+                            "constructor `{}` expects at most {} field(s)",
+                            ctor_name,
+                            variant.fields.len()
+                        )
+                    } else {
+                        format!(
+                            "constructor `{}` expects {} argument(s), found {}",
+                            ctor_name,
+                            variant.fields.len(),
+                            arg_count
+                        )
+                    };
+                    return Err(Diagnostic::new(msg, *item_span));
+                }
+                let idx = pos_idx;
+                pos_idx += 1;
+                idx
+            };
+            field_to_arg[field_idx] = Some(arg_idx);
+            arg_to_field.push(field_idx);
+        }
+        if !allow_omitted {
+            for (i, slot) in field_to_arg.iter().enumerate() {
+                if slot.is_none() {
+                    let fname = variant
+                        .field_names
+                        .get(i)
+                        .and_then(|o| o.as_deref())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("#{}", i));
+                    let msg = if is_pattern {
+                        format!(
+                            "missing field `{}` in pattern for `{}` (use `..` to ignore remaining fields)",
+                            fname, ctor_name
+                        )
+                    } else {
+                        format!("missing field `{}` in constructor `{}`", fname, ctor_name)
+                    };
+                    return Err(Diagnostic::new(msg, span));
+                }
+            }
+        }
+        Ok((arg_to_field, field_to_arg))
+    }
+
     fn check_constructor(
         &mut self,
         name: &str,
-        args: &[Expr],
+        args: &[ConstructorArg],
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         let (type_name, vidx) = self
@@ -2068,19 +2174,17 @@ impl<'a> Checker<'a> {
             .get(name)
             .cloned()
             .ok_or_else(|| Diagnostic::new(format!("unknown constructor `{}`", name), span))?;
-        let sig = self.env.types.get(&type_name).unwrap();
+        let sig = self.env.types.get(&type_name).unwrap().clone();
         let variant = &sig.variants[vidx];
-        if args.len() != variant.fields.len() {
-            return Err(Diagnostic::new(
-                format!(
-                    "constructor `{}` expects {} argument(s), found {}",
-                    name,
-                    variant.fields.len(),
-                    args.len()
-                ),
-                span,
-            ));
-        }
+        let (arg_to_field, field_to_arg) = Self::resolve_ctor_slots(
+            name,
+            variant,
+            args.iter().map(|a| (a.label.as_ref(), a.value.span)),
+            args.len(),
+            false,
+            false,
+            span,
+        )?;
 
         let mut sub = HashMap::new();
         let mut type_args = Vec::new();
@@ -2090,13 +2194,19 @@ impl<'a> Checker<'a> {
             type_args.push(fv);
         }
 
-        let mut typed_args = Vec::new();
-        for (a, fty) in args.iter().zip(variant.fields.iter()) {
-            let expected = fty.substitute(&sub);
-            let ta = self.check_expr(a)?;
+        let mut checked_by_arg: Vec<Option<TypedExpr>> = Vec::with_capacity(args.len());
+        for (arg_idx, a) in args.iter().enumerate() {
+            let expected = variant.fields[arg_to_field[arg_idx]].substitute(&sub);
+            let ta = self.check_expr(&a.value)?;
             self.reject_raw_borrow_expr(&ta)?;
             self.unifier.unify(&expected, &ta.ty, ta.span)?;
-            typed_args.push(ta);
+            checked_by_arg.push(Some(ta));
+        }
+
+        let mut typed_args = Vec::with_capacity(variant.fields.len());
+        for slot in field_to_arg {
+            let arg_idx = slot.unwrap();
+            typed_args.push(checked_by_arg[arg_idx].take().unwrap());
         }
 
         Ok(TypedExpr {
@@ -2498,7 +2608,12 @@ impl<'a> Checker<'a> {
                     span: pat.span,
                 })
             }
-            PatternKind::Constructor { module, name, args } => {
+            PatternKind::Constructor {
+                module,
+                name,
+                args,
+                has_rest,
+            } => {
                 if let Some(pkg) = module {
                     return Err(Diagnostic::new(
                         format!("unknown package `{}` for constructor `{}`", pkg, name),
@@ -2513,19 +2628,17 @@ impl<'a> Checker<'a> {
                     .ok_or_else(|| {
                         Diagnostic::new(format!("unknown constructor `{}` in pattern", name), pat.span)
                     })?;
-                let sig = self.env.types.get(&type_name).unwrap();
+                let sig = self.env.types.get(&type_name).unwrap().clone();
                 let variant = &sig.variants[vidx];
-                if args.len() != variant.fields.len() {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "constructor `{}` expects {} field(s), found {}",
-                            name,
-                            variant.fields.len(),
-                            args.len()
-                        ),
-                        pat.span,
-                    ));
-                }
+                let (_, field_to_arg) = Self::resolve_ctor_slots(
+                    name,
+                    variant,
+                    args.iter().map(|a| (a.label.as_ref(), a.pattern.span)),
+                    args.len(),
+                    *has_rest,
+                    true,
+                    pat.span,
+                )?;
 
                 let mut sub = HashMap::new();
                 let mut type_args = Vec::new();
@@ -2541,10 +2654,22 @@ impl<'a> Checker<'a> {
                 };
                 self.unifier.unify(&adt_ty, &resolved_exp, pat.span)?;
 
-                let mut typed_args = Vec::new();
-                for (sub_pat, fty) in args.iter().zip(variant.fields.iter()) {
+                let mut typed_args = Vec::with_capacity(variant.fields.len());
+                for (i, fty) in variant.fields.iter().enumerate() {
                     let concrete_fty = fty.substitute(&sub);
-                    typed_args.push(self.check_pattern(sub_pat, &concrete_fty, borrowed)?);
+                    if let Some(arg_idx) = field_to_arg[i] {
+                        typed_args.push(self.check_pattern(
+                            &args[arg_idx].pattern,
+                            &concrete_fty,
+                            borrowed,
+                        )?);
+                    } else {
+                        typed_args.push(TypedPattern {
+                            kind: TypedPatternKind::Wildcard,
+                            ty: self.unifier.resolve(&concrete_fty),
+                            span: pat.span,
+                        });
+                    }
                 }
 
                 Ok(TypedPattern {

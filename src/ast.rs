@@ -192,7 +192,7 @@ pub enum ExprKind {
     Constructor {
         module: Option<String>,
         name: String,
-        args: Vec<Expr>,
+        args: Vec<ConstructorArg>,
     },
     Case {
         scrutinee: Box<Expr>,
@@ -209,6 +209,18 @@ pub enum ExprKind {
     Break,
     Continue,
     Return(Option<Box<Expr>>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstructorArg {
+    pub label: Option<(String, Span)>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatternArg {
+    pub label: Option<(String, Span)>,
+    pub pattern: Pattern,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +246,7 @@ pub enum PatternKind {
     Constructor {
         module: Option<String>,
         name: String,
-        args: Vec<Pattern>,
+        args: Vec<PatternArg>,
+        has_rest: bool,
     },
 }

@@ -82,7 +82,7 @@ pub type Tree(a) {
   Node(value: a, left: Box(Tree(a)), right: Box(Tree(a)))
 }
 ```
-- Field labels (`name:`, `age:`) enable `.field` access on single-variant records; positional construction and pattern matching are used.
+- Field labels (`name:`, `age:`) enable `.field` access on single-variant records, plus labeled construction (`User(name: "Ada", age: 30)`, shorthand `User(name:, age:)`) and labeled/partial pattern matching (`User(name:, ..)`). Both positional and labeled forms work on any ADT constructor with named fields.
 - Direct recursive cycles without `Box(...)` (e.g., `type Bad { Bad(Bad) }`) are rejected at compile time.
 
 ### 2.5 `Copy` vs `Move`
@@ -165,7 +165,8 @@ Within a single call expression:
 
 ### 5.2 `case` Expressions
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
-- Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` covers `Some(_)` without a two-level `case`).
+- Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
+- Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
   - `Copy` fields bind as owned copies.

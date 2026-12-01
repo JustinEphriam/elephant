@@ -783,7 +783,10 @@ impl<'a> Rewriter<'a> {
                 let rname = self.resolve_ctor_name(module, name, expr.span)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
-                    rargs.push(self.rewrite_expr(a)?);
+                    rargs.push(ConstructorArg {
+                        label: a.label.clone(),
+                        value: self.rewrite_expr(&a.value)?,
+                    });
                 }
                 ExprKind::Constructor {
                     module: None,
@@ -900,16 +903,25 @@ impl<'a> Rewriter<'a> {
             PatternKind::Int(v) => PatternKind::Int(*v),
             PatternKind::Bool(v) => PatternKind::Bool(*v),
             PatternKind::Nil => PatternKind::Nil,
-            PatternKind::Constructor { module, name, args } => {
+            PatternKind::Constructor {
+                module,
+                name,
+                args,
+                has_rest,
+            } => {
                 let rname = self.resolve_ctor_name(module, name, pat.span)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
-                    rargs.push(self.rewrite_pattern(a)?);
+                    rargs.push(PatternArg {
+                        label: a.label.clone(),
+                        pattern: self.rewrite_pattern(&a.pattern)?,
+                    });
                 }
                 PatternKind::Constructor {
                     module: None,
                     name: rname,
                     args: rargs,
+                    has_rest: *has_rest,
                 }
             }
         };
@@ -1034,7 +1046,10 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
         ExprKind::FieldAccess { target, .. } => shift_expr_spans(target, off),
         ExprKind::Constructor { args, .. } => {
             for a in args {
-                shift_expr_spans(a, off);
+                if let Some((_, sp)) = &mut a.label {
+                    shift_span(sp, off);
+                }
+                shift_expr_spans(&mut a.value, off);
             }
         }
         ExprKind::Case { scrutinee, arms } => {
@@ -1068,7 +1083,10 @@ fn shift_pattern_spans(p: &mut Pattern, off: usize) {
     shift_span(&mut p.span, off);
     if let PatternKind::Constructor { args, .. } = &mut p.kind {
         for a in args {
-            shift_pattern_spans(a, off);
+            if let Some((_, sp)) = &mut a.label {
+                shift_span(sp, off);
+            }
+            shift_pattern_spans(&mut a.pattern, off);
         }
     }
 }

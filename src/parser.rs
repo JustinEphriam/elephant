@@ -524,7 +524,13 @@ impl Parser {
                         name,
                         mut args,
                     } => {
-                        args.insert(0, lhs);
+                        args.insert(
+                            0,
+                            ConstructorArg {
+                                label: None,
+                                value: lhs,
+                            },
+                        );
                         Expr {
                             kind: ExprKind::Constructor { module, name, args },
                             span,
@@ -691,26 +697,33 @@ impl Parser {
                     }
                 }
             } else if !self.peek().newline_before && self.eat(&TokenKind::LParen) {
-                let args = self.parse_arg_list()?;
-                let end = self.prev_span();
-                let span = expr.span.merge(end);
-                expr = match expr.kind {
-                    ExprKind::Constructor {
-                        module,
-                        name,
-                        args: prev_args,
-                    } if prev_args.is_empty() => Expr {
+                let is_ctor = matches!(
+                    &expr.kind,
+                    ExprKind::Constructor { args, .. } if args.is_empty()
+                );
+                if is_ctor {
+                    let args = self.parse_ctor_arg_list()?;
+                    let end = self.prev_span();
+                    let span = expr.span.merge(end);
+                    let ExprKind::Constructor { module, name, .. } = expr.kind else {
+                        unreachable!();
+                    };
+                    expr = Expr {
                         kind: ExprKind::Constructor { module, name, args },
                         span,
-                    },
-                    _ => Expr {
+                    };
+                } else {
+                    let args = self.parse_arg_list()?;
+                    let end = self.prev_span();
+                    let span = expr.span.merge(end);
+                    expr = Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(expr),
                             args,
                         },
                         span,
-                    },
-                };
+                    };
+                }
             } else if self.eat(&TokenKind::Question) {
                 let end = self.prev_span();
                 let span = expr.span.merge(end);
@@ -730,6 +743,38 @@ impl Parser {
         let mut args = Vec::new();
         while !self.check(&TokenKind::RParen) {
             args.push(self.parse_expr(0)?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(args)
+    }
+
+    fn parse_ctor_arg_list(&mut self) -> Result<Vec<ConstructorArg>, Diagnostic> {
+        let mut args = Vec::new();
+        while !self.check(&TokenKind::RParen) {
+            if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Colon))
+            {
+                let (label, label_span) = self.expect_ident("field name")?;
+                self.advance();
+                let value = if self.check(&TokenKind::Comma) || self.check(&TokenKind::RParen) {
+                    Expr {
+                        kind: ExprKind::Var(label.clone()),
+                        span: label_span,
+                    }
+                } else {
+                    self.parse_expr(0)?
+                };
+                args.push(ConstructorArg {
+                    label: Some((label, label_span)),
+                    value,
+                });
+            } else {
+                let value = self.parse_expr(0)?;
+                args.push(ConstructorArg { label: None, value });
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -944,21 +989,17 @@ impl Parser {
                 if self.eat(&TokenKind::Dot) {
                     let (ctor, ctor_span) = self.expect_upper_ident("constructor name")?;
                     let mut args = Vec::new();
+                    let mut has_rest = false;
                     let mut end = ctor_span;
                     if !self.peek().newline_before && self.eat(&TokenKind::LParen) {
-                        while !self.check(&TokenKind::RParen) {
-                            args.push(self.parse_pattern()?);
-                            if !self.eat(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                        end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        (args, has_rest, end) = self.parse_ctor_pattern_args()?;
                     }
                     Ok(Pattern {
                         kind: PatternKind::Constructor {
                             module: Some(s),
                             name: ctor,
                             args,
+                            has_rest,
                         },
                         span: tok.span.merge(end),
                     })
@@ -1016,21 +1057,17 @@ impl Parser {
             TokenKind::UpperIdent(name) => {
                 self.advance();
                 let mut args = Vec::new();
+                let mut has_rest = false;
                 let mut end = tok.span;
                 if !self.peek().newline_before && self.eat(&TokenKind::LParen) {
-                    while !self.check(&TokenKind::RParen) {
-                        args.push(self.parse_pattern()?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    (args, has_rest, end) = self.parse_ctor_pattern_args()?;
                 }
                 Ok(Pattern {
                     kind: PatternKind::Constructor {
                         module: None,
                         name,
                         args,
+                        has_rest,
                     },
                     span: tok.span.merge(end),
                 })
@@ -1040,6 +1077,53 @@ impl Parser {
                 tok.span,
             )),
         }
+    }
+
+    fn parse_ctor_pattern_args(&mut self) -> Result<(Vec<PatternArg>, bool, Span), Diagnostic> {
+        let mut args = Vec::new();
+        let mut has_rest = false;
+        while !self.check(&TokenKind::RParen) {
+            if self.eat(&TokenKind::DotDot) {
+                has_rest = true;
+                self.eat(&TokenKind::Comma);
+                if !self.check(&TokenKind::RParen) {
+                    return Err(Diagnostic::new(
+                        "`..` must be the last element in a constructor pattern",
+                        self.peek().span,
+                    ));
+                }
+                break;
+            }
+            if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Colon))
+            {
+                let (label, label_span) = self.expect_ident("field name")?;
+                self.advance();
+                let pattern = if self.check(&TokenKind::Comma) || self.check(&TokenKind::RParen) {
+                    Pattern {
+                        kind: PatternKind::Var(label.clone()),
+                        span: label_span,
+                    }
+                } else {
+                    self.parse_pattern()?
+                };
+                args.push(PatternArg {
+                    label: Some((label, label_span)),
+                    pattern,
+                });
+            } else {
+                let pattern = self.parse_pattern()?;
+                args.push(PatternArg {
+                    label: None,
+                    pattern,
+                });
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+        Ok((args, has_rest, end))
     }
 }
 
