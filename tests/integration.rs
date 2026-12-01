@@ -2435,3 +2435,209 @@ pub fn main() -> Nil {
         "`..` must be the last element",
     );
 }
+
+#[test]
+fn defer_lifo_loops_early_return_and_try_asan() {
+    let src = r#"
+fn make_owned(s: &String) -> String {
+  clone(s) <> "_tmp"
+}
+
+fn generic_step(log: mut String, x: &a, tag: &String) -> Nil {
+  let _ = clone(x)
+  str.push(mut log, tag)
+}
+
+fn run_generic(log: mut String, val: a) -> Nil {
+  defer generic_step(mut log, &val, "G")
+  str.push(mut log, "body")
+}
+
+fn early_return_test(log: mut String, flag: Bool) -> Int {
+  defer str.push(mut log, "A")
+  let label = "B_" <> "1"
+  defer str.push(mut log, &label)
+  if flag {
+    return 10
+  }
+  defer str.push(mut log, "C")
+  20
+}
+
+fn try_helper(fail: Bool) -> Result(Int, String) {
+  if fail {
+    Err("boom_" <> "err")
+  } else {
+    Ok(7)
+  }
+}
+
+fn try_defer_test(log: mut String, fail: Bool) -> Result(Int, String) {
+  defer str.push(mut log, "T1")
+  let v = try_helper(fail)?
+  defer str.push(mut log, "T2")
+  Ok(v + 1)
+}
+
+fn loop_defer_test(log: mut String) -> Nil {
+  for i in 0..4 {
+    defer str.push(mut log, int.to_string(i))
+    if i == 1 {
+      str.push(mut log, "c")
+      continue
+    }
+    if i == 3 {
+      str.push(mut log, "b")
+      break
+    }
+    str.push(mut log, "n")
+  }
+}
+
+pub fn main() -> Nil {
+  let mut rlog = ""
+  let r1 = early_return_test(mut rlog, True)
+  let r2 = early_return_test(mut rlog, False)
+
+  let mut tlog = ""
+  let t1 = case try_defer_test(mut tlog, True) {
+    Ok(n) -> n
+    Err(_) -> -1
+  }
+  let t2 = case try_defer_test(mut tlog, False) {
+    Ok(n) -> n
+    Err(_) -> -1
+  }
+
+  let mut llog = ""
+  loop_defer_test(mut llog)
+
+  let mut glog = ""
+  run_generic(mut glog, 42)
+  run_generic(mut glog, "ok_" <> "s")
+
+  let mut dlog = ""
+  {
+    let s = "hi_" <> "there"
+    defer str.push(mut dlog, &s)
+    defer {
+      let owned = make_owned(&s)
+      str.push(mut dlog, &owned)
+    }
+    str.push(mut dlog, "in:")
+  }
+  defer make_owned(&"unused_exit")
+
+  let w = wg.new()
+  wg.add(&w, 1)
+  thread.scope {
+    let h = spawn {
+      defer wg.done(&w)
+      99
+    }
+    wg.wait(&w)
+    let j = thread.join(h)
+    io.println(
+      int.to_string(r1) <> "," <> int.to_string(r2) <> "|" <> rlog
+        <> "|" <> int.to_string(t1) <> "," <> int.to_string(t2) <> "|" <> tlog
+        <> "|" <> llog
+        <> "|" <> glog
+        <> "|" <> dlog
+        <> "|" <> int.to_string(j),
+    )
+  }
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "defer_test.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "defer_test.elph");
+    assert_eq!(
+        out,
+        "10,20|B_1ACB_1A|-1,8|T1T2T1|n0c1n2b3|bodyGbodyG|in:hi_there_tmphi_there|99\n"
+    );
+}
+
+#[test]
+fn negative_defer_move_pinned_var() {
+    assert_compile_error(
+        r#"
+fn consume(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let s = "hi_" <> "1"
+  defer io.println(&s)
+  consume(s)
+}
+"#,
+        "referenced by a pending `defer`",
+    );
+}
+
+#[test]
+fn negative_defer_move_outer_inside() {
+    assert_compile_error(
+        r#"
+fn consume(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let s = "hi_" <> "1"
+  defer consume(s)
+}
+"#,
+        "cannot move outer variable",
+    );
+}
+
+#[test]
+fn negative_defer_return_rejected() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Int {
+  defer {
+    return 1
+  }
+  0
+}
+"#,
+        "cannot `return` inside `defer`",
+    );
+}
+
+#[test]
+fn negative_defer_break_rejected() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  while True {
+    defer {
+      break
+    }
+    break
+  }
+}
+"#,
+        "can only be used inside a loop",
+    );
+}
+
+#[test]
+fn negative_defer_try_rejected() {
+    assert_compile_error(
+        r#"
+fn helper() -> Option(Int) {
+  Some(1)
+}
+
+pub fn main() -> Option(Int) {
+  defer {
+    let _ = helper()?
+  }
+  None
+}
+"#,
+        "cannot use `?` inside `defer`",
+    );
+}

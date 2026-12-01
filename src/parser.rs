@@ -363,6 +363,9 @@ impl Parser {
                 TokenKind::For => {
                     stmts.push(self.parse_for_stmt()?);
                 }
+                TokenKind::Defer => {
+                    stmts.push(self.parse_defer_stmt()?);
+                }
                 _ => {
                     let expr = self.parse_expr(0)?;
                     if self.eat(&TokenKind::Eq) {
@@ -472,6 +475,13 @@ impl Parser {
             body,
             span,
         })
+    }
+
+    fn parse_defer_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.expect(&TokenKind::Defer, "`defer`")?.span;
+        let expr = self.parse_expr(0)?;
+        let span = start.merge(expr.span);
+        Ok(Stmt::Defer { expr, span })
     }
 
     fn infix_bp(&self, tok: &Token) -> Option<(u8, u8)> {

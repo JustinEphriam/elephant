@@ -126,6 +126,10 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Defer {
+        expr: Expr,
+        span: Span,
+    },
     Expr(Expr),
 }
 

@@ -14,7 +14,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
 - **Keywords**:
-  `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+  `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - String concatenation: `<>`
@@ -207,7 +207,12 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - On `Ok(v)` / `Some(v)`, evaluates to `v`.
 - On `Err(e)` / `None`, drops any active expression temporaries and all still-live local Move variables, then returns `Err(e)` / `None` from the enclosing function (or `spawn` block).
 
-### 5.5 Pipe Operator (`|>`)
+### 5.5 `defer` Statements
+`defer expr` (or `defer { ... }`) schedules `expr` to execute when its enclosing block exits—on normal completion, `return`, `?`, `break`, or `continue`.
+- Deferred actions and RAII variable drops are interleaved in strict reverse declaration (LIFO) order, guaranteeing variables borrowed by `defer` remain live until after the `defer` runs.
+- Outer Move variables referenced by a pending `defer` are pinned against moving while the `defer` is pending, and `defer` cannot move outer variables or use `return`/`?`.
+
+### 5.6 Pipe Operator (`|>`)
 `a |> f(b)` desugars to `f(a, b)` and `a |> f` desugars to `f(a)`. Works seamlessly with owned move pipelines (`vec.new() |> vec.with(1) |> vec.with(2)`).
 
 ---

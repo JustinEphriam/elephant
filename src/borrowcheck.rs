@@ -8,6 +8,7 @@ use crate::types::*;
 pub enum DropKind {
     Var,
     OwnedVecSlice { idx_id: VarId, elem_ty: Type },
+    Defer { expr: Box<CheckedExpr>, drop_result: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +268,7 @@ struct VarState {
     frozen_depth: usize,
     for_frozen_depth: usize,
     scope_frozen_depth: usize,
+    defer_pinned_depth: usize,
 }
 
 enum ScopeEntry {
@@ -276,6 +278,11 @@ enum ScopeEntry {
         idx_id: VarId,
         vec_ty: Type,
         elem_ty: Type,
+    },
+    Defer {
+        expr: CheckedExpr,
+        drop_result: bool,
+        pinned_vars: Vec<VarId>,
     },
 }
 
@@ -288,6 +295,7 @@ pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnos
             scopes: Vec::new(),
             drop_flag_vars: HashSet::new(),
             loop_outer_cutoff: None,
+            defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
             next_synth_id: 100_000,
         };
@@ -305,6 +313,7 @@ struct BorrowChecker<'a> {
     scopes: Vec<Vec<ScopeEntry>>,
     drop_flag_vars: HashSet<VarId>,
     loop_outer_cutoff: Option<HashSet<VarId>>,
+    defer_outer_cutoff: Option<HashSet<VarId>>,
     loop_scope_depths: Vec<usize>,
     next_synth_id: u32,
 }
@@ -352,11 +361,39 @@ impl<'a> BorrowChecker<'a> {
                     elem_ty: elem_ty.clone(),
                 },
             }),
+            ScopeEntry::Defer {
+                expr, drop_result, ..
+            } => Some(DropTarget {
+                id: VarId(u32::MAX),
+                ty: Type::Nil,
+                kind: DropKind::Defer {
+                    expr: Box::new(expr.clone()),
+                    drop_result: *drop_result,
+                },
+            }),
         }
+    }
+
+    fn unpin_scope(&mut self, entries: &[ScopeEntry]) {
+        for entry in entries {
+            if let ScopeEntry::Defer { pinned_vars, .. } = entry {
+                for id in pinned_vars {
+                    if let Some(vs) = self.vars.get_mut(id) {
+                        vs.defer_pinned_depth = vs.defer_pinned_depth.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn discard_diverged_scope(&mut self) {
+        let entries = self.scopes.pop().unwrap_or_default();
+        self.unpin_scope(&entries);
     }
 
     fn pop_scope_drops(&mut self) -> Vec<DropTarget> {
         let entries = self.scopes.pop().unwrap_or_default();
+        self.unpin_scope(&entries);
         let mut drops = Vec::new();
         for entry in entries.iter().rev() {
             if let Some(d) = self.entry_to_drop(entry) {
@@ -415,6 +452,7 @@ impl<'a> BorrowChecker<'a> {
                 frozen_depth: 0,
                 for_frozen_depth: 0,
                 scope_frozen_depth: 0,
+                defer_pinned_depth: 0,
             },
         );
         if let Some(scope) = self.scopes.last_mut() {
@@ -453,6 +491,10 @@ impl<'a> BorrowChecker<'a> {
         let mut stmts = Vec::with_capacity(block.stmts.len());
         let mut diverged = false;
         for s in &block.stmts {
+            if let TypedStmt::Defer { expr, .. } = s {
+                self.check_defer(expr)?;
+                continue;
+            }
             let cs = self.check_stmt(s)?;
             if stmt_diverges(&cs) {
                 diverged = true;
@@ -471,7 +513,7 @@ impl<'a> BorrowChecker<'a> {
         };
 
         let end_drops = if diverged {
-            self.scopes.pop();
+            self.discard_diverged_scope();
             Vec::new()
         } else {
             self.pop_scope_drops()
@@ -761,6 +803,7 @@ impl<'a> BorrowChecker<'a> {
                     span: *span,
                 })
             }
+            TypedStmt::Defer { .. } => unreachable!(),
             TypedStmt::Expr(expr) => {
                 let expr_c = self.check_expr_move(expr)?;
                 let drop_result = !self.env.is_copy(&expr.ty) && !expr_diverges(&expr_c);
@@ -854,6 +897,26 @@ impl<'a> BorrowChecker<'a> {
                     span,
                 ));
             }
+        }
+        if let Some(outer) = &self.defer_outer_cutoff {
+            if outer.contains(&id) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot move outer variable `{}` inside `defer`; borrow it with `&{}` or `mut {}` instead",
+                        vs.name, vs.name, vs.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        if vs.defer_pinned_depth > 0 {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot move `{}` while it is referenced by a pending `defer`",
+                    vs.name
+                ),
+                span,
+            ));
         }
         self.vars.get_mut(&id).unwrap().state = OwnershipState::Moved(span);
         Ok(true)
@@ -1072,9 +1135,11 @@ impl<'a> BorrowChecker<'a> {
                 };
                 let drops = self.all_live_drops();
                 for d in &drops {
-                    if let Some(vs) = self.vars.get(&d.id) {
-                        if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
-                            self.drop_flag_vars.insert(d.id);
+                    if matches!(d.kind, DropKind::Var) {
+                        if let Some(vs) = self.vars.get(&d.id) {
+                            if matches!(vs.state, OwnershipState::MaybeMoved(_)) {
+                                self.drop_flag_vars.insert(d.id);
+                            }
                         }
                     }
                 }
@@ -1280,6 +1345,7 @@ impl<'a> BorrowChecker<'a> {
             scopes: Vec::new(),
             drop_flag_vars: HashSet::new(),
             loop_outer_cutoff: None,
+            defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
             next_synth_id: self.next_synth_id,
         };
@@ -1372,7 +1438,7 @@ impl<'a> BorrowChecker<'a> {
             let cbody = self.check_expr_move(&arm.body)?;
             let diverged = expr_diverges(&cbody);
             let end_drops = if diverged {
-                self.scopes.pop();
+                self.discard_diverged_scope();
                 Vec::new()
             } else {
                 self.pop_scope_drops()
@@ -1556,6 +1622,164 @@ impl<'a> BorrowChecker<'a> {
             ty: pat.ty.clone(),
             span: pat.span,
         })
+    }
+
+    fn check_defer(&mut self, expr: &TypedExpr) -> Result<(), Diagnostic> {
+        let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+        let prev_defer_cutoff = self.defer_outer_cutoff.clone();
+        self.defer_outer_cutoff = Some(outer_ids.clone());
+        let expr_res = self.check_expr_move(expr);
+        self.defer_outer_cutoff = prev_defer_cutoff;
+        let expr_c = expr_res?;
+
+        let mut used = HashSet::new();
+        collect_used_vars_in_expr(&expr_c, &mut used);
+        let mut pinned_vars: Vec<VarId> = used
+            .into_iter()
+            .filter(|id| {
+                outer_ids.contains(id) && self.vars.get(id).is_some_and(|vs| !vs.is_copy)
+            })
+            .collect();
+        pinned_vars.sort_by_key(|id| id.0);
+        for id in &pinned_vars {
+            if let Some(vs) = self.vars.get_mut(id) {
+                vs.defer_pinned_depth += 1;
+            }
+        }
+        let drop_result = !self.env.is_copy(&expr_c.ty);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(ScopeEntry::Defer {
+                expr: expr_c,
+                drop_result,
+                pinned_vars,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn collect_used_vars_in_drops(drops: &[DropTarget], out: &mut HashSet<VarId>) {
+    for d in drops {
+        match &d.kind {
+            DropKind::Var => {
+                out.insert(d.id);
+            }
+            DropKind::OwnedVecSlice { idx_id, .. } => {
+                out.insert(d.id);
+                out.insert(*idx_id);
+            }
+            DropKind::Defer { expr, .. } => {
+                collect_used_vars_in_expr(expr, out);
+            }
+        }
+    }
+}
+
+fn collect_used_vars_in_block(block: &CheckedBlock, out: &mut HashSet<VarId>) {
+    for s in &block.stmts {
+        match s {
+            CheckedStmt::Let { value, .. } => collect_used_vars_in_expr(value, out),
+            CheckedStmt::Assign {
+                target_id, value, ..
+            } => {
+                out.insert(*target_id);
+                collect_used_vars_in_expr(value, out);
+            }
+            CheckedStmt::While { cond, body, .. } => {
+                collect_used_vars_in_expr(cond, out);
+                collect_used_vars_in_block(body, out);
+            }
+            CheckedStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_used_vars_in_expr(start, out);
+                collect_used_vars_in_expr(end, out);
+                collect_used_vars_in_block(body, out);
+            }
+            CheckedStmt::ForVec { iter, body, .. } => {
+                collect_used_vars_in_expr(iter, out);
+                collect_used_vars_in_block(body, out);
+            }
+            CheckedStmt::Expr { expr, .. } => collect_used_vars_in_expr(expr, out),
+        }
+    }
+    if let Some(t) = &block.tail {
+        collect_used_vars_in_expr(t, out);
+    }
+    collect_used_vars_in_drops(&block.end_drops, out);
+}
+
+fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
+    match &expr.kind {
+        CheckedExprKind::Var { id, .. } => {
+            out.insert(*id);
+        }
+        CheckedExprKind::Unary { expr: inner, .. }
+        | CheckedExprKind::FieldAccess { target: inner, .. } => {
+            collect_used_vars_in_expr(inner, out);
+        }
+        CheckedExprKind::Try {
+            expr: inner,
+            early_drops,
+            ..
+        } => {
+            collect_used_vars_in_expr(inner, out);
+            collect_used_vars_in_drops(early_drops, out);
+        }
+        CheckedExprKind::Binary { lhs, rhs, .. } => {
+            collect_used_vars_in_expr(lhs, out);
+            collect_used_vars_in_expr(rhs, out);
+        }
+        CheckedExprKind::Call { args, .. } => {
+            for a in args {
+                collect_used_vars_in_expr(&a.expr, out);
+            }
+        }
+        CheckedExprKind::Constructor { args, .. } => {
+            for a in args {
+                collect_used_vars_in_expr(a, out);
+            }
+        }
+        CheckedExprKind::Case {
+            scrutinee, arms, ..
+        } => {
+            collect_used_vars_in_expr(scrutinee, out);
+            for arm in arms {
+                collect_used_vars_in_expr(&arm.body, out);
+                collect_used_vars_in_drops(&arm.end_drops, out);
+            }
+        }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_used_vars_in_expr(cond, out);
+            collect_used_vars_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_used_vars_in_expr(eb, out);
+            }
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
+            collect_used_vars_in_block(b, out);
+        }
+        CheckedExprKind::Spawn { captures, body, .. } => {
+            for cap in captures {
+                out.insert(cap.outer_id);
+            }
+            collect_used_vars_in_block(body, out);
+        }
+        CheckedExprKind::Return { value: Some(v), .. } => {
+            collect_used_vars_in_expr(v, out);
+        }
+        CheckedExprKind::Int(_)
+        | CheckedExprKind::Float(_)
+        | CheckedExprKind::Bool(_)
+        | CheckedExprKind::Nil
+        | CheckedExprKind::String(_)
+        | CheckedExprKind::Break { .. }
+        | CheckedExprKind::Continue { .. }
+        | CheckedExprKind::Return { value: None, .. } => {}
     }
 }
 

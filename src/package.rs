@@ -699,6 +699,10 @@ impl<'a> Rewriter<'a> {
                     span: *span,
                 })
             }
+            Stmt::Defer { expr, span } => Ok(Stmt::Defer {
+                expr: self.rewrite_expr(expr)?,
+                span: *span,
+            }),
             Stmt::Expr(e) => Ok(Stmt::Expr(self.rewrite_expr(e)?)),
         }
     }
@@ -1016,6 +1020,10 @@ fn shift_block_spans(b: &mut Block, off: usize) {
                     ForIter::Collection(expr) => shift_expr_spans(expr, off),
                 }
                 shift_block_spans(body, off);
+            }
+            Stmt::Defer { expr, span } => {
+                shift_span(span, off);
+                shift_expr_spans(expr, off);
             }
             Stmt::Expr(e) => shift_expr_spans(e, off),
         }

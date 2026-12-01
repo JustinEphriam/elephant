@@ -228,6 +228,22 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
     }
 }
 
+fn collect_from_drops(
+    drops: &mut [DropTarget],
+    env: &TypeEnv,
+    seen: &mut HashSet<Type>,
+    visited_fns: &mut HashSet<(String, Vec<Type>)>,
+    queue: &mut VecDeque<(String, Vec<Type>)>,
+    spawns: &mut Vec<MonoSpawn>,
+    next_spawn_id: &mut u32,
+) {
+    for d in drops {
+        if let DropKind::Defer { expr, .. } = &mut d.kind {
+            collect_from_expr(expr, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+    }
+}
+
 fn collect_from_block(
     block: &mut CheckedBlock,
     env: &TypeEnv,
@@ -279,6 +295,15 @@ fn collect_from_block(
     if let Some(t) = &mut block.tail {
         collect_from_expr(t, env, seen, visited_fns, queue, spawns, next_spawn_id);
     }
+    collect_from_drops(
+        &mut block.end_drops,
+        env,
+        seen,
+        visited_fns,
+        queue,
+        spawns,
+        next_spawn_id,
+    );
 }
 
 fn collect_from_expr(
@@ -299,10 +324,20 @@ fn collect_from_expr(
         CheckedExprKind::Try {
             expr: inner,
             ret_type,
+            early_drops,
             ..
         } => {
             collect_type(ret_type, env, seen);
             collect_from_expr(inner, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_drops(
+                early_drops,
+                env,
+                seen,
+                visited_fns,
+                queue,
+                spawns,
+                next_spawn_id,
+            );
         }
         CheckedExprKind::Binary { lhs, rhs, .. } => {
             collect_from_expr(lhs, env, seen, visited_fns, queue, spawns, next_spawn_id);
@@ -541,6 +576,15 @@ fn collect_from_expr(
                     spawns,
                     next_spawn_id,
                 );
+                collect_from_drops(
+                    &mut arm.end_drops,
+                    env,
+                    seen,
+                    visited_fns,
+                    queue,
+                    spawns,
+                    next_spawn_id,
+                );
             }
         }
         CheckedExprKind::If {
@@ -594,8 +638,14 @@ fn collect_from_expr(
                 drop_flag_vars: drop_flag_vars.clone(),
             });
         }
-        CheckedExprKind::Return { value: Some(v), .. } => {
-            collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        CheckedExprKind::Break { drops } | CheckedExprKind::Continue { drops } => {
+            collect_from_drops(drops, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Return { value, drops } => {
+            if let Some(v) = value {
+                collect_from_expr(v, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+            collect_from_drops(drops, env, seen, visited_fns, queue, spawns, next_spawn_id);
         }
         _ => {}
     }
@@ -675,6 +725,10 @@ fn subst_drops(drops: &[DropTarget], sub: &HashMap<String, Type>) -> Vec<DropTar
                 DropKind::OwnedVecSlice { idx_id, elem_ty } => DropKind::OwnedVecSlice {
                     idx_id: *idx_id,
                     elem_ty: elem_ty.substitute(sub),
+                },
+                DropKind::Defer { expr, drop_result } => DropKind::Defer {
+                    expr: Box::new(subst_expr(expr, sub)),
+                    drop_result: *drop_result,
                 },
             },
         })

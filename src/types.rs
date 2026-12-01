@@ -560,6 +560,10 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
+    Defer {
+        expr: TypedExpr,
+        span: Span,
+    },
     Expr(TypedExpr),
 }
 

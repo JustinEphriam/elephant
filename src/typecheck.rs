@@ -323,6 +323,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         chan_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
         loop_depth: 0,
+        in_defer: false,
         thread_scope_depth: None,
         spawn_frames: Vec::new(),
     };
@@ -1018,6 +1019,7 @@ struct Checker<'a> {
     chan_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
     loop_depth: usize,
+    in_defer: bool,
     thread_scope_depth: Option<usize>,
     spawn_frames: Vec<SpawnFrame>,
 }
@@ -1386,6 +1388,21 @@ impl<'a> Checker<'a> {
                 body,
                 span,
             } => self.check_for(var, *var_span, iter, body, *span),
+            Stmt::Defer { expr, span } => {
+                let prev_in_defer = self.in_defer;
+                let prev_loop_depth = self.loop_depth;
+                self.in_defer = true;
+                self.loop_depth = 0;
+                let expr_res = self.check_expr(expr);
+                self.in_defer = prev_in_defer;
+                self.loop_depth = prev_loop_depth;
+                let expr_t = expr_res?;
+                self.reject_raw_borrow_expr(&expr_t)?;
+                Ok(TypedStmt::Defer {
+                    expr: expr_t,
+                    span: *span,
+                })
+            }
             Stmt::Expr(expr) => {
                 let e = self.check_expr(expr)?;
                 Ok(TypedStmt::Expr(e))
@@ -1558,10 +1575,12 @@ impl<'a> Checker<'a> {
             ExprKind::Spawn(block) => {
                 let prev_ret = self.current_ret_type.clone();
                 let prev_loop = self.loop_depth;
+                let prev_in_defer = self.in_defer;
                 let prev_ts = self.thread_scope_depth;
                 let spawn_ret = self.unifier.fresh_var();
                 self.current_ret_type = spawn_ret.clone();
                 self.loop_depth = 0;
+                self.in_defer = false;
                 self.thread_scope_depth = None;
                 self.spawn_frames.push(SpawnFrame {
                     base_scope_depth: self.scopes.len(),
@@ -1573,6 +1592,7 @@ impl<'a> Checker<'a> {
                 let frame = self.spawn_frames.pop().unwrap();
                 self.current_ret_type = prev_ret;
                 self.loop_depth = prev_loop;
+                self.in_defer = prev_in_defer;
                 self.thread_scope_depth = prev_ts;
                 let body = body_res?;
                 let ret_resolved = self.unifier.resolve(&spawn_ret);
@@ -1630,6 +1650,12 @@ impl<'a> Checker<'a> {
                 })
             }
             ExprKind::Return(value) => {
+                if self.in_defer {
+                    return Err(Diagnostic::new(
+                        "cannot `return` inside `defer`",
+                        expr.span,
+                    ));
+                }
                 let expected = self.current_ret_type.clone();
                 if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
                     self.scope_escape_checks.push((
@@ -2226,6 +2252,12 @@ impl<'a> Checker<'a> {
     }
 
     fn check_try(&mut self, inner: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        if self.in_defer {
+            return Err(Diagnostic::new(
+                "cannot use `?` inside `defer`",
+                span,
+            ));
+        }
         let inner_t = self.check_expr(inner)?;
         self.reject_raw_borrow_expr(&inner_t)?;
         let inner_ty = self.unifier.resolve(&inner_t.ty);
@@ -2839,6 +2871,7 @@ impl<'a> Checker<'a> {
                     fix_owned_modes_in_block(body, &set);
                 }
             }
+            TypedStmt::Defer { expr, .. } => self.resolve_expr(expr)?,
             TypedStmt::Expr(e) => self.resolve_expr(e)?,
         }
         Ok(())
@@ -3051,6 +3084,7 @@ fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
                 fix_owned_modes_in_expr(iter, to_owned);
                 fix_owned_modes_in_block(body, to_owned);
             }
+            TypedStmt::Defer { expr, .. } => fix_owned_modes_in_expr(expr, to_owned),
             TypedStmt::Expr(e) => fix_owned_modes_in_expr(e, to_owned),
         }
     }
@@ -3154,6 +3188,7 @@ fn typed_stmt_diverges(stmt: &TypedStmt) -> bool {
             typed_expr_diverges(start) || typed_expr_diverges(end)
         }
         TypedStmt::ForVec { iter, .. } => typed_expr_diverges(iter),
+        TypedStmt::Defer { .. } => false,
     }
 }
 
