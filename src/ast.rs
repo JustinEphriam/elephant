@@ -73,10 +73,21 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone)]
+pub enum ArrayLen {
+    Int(usize),
+    Const {
+        module: Option<String>,
+        name: String,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct TypeExpr {
     pub module: Option<String>,
     pub name: String,
     pub args: Vec<TypeExpr>,
+    pub array_len: Option<ArrayLen>,
     pub span: Span,
 }
 
@@ -88,9 +99,15 @@ pub struct Block {
 }
 
 #[derive(Debug, Clone)]
+pub enum PlaceStep {
+    Field(String),
+    Index(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub struct AssignTarget {
     pub root: String,
-    pub fields: Vec<String>,
+    pub steps: Vec<PlaceStep>,
     pub span: Span,
 }
 
@@ -177,6 +194,15 @@ pub enum ExprKind {
     Nil,
     String(String),
     StringInterp(Vec<InterpPart>),
+    ArrayLit(Vec<Expr>),
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: ArrayLen,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
     Var(String),
     Borrow {
         mutable: bool,

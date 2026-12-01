@@ -169,6 +169,9 @@ impl<'a> Codegen<'a> {
             if let Type::Vec(inner) = ty {
                 self.emit_vec_decls(inner, &cname);
             }
+            if let Type::Array(inner, len) = ty {
+                self.emit_array_decls(inner, *len, &cname);
+            }
             if let Type::Map(k, v) = ty {
                 self.emit_map_decls(k, v, &cname);
             }
@@ -207,6 +210,9 @@ impl<'a> Codegen<'a> {
             self.emit_type_drop_and_clone(ty);
             if let Type::Vec(inner) = ty {
                 self.emit_vec_impls(inner);
+            }
+            if let Type::Array(inner, len) = ty {
+                self.emit_array_impls(inner, *len, &c_type_name(ty));
             }
             if let Type::Map(k, v) = ty {
                 self.emit_map_impls(k, v);
@@ -250,6 +256,15 @@ impl<'a> Codegen<'a> {
                     self.out,
                     "struct {} {{ {}* data; size_t len; size_t cap; }};",
                     cname, c_inner
+                )
+                .unwrap();
+            }
+            Type::Array(inner, len) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ {} data[{}]; }};",
+                    cname, c_inner, len
                 )
                 .unwrap();
             }
@@ -507,6 +522,44 @@ impl<'a> Codegen<'a> {
                 writeln!(self.out, "        }}").unwrap();
                 writeln!(self.out, "    }}").unwrap();
                 writeln!(self.out, "    return out;\n}}").unwrap();
+            }
+            Type::Array(inner, len) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(self.out, "    (void)p;").unwrap();
+                if !inner_copy {
+                    writeln!(self.out, "    if (!p) return;").unwrap();
+                    writeln!(self.out, "    for (size_t i = 0; i < {}; i++) {{", len).unwrap();
+                    writeln!(
+                        self.out,
+                        "        {};",
+                        self.c_drop_stmt(inner, "&p->data[i]")
+                    )
+                    .unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+                writeln!(self.out, "}}").unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{",
+                    cname, cname, cname
+                )
+                .unwrap();
+                if inner_copy {
+                    writeln!(self.out, "    return *p;\n}}").unwrap();
+                } else {
+                    writeln!(self.out, "    {} out;", cname).unwrap();
+                    writeln!(self.out, "    for (size_t i = 0; i < {}; i++) {{", len).unwrap();
+                    writeln!(
+                        self.out,
+                        "        out.data[i] = {};",
+                        self.c_clone_expr(inner, "&p->data[i]")
+                    )
+                    .unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                    writeln!(self.out, "    return out;\n}}").unwrap();
+                }
             }
             Type::Map(k, v) => {
                 let ck = c_type_name(k);
@@ -766,6 +819,18 @@ impl<'a> Codegen<'a> {
             vname, vname, c_inner
         )
         .unwrap();
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* v, int64_t idx);",
+            c_inner, vname, vname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* v, int64_t idx);",
+            c_inner, vname, vname
+        )
+        .unwrap();
         if self.has_option(inner) {
             let opt_name = format!("El_Option__{}", mangle_type(inner));
             writeln!(self.out, "static inline {} {}_pop({}* v);", opt_name, vname, vname).unwrap();
@@ -782,6 +847,38 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
+    }
+
+    fn emit_array_decls(&mut self, inner: &Type, _len: usize, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* a, int64_t idx);",
+            c_inner, cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* a, int64_t idx);",
+            c_inner, cname, cname
+        )
+        .unwrap();
+    }
+
+    fn emit_array_impls(&mut self, inner: &Type, len: usize, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* a, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= {}) el_panic(\"array index out of bounds\");\n    return &a->data[idx];\n}}",
+            c_inner, cname, cname, len
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* a, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= {}) el_panic(\"array index out of bounds\");\n    return &a->data[idx];\n}}",
+            c_inner, cname, cname, len
+        )
+        .unwrap();
     }
 
     fn emit_vec_impls(&mut self, inner: &Type) {
@@ -839,6 +936,18 @@ impl<'a> Codegen<'a> {
         }
         writeln!(self.out, "    v->data[idx] = item;\n    return el_nil();\n}}").unwrap();
 
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) el_panic(\"vec index out of bounds\");\n    return &v->data[idx];\n}}",
+            c_inner, vname, vname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) el_panic(\"vec index out of bounds\");\n    return &v->data[idx];\n}}",
+            c_inner, vname, vname
+        )
+        .unwrap();
         if self.has_option(inner) {
             let opt_name = format!("El_Option__{}", mangle_type(inner));
             writeln!(
@@ -948,6 +1057,18 @@ impl<'a> Codegen<'a> {
             self.out,
             "static inline int64_t {}_len(const {}* m);",
             mname, mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* m, const {}* key);",
+            c_type_name(v), mname, mname, ck
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* m, const {}* key);",
+            c_type_name(v), mname, mname, ck
         )
         .unwrap();
         if self.has_option(v) {
@@ -1066,6 +1187,30 @@ impl<'a> Codegen<'a> {
         )
         .unwrap();
 
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* m, const {}* key) {{\n    if (m->len == 0) el_panic(\"map key not found\");\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return &m->vals[idx];\n        idx = (idx + 1) & mask;\n    }}\n    el_panic(\"map key not found\");\n    return NULL;\n}}",
+            cv,
+            mname,
+            mname,
+            ck,
+            Self::key_hash_expr(k, "key"),
+            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* m, const {}* key) {{\n    if (m->len == 0) el_panic(\"map key not found\");\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return &m->vals[idx];\n        idx = (idx + 1) & mask;\n    }}\n    el_panic(\"map key not found\");\n    return NULL;\n}}",
+            cv,
+            mname,
+            mname,
+            ck,
+            Self::key_hash_expr(k, "key"),
+            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+        )
+        .unwrap();
+
         if self.has_option(v) {
             let opt_name = format!("El_Option__{}", mangle_type(v));
             writeln!(
@@ -1174,6 +1319,18 @@ impl<'a> Codegen<'a> {
                     "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}",
                     cname,
                     cname,
+                    self.c_debug_into_stmt(inner, "out", "&p->data[i]")
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Array(inner, len) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < {}; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}",
+                    cname,
+                    cname,
+                    len,
                     self.c_debug_into_stmt(inner, "out", "&p->data[i]")
                 )
                 .unwrap();
@@ -1373,7 +1530,13 @@ impl<'a> Codegen<'a> {
             Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
-            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::Adt { .. } => {
                 format!("{}_drop({})", c_type_name(ty), ptr_expr)
             }
             Type::Param(_) | Type::Var(_) => unreachable!(),
@@ -1388,7 +1551,13 @@ impl<'a> Codegen<'a> {
             Type::Nil | Type::Never => format!("el_debug_append_nil({})", out_ptr),
             Type::String => format!("el_debug_append_string({}, {})", out_ptr, val_ptr),
             Type::WaitGroup => format!("el_string_push_cstr({}, \"<WaitGroup>\")", out_ptr),
-            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::Adt { .. } => {
                 format!("{}_debug_into({}, {})", c_type_name(ty), out_ptr, val_ptr)
             }
             Type::Param(_) | Type::Var(_) => unreachable!(),
@@ -1403,7 +1572,13 @@ impl<'a> Codegen<'a> {
             Type::Nil | Type::Never => format!("el_debug_nil({})", val_ptr),
             Type::String => format!("el_debug_string({})", val_ptr),
             Type::WaitGroup => format!("el_debug_wg({})", val_ptr),
-            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::Adt { .. } => {
                 format!("{}_debug({})", c_type_name(ty), val_ptr)
             }
             Type::Param(_) | Type::Var(_) => unreachable!(),
@@ -1415,7 +1590,13 @@ impl<'a> Codegen<'a> {
             Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
-            Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::Adt { .. } => {
                 format!("{}_clone({})", c_type_name(ty), ptr_expr)
             }
             Type::Param(_) | Type::Var(_) => unreachable!(),
@@ -1721,10 +1902,11 @@ impl<'a> Codegen<'a> {
             CheckedStmt::Assign {
                 target_id,
                 root_mode,
-                fields,
+                steps,
                 value,
                 pre_drop,
                 pre_drop_field,
+                map_assign,
                 ..
             } => {
                 let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
@@ -1735,35 +1917,155 @@ impl<'a> Codegen<'a> {
                 Self::indent(buf, depth);
                 writeln!(buf, "{} {} = {};", c_type_name(&value.ty), tmp, val).unwrap();
 
-                let mut target_val = if *root_mode == ParamMode::Owned {
-                    format!("v_{}", target_id.0)
-                } else {
-                    format!("(*v_{})", target_id.0)
-                };
-                for step in fields {
-                    target_val = format!("{}.f{}", target_val, step.field_idx);
-                }
-                let target_ptr = if fields.is_empty() && *root_mode != ParamMode::Owned {
-                    format!("v_{}", target_id.0)
-                } else {
-                    format!("&({})", target_val)
-                };
-
-                if let Some(d) = pre_drop {
-                    self.emit_drops(std::slice::from_ref(d), drop_flags, ret_sink, buf, depth);
-                }
-                if let Some(fty) = pre_drop_field {
-                    let dstmt = self.c_drop_stmt(fty, &target_ptr);
-                    if !dstmt.is_empty() {
+                if steps.is_empty() {
+                    let target_val = if *root_mode == ParamMode::Owned {
+                        format!("v_{}", target_id.0)
+                    } else {
+                        format!("(*v_{})", target_id.0)
+                    };
+                    let target_ptr = if *root_mode != ParamMode::Owned {
+                        format!("v_{}", target_id.0)
+                    } else {
+                        format!("&v_{}", target_id.0)
+                    };
+                    if let Some(d) = pre_drop {
+                        self.emit_drops(std::slice::from_ref(d), drop_flags, ret_sink, buf, depth);
+                    }
+                    if let Some(fty) = pre_drop_field {
+                        let dstmt = self.c_drop_stmt(fty, &target_ptr);
+                        if !dstmt.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", dstmt).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} = {};", target_val, tmp).unwrap();
+                    if *root_mode == ParamMode::Owned && drop_flags.contains(target_id) {
                         Self::indent(buf, depth);
-                        writeln!(buf, "{};", dstmt).unwrap();
+                        writeln!(buf, "v_{}__moved = false;", target_id.0).unwrap();
+                    }
+                    return false;
+                }
+
+                let temp_mark = self.active_temps.len();
+                if !self.prog.env.is_copy(&value.ty) {
+                    self.active_temps.push((tmp.clone(), value.ty.clone()));
+                }
+                let mut post_drops: Vec<(String, Type)> = Vec::new();
+                let mut cur_ptr = if *root_mode == ParamMode::Owned {
+                    format!("&v_{}", target_id.0)
+                } else {
+                    format!("v_{}", target_id.0)
+                };
+                let step_end = if *map_assign { steps.len() - 1 } else { steps.len() };
+                for step in &steps[..step_end] {
+                    match step {
+                        CheckedPlaceStep::Field { field_idx, .. } => {
+                            cur_ptr = format!("(&(({})->f{}))", cur_ptr, field_idx);
+                        }
+                        CheckedPlaceStep::Index {
+                            index,
+                            index_borrow,
+                            index_drop_temp,
+                            kind,
+                            container_ty,
+                            ..
+                        } => {
+                            let idx_arg = if *kind == IndexKind::Map {
+                                let kptr = self.emit_borrowed_operand(
+                                    index,
+                                    *index_borrow,
+                                    *index_drop_temp,
+                                    drop_flags,
+                                    ret_sink,
+                                    buf,
+                                    depth,
+                                    &mut post_drops,
+                                );
+                                if expr_diverges(index) {
+                                    self.active_temps.truncate(temp_mark);
+                                    return true;
+                                }
+                                if *index_drop_temp && !self.prog.env.is_copy(&index.ty) {
+                                    if let Some(pair) = post_drops.last() {
+                                        self.active_temps.push(pair.clone());
+                                    }
+                                }
+                                kptr
+                            } else {
+                                let iv = self.emit_expr(index, drop_flags, ret_sink, buf, depth);
+                                if expr_diverges(index) {
+                                    self.active_temps.truncate(temp_mark);
+                                    return true;
+                                }
+                                iv
+                            };
+                            cur_ptr = format!("{}_ptr_mut({}, {})", c_type_name(container_ty), cur_ptr, idx_arg);
+                        }
                     }
                 }
-                Self::indent(buf, depth);
-                writeln!(buf, "{} = {};", target_val, tmp).unwrap();
-                if fields.is_empty() && *root_mode == ParamMode::Owned && drop_flags.contains(target_id) {
+
+                if *map_assign {
+                    let CheckedPlaceStep::Index {
+                        index,
+                        index_borrow,
+                        index_drop_temp,
+                        container_ty,
+                        ..
+                    } = &steps[steps.len() - 1]
+                    else {
+                        unreachable!();
+                    };
+                    let Type::Map(k_ty, _) = container_ty else {
+                        unreachable!();
+                    };
+                    let key_ptr = self.emit_borrowed_operand(
+                        index,
+                        *index_borrow,
+                        *index_drop_temp,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        &mut post_drops,
+                    );
+                    self.active_temps.truncate(temp_mark);
+                    if expr_diverges(index) {
+                        return true;
+                    }
+                    let owned_key = self.c_clone_expr(k_ty, &key_ptr);
                     Self::indent(buf, depth);
-                    writeln!(buf, "v_{}__moved = false;", target_id.0).unwrap();
+                    writeln!(
+                        buf,
+                        "{}_set({}, {}, {});",
+                        c_type_name(container_ty),
+                        cur_ptr,
+                        owned_key,
+                        tmp
+                    )
+                    .unwrap();
+                } else {
+                    self.active_temps.truncate(temp_mark);
+                    let slot_ptr = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", c_type_name(&value.ty), slot_ptr, cur_ptr).unwrap();
+                    if let Some(fty) = pre_drop_field {
+                        let dstmt = self.c_drop_stmt(fty, &slot_ptr);
+                        if !dstmt.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", dstmt).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth);
+                    writeln!(buf, "*{} = {};", slot_ptr, tmp).unwrap();
+                }
+
+                for (tname, tty) in post_drops {
+                    let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+                    if !d.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", d).unwrap();
+                    }
                 }
                 false
             }
@@ -1819,6 +2121,7 @@ impl<'a> Codegen<'a> {
                 elem_ty,
                 iter,
                 borrowed,
+                array_len,
                 iter_id,
                 idx_id,
                 body,
@@ -1828,6 +2131,7 @@ impl<'a> Codegen<'a> {
             } => {
                 let elem_cty = c_type_name(elem_ty);
                 if *borrowed {
+                    let mut place_drops = Vec::new();
                     let vec_ptr = if let Some(tid) = iter_id {
                         let ival = self.emit_expr(iter, drop_flags, ret_sink, buf, depth);
                         if expr_diverges(iter) {
@@ -1837,20 +2141,52 @@ impl<'a> Codegen<'a> {
                         writeln!(buf, "{} v_{} = {};", c_type_name(&iter.ty), tid.0, ival).unwrap();
                         format!("&v_{}", tid.0)
                     } else {
-                        Self::place_ptr_expr(iter).expect("borrowed for place")
+                        let mut diverged = false;
+                        let ptr = self
+                            .emit_place_ptr(
+                                iter,
+                                false,
+                                drop_flags,
+                                ret_sink,
+                                buf,
+                                depth,
+                                &mut place_drops,
+                                &mut diverged,
+                            )
+                            .expect("borrowed for place");
+                        if diverged {
+                            return true;
+                        }
+                        ptr
                     };
                     let vp = self.fresh_tmp();
                     let iv = self.fresh_tmp();
                     Self::indent(buf, depth);
                     writeln!(buf, "const {}* {} = {};", c_type_name(&iter.ty), vp, vec_ptr)
                         .unwrap();
+                    for (tname, tty) in place_drops {
+                        let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+                        if !d.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", d).unwrap();
+                        }
+                    }
                     Self::indent(buf, depth);
-                    writeln!(
-                        buf,
-                        "for (size_t {} = 0; {} < {}->len; {}++) {{",
-                        iv, iv, vp, iv
-                    )
-                    .unwrap();
+                    if let Some(alen) = array_len {
+                        writeln!(
+                            buf,
+                            "for (size_t {} = 0; {} < {}; {}++) {{",
+                            iv, iv, alen, iv
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            buf,
+                            "for (size_t {} = 0; {} < {}->len; {}++) {{",
+                            iv, iv, vp, iv
+                        )
+                        .unwrap();
+                    }
                     Self::indent(buf, depth + 1);
                     if *var_mode == ParamMode::Ref {
                         writeln!(
@@ -2137,30 +2473,16 @@ impl<'a> Codegen<'a> {
                 field_idx,
                 drop_temp_target,
                 ..
-            } => {
-                if let Some(val) = Self::place_val_expr(expr) {
-                    return val;
-                }
-                let tval = self.emit_expr(target, drop_flags, ret_sink, buf, depth);
-                if expr_diverges(target) {
-                    return "el_nil()".into();
-                }
-                let ttmp = self.fresh_tmp();
-                Self::indent(buf, depth);
-                writeln!(buf, "{} {} = {};", c_type_name(&target.ty), ttmp, tval).unwrap();
-                let res = self.fresh_tmp();
-                Self::indent(buf, depth);
-                writeln!(buf, "{} {} = {}.f{};", c_type_name(&expr.ty), res, ttmp, field_idx)
-                    .unwrap();
-                if *drop_temp_target && !self.prog.env.is_copy(&target.ty) {
-                    let dstmt = self.c_drop_stmt(&target.ty, &format!("&{}", ttmp));
-                    if !dstmt.is_empty() {
-                        Self::indent(buf, depth);
-                        writeln!(buf, "{};", dstmt).unwrap();
-                    }
-                }
-                res
-            }
+            } => self.emit_field_access_expr(
+                expr,
+                target,
+                *field_idx,
+                *drop_temp_target,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+            ),
             CheckedExprKind::Constructor {
                 type_name,
                 type_args,
@@ -2398,34 +2720,395 @@ impl<'a> Codegen<'a> {
                 writeln!(buf, "{} {} = {{ {} }};", tname, res_var, st_var).unwrap();
                 res_var
             }
+            CheckedExprKind::ArrayLit { elems, .. } => {
+                self.emit_array_lit_expr(&expr.ty, elems, drop_flags, ret_sink, buf, depth)
+            }
+            CheckedExprKind::ArrayRepeat { value, len, .. } => {
+                self.emit_array_repeat_expr(&expr.ty, value, *len, drop_flags, ret_sink, buf, depth)
+            }
+            CheckedExprKind::Index {
+                target,
+                index,
+                index_borrow,
+                index_drop_temp,
+                kind,
+                drop_temp_target,
+            } => self.emit_index_expr(
+                expr,
+                target,
+                index,
+                *index_borrow,
+                *index_drop_temp,
+                *kind,
+                *drop_temp_target,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+            ),
         }
     }
 
-    fn place_val_expr(expr: &CheckedExpr) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_field_access_expr(
+        &mut self,
+        expr: &CheckedExpr,
+        target: &CheckedExpr,
+        field_idx: usize,
+        drop_temp_target: bool,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        if !drop_temp_target {
+            let temp_mark = self.active_temps.len();
+            let mut post_drops = Vec::new();
+            let mut diverged = false;
+            if let Some(ptr) = self.emit_place_ptr(
+                expr,
+                false,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                &mut post_drops,
+                &mut diverged,
+            ) {
+                self.active_temps.truncate(temp_mark);
+                if post_drops.is_empty() {
+                    return format!("(*({}))", ptr);
+                }
+                let res = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = *({});", c_type_name(&expr.ty), res, ptr).unwrap();
+                for (tmp, ty) in post_drops.into_iter().rev() {
+                    let dstmt = self.c_drop_stmt(&ty, &format!("&{}", tmp));
+                    if !dstmt.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", dstmt).unwrap();
+                    }
+                }
+                return res;
+            }
+            self.active_temps.truncate(temp_mark);
+            if diverged {
+                return "el_nil()".into();
+            }
+        }
+        let tval = self.emit_expr(target, drop_flags, ret_sink, buf, depth);
+        if expr_diverges(target) {
+            return "el_nil()".into();
+        }
+        let ttmp = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {};", c_type_name(&target.ty), ttmp, tval).unwrap();
+        let res = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {}.f{};", c_type_name(&expr.ty), res, ttmp, field_idx).unwrap();
+        if drop_temp_target && !self.prog.env.is_copy(&target.ty) {
+            let dstmt = self.c_drop_stmt(&target.ty, &format!("&{}", ttmp));
+            if !dstmt.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", dstmt).unwrap();
+            }
+        }
+        res
+    }
+
+    fn emit_array_lit_expr(
+        &mut self,
+        ty: &Type,
+        elems: &[CheckedExpr],
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let temp_mark = self.active_temps.len();
+        let mut elem_vals = Vec::with_capacity(elems.len());
+        for e in elems {
+            let val = self.emit_expr(e, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(e) {
+                self.active_temps.truncate(temp_mark);
+                return "el_nil()".into();
+            }
+            if !self.prog.env.is_copy(&e.ty) {
+                let tmp = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&e.ty), tmp, val).unwrap();
+                self.active_temps.push((tmp.clone(), e.ty.clone()));
+                elem_vals.push(tmp);
+            } else {
+                elem_vals.push(val);
+            }
+        }
+        self.active_temps.truncate(temp_mark);
+        let res = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(
+            buf,
+            "{} {} = {{ .data = {{ {} }} }};",
+            c_type_name(ty),
+            res,
+            elem_vals.join(", ")
+        )
+        .unwrap();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_array_repeat_expr(
+        &mut self,
+        ty: &Type,
+        value: &CheckedExpr,
+        len: usize,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
+        if expr_diverges(value) {
+            return "el_nil()".into();
+        }
+        let val_tmp = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {};", c_type_name(&value.ty), val_tmp, val).unwrap();
+        let res = self.fresh_tmp();
+        let idx = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {};", c_type_name(ty), res).unwrap();
+        Self::indent(buf, depth);
+        writeln!(buf, "for (size_t {} = 0; {} < {}; {}++) {{", idx, idx, len, idx).unwrap();
+        Self::indent(buf, depth + 1);
+        writeln!(buf, "{}.data[{}] = {};", res, idx, val_tmp).unwrap();
+        Self::indent(buf, depth);
+        writeln!(buf, "}}").unwrap();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_index_expr(
+        &mut self,
+        expr: &CheckedExpr,
+        target: &CheckedExpr,
+        index: &CheckedExpr,
+        index_borrow: Option<ArgPassMode>,
+        index_drop_temp: bool,
+        kind: IndexKind,
+        drop_temp_target: bool,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        if kind != IndexKind::StringByte && !drop_temp_target {
+            let temp_mark = self.active_temps.len();
+            let mut post_drops = Vec::new();
+            let mut diverged = false;
+            if let Some(ptr) = self.emit_place_ptr(
+                expr,
+                false,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                &mut post_drops,
+                &mut diverged,
+            ) {
+                self.active_temps.truncate(temp_mark);
+                if post_drops.is_empty() {
+                    return format!("(*({}))", ptr);
+                }
+                let res = self.fresh_tmp();
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = *({});", c_type_name(&expr.ty), res, ptr).unwrap();
+                for (tmp, ty) in post_drops.into_iter().rev() {
+                    let dstmt = self.c_drop_stmt(&ty, &format!("&{}", tmp));
+                    if !dstmt.is_empty() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{};", dstmt).unwrap();
+                    }
+                }
+                return res;
+            }
+            self.active_temps.truncate(temp_mark);
+            if diverged {
+                return "el_nil()".into();
+            }
+        }
+        let temp_mark = self.active_temps.len();
+        let mut post_drops = Vec::new();
+        let target_mode = if drop_temp_target {
+            Some(ArgPassMode::TempBorrow)
+        } else {
+            Some(ArgPassMode::BorrowRef)
+        };
+        let tptr = self.emit_borrowed_operand(
+            target,
+            target_mode,
+            drop_temp_target,
+            drop_flags,
+            ret_sink,
+            buf,
+            depth,
+            &mut post_drops,
+        );
+        if expr_diverges(target) {
+            self.active_temps.truncate(temp_mark);
+            return "el_nil()".into();
+        }
+        if drop_temp_target && !self.prog.env.is_copy(&target.ty) {
+            if let Some(pair) = post_drops.last() {
+                self.active_temps.push(pair.clone());
+            }
+        }
+        let res = self.fresh_tmp();
+        if kind == IndexKind::StringByte {
+            let ival = self.emit_expr(index, drop_flags, ret_sink, buf, depth);
+            self.active_temps.truncate(temp_mark);
+            if expr_diverges(index) {
+                return "el_nil()".into();
+            }
+            Self::indent(buf, depth);
+            writeln!(
+                buf,
+                "int64_t {} = el_string_byte_at_checked({}, {});",
+                res, tptr, ival
+            )
+            .unwrap();
+        } else {
+            let idx_arg = if kind == IndexKind::Map {
+                let kptr = self.emit_borrowed_operand(
+                    index,
+                    index_borrow,
+                    index_drop_temp,
+                    drop_flags,
+                    ret_sink,
+                    buf,
+                    depth,
+                    &mut post_drops,
+                );
+                if expr_diverges(index) {
+                    self.active_temps.truncate(temp_mark);
+                    return "el_nil()".into();
+                }
+                kptr
+            } else {
+                let iv = self.emit_expr(index, drop_flags, ret_sink, buf, depth);
+                if expr_diverges(index) {
+                    self.active_temps.truncate(temp_mark);
+                    return "el_nil()".into();
+                }
+                iv
+            };
+            self.active_temps.truncate(temp_mark);
+            Self::indent(buf, depth);
+            writeln!(
+                buf,
+                "{} {} = *({}_ptr_const({}, {}));",
+                c_type_name(&expr.ty),
+                res,
+                c_type_name(&target.ty),
+                tptr,
+                idx_arg
+            )
+            .unwrap();
+        }
+        for (tmp, ty) in post_drops.into_iter().rev() {
+            let dstmt = self.c_drop_stmt(&ty, &format!("&{}", tmp));
+            if !dstmt.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", dstmt).unwrap();
+            }
+        }
+        res
+    }
+
+    fn emit_place_ptr(
+        &mut self,
+        expr: &CheckedExpr,
+        mutable: bool,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+        post_drops: &mut Vec<(String, Type)>,
+        diverged: &mut bool,
+    ) -> Option<String> {
         match &expr.kind {
-            CheckedExprKind::Var { id, mode, .. } => match mode {
-                ParamMode::Owned => Some(format!("v_{}", id.0)),
-                ParamMode::Ref | ParamMode::Mut => Some(format!("(*v_{})", id.0)),
-            },
+            CheckedExprKind::Var { id, mode, .. } => Some(match mode {
+                ParamMode::Owned => format!("&v_{}", id.0),
+                ParamMode::Ref | ParamMode::Mut => format!("v_{}", id.0),
+            }),
             CheckedExprKind::FieldAccess {
                 target, field_idx, ..
             } => {
-                let base = Self::place_val_expr(target)?;
-                Some(format!("{}.f{}", base, field_idx))
+                let base = self.emit_place_ptr(
+                    target,
+                    mutable,
+                    drop_flags,
+                    ret_sink,
+                    buf,
+                    depth,
+                    post_drops,
+                    diverged,
+                )?;
+                Some(format!("(&(({})->f{}))", base, field_idx))
             }
-            _ => None,
-        }
-    }
-
-    fn place_ptr_expr(expr: &CheckedExpr) -> Option<String> {
-        match &expr.kind {
-            CheckedExprKind::Var { id, mode, .. } => match mode {
-                ParamMode::Owned => Some(format!("&v_{}", id.0)),
-                ParamMode::Ref | ParamMode::Mut => Some(format!("v_{}", id.0)),
-            },
-            CheckedExprKind::FieldAccess { .. } => {
-                let val = Self::place_val_expr(expr)?;
-                Some(format!("&({})", val))
+            CheckedExprKind::Index {
+                target,
+                index,
+                index_borrow,
+                index_drop_temp,
+                kind,
+                ..
+            } => {
+                if *kind == IndexKind::StringByte {
+                    return None;
+                }
+                let base = self.emit_place_ptr(
+                    target,
+                    mutable,
+                    drop_flags,
+                    ret_sink,
+                    buf,
+                    depth,
+                    post_drops,
+                    diverged,
+                )?;
+                let idx_arg = if *kind == IndexKind::Map {
+                    let kptr = self.emit_borrowed_operand(
+                        index,
+                        *index_borrow,
+                        *index_drop_temp,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        post_drops,
+                    );
+                    if expr_diverges(index) {
+                        *diverged = true;
+                        return None;
+                    }
+                    if *index_drop_temp && !self.prog.env.is_copy(&index.ty) {
+                        if let Some(pair) = post_drops.last() {
+                            self.active_temps.push(pair.clone());
+                        }
+                    }
+                    kptr
+                } else {
+                    let iv = self.emit_expr(index, drop_flags, ret_sink, buf, depth);
+                    if expr_diverges(index) {
+                        *diverged = true;
+                        return None;
+                    }
+                    iv
+                };
+                let suffix = if mutable { "ptr_mut" } else { "ptr_const" };
+                Some(format!("{}_{}({}, {})", c_type_name(&target.ty), suffix, base, idx_arg))
             }
             _ => None,
         }
@@ -2443,8 +3126,21 @@ impl<'a> Codegen<'a> {
         post_drops: &mut Vec<(String, Type)>,
     ) -> String {
         if borrow == Some(ArgPassMode::BorrowRef) {
-            if let Some(ptr) = Self::place_ptr_expr(expr) {
+            let mut diverged = false;
+            if let Some(ptr) = self.emit_place_ptr(
+                expr,
+                false,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                post_drops,
+                &mut diverged,
+            ) {
                 return ptr;
+            }
+            if diverged {
+                return "NULL".into();
             }
         }
         let val = self.emit_expr(expr, drop_flags, ret_sink, buf, depth);
@@ -2516,7 +3212,22 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 ArgPassMode::BorrowRef => {
-                    let ptr = Self::place_ptr_expr(&a.expr).expect("BorrowRef must be place");
+                    let mut diverged = false;
+                    let ptr = self.emit_place_ptr(
+                        &a.expr,
+                        false,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        &mut post_drops,
+                        &mut diverged,
+                    );
+                    if diverged {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    let ptr = ptr.expect("BorrowRef must be place");
                     if a.deref_box {
                         let Type::Box(inner) = &a.expr.ty else {
                             unreachable!();
@@ -2527,7 +3238,22 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 ArgPassMode::BorrowMut => {
-                    let ptr = Self::place_ptr_expr(&a.expr).expect("BorrowMut must be place");
+                    let mut diverged = false;
+                    let ptr = self.emit_place_ptr(
+                        &a.expr,
+                        true,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        &mut post_drops,
+                        &mut diverged,
+                    );
+                    if diverged {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    let ptr = ptr.expect("BorrowMut must be place");
                     if a.deref_box {
                         let Type::Box(inner) = &a.expr.ty else {
                             unreachable!();
@@ -2821,13 +3547,29 @@ impl<'a> Codegen<'a> {
         buf: &mut String,
         depth: usize,
     ) -> String {
+        let mut place_drops: Vec<(String, Type)> = Vec::new();
         let mut temp_scrut_drop: Option<(String, Type)> = None;
+        let temp_mark = self.active_temps.len();
         let scrut_expr = if scrutinee_borrowed {
-            if let Some(ptr) = Self::place_ptr_expr(scrutinee) {
+            let mut diverged = false;
+            if let Some(ptr) = self.emit_place_ptr(
+                scrutinee,
+                false,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                &mut place_drops,
+                &mut diverged,
+            ) {
                 ptr
+            } else if diverged {
+                self.active_temps.truncate(temp_mark);
+                return "el_nil()".into();
             } else {
                 let val = self.emit_expr(scrutinee, drop_flags, ret_sink, buf, depth);
                 if expr_diverges(scrutinee) {
+                    self.active_temps.truncate(temp_mark);
                     return "el_nil()".into();
                 }
                 let tmp = self.fresh_tmp();
@@ -2849,7 +3591,6 @@ impl<'a> Codegen<'a> {
             tmp
         };
 
-        let temp_mark = self.active_temps.len();
         if let Some((tname, tty)) = &temp_scrut_drop {
             self.active_temps.push((tname.clone(), tty.clone()));
         }
@@ -2894,6 +3635,13 @@ impl<'a> Codegen<'a> {
         self.active_temps.truncate(temp_mark);
 
         if let Some((tname, tty)) = temp_scrut_drop {
+            let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+            if !d.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", d).unwrap();
+            }
+        }
+        for (tname, tty) in place_drops {
             let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
             if !d.is_empty() {
                 Self::indent(buf, depth);

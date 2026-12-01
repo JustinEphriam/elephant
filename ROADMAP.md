@@ -15,7 +15,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Add a `!` / `Never` diverging type so diverging expressions unify with any branch type.
 - [x] **Error propagation (`?` or `try`)**
   - Concise propagation for `Result(ok, err)` and `Option(a)` to avoid nested `case` pyramids.
-- [ ] **Direct indexing, container place borrows & fixed-size stack arrays**
+- [x] **Direct indexing, container place borrows & fixed-size stack arrays**
   - Indexed reads/writes (`v[i]`, `s[i]`) and fixed-size arrays (`[T; N]`) to eliminate helper wrappers (`vec_get_int`, `byte_at_or`) in hot loops and compiler code.
   - Container place borrows (`&v[i]`, `mut v[i]`, `case &m[&k]`) checked under the same freezing and aliasing rules as record fields, eliminating most `vec.get_clone` / `map.get_clone` calls.
 - [ ] **Borrow-only second-class views (`StrView`, `Slice(a)`)**

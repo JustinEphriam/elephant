@@ -527,16 +527,37 @@ impl<'a> Rewriter<'a> {
         }
     }
 
+    fn rewrite_array_len(&self, len: &ArrayLen) -> Result<ArrayLen, String> {
+        match len {
+            ArrayLen::Int(n) => Ok(ArrayLen::Int(*n)),
+            ArrayLen::Const { module, name, span } => {
+                let resolved = self
+                    .resolve_const_name(module, name, *span)?
+                    .unwrap_or_else(|| name.clone());
+                Ok(ArrayLen::Const {
+                    module: None,
+                    name: resolved,
+                    span: *span,
+                })
+            }
+        }
+    }
+
     fn rewrite_type_expr(&self, te: &TypeExpr) -> Result<TypeExpr, String> {
-        let name = self.resolve_type_name(te)?;
         let mut args = Vec::with_capacity(te.args.len());
         for a in &te.args {
             args.push(self.rewrite_type_expr(a)?);
         }
+        let (name, array_len) = if let Some(alen) = &te.array_len {
+            (te.name.clone(), Some(self.rewrite_array_len(alen)?))
+        } else {
+            (self.resolve_type_name(te)?, None)
+        };
         Ok(TypeExpr {
             module: None,
             name,
             args,
+            array_len,
             span: te.span,
         })
     }
@@ -661,11 +682,26 @@ impl<'a> Rewriter<'a> {
                 target,
                 value,
                 span,
-            } => Ok(Stmt::Assign {
-                target: target.clone(),
-                value: self.rewrite_expr(value)?,
-                span: *span,
-            }),
+            } => {
+                let mut rsteps = Vec::with_capacity(target.steps.len());
+                for step in &target.steps {
+                    match step {
+                        PlaceStep::Field(f) => rsteps.push(PlaceStep::Field(f.clone())),
+                        PlaceStep::Index(idx) => {
+                            rsteps.push(PlaceStep::Index(self.rewrite_expr(idx)?));
+                        }
+                    }
+                }
+                Ok(Stmt::Assign {
+                    target: AssignTarget {
+                        root: target.root.clone(),
+                        steps: rsteps,
+                        span: target.span,
+                    },
+                    value: self.rewrite_expr(value)?,
+                    span: *span,
+                })
+            }
             Stmt::While { cond, body, span } => Ok(Stmt::While {
                 cond: self.rewrite_expr(cond)?,
                 body: self.rewrite_block(body)?,
@@ -724,6 +760,21 @@ impl<'a> Rewriter<'a> {
                 }
                 ExprKind::StringInterp(rparts)
             }
+            ExprKind::ArrayLit(elems) => {
+                let mut relems = Vec::with_capacity(elems.len());
+                for e in elems {
+                    relems.push(self.rewrite_expr(e)?);
+                }
+                ExprKind::ArrayLit(relems)
+            }
+            ExprKind::ArrayRepeat { value, len } => ExprKind::ArrayRepeat {
+                value: Box::new(self.rewrite_expr(value)?),
+                len: self.rewrite_array_len(len)?,
+            },
+            ExprKind::Index { target, index } => ExprKind::Index {
+                target: Box::new(self.rewrite_expr(target)?),
+                index: Box::new(self.rewrite_expr(index)?),
+            },
             ExprKind::Var(v) => {
                 if !self.is_local(v) {
                     if let Some((_, mangled)) = self.packages[self.current_pkg].consts.get(v) {
@@ -985,10 +1036,19 @@ fn shift_module_spans(m: &mut Module, off: usize) {
     }
 }
 
+fn shift_array_len_spans(len: &mut ArrayLen, off: usize) {
+    if let ArrayLen::Const { span, .. } = len {
+        shift_span(span, off);
+    }
+}
+
 fn shift_type_expr_spans(te: &mut TypeExpr, off: usize) {
     shift_span(&mut te.span, off);
     for a in &mut te.args {
         shift_type_expr_spans(a, off);
+    }
+    if let Some(alen) = &mut te.array_len {
+        shift_array_len_spans(alen, off);
     }
 }
 
@@ -1005,6 +1065,11 @@ fn shift_block_spans(b: &mut Block, off: usize) {
             }
             Stmt::Assign { target, value, span } => {
                 shift_span(&mut target.span, off);
+                for step in &mut target.steps {
+                    if let PlaceStep::Index(idx) = step {
+                        shift_expr_spans(idx, off);
+                    }
+                }
                 shift_span(span, off);
                 shift_expr_spans(value, off);
             }
@@ -1099,6 +1164,19 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
                     shift_expr_spans(e, off);
                 }
             }
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                shift_expr_spans(e, off);
+            }
+        }
+        ExprKind::ArrayRepeat { value, len } => {
+            shift_expr_spans(value, off);
+            shift_array_len_spans(len, off);
+        }
+        ExprKind::Index { target, index } => {
+            shift_expr_spans(target, off);
+            shift_expr_spans(index, off);
         }
         _ => {}
     }

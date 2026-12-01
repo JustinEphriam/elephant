@@ -25,7 +25,7 @@ syn match elephantNumber "\v<\d[0-9_]*>"
 syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*>"
 
 syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&+\-*/%!=<>?]"
-syn match elephantDelimiter "[{}()\[\],:.]"
+syn match elephantDelimiter "[{}()\[\],:.;]"
 
 syn match  elephantEscape contained "\\[ntr\\\"{}]"
 syn region elephantString start=+"+ skip=+\\\\\|\\"+ end=+"+ contains=elephantEscape

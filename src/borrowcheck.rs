@@ -47,6 +47,23 @@ pub struct CheckedBlock {
 }
 
 #[derive(Debug, Clone)]
+pub enum CheckedPlaceStep {
+    Field {
+        field_idx: usize,
+        field_name: String,
+        field_ty: Type,
+    },
+    Index {
+        index: Box<CheckedExpr>,
+        index_borrow: Option<ArgPassMode>,
+        index_drop_temp: bool,
+        kind: IndexKind,
+        container_ty: Type,
+        elem_ty: Type,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum CheckedStmt {
     Let {
         id: VarId,
@@ -60,10 +77,11 @@ pub enum CheckedStmt {
         target_id: VarId,
         target_name: String,
         root_mode: ParamMode,
-        fields: Vec<FieldStep>,
+        steps: Vec<CheckedPlaceStep>,
         value: CheckedExpr,
         pre_drop: Option<DropTarget>,
         pre_drop_field: Option<Type>,
+        map_assign: bool,
         span: Span,
     },
     While {
@@ -86,6 +104,7 @@ pub enum CheckedStmt {
         elem_ty: Type,
         iter: CheckedExpr,
         borrowed: bool,
+        array_len: Option<usize>,
         iter_id: Option<VarId>,
         idx_id: Option<VarId>,
         body: CheckedBlock,
@@ -135,6 +154,23 @@ pub enum CheckedExprKind {
     Bool(bool),
     Nil,
     String(String),
+    ArrayLit {
+        elem_ty: Type,
+        elems: Vec<CheckedExpr>,
+    },
+    ArrayRepeat {
+        elem_ty: Type,
+        value: Box<CheckedExpr>,
+        len: usize,
+    },
+    Index {
+        target: Box<CheckedExpr>,
+        index: Box<CheckedExpr>,
+        index_borrow: Option<ArgPassMode>,
+        index_drop_temp: bool,
+        kind: IndexKind,
+        drop_temp_target: bool,
+    },
     Var {
         id: VarId,
         name: String,
@@ -553,12 +589,47 @@ impl<'a> BorrowChecker<'a> {
                 target_id,
                 target_name,
                 root_mode,
-                fields,
+                steps,
                 value,
                 span,
             } => {
                 let val = self.check_expr_move(value)?;
-                if !fields.is_empty() {
+                let mut checked_steps = Vec::with_capacity(steps.len());
+                for step in steps {
+                    match step {
+                        TypedPlaceStep::Field {
+                            field_idx,
+                            field_name,
+                            field_ty,
+                        } => {
+                            checked_steps.push(CheckedPlaceStep::Field {
+                                field_idx: *field_idx,
+                                field_name: field_name.clone(),
+                                field_ty: field_ty.clone(),
+                            });
+                        }
+                        TypedPlaceStep::Index {
+                            index,
+                            index_borrow,
+                            kind,
+                            container_ty,
+                            elem_ty,
+                        } => {
+                            let idx_c = self.check_maybe_borrowed_operand(index, *index_borrow)?;
+                            let index_drop_temp = *index_borrow == Some(ArgPassMode::TempBorrow)
+                                && !self.env.is_copy(&index.ty);
+                            checked_steps.push(CheckedPlaceStep::Index {
+                                index: Box::new(idx_c),
+                                index_borrow: *index_borrow,
+                                index_drop_temp,
+                                kind: *kind,
+                                container_ty: container_ty.clone(),
+                                elem_ty: elem_ty.clone(),
+                            });
+                        }
+                    }
+                }
+                if !checked_steps.is_empty() {
                     self.ensure_var_usable(*target_id, *span)?;
                 }
                 let vs = self.vars.get_mut(target_id).unwrap();
@@ -605,9 +676,16 @@ impl<'a> BorrowChecker<'a> {
                     ));
                 }
 
+                let map_assign = matches!(
+                    checked_steps.last(),
+                    Some(CheckedPlaceStep::Index {
+                        kind: IndexKind::Map,
+                        ..
+                    })
+                );
                 let mut pre_drop = None;
                 let mut pre_drop_field = None;
-                if fields.is_empty() {
+                if checked_steps.is_empty() {
                     if *root_mode == ParamMode::Mut {
                         if !vs.is_copy {
                             pre_drop_field = Some(vs.ty.clone());
@@ -630,8 +708,11 @@ impl<'a> BorrowChecker<'a> {
                         }
                         vs.state = OwnershipState::Owned;
                     }
-                } else {
-                    let final_ty = fields.last().unwrap().field_ty.clone();
+                } else if !map_assign {
+                    let final_ty = match checked_steps.last().unwrap() {
+                        CheckedPlaceStep::Field { field_ty, .. } => field_ty.clone(),
+                        CheckedPlaceStep::Index { elem_ty, .. } => elem_ty.clone(),
+                    };
                     if !self.env.is_copy(&final_ty) {
                         pre_drop_field = Some(final_ty);
                     }
@@ -641,10 +722,11 @@ impl<'a> BorrowChecker<'a> {
                     target_id: *target_id,
                     target_name: target_name.clone(),
                     root_mode: *root_mode,
-                    fields: fields.clone(),
+                    steps: checked_steps,
                     value: val,
                     pre_drop,
                     pre_drop_field,
+                    map_assign,
                     span: *span,
                 })
             }
@@ -711,6 +793,7 @@ impl<'a> BorrowChecker<'a> {
                 elem_ty,
                 iter,
                 borrowed,
+                array_len,
                 iter_var,
                 body,
                 span,
@@ -795,6 +878,7 @@ impl<'a> BorrowChecker<'a> {
                     elem_ty: elem_ty.clone(),
                     iter: iter_c,
                     borrowed: *borrowed,
+                    array_len: *array_len,
                     iter_id,
                     idx_id,
                     body: body_c,
@@ -979,6 +1063,71 @@ impl<'a> BorrowChecker<'a> {
             TypedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
             TypedExprKind::Nil => CheckedExprKind::Nil,
             TypedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+            TypedExprKind::ArrayLit { elem_ty, elems } => {
+                let mut celems = Vec::with_capacity(elems.len());
+                for e in elems {
+                    celems.push(self.check_expr_move(e)?);
+                }
+                CheckedExprKind::ArrayLit {
+                    elem_ty: elem_ty.clone(),
+                    elems: celems,
+                }
+            }
+            TypedExprKind::ArrayRepeat {
+                elem_ty,
+                value,
+                len,
+            } => CheckedExprKind::ArrayRepeat {
+                elem_ty: elem_ty.clone(),
+                value: Box::new(self.check_expr_move(value)?),
+                len: *len,
+            },
+            TypedExprKind::Index {
+                target,
+                index,
+                index_borrow,
+                kind,
+            } => {
+                if *kind == IndexKind::StringByte {
+                    let (target_c, drop_temp_target) = if extract_typed_place(target).is_some() {
+                        (self.check_place_borrowed(target, false)?, false)
+                    } else {
+                        (self.check_expr_move(target)?, true)
+                    };
+                    let idx_c = self.check_expr_move(index)?;
+                    CheckedExprKind::Index {
+                        target: Box::new(target_c),
+                        index: Box::new(idx_c),
+                        index_borrow: *index_borrow,
+                        index_drop_temp: false,
+                        kind: *kind,
+                        drop_temp_target,
+                    }
+                } else {
+                    if !self.env.is_copy(&expr.ty) {
+                        return Err(Diagnostic::new(
+                            "cannot move owned element out of container; borrow with `&...` or use `clone(&...)` or `case &...`",
+                            expr.span,
+                        ));
+                    }
+                    if extract_typed_place(expr).is_some() {
+                        return self.check_place_borrowed(expr, false);
+                    }
+                    let target_c = self.check_expr_move(target)?;
+                    let drop_temp_target = !self.env.is_copy(&target.ty);
+                    let idx_c = self.check_maybe_borrowed_operand(index, *index_borrow)?;
+                    let index_drop_temp = *index_borrow == Some(ArgPassMode::TempBorrow)
+                        && !self.env.is_copy(&index.ty);
+                    CheckedExprKind::Index {
+                        target: Box::new(target_c),
+                        index: Box::new(idx_c),
+                        index_borrow: *index_borrow,
+                        index_drop_temp,
+                        kind: *kind,
+                        drop_temp_target,
+                    }
+                }
+            }
             TypedExprKind::Var { id, name, mode } => {
                 let moves_var = self.move_var(*id, expr.span)?;
                 CheckedExprKind::Var {
@@ -1192,8 +1341,37 @@ impl<'a> BorrowChecker<'a> {
                     span: expr.span,
                 })
             }
+            TypedExprKind::Index {
+                target,
+                index,
+                index_borrow,
+                kind,
+            } => {
+                if *kind == IndexKind::StringByte {
+                    return Err(Diagnostic::new(
+                        "cannot borrow byte of `String` as a place",
+                        expr.span,
+                    ));
+                }
+                let target_c = self.check_place_borrowed(target, mutable)?;
+                let idx_c = self.check_maybe_borrowed_operand(index, *index_borrow)?;
+                let index_drop_temp = *index_borrow == Some(ArgPassMode::TempBorrow)
+                    && !self.env.is_copy(&index.ty);
+                Ok(CheckedExpr {
+                    kind: CheckedExprKind::Index {
+                        target: Box::new(target_c),
+                        index: Box::new(idx_c),
+                        index_borrow: *index_borrow,
+                        index_drop_temp,
+                        kind: *kind,
+                        drop_temp_target: false,
+                    },
+                    ty: expr.ty.clone(),
+                    span: expr.span,
+                })
+            }
             _ => Err(Diagnostic::new(
-                "borrow must target a variable or record field",
+                "borrow must target a variable, record field, or container element",
                 expr.span,
             )),
         }
@@ -1680,9 +1858,17 @@ fn collect_used_vars_in_block(block: &CheckedBlock, out: &mut HashSet<VarId>) {
         match s {
             CheckedStmt::Let { value, .. } => collect_used_vars_in_expr(value, out),
             CheckedStmt::Assign {
-                target_id, value, ..
+                target_id,
+                steps,
+                value,
+                ..
             } => {
                 out.insert(*target_id);
+                for s in steps {
+                    if let CheckedPlaceStep::Index { index, .. } = s {
+                        collect_used_vars_in_expr(index, out);
+                    }
+                }
                 collect_used_vars_in_expr(value, out);
             }
             CheckedStmt::While { cond, body, .. } => {
@@ -1713,6 +1899,18 @@ fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
     match &expr.kind {
         CheckedExprKind::Var { id, .. } => {
             out.insert(*id);
+        }
+        CheckedExprKind::ArrayLit { elems, .. } => {
+            for e in elems {
+                collect_used_vars_in_expr(e, out);
+            }
+        }
+        CheckedExprKind::ArrayRepeat { value, .. } => {
+            collect_used_vars_in_expr(value, out);
+        }
+        CheckedExprKind::Index { target, index, .. } => {
+            collect_used_vars_in_expr(target, out);
+            collect_used_vars_in_expr(index, out);
         }
         CheckedExprKind::Unary { expr: inner, .. }
         | CheckedExprKind::FieldAccess { target: inner, .. } => {
@@ -1808,6 +2006,11 @@ pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
             expr_diverges(lhs)
                 || (!matches!(op, BinaryOp::And | BinaryOp::Or) && expr_diverges(rhs))
         }
+        CheckedExprKind::ArrayLit { elems, .. } => elems.iter().any(expr_diverges),
+        CheckedExprKind::ArrayRepeat { value, .. } => expr_diverges(value),
+        CheckedExprKind::Index { target, index, .. } => {
+            expr_diverges(target) || expr_diverges(index)
+        }
         CheckedExprKind::Call { args, .. } => args.iter().any(|a| expr_diverges(&a.expr)),
         CheckedExprKind::Constructor { args, .. } => args.iter().any(expr_diverges),
         _ => false,
@@ -1816,9 +2019,15 @@ pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
 
 pub(crate) fn stmt_diverges(stmt: &CheckedStmt) -> bool {
     match stmt {
-        CheckedStmt::Let { value, .. }
-        | CheckedStmt::Assign { value, .. }
-        | CheckedStmt::Expr { expr: value, .. } => expr_diverges(value),
+        CheckedStmt::Let { value, .. } | CheckedStmt::Expr { expr: value, .. } => {
+            expr_diverges(value)
+        }
+        CheckedStmt::Assign { steps, value, .. } => {
+            expr_diverges(value)
+                || steps.iter().any(|s| {
+                    matches!(s, CheckedPlaceStep::Index { index, .. } if expr_diverges(index))
+                })
+        }
         CheckedStmt::While { cond, .. } => expr_diverges(cond),
         CheckedStmt::ForRange { start, end, .. } => {
             expr_diverges(start) || expr_diverges(end)

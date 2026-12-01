@@ -46,6 +46,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::String => "String".into(),
         Type::WaitGroup => "WaitGroup".into(),
         Type::Vec(inner) => format!("Vec__{}", mangle_type(inner)),
+        Type::Array(inner, len) => format!("Array__{}__{}", mangle_type(inner), len),
         Type::Box(inner) => format!("Box__{}", mangle_type(inner)),
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
         Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
@@ -71,7 +72,7 @@ pub fn c_type_name(ty: &Type) -> String {
         Type::Nil | Type::Never => "ElNil".into(),
         Type::String => "ElString".into(),
         Type::WaitGroup => "ElWaitGroup".into(),
-        Type::Vec(_) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+        Type::Vec(_) | Type::Array(_, _) | Type::Box(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
             format!("El_{}", mangle_type(ty))
         }
         Type::Param(_) | Type::Var(_) => unreachable!("unmonomorphized type in codegen"),
@@ -175,7 +176,12 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
     for ty in &seen_types {
         match ty {
             Type::Box(inner) => box_types.push((**inner).clone()),
-            Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Map(_, _)
+            | Type::Thread(_)
+            | Type::Chan(_)
+            | Type::Adt { .. } => {
                 raw_value_types.push(ty.clone())
             }
             _ => {}
@@ -201,7 +207,11 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
         return;
     }
     match ty {
-        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+        Type::Vec(inner)
+        | Type::Array(inner, _)
+        | Type::Box(inner)
+        | Type::Thread(inner)
+        | Type::Chan(inner) => {
             collect_type(inner, env, seen)
         }
         Type::Map(k, v) => {
@@ -262,9 +272,31 @@ fn collect_from_block(
                 collect_type(ty, env, seen);
                 collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
             }
-            CheckedStmt::Assign { fields, value, .. } => {
-                for step in fields {
-                    collect_type(&step.field_ty, env, seen);
+            CheckedStmt::Assign { steps, value, .. } => {
+                for step in steps {
+                    match step {
+                        CheckedPlaceStep::Field { field_ty, .. } => {
+                            collect_type(field_ty, env, seen);
+                        }
+                        CheckedPlaceStep::Index {
+                            index,
+                            container_ty,
+                            elem_ty,
+                            ..
+                        } => {
+                            collect_type(container_ty, env, seen);
+                            collect_type(elem_ty, env, seen);
+                            collect_from_expr(
+                                index,
+                                env,
+                                seen,
+                                visited_fns,
+                                queue,
+                                spawns,
+                                next_spawn_id,
+                            );
+                        }
+                    }
                 }
                 collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
             }
@@ -547,6 +579,20 @@ fn collect_from_expr(
                 }
             }
         }
+        CheckedExprKind::ArrayLit { elem_ty, elems } => {
+            collect_type(elem_ty, env, seen);
+            for e in elems {
+                collect_from_expr(e, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            }
+        }
+        CheckedExprKind::ArrayRepeat { elem_ty, value, .. } => {
+            collect_type(elem_ty, env, seen);
+            collect_from_expr(value, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
+        CheckedExprKind::Index { target, index, .. } => {
+            collect_from_expr(target, env, seen, visited_fns, queue, spawns, next_spawn_id);
+            collect_from_expr(index, env, seen, visited_fns, queue, spawns, next_spawn_id);
+        }
         CheckedExprKind::FieldAccess { target, .. } => {
             collect_from_expr(target, env, seen, visited_fns, queue, spawns, next_spawn_id);
         }
@@ -684,6 +730,20 @@ fn topo_visit(
     state.insert(ty.clone(), 1);
     match ty {
         Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Array(elem, _) => {
+            if matches!(
+                elem.as_ref(),
+                Type::Vec(_)
+                    | Type::Array(_, _)
+                    | Type::Map(_, _)
+                    | Type::Thread(_)
+                    | Type::Chan(_)
+                    | Type::Adt { .. }
+            ) && all.contains(elem)
+            {
+                topo_visit(elem, all, env, state, order);
+            }
+        }
         Type::Adt { name, args } => {
             if let Some(sig) = env.types.get(name) {
                 let sub: HashMap<String, Type> = sig
@@ -698,6 +758,7 @@ fn topo_visit(
                         if matches!(
                             cf,
                             Type::Vec(_)
+                                | Type::Array(_, _)
                                 | Type::Map(_, _)
                                 | Type::Thread(_)
                                 | Type::Chan(_)
@@ -768,21 +829,43 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             target_id,
             target_name,
             root_mode,
-            fields,
+            steps,
             value,
             pre_drop,
             pre_drop_field,
+            map_assign,
             span,
         } => CheckedStmt::Assign {
             target_id: *target_id,
             target_name: target_name.clone(),
             root_mode: *root_mode,
-            fields: fields
+            steps: steps
                 .iter()
-                .map(|s| FieldStep {
-                    field_idx: s.field_idx,
-                    field_name: s.field_name.clone(),
-                    field_ty: s.field_ty.substitute(sub),
+                .map(|s| match s {
+                    CheckedPlaceStep::Field {
+                        field_idx,
+                        field_name,
+                        field_ty,
+                    } => CheckedPlaceStep::Field {
+                        field_idx: *field_idx,
+                        field_name: field_name.clone(),
+                        field_ty: field_ty.substitute(sub),
+                    },
+                    CheckedPlaceStep::Index {
+                        index,
+                        index_borrow,
+                        index_drop_temp,
+                        kind,
+                        container_ty,
+                        elem_ty,
+                    } => CheckedPlaceStep::Index {
+                        index: Box::new(subst_expr(index, sub)),
+                        index_borrow: *index_borrow,
+                        index_drop_temp: *index_drop_temp,
+                        kind: *kind,
+                        container_ty: container_ty.substitute(sub),
+                        elem_ty: elem_ty.substitute(sub),
+                    },
                 })
                 .collect(),
             value: subst_expr(value, sub),
@@ -792,6 +875,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
                 kind: DropKind::Var,
             }),
             pre_drop_field: pre_drop_field.as_ref().map(|t| t.substitute(sub)),
+            map_assign: *map_assign,
             span: *span,
         },
         CheckedStmt::While { cond, body, span } => CheckedStmt::While {
@@ -821,6 +905,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             elem_ty,
             iter,
             borrowed,
+            array_len,
             iter_id,
             idx_id,
             body,
@@ -834,6 +919,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             elem_ty: elem_ty.substitute(sub),
             iter: subst_expr(iter, sub),
             borrowed: *borrowed,
+            array_len: *array_len,
             iter_id: *iter_id,
             idx_id: *idx_id,
             body: subst_block(body, sub),
@@ -855,6 +941,34 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
         CheckedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
         CheckedExprKind::Nil => CheckedExprKind::Nil,
         CheckedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+        CheckedExprKind::ArrayLit { elem_ty, elems } => CheckedExprKind::ArrayLit {
+            elem_ty: elem_ty.substitute(sub),
+            elems: elems.iter().map(|e| subst_expr(e, sub)).collect(),
+        },
+        CheckedExprKind::ArrayRepeat {
+            elem_ty,
+            value,
+            len,
+        } => CheckedExprKind::ArrayRepeat {
+            elem_ty: elem_ty.substitute(sub),
+            value: Box::new(subst_expr(value, sub)),
+            len: *len,
+        },
+        CheckedExprKind::Index {
+            target,
+            index,
+            index_borrow,
+            index_drop_temp,
+            kind,
+            drop_temp_target,
+        } => CheckedExprKind::Index {
+            target: Box::new(subst_expr(target, sub)),
+            index: Box::new(subst_expr(index, sub)),
+            index_borrow: *index_borrow,
+            index_drop_temp: *index_drop_temp,
+            kind: *kind,
+            drop_temp_target: *drop_temp_target,
+        },
         CheckedExprKind::Var {
             id,
             name,

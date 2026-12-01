@@ -2832,3 +2832,173 @@ pub fn main() -> Nil {
         "use of moved value",
     );
 }
+
+#[test]
+fn indexing_place_borrows_and_stack_arrays_asan() {
+    let src = r#"
+const SIZE = 4
+
+type User {
+  User(name: String, age: Int)
+}
+
+type Pair {
+  Pair(left: [Int; 2], right: [Int; 2])
+}
+
+fn swap_int(a: mut Int, b: mut Int) -> Nil {
+  mem.swap(mut a, mut b)
+}
+
+pub fn main() -> Nil {
+  let mut arr: [Int; SIZE] = [0; SIZE]
+  arr[0] = 10
+  arr[1] = 20
+  arr[1] += 5
+  let mut arr_sum = 0
+  for x in &arr {
+    arr_sum += x
+  }
+
+  let mut words = ["alpha_" <> "1", "beta_" <> "2"]
+  words[0] = "gamma_" <> "3"
+  let words_copy = clone(&words)
+  str.push(mut words[1], "!")
+
+  let mut s = "hello"
+  let byte_e = s[1]
+
+  let mut v = vec.new() |> vec.with("one_" <> "a") |> vec.with("two_" <> "b")
+  let replaced = mem.replace(mut v[0], "new_" <> "a")
+  str.push(mut v[1], "!")
+
+  let mut nums = vec.new() |> vec.with(3) |> vec.with(7)
+  nums[0] += 4
+  let nsum = nums[0] + nums[1]
+
+  let mut m: Map(String, Int) = map.new()
+  m["a"] = 10
+  let k = "b"
+  m[&k] = 20
+  m[&k] += 5
+  m["c_" <> "1"] = 100
+  let m_sum = m["a"] + m[&k] + m["c_" <> "1"]
+
+  let mut users: Vec(User) = vec.new()
+  vec.push(mut users, User(name: "Ada_" <> "L", age: 30))
+  users[0].age += 1
+  let mut umap: Map(String, User) = map.new()
+  umap[&k] = User(name: "Bob_" <> "M", age: 40)
+  umap[&k].age += 2
+  let cname = case &umap[&k] {
+    User(name:, age:) -> "{name}:{age}"
+  }
+
+  let mut p = Pair(left: [1, 2], right: [3, 4])
+  swap_int(mut p.left[0], mut p.right[1])
+
+  io.println(
+    "{arr_sum}|{words[0]}|{words[1]}|{words_copy[1]}|{byte_e}|{replaced}|{v[0]}|{v[1]}|{nsum}|{m_sum}|{users[0].name}:{users[0].age}|{cname}|{p.left[0]},{p.right[1]}"
+  )
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "index_arrays.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "index_arrays.elph");
+    assert_eq!(
+        out,
+        "35|gamma_3|beta_2!|beta_2|101|one_a|new_a|two_b!|14|135|Ada_L:31|Bob_M:42|4,1\n"
+    );
+}
+
+#[test]
+fn negative_index_partial_move_vec() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let v = vec.new() |> vec.with("a")
+  let _s = v[0]
+}
+"#,
+        "cannot move owned element",
+    );
+}
+
+#[test]
+fn negative_index_mut_aliasing() {
+    assert_compile_error(
+        r#"
+fn swap2(a: mut Int, b: mut Int) -> Nil {
+  mem.swap(mut a, mut b)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(1) |> vec.with(2)
+  swap2(mut v[0], mut v[1])
+}
+"#,
+        "cannot borrow `v` as `mut`",
+    );
+}
+
+#[test]
+fn negative_index_mutate_frozen_in_case() {
+    assert_compile_error(
+        r#"
+type Boxed {
+  Boxed(name: String)
+}
+
+pub fn main() -> Nil {
+  let mut m: Map(String, Boxed) = map.new()
+  m["k"] = Boxed(name: "x")
+  case &m["k"] {
+    Boxed(..) -> {
+      m["y"] = Boxed(name: "z")
+    }
+  }
+}
+"#,
+        "cannot mutate",
+    );
+}
+
+#[test]
+fn negative_index_mutate_immutable() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let v = vec.new() |> vec.with(1)
+  v[0] = 2
+}
+"#,
+        "cannot mutate immutable",
+    );
+}
+
+#[test]
+fn negative_array_direct_recursive_cycle() {
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad([Bad; 2])
+}
+
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "infinite size",
+    );
+}
+
+#[test]
+fn negative_array_repeat_non_copy() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = ["hi"; 3]
+}
+"#,
+        "Copy",
+    );
+}

@@ -296,7 +296,79 @@ impl Parser {
         })
     }
 
+    fn parse_array_len(&mut self) -> Result<ArrayLen, Diagnostic> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::IntLit(n) => {
+                self.advance();
+                if n < 1 {
+                    return Err(Diagnostic::new(
+                        "fixed-size array length must be at least 1",
+                        tok.span,
+                    ));
+                }
+                Ok(ArrayLen::Int(n as usize))
+            }
+            TokenKind::UpperIdent(name) => {
+                self.advance();
+                Ok(ArrayLen::Const {
+                    module: None,
+                    name,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Ident(s) => {
+                self.advance();
+                if self.eat(&TokenKind::Dot) {
+                    let next = self.peek().clone();
+                    match next.kind {
+                        TokenKind::UpperIdent(n) | TokenKind::Ident(n) => {
+                            self.advance();
+                            Ok(ArrayLen::Const {
+                                module: Some(s),
+                                name: n,
+                                span: tok.span.merge(next.span),
+                            })
+                        }
+                        other => Err(Diagnostic::new(
+                            format!("expected constant name after `.`, found {:?}", other),
+                            next.span,
+                        )),
+                    }
+                } else {
+                    Ok(ArrayLen::Const {
+                        module: None,
+                        name: s,
+                        span: tok.span,
+                    })
+                }
+            }
+            other => Err(Diagnostic::new(
+                format!(
+                    "expected positive integer or constant name for array length, found {:?}",
+                    other
+                ),
+                tok.span,
+            )),
+        }
+    }
+
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Diagnostic> {
+        if self.check(&TokenKind::LBracket) {
+            let start = self.advance().span;
+            let elem = self.parse_type_expr()?;
+            self.expect(&TokenKind::Semicolon, "`;`")?;
+            let len = self.parse_array_len()?;
+            let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            return Ok(TypeExpr {
+                module: None,
+                name: "__Array".to_string(),
+                args: vec![elem],
+                array_len: Some(len),
+                span: start.merge(end),
+            });
+        }
+
         let tok = self.peek().clone();
         let (module, name, start) = match tok.kind {
             TokenKind::UpperIdent(n) => {
@@ -340,6 +412,7 @@ impl Parser {
             module,
             name,
             args,
+            array_len: None,
             span: start.merge(end),
         })
     }
@@ -734,6 +807,17 @@ impl Parser {
                         span,
                     };
                 }
+            } else if !self.peek().newline_before && self.eat(&TokenKind::LBracket) {
+                let index = self.parse_expr(0)?;
+                let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                let span = expr.span.merge(end);
+                expr = Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                };
             } else if self.eat(&TokenKind::Question) {
                 let end = self.prev_span();
                 let span = expr.span.merge(end);
@@ -895,6 +979,40 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen, "`)`")?.span;
                 inner.span = tok.span.merge(end);
                 Ok(inner)
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                if self.check(&TokenKind::RBracket) {
+                    return Err(Diagnostic::new(
+                        "fixed-size array literal cannot be empty",
+                        tok.span.merge(self.peek().span),
+                    ));
+                }
+                let first = self.parse_expr(0)?;
+                if self.eat(&TokenKind::Semicolon) {
+                    let len = self.parse_array_len()?;
+                    let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::ArrayRepeat {
+                            value: Box::new(first),
+                            len,
+                        },
+                        span: tok.span.merge(end),
+                    })
+                } else {
+                    let mut elems = vec![first];
+                    while self.eat(&TokenKind::Comma) {
+                        if self.check(&TokenKind::RBracket) {
+                            break;
+                        }
+                        elems.push(self.parse_expr(0)?);
+                    }
+                    let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::ArrayLit(elems),
+                        span: tok.span.merge(end),
+                    })
+                }
             }
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
@@ -1172,25 +1290,29 @@ impl Parser {
 
 fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, Diagnostic> {
     let span = expr.span;
-    let mut rev_fields = Vec::new();
+    let mut rev_steps = Vec::new();
     let mut cur = expr;
     loop {
         match cur.kind {
             ExprKind::Var(root) => {
-                rev_fields.reverse();
+                rev_steps.reverse();
                 return Ok(AssignTarget {
                     root,
-                    fields: rev_fields,
+                    steps: rev_steps,
                     span,
                 });
             }
             ExprKind::FieldAccess { target, field } => {
-                rev_fields.push(field);
+                rev_steps.push(PlaceStep::Field(field));
+                cur = *target;
+            }
+            ExprKind::Index { target, index } => {
+                rev_steps.push(PlaceStep::Index(*index));
                 cur = *target;
             }
             _ => {
                 return Err(Diagnostic::new(
-                    "invalid assignment target; expected a variable or record field",
+                    "invalid assignment target; expected a variable, record field, or container element",
                     span,
                 ));
             }

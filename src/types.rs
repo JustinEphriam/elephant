@@ -15,6 +15,7 @@ pub enum Type {
     Never,
     String,
     Vec(Box<Type>),
+    Array(Box<Type>, usize),
     Box(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Thread(Box<Type>),
@@ -35,6 +36,7 @@ impl Type {
             Type::Never => "Never".into(),
             Type::String => "String".into(),
             Type::Vec(inner) => format!("Vec({})", inner.display()),
+            Type::Array(inner, len) => format!("[{}; {}]", inner.display(), len),
             Type::Box(inner) => format!("Box({})", inner.display()),
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
             Type::Thread(inner) => format!("Thread({})", inner.display()),
@@ -66,6 +68,7 @@ impl Type {
                 self.clone()
             }
             Type::Vec(inner) => Type::Vec(Box::new(inner.substitute(map))),
+            Type::Array(inner, len) => Type::Array(Box::new(inner.substitute(map)), *len),
             Type::Box(inner) => Type::Box(Box::new(inner.substitute(map))),
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
@@ -182,7 +185,7 @@ impl TypeEnv {
     fn contains_thread_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Thread(_) => true,
-            Type::Vec(inner) | Type::Box(inner) | Type::Chan(inner) => {
+            Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Chan(inner) => {
                 self.contains_thread_inner(inner, visiting)
             }
             Type::Map(k, v) => {
@@ -263,6 +266,7 @@ impl TypeEnv {
     fn is_copy_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Int | Type::Float | Type::Bool | Type::Nil | Type::Never => true,
+            Type::Array(inner, _) => self.is_copy_inner(inner, visiting),
             Type::String
             | Type::Vec(_)
             | Type::Box(_)
@@ -335,6 +339,7 @@ impl TypeEnv {
     ) -> Result<(), Diagnostic> {
         match ty {
             Type::Box(_) | Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => Ok(()),
+            Type::Array(inner, _) => self.check_field_cycle(inner, field_span, origin_span, state),
             Type::Adt { name, args } => {
                 match state.get(name).copied().unwrap_or(0) {
                     1 => {
@@ -514,11 +519,28 @@ pub struct TypedBlock {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+    Vec,
+    Array(usize),
+    Map,
+    StringByte,
+}
+
 #[derive(Debug, Clone)]
-pub struct FieldStep {
-    pub field_idx: usize,
-    pub field_name: String,
-    pub field_ty: Type,
+pub enum TypedPlaceStep {
+    Field {
+        field_idx: usize,
+        field_name: String,
+        field_ty: Type,
+    },
+    Index {
+        index: Box<TypedExpr>,
+        index_borrow: Option<ArgPassMode>,
+        kind: IndexKind,
+        container_ty: Type,
+        elem_ty: Type,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -535,7 +557,7 @@ pub enum TypedStmt {
         target_id: VarId,
         target_name: String,
         root_mode: ParamMode,
-        fields: Vec<FieldStep>,
+        steps: Vec<TypedPlaceStep>,
         value: TypedExpr,
         span: Span,
     },
@@ -559,6 +581,7 @@ pub enum TypedStmt {
         elem_ty: Type,
         iter: TypedExpr,
         borrowed: bool,
+        array_len: Option<usize>,
         iter_var: Option<VarId>,
         body: TypedBlock,
         span: Span,
@@ -590,6 +613,21 @@ pub enum TypedExprKind {
     Bool(bool),
     Nil,
     String(String),
+    ArrayLit {
+        elem_ty: Type,
+        elems: Vec<TypedExpr>,
+    },
+    ArrayRepeat {
+        elem_ty: Type,
+        value: Box<TypedExpr>,
+        len: usize,
+    },
+    Index {
+        target: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        index_borrow: Option<ArgPassMode>,
+        kind: IndexKind,
+    },
     Var {
         id: VarId,
         name: String,
@@ -699,6 +737,13 @@ pub fn extract_typed_place(expr: &TypedExpr) -> Option<(VarId, String, ParamMode
                 target, field_idx, ..
             } => {
                 rev_path.push(*field_idx);
+                cur = target;
+            }
+            TypedExprKind::Index { target, kind, .. } => {
+                if *kind == IndexKind::StringByte {
+                    return None;
+                }
+                rev_path.clear();
                 cur = target;
             }
             _ => return None,

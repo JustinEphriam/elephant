@@ -110,6 +110,7 @@ impl Unifier {
             | (Type::WaitGroup, Type::WaitGroup) => Ok(()),
             (Type::Param(p1), Type::Param(p2)) if p1 == p2 => Ok(()),
             (Type::Vec(i1), Type::Vec(i2)) => self.unify(&i1, &i2, span),
+            (Type::Array(e1, n1), Type::Array(e2, n2)) if n1 == n2 => self.unify(&e1, &e2, span),
             (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
             (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
             (Type::Chan(i1), Type::Chan(i2)) => self.unify(&i1, &i2, span),
@@ -180,8 +181,6 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
     }
 
     for td in &module.types {
-        let param_set: HashSet<String> = td.type_params.iter().cloned().collect();
-        let mut variants = Vec::new();
         for v in &td.variants {
             if env.constructors.contains_key(&v.name) {
                 return Err(Diagnostic::new(
@@ -189,44 +188,8 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     v.span,
                 ));
             }
-            let mut field_names = Vec::new();
-            let mut fields = Vec::new();
-            let mut seen_fields = HashSet::new();
-            for f in &v.fields {
-                if let Some(fnm) = &f.name {
-                    if !seen_fields.insert(fnm.clone()) {
-                        return Err(Diagnostic::new(
-                            format!("duplicate field `{}` in variant `{}`", fnm, v.name),
-                            f.span,
-                        ));
-                    }
-                }
-                field_names.push(f.name.clone());
-                fields.push(resolve_type_expr(&f.ty, &env, &param_set)?);
-            }
-            let vidx = variants.len();
-            env.constructors.insert(v.name.clone(), (td.name.clone(), vidx));
-            variants.push(VariantSig {
-                name: v.name.clone(),
-                field_names,
-                fields,
-                span: v.span,
-            });
-        }
-        if let Some(sig) = env.types.get_mut(&td.name) {
-            sig.variants = variants;
-        }
-    }
-
-    env.check_no_direct_cycles()?;
-
-    for td in &module.types {
-        if let Some(sig) = env.types.get(&td.name) {
-            for v in &sig.variants {
-                for f in &v.fields {
-                    check_no_chan_of_thread(f, &env, v.span)?;
-                }
-            }
+            env.constructors
+                .insert(v.name.clone(), (td.name.clone(), 0));
         }
     }
 
@@ -267,6 +230,51 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         eval_const_by_name(&c.name, &const_defs, &env, &mut visiting_consts, &mut consts)?;
     }
 
+    for td in &module.types {
+        let param_set: HashSet<String> = td.type_params.iter().cloned().collect();
+        let mut variants = Vec::new();
+        for v in &td.variants {
+            let mut field_names = Vec::new();
+            let mut fields = Vec::new();
+            let mut seen_fields = HashSet::new();
+            for f in &v.fields {
+                if let Some(fnm) = &f.name {
+                    if !seen_fields.insert(fnm.clone()) {
+                        return Err(Diagnostic::new(
+                            format!("duplicate field `{}` in variant `{}`", fnm, v.name),
+                            f.span,
+                        ));
+                    }
+                }
+                field_names.push(f.name.clone());
+                fields.push(resolve_type_expr(&f.ty, &env, &consts, &param_set)?);
+            }
+            let vidx = variants.len();
+            env.constructors.insert(v.name.clone(), (td.name.clone(), vidx));
+            variants.push(VariantSig {
+                name: v.name.clone(),
+                field_names,
+                fields,
+                span: v.span,
+            });
+        }
+        if let Some(sig) = env.types.get_mut(&td.name) {
+            sig.variants = variants;
+        }
+    }
+
+    env.check_no_direct_cycles()?;
+
+    for td in &module.types {
+        if let Some(sig) = env.types.get(&td.name) {
+            for v in &sig.variants {
+                for f in &v.fields {
+                    check_no_chan_of_thread(f, &env, v.span)?;
+                }
+            }
+        }
+    }
+
     for f in &module.functions {
         if fns.contains_key(&f.name) {
             return Err(Diagnostic::new(
@@ -285,13 +293,13 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
 
         let mut params = Vec::new();
         for p in &f.params {
-            let ty = resolve_type_expr(&p.ty, &env, &type_param_set)?;
+            let ty = resolve_type_expr(&p.ty, &env, &consts, &type_param_set)?;
             check_no_chan_of_thread(&ty, &env, p.span)?;
             params.push((p.mode, ty));
         }
         let ret_type = match &f.ret_type {
             Some(rt) => {
-                let ty = resolve_type_expr(rt, &env, &type_param_set)?;
+                let ty = resolve_type_expr(rt, &env, &consts, &type_param_set)?;
                 check_no_chan_of_thread(&ty, &env, rt.span)?;
                 ty
             }
@@ -341,10 +349,12 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
 }
 
 fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<String>) {
-    let first = te.name.as_bytes().first().copied().unwrap_or(b'A');
-    if first.is_ascii_lowercase() && te.args.is_empty() && te.name != "Nil" {
-        if seen.insert(te.name.clone()) {
-            out.push(te.name.clone());
+    if te.array_len.is_none() {
+        let first = te.name.as_bytes().first().copied().unwrap_or(b'A');
+        if first.is_ascii_lowercase() && te.args.is_empty() && te.name != "Nil" {
+            if seen.insert(te.name.clone()) {
+                out.push(te.name.clone());
+            }
         }
     }
     for a in &te.args {
@@ -352,11 +362,62 @@ fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<
     }
 }
 
+fn resolve_array_len(
+    len: &ArrayLen,
+    consts: &HashMap<String, (Type, ConstVal)>,
+    fallback_span: Span,
+) -> Result<usize, Diagnostic> {
+    match len {
+        ArrayLen::Int(n) => {
+            if *n == 0 {
+                return Err(Diagnostic::new(
+                    "fixed-size array length must be at least 1",
+                    fallback_span,
+                ));
+            }
+            Ok(*n)
+        }
+        ArrayLen::Const { module, name, span } => {
+            if let Some(pkg) = module {
+                return Err(Diagnostic::new(
+                    format!("unknown package `{}` for constant `{}`", pkg, name),
+                    *span,
+                ));
+            }
+            let Some((_, val)) = consts.get(name) else {
+                return Err(Diagnostic::new(
+                    format!("unknown constant `{}` in array length", name),
+                    *span,
+                ));
+            };
+            let ConstVal::Int(n) = val else {
+                return Err(Diagnostic::new(
+                    format!("array length constant `{}` must have type `Int`", name),
+                    *span,
+                ));
+            };
+            if *n < 1 {
+                return Err(Diagnostic::new(
+                    format!("array length constant `{}` must be at least 1", name),
+                    *span,
+                ));
+            }
+            Ok(*n as usize)
+        }
+    }
+}
+
 fn resolve_type_expr(
     te: &TypeExpr,
     env: &TypeEnv,
+    consts: &HashMap<String, (Type, ConstVal)>,
     allowed_params: &HashSet<String>,
 ) -> Result<Type, Diagnostic> {
+    if let Some(alen) = &te.array_len {
+        let elem = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+        let n = resolve_array_len(alen, consts, te.span)?;
+        return Ok(Type::Array(Box::new(elem), n));
+    }
     if let Some(pkg) = &te.module {
         return Err(Diagnostic::new(
             format!("unknown package `{}` for type `{}`", pkg, te.name),
@@ -389,28 +450,28 @@ fn resolve_type_expr(
         "WaitGroup" => expect_arity(te, 0).map(|_| Type::WaitGroup),
         "Vec" => {
             expect_arity(te, 1)?;
-            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             Ok(Type::Vec(Box::new(inner)))
         }
         "Box" => {
             expect_arity(te, 1)?;
-            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             Ok(Type::Box(Box::new(inner)))
         }
         "Thread" => {
             expect_arity(te, 1)?;
-            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             Ok(Type::Thread(Box::new(inner)))
         }
         "Chan" => {
             expect_arity(te, 1)?;
-            let inner = resolve_type_expr(&te.args[0], env, allowed_params)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             Ok(Type::Chan(Box::new(inner)))
         }
         "Map" => {
             expect_arity(te, 2)?;
-            let key = resolve_type_expr(&te.args[0], env, allowed_params)?;
-            let val = resolve_type_expr(&te.args[1], env, allowed_params)?;
+            let key = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            let val = resolve_type_expr(&te.args[1], env, consts, allowed_params)?;
             if !matches!(key, Type::String | Type::Int | Type::Param(_)) {
                 return Err(Diagnostic::new(
                     format!(
@@ -429,7 +490,7 @@ fn resolve_type_expr(
             expect_arity(te, sig.type_params.len())?;
             let mut args = Vec::new();
             for a in &te.args {
-                args.push(resolve_type_expr(a, env, allowed_params)?);
+                args.push(resolve_type_expr(a, env, consts, allowed_params)?);
             }
             Ok(Type::Adt {
                 name: name.to_string(),
@@ -1321,7 +1382,7 @@ impl<'a> Checker<'a> {
                 self.reject_raw_borrow_expr(&val)?;
                 if let Some(te) = ty {
                     let mut allowed = HashSet::new();
-                    let ann = resolve_type_expr_in_fn(te, self.env, &mut allowed)?;
+                    let ann = resolve_type_expr_in_fn(te, self.env, self.consts, &mut allowed)?;
                     self.unifier.unify(&ann, &val.ty, *span)?;
                 }
                 val.ty = self.unifier.resolve(&val.ty);
@@ -1361,17 +1422,41 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 let mut cur_ty = self.unifier.resolve(&info.ty);
-                let mut steps = Vec::with_capacity(target.fields.len());
-                for field_name in &target.fields {
-                    let (field_idx, field_ty) =
-                        self.env.lookup_record_field(&cur_ty, field_name, target.span)?;
-                    let resolved_fty = self.unifier.resolve(&field_ty);
-                    steps.push(FieldStep {
-                        field_idx,
-                        field_name: field_name.clone(),
-                        field_ty: resolved_fty.clone(),
-                    });
-                    cur_ty = resolved_fty;
+                let mut steps = Vec::with_capacity(target.steps.len());
+                for step in &target.steps {
+                    match step {
+                        PlaceStep::Field(field_name) => {
+                            let (field_idx, field_ty) =
+                                self.env.lookup_record_field(&cur_ty, field_name, target.span)?;
+                            let resolved_fty = self.unifier.resolve(&field_ty);
+                            steps.push(TypedPlaceStep::Field {
+                                field_idx,
+                                field_name: field_name.clone(),
+                                field_ty: resolved_fty.clone(),
+                            });
+                            cur_ty = resolved_fty;
+                        }
+                        PlaceStep::Index(idx_expr) => {
+                            let container_ty = self.unifier.resolve(&cur_ty);
+                            let (index_t, index_borrow, kind, elem_ty) =
+                                self.check_index_op(&container_ty, idx_expr, target.span)?;
+                            if kind == IndexKind::StringByte {
+                                return Err(Diagnostic::new(
+                                    "cannot mutate bytes of `String` via indexing",
+                                    *span,
+                                ));
+                            }
+                            let resolved_elem = self.unifier.resolve(&elem_ty);
+                            steps.push(TypedPlaceStep::Index {
+                                index: Box::new(index_t),
+                                index_borrow,
+                                kind,
+                                container_ty,
+                                elem_ty: resolved_elem.clone(),
+                            });
+                            cur_ty = resolved_elem;
+                        }
+                    }
                 }
                 let val = self.check_expr(value)?;
                 self.reject_raw_borrow_expr(&val)?;
@@ -1380,7 +1465,7 @@ impl<'a> Checker<'a> {
                     target_id: info.id,
                     target_name: target.root.clone(),
                     root_mode: info.mode,
-                    fields: steps,
+                    steps,
                     value: val,
                     span: *span,
                 })
@@ -1544,21 +1629,14 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, expr.span),
             ExprKind::StringInterp(parts) => self.check_string_interp(parts, expr.span),
+            ExprKind::ArrayLit(elems) => self.check_array_lit(elems, expr.span),
+            ExprKind::ArrayRepeat { value, len } => {
+                self.check_array_repeat(value, len, expr.span)
+            }
+            ExprKind::Index { target, index } => self.check_index_expr(target, index, expr.span),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
             ExprKind::FieldAccess { target, field } => {
-                let target_t = self.check_expr(target)?;
-                let resolved_target = self.unifier.resolve(&target_t.ty);
-                let (field_idx, field_ty) =
-                    self.env.lookup_record_field(&resolved_target, field, expr.span)?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::FieldAccess {
-                        target: Box::new(target_t),
-                        field_idx,
-                        field_name: field.clone(),
-                    },
-                    ty: field_ty,
-                    span: expr.span,
-                })
+                self.check_field_access(target, field, expr.span)
             }
             ExprKind::Constructor { module, name, args } => {
                 if let Some(pkg) = module {
@@ -1590,57 +1668,8 @@ impl<'a> Checker<'a> {
                     span: expr.span,
                 })
             }
-            ExprKind::Spawn(block) => {
-                let prev_ret = self.current_ret_type.clone();
-                let prev_loop = self.loop_depth;
-                let prev_in_defer = self.in_defer;
-                let prev_ts = self.thread_scope_depth;
-                let spawn_ret = self.unifier.fresh_var();
-                self.current_ret_type = spawn_ret.clone();
-                self.loop_depth = 0;
-                self.in_defer = false;
-                self.thread_scope_depth = None;
-                self.spawn_frames.push(SpawnFrame {
-                    base_scope_depth: self.scopes.len(),
-                    enclosing_thread_scope_depth: prev_ts,
-                    captures: Vec::new(),
-                    captured_map: HashMap::new(),
-                });
-                let body_res = self.check_block(block, Some(&spawn_ret));
-                let frame = self.spawn_frames.pop().unwrap();
-                self.current_ret_type = prev_ret;
-                self.loop_depth = prev_loop;
-                self.in_defer = prev_in_defer;
-                self.thread_scope_depth = prev_ts;
-                let body = body_res?;
-                let ret_resolved = self.unifier.resolve(&spawn_ret);
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Spawn {
-                        captures: frame.captures,
-                        body,
-                    },
-                    ty: Type::Thread(Box::new(ret_resolved)),
-                    span: expr.span,
-                })
-            }
-            ExprKind::ThreadScope(block) => {
-                let prev_ts = self.thread_scope_depth;
-                self.thread_scope_depth = Some(self.scopes.len());
-                let body_res = self.check_block(block, None);
-                self.thread_scope_depth = prev_ts;
-                let tb = body_res?;
-                let ty = tb.ty.clone();
-                self.scope_escape_checks.push((
-                    ty.clone(),
-                    expr.span,
-                    "`thread.scope` result",
-                ));
-                Ok(TypedExpr {
-                    kind: TypedExprKind::ThreadScope { body: tb },
-                    ty,
-                    span: expr.span,
-                })
-            }
+            ExprKind::Spawn(block) => self.check_spawn_expr(block, expr.span),
+            ExprKind::ThreadScope(block) => self.check_thread_scope_expr(block, expr.span),
             ExprKind::Break => {
                 if self.loop_depth == 0 {
                     return Err(Diagnostic::new(
@@ -1667,36 +1696,215 @@ impl<'a> Checker<'a> {
                     span: expr.span,
                 })
             }
-            ExprKind::Return(value) => {
-                if self.in_defer {
-                    return Err(Diagnostic::new(
-                        "cannot `return` inside `defer`",
-                        expr.span,
-                    ));
-                }
-                let expected = self.current_ret_type.clone();
-                if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
-                    self.scope_escape_checks.push((
-                        expected.clone(),
-                        expr.span,
-                        "early `return` inside `thread.scope`",
-                    ));
-                }
-                let val_t = if let Some(val_expr) = value {
-                    let e = self.check_expr(val_expr)?;
-                    self.reject_raw_borrow_expr(&e)?;
-                    self.unifier.unify(&expected, &e.ty, e.span)?;
-                    Some(Box::new(e))
-                } else {
-                    self.unifier.unify(&expected, &Type::Nil, expr.span)?;
-                    None
-                };
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Return(val_t),
-                    ty: Type::Never,
-                    span: expr.span,
-                })
+            ExprKind::Return(value) => self.check_return_expr(value.as_deref(), expr.span),
+        }
+    }
+
+    fn check_array_lit(&mut self, elems: &[Expr], span: Span) -> Result<TypedExpr, Diagnostic> {
+        let elem_ty = self.unifier.fresh_var();
+        let mut typed_elems = Vec::with_capacity(elems.len());
+        for e in elems {
+            let te = self.check_expr(e)?;
+            self.reject_raw_borrow_expr(&te)?;
+            self.unifier.unify(&elem_ty, &te.ty, te.span)?;
+            typed_elems.push(te);
+        }
+        let resolved_elem = self.unifier.resolve(&elem_ty);
+        let len = typed_elems.len();
+        Ok(TypedExpr {
+            kind: TypedExprKind::ArrayLit {
+                elem_ty: resolved_elem.clone(),
+                elems: typed_elems,
+            },
+            ty: Type::Array(Box::new(resolved_elem), len),
+            span,
+        })
+    }
+
+    fn check_array_repeat(
+        &mut self,
+        value: &Expr,
+        len: &ArrayLen,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let count = resolve_array_len(len, self.consts, span)?;
+        let val_t = self.check_expr(value)?;
+        self.reject_raw_borrow_expr(&val_t)?;
+        let elem_ty = self.unifier.resolve(&val_t.ty);
+        self.copy_checks.push((
+            elem_ty.clone(),
+            val_t.span,
+            "array repeat `[val; N]`",
+        ));
+        Ok(TypedExpr {
+            kind: TypedExprKind::ArrayRepeat {
+                elem_ty: elem_ty.clone(),
+                value: Box::new(val_t),
+                len: count,
+            },
+            ty: Type::Array(Box::new(elem_ty), count),
+            span,
+        })
+    }
+
+    fn check_index_expr(
+        &mut self,
+        target: &Expr,
+        index: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let target_t = self.check_expr(target)?;
+        let (index_t, index_borrow, kind, elem_ty) =
+            self.check_index_op(&target_t.ty, index, span)?;
+        Ok(TypedExpr {
+            kind: TypedExprKind::Index {
+                target: Box::new(target_t),
+                index: Box::new(index_t),
+                index_borrow,
+                kind,
+            },
+            ty: elem_ty,
+            span,
+        })
+    }
+
+    fn check_field_access(
+        &mut self,
+        target: &Expr,
+        field: &str,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let target_t = self.check_expr(target)?;
+        let resolved_target = self.unifier.resolve(&target_t.ty);
+        let (field_idx, field_ty) = self.env.lookup_record_field(&resolved_target, field, span)?;
+        Ok(TypedExpr {
+            kind: TypedExprKind::FieldAccess {
+                target: Box::new(target_t),
+                field_idx,
+                field_name: field.to_string(),
+            },
+            ty: field_ty,
+            span,
+        })
+    }
+
+    fn check_spawn_expr(&mut self, block: &Block, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let prev_ret = self.current_ret_type.clone();
+        let prev_loop = self.loop_depth;
+        let prev_in_defer = self.in_defer;
+        let prev_ts = self.thread_scope_depth;
+        let spawn_ret = self.unifier.fresh_var();
+        self.current_ret_type = spawn_ret.clone();
+        self.loop_depth = 0;
+        self.in_defer = false;
+        self.thread_scope_depth = None;
+        self.spawn_frames.push(SpawnFrame {
+            base_scope_depth: self.scopes.len(),
+            enclosing_thread_scope_depth: prev_ts,
+            captures: Vec::new(),
+            captured_map: HashMap::new(),
+        });
+        let body_res = self.check_block(block, Some(&spawn_ret));
+        let frame = self.spawn_frames.pop().unwrap();
+        self.current_ret_type = prev_ret;
+        self.loop_depth = prev_loop;
+        self.in_defer = prev_in_defer;
+        self.thread_scope_depth = prev_ts;
+        let body = body_res?;
+        let ret_resolved = self.unifier.resolve(&spawn_ret);
+        Ok(TypedExpr {
+            kind: TypedExprKind::Spawn {
+                captures: frame.captures,
+                body,
+            },
+            ty: Type::Thread(Box::new(ret_resolved)),
+            span,
+        })
+    }
+
+    fn check_thread_scope_expr(
+        &mut self,
+        block: &Block,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let prev_ts = self.thread_scope_depth;
+        self.thread_scope_depth = Some(self.scopes.len());
+        let body_res = self.check_block(block, None);
+        self.thread_scope_depth = prev_ts;
+        let tb = body_res?;
+        let ty = tb.ty.clone();
+        self.scope_escape_checks
+            .push((ty.clone(), span, "`thread.scope` result"));
+        Ok(TypedExpr {
+            kind: TypedExprKind::ThreadScope { body: tb },
+            ty,
+            span,
+        })
+    }
+
+    fn check_return_expr(
+        &mut self,
+        value: Option<&Expr>,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        if self.in_defer {
+            return Err(Diagnostic::new("cannot `return` inside `defer`", span));
+        }
+        let expected = self.current_ret_type.clone();
+        if self.thread_scope_depth.is_some() && self.spawn_frames.is_empty() {
+            self.scope_escape_checks.push((
+                expected.clone(),
+                span,
+                "early `return` inside `thread.scope`",
+            ));
+        }
+        let val_t = if let Some(val_expr) = value {
+            let e = self.check_expr(val_expr)?;
+            self.reject_raw_borrow_expr(&e)?;
+            self.unifier.unify(&expected, &e.ty, e.span)?;
+            Some(Box::new(e))
+        } else {
+            self.unifier.unify(&expected, &Type::Nil, span)?;
+            None
+        };
+        Ok(TypedExpr {
+            kind: TypedExprKind::Return(val_t),
+            ty: Type::Never,
+            span,
+        })
+    }
+
+    fn check_index_op(
+        &mut self,
+        target_ty: &Type,
+        index: &Expr,
+        span: Span,
+    ) -> Result<(TypedExpr, Option<ArgPassMode>, IndexKind, Type), Diagnostic> {
+        let resolved = self.unifier.resolve(target_ty);
+        match resolved {
+            Type::Vec(elem) => {
+                let idx_t = self.check_expr(index)?;
+                self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::Vec, *elem))
             }
+            Type::Array(elem, n) => {
+                let idx_t = self.check_expr(index)?;
+                self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::Array(n), *elem))
+            }
+            Type::String => {
+                let idx_t = self.check_expr(index)?;
+                self.unifier.unify(&Type::Int, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::StringByte, Type::Int))
+            }
+            Type::Map(k, v) => {
+                let arg = self.check_call_arg(index, ParamMode::Ref, &k)?;
+                Ok((arg.expr, Some(arg.pass_mode), IndexKind::Map, *v))
+            }
+            other => Err(Diagnostic::new(
+                format!("cannot index into value of type `{}`", other.display()),
+                span,
+            )),
         }
     }
 
@@ -2491,12 +2699,12 @@ impl<'a> Checker<'a> {
                 })
             }
             ForIter::Collection(iter_expr) => {
-                let elem_ty = self.unifier.fresh_var();
+                let mut elem_ty = self.unifier.fresh_var();
                 let expected_vec = Type::Vec(Box::new(elem_ty.clone()));
-                let (iter_t, borrowed, iter_var) = match &iter_expr.kind {
+                let (iter_t, borrowed, array_len, iter_var) = match &iter_expr.kind {
                     ExprKind::Borrow { mutable: true, .. } => {
                         return Err(Diagnostic::new(
-                            "`for` loop only supports `&vec` (borrowed) or `vec` (owned), not `mut`",
+                            "`for` loop only supports `&vec`/`&arr` (borrowed) or `vec` (owned), not `mut`",
                             iter_expr.span,
                         ));
                     }
@@ -2505,21 +2713,41 @@ impl<'a> Checker<'a> {
                         inner,
                     } => {
                         let it = self.check_expr(inner)?;
-                        self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                        let resolved_it = self.unifier.resolve(&it.ty);
+                        let arr_len = if let Type::Array(arr_elem, n) = resolved_it {
+                            elem_ty = *arr_elem;
+                            Some(n)
+                        } else {
+                            self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                            None
+                        };
                         let iv = extract_typed_place(&it).map(|(id, ..)| id);
-                        (it, true, iv)
+                        (it, true, arr_len, iv)
                     }
                     _ => {
                         let it = self.check_expr(iter_expr)?;
-                        self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                        let resolved_it = self.unifier.resolve(&it.ty);
                         let borrowed_var = match extract_typed_place(&it) {
                             Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
                             _ => None,
                         };
-                        if let Some(vid) = borrowed_var {
-                            (it, true, Some(vid))
+                        let arr_len = if let Type::Array(arr_elem, n) = resolved_it {
+                            if borrowed_var.is_none() {
+                                return Err(Diagnostic::new(
+                                    "use `for x in &arr` to iterate over a fixed-size array",
+                                    iter_expr.span,
+                                ));
+                            }
+                            elem_ty = *arr_elem;
+                            Some(n)
                         } else {
-                            (it, false, None)
+                            self.unifier.unify(&expected_vec, &it.ty, it.span)?;
+                            None
+                        };
+                        if let Some(vid) = borrowed_var {
+                            (it, true, arr_len, Some(vid))
+                        } else {
+                            (it, false, None, None)
                         }
                     }
                 };
@@ -2556,6 +2784,7 @@ impl<'a> Checker<'a> {
                     elem_ty: resolved_elem,
                     iter: iter_t,
                     borrowed,
+                    array_len,
                     iter_var,
                     body: body_t,
                     span,
@@ -2941,9 +3170,23 @@ impl<'a> Checker<'a> {
                 self.resolve_expr(value)?;
                 *ty = self.resolve_ty_strict(ty, *span)?;
             }
-            TypedStmt::Assign { fields, value, span, .. } => {
-                for step in fields {
-                    step.field_ty = self.resolve_ty_strict(&step.field_ty, *span)?;
+            TypedStmt::Assign { steps, value, span, .. } => {
+                for step in steps {
+                    match step {
+                        TypedPlaceStep::Field { field_ty, .. } => {
+                            *field_ty = self.resolve_ty_strict(field_ty, *span)?;
+                        }
+                        TypedPlaceStep::Index {
+                            index,
+                            container_ty,
+                            elem_ty,
+                            ..
+                        } => {
+                            self.resolve_expr(index)?;
+                            *container_ty = self.resolve_ty_strict(container_ty, *span)?;
+                            *elem_ty = self.resolve_ty_strict(elem_ty, *span)?;
+                        }
+                    }
                 }
                 self.resolve_expr(value)?;
             }
@@ -3015,6 +3258,20 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+            }
+            TypedExprKind::ArrayLit { elem_ty, elems } => {
+                *elem_ty = self.resolve_ty_strict(elem_ty, expr.span)?;
+                for e in elems {
+                    self.resolve_expr(e)?;
+                }
+            }
+            TypedExprKind::ArrayRepeat { elem_ty, value, .. } => {
+                *elem_ty = self.resolve_ty_strict(elem_ty, expr.span)?;
+                self.resolve_expr(value)?;
+            }
+            TypedExprKind::Index { target, index, .. } => {
+                self.resolve_expr(target)?;
+                self.resolve_expr(index)?;
             }
             TypedExprKind::FieldAccess { target, .. } => {
                 self.resolve_expr(target)?;
@@ -3093,16 +3350,17 @@ impl<'a> Checker<'a> {
 fn resolve_type_expr_in_fn(
     te: &TypeExpr,
     env: &TypeEnv,
+    consts: &HashMap<String, (Type, ConstVal)>,
     allowed_params: &mut HashSet<String>,
 ) -> Result<Type, Diagnostic> {
     collect_type_params(te, &mut Vec::new(), allowed_params);
-    resolve_type_expr(te, env, allowed_params)
+    resolve_type_expr(te, env, consts, allowed_params)
 }
 
 fn contains_unresolved_var(ty: &Type) -> bool {
     match ty {
         Type::Var(_) => true,
-        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
+        Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Thread(inner) | Type::Chan(inner) => {
             contains_unresolved_var(inner)
         }
         Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
@@ -3135,7 +3393,7 @@ fn check_no_chan_of_thread_inner(
             }
             check_no_chan_of_thread_inner(inner, env, span, visiting)
         }
-        Type::Vec(inner) | Type::Box(inner) | Type::Thread(inner) => {
+        Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Thread(inner) => {
             check_no_chan_of_thread_inner(inner, env, span, visiting)
         }
         Type::Map(k, v) => {
@@ -3174,7 +3432,14 @@ fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
     for s in &mut block.stmts {
         match s {
             TypedStmt::Let { value, .. } => fix_owned_modes_in_expr(value, to_owned),
-            TypedStmt::Assign { value, .. } => fix_owned_modes_in_expr(value, to_owned),
+            TypedStmt::Assign { steps, value, .. } => {
+                for step in steps {
+                    if let TypedPlaceStep::Index { index, .. } = step {
+                        fix_owned_modes_in_expr(index, to_owned);
+                    }
+                }
+                fix_owned_modes_in_expr(value, to_owned);
+            }
             TypedStmt::While { cond, body, .. } => {
                 fix_owned_modes_in_expr(cond, to_owned);
                 fix_owned_modes_in_block(body, to_owned);
@@ -3216,6 +3481,16 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
             for a in args {
                 fix_owned_modes_in_expr(&mut a.expr, to_owned);
             }
+        }
+        TypedExprKind::ArrayLit { elems, .. } => {
+            for e in elems {
+                fix_owned_modes_in_expr(e, to_owned);
+            }
+        }
+        TypedExprKind::ArrayRepeat { value, .. } => fix_owned_modes_in_expr(value, to_owned),
+        TypedExprKind::Index { target, index, .. } => {
+            fix_owned_modes_in_expr(target, to_owned);
+            fix_owned_modes_in_expr(index, to_owned);
         }
         TypedExprKind::FieldAccess { target, .. } => fix_owned_modes_in_expr(target, to_owned),
         TypedExprKind::Constructor { args, .. } => {
@@ -3278,6 +3553,11 @@ fn typed_expr_diverges(expr: &TypedExpr) -> bool {
             typed_expr_diverges(lhs)
                 || (!matches!(op, BinaryOp::And | BinaryOp::Or) && typed_expr_diverges(rhs))
         }
+        TypedExprKind::ArrayLit { elems, .. } => elems.iter().any(typed_expr_diverges),
+        TypedExprKind::ArrayRepeat { value, .. } => typed_expr_diverges(value),
+        TypedExprKind::Index { target, index, .. } => {
+            typed_expr_diverges(target) || typed_expr_diverges(index)
+        }
         TypedExprKind::Call { args, .. } => args.iter().any(|a| typed_expr_diverges(&a.expr)),
         TypedExprKind::Constructor { args, .. } => args.iter().any(typed_expr_diverges),
         _ => false,
@@ -3286,8 +3566,12 @@ fn typed_expr_diverges(expr: &TypedExpr) -> bool {
 
 fn typed_stmt_diverges(stmt: &TypedStmt) -> bool {
     match stmt {
-        TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } | TypedStmt::Expr(value) => {
+        TypedStmt::Let { value, .. } | TypedStmt::Expr(value) => typed_expr_diverges(value),
+        TypedStmt::Assign { steps, value, .. } => {
             typed_expr_diverges(value)
+                || steps.iter().any(|s| {
+                    matches!(s, TypedPlaceStep::Index { index, .. } if typed_expr_diverges(index))
+                })
         }
         TypedStmt::While { cond, .. } => typed_expr_diverges(cond),
         TypedStmt::ForRange { start, end, .. } => {
@@ -3393,7 +3677,7 @@ fn eval_const_by_name(
     visiting.remove(name);
     let ty = val.ty();
     if let Some(te) = &cd.ty {
-        let ann = resolve_type_expr(te, env, &HashSet::new())?;
+        let ann = resolve_type_expr(te, env, resolved, &HashSet::new())?;
         if ann != ty {
             return Err(Diagnostic::new(
                 format!("type mismatch in const `{}`: expected `{}`, found `{}`", name, ann.display(), ty.display()),

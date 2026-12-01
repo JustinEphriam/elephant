@@ -25,7 +25,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment: `&`, `mut`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
   - Error propagation: `?`
-  - Punctuation: `(`, `)`, `{`, `}`, `,`, `:`, `.`, `->`
+  - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->`
 - **Newline Rules (No Semicolons)**:
   Statements do not require semicolons. To avoid ambiguity across lines:
   - A `(` on a new line does **not** continue the previous expression as a function call.
@@ -87,15 +87,17 @@ pub type Tree(a) {
 - Direct recursive cycles without `Box(...)` (e.g., `type Bad { Bad(Bad) }`) are rejected at compile time.
 
 ### 2.5 `Copy` vs `Move`
-- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply.
-- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply.
+- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
 
-### 2.6 Record Field Access & Mutation
+### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
 - **Reading `Copy` fields**: Accessing a `Copy` field (`u.age`, `r.origin.x`) copies the field value without moving the parent struct.
 - **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), or destructure the whole record via `case`.
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
+- **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy).
+- **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), and `m[&k]` perform bounds/key-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, container place borrows (`&v[i]`, `mut v[i]`), and `case &m[&k]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
 
 ---
 

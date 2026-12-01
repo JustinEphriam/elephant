@@ -685,4 +685,9 @@ static inline ElNil el_echo_finish(ElString s) {
     return el_nil();
 }
 
+static inline int64_t el_string_byte_at_checked(const ElString* s, int64_t idx) {
+    if (idx < 0 || (size_t)idx >= s->len) el_panic("string index out of bounds");
+    return (int64_t)(unsigned char)s->data[idx];
+}
+
 #endif
