@@ -20,6 +20,7 @@ fn compile_c_to_binary(c_source: &str, c_path: &Path, bin_path: &Path) -> Result
     let status = Command::new(&cc)
         .arg("-std=c11")
         .arg("-O2")
+        .arg("-g")
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Wno-unused-parameter")

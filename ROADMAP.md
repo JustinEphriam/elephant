@@ -55,7 +55,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 
 ## 3. Compiler, Self-Hosting & Tooling
 
-- [ ] **Source-level debugging (`#line` directives)**
+- [x] **Source-level debugging (`#line` directives)**
   - Emit C `#line <line> "<file>"` directives in generated C11 so `gdb`/`lldb` breakpoints, backtraces, and ASan diagnostics map straight back to `.elph` files and lines.
 - [ ] **Separate per-package compilation (`.o` caching)**
   - Compile Odin-style packages incrementally to `.o` object files to keep large-codebase build times fast.

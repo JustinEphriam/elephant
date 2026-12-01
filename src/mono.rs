@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::borrowcheck::*;
-use crate::span::Diagnostic;
+use crate::span::{Diagnostic, Span};
 use crate::types::*;
 
 #[derive(Debug, Clone)]
@@ -13,6 +13,7 @@ pub struct MonoFn {
     pub body: CheckedBlock,
     pub param_end_drops: Vec<DropTarget>,
     pub drop_flag_vars: HashSet<VarId>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +166,7 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
             body,
             param_end_drops,
             drop_flag_vars: f.drop_flag_vars.clone(),
+            span: f.span,
         });
     }
 

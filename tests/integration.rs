@@ -2641,3 +2641,41 @@ pub fn main() -> Option(Int) {
         "cannot use `?` inside `defer`",
     );
 }
+
+#[test]
+fn source_line_directives_single_and_package() {
+    let single_src = "fn add_one(x: Int) -> Int {\n  let y = x + 1\n  y\n}\n\npub fn main() -> Nil {\n  let a = add_one(41)\n  io.println_int(a)\n}\n";
+    let c_single = elephant::compile_to_c(single_src, "demo_lines.elph").unwrap();
+    assert!(c_single.contains("#line 1 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    assert!(c_single.contains("#line 2 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    assert!(c_single.contains("#line 3 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    assert!(c_single.contains("#line 6 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    assert!(c_single.contains("#line 7 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    assert!(c_single.contains("#line 8 \"demo_lines.elph\"\n"), "C:\n{}", c_single);
+    let out = run_c_with_optional_asan(&c_single, "demo_lines.elph");
+    assert_eq!(out, "42\n");
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_lines_pkg_{}_{}", std::process::id(), id));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let helper_path = root.join("helper.elph");
+    let main_path = root.join("main.elph");
+    fs::write(&helper_path, "fn bump(x: Int) -> Int {\n  let z = x + 2\n  z\n}\n").unwrap();
+    fs::write(&main_path, "pub fn main() -> Nil {\n  let r = bump(40)\n  io.println_int(r)\n}\n").unwrap();
+
+    let c_pkg = elephant::compile_path_to_c(&root).unwrap();
+    assert!(
+        c_pkg.contains(&format!("#line 2 \"{}\"\n", helper_path.display())),
+        "pkg C:\n{}",
+        c_pkg
+    );
+    assert!(
+        c_pkg.contains(&format!("#line 2 \"{}\"\n", main_path.display())),
+        "pkg C:\n{}",
+        c_pkg
+    );
+    let pkg_out = run_c_with_optional_asan(&c_pkg, "pkg_lines");
+    assert_eq!(pkg_out, "42\n");
+    let _ = fs::remove_dir_all(&root);
+}

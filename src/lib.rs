@@ -38,7 +38,12 @@ pub fn compile_to_c(source: &str, filename: &str) -> Result<String, String> {
         .map_err(|d| format_diagnostic(source, filename, &d))?;
     let mono =
         mono::monomorphize(&checked).map_err(|d| format_diagnostic(source, filename, &d))?;
-    Ok(codegen_c::generate_c(&mono))
+    let units = [package::SourceUnit {
+        filename: filename.to_string(),
+        source: source.to_string(),
+        base_offset: 0,
+    }];
+    Ok(codegen_c::generate_c_with_sources(&mono, &units))
 }
 
 pub fn check_path(path: &Path) -> Result<(), String> {
@@ -58,5 +63,5 @@ pub fn compile_path_to_c(path: &Path) -> Result<String, String> {
         .map_err(|d| package::format_package_diagnostic(&loaded.units, &d))?;
     let mono = mono::monomorphize(&checked)
         .map_err(|d| package::format_package_diagnostic(&loaded.units, &d))?;
-    Ok(codegen_c::generate_c(&mono))
+    Ok(codegen_c::generate_c_with_sources(&mono, &loaded.units))
 }

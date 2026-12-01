@@ -4,17 +4,67 @@ use std::fmt::Write;
 use crate::ast::{BinaryOp, ParamMode, UnaryOp};
 use crate::borrowcheck::*;
 use crate::mono::*;
+use crate::package::SourceUnit;
+use crate::span::Span;
 use crate::types::*;
 
 const RUNTIME_H: &str = include_str!("../runtime/elephant_rt.h");
 
+struct SourceUnitLines {
+    filename: String,
+    base_offset: usize,
+    line_starts: Vec<usize>,
+}
+
+struct SourceLineMap {
+    units: Vec<SourceUnitLines>,
+}
+
+impl SourceLineMap {
+    fn new(raw_units: &[SourceUnit]) -> Self {
+        let units = raw_units
+            .iter()
+            .map(|u| {
+                let mut line_starts = vec![0];
+                for (idx, b) in u.source.bytes().enumerate() {
+                    if b == b'\n' {
+                        line_starts.push(idx + 1);
+                    }
+                }
+                SourceUnitLines {
+                    filename: u.filename.clone(),
+                    base_offset: u.base_offset,
+                    line_starts,
+                }
+            })
+            .collect();
+        Self { units }
+    }
+
+    fn lookup(&self, offset: usize) -> Option<(&str, usize)> {
+        let unit = self
+            .units
+            .iter()
+            .rfind(|u| u.base_offset <= offset)?;
+        let local = offset.saturating_sub(unit.base_offset);
+        let line = unit.line_starts.partition_point(|&s| s <= local).max(1);
+        Some((&unit.filename, line))
+    }
+}
+
 pub fn generate_c(prog: &MonoProgram) -> String {
+    generate_c_with_sources(prog, &[])
+}
+
+pub fn generate_c_with_sources(prog: &MonoProgram, units: &[SourceUnit]) -> String {
     let mut g = Codegen {
         prog,
         out: String::new(),
         tmp_counter: 0,
         value_type_set: prog.value_types.iter().cloned().collect(),
         active_temps: Vec::new(),
+        source_map: SourceLineMap::new(units),
+        last_line: None,
     };
     g.emit_program();
     g.out
@@ -26,9 +76,24 @@ struct Codegen<'a> {
     tmp_counter: u32,
     value_type_set: HashSet<Type>,
     active_temps: Vec<(String, Type)>,
+    source_map: SourceLineMap,
+    last_line: Option<(String, usize)>,
 }
 
 impl<'a> Codegen<'a> {
+    fn emit_line_directive(&mut self, span: Span, buf: &mut String) {
+        let Some((file, line)) = self.source_map.lookup(span.start) else {
+            return;
+        };
+        if let Some((last_file, last_line)) = &self.last_line {
+            if last_file == file && *last_line == line {
+                return;
+            }
+        }
+        let file_owned = file.to_string();
+        writeln!(buf, "#line {} {}", line, c_string_literal(&file_owned)).unwrap();
+        self.last_line = Some((file_owned, line));
+    }
     fn fresh_tmp(&mut self) -> String {
         let id = self.tmp_counter;
         self.tmp_counter += 1;
@@ -1181,6 +1246,10 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_spawn_fn(&mut self, sp: &crate::mono::MonoSpawn) {
+        self.last_line = None;
+        let mut head = String::new();
+        self.emit_line_directive(sp.body.span, &mut head);
+        self.out.push_str(&head);
         writeln!(self.out, "static void* {}_entry(void* raw) {{", sp.c_name).unwrap();
         let mut body_buf = String::new();
         let thread_ty = Type::Thread(Box::new(sp.ret_type.clone()));
@@ -1241,6 +1310,10 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_fn(&mut self, f: &MonoFn) {
+        self.last_line = None;
+        let mut head = String::new();
+        self.emit_line_directive(f.span, &mut head);
+        self.out.push_str(&head);
         writeln!(self.out, "{} {{", self.fn_signature(f)).unwrap();
         let mut body_buf = String::new();
 
@@ -1395,6 +1468,7 @@ impl<'a> Codegen<'a> {
             return res_var;
         }
         if let Some(tail) = &block.tail {
+            self.emit_line_directive(tail.span, buf);
             let val = self.emit_expr(tail, drop_flags, ret_sink, buf, depth);
             if expr_diverges(tail) {
                 return "el_nil()".to_string();
@@ -1417,6 +1491,15 @@ impl<'a> Codegen<'a> {
         buf: &mut String,
         depth: usize,
     ) -> bool {
+        let stmt_span = match stmt {
+            CheckedStmt::Let { span, .. }
+            | CheckedStmt::Assign { span, .. }
+            | CheckedStmt::While { span, .. }
+            | CheckedStmt::ForRange { span, .. }
+            | CheckedStmt::ForVec { span, .. } => *span,
+            CheckedStmt::Expr { expr, .. } => expr.span,
+        };
+        self.emit_line_directive(stmt_span, buf);
         match stmt {
             CheckedStmt::Let { id, ty, value, .. } => {
                 let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
