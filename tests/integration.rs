@@ -3849,16 +3849,19 @@ pub fn main() -> Nil {
 fn sized_numerics_and_bitwise_asan() {
     let src = r#"
 const MASK_LOW: U8 = 0x0F
-const SHIFT_BYTE = 1u8 << 4
+const SHIFT_BYTE = 1u8 |> bit.shl(4)
 const NEG_MIN_I8: I8 = -128
-const MASK_HIGH: U8 = ~MASK_LOW
+const MASK_HIGH: U8 = bit.not(MASK_LOW)
 
 type Packet {
   Packet(kind: U8, flags: U16, seq: U32, tag: I8, delta: I32, ratio: F32)
 }
 
 fn pack_sum(bytes: &[U8; 4]) -> U32 {
-  (u32(bytes[0]) << 24u8) | (u32(bytes[1]) << 16) | (u32(bytes[2]) << 8) | u32(bytes[3])
+  bit.shl(u32(bytes[0]), 24u8)
+    |> bit.or(bit.shl(u32(bytes[1]), 16))
+    |> bit.or(bit.shl(u32(bytes[2]), 8))
+    |> bit.or(u32(bytes[3]))
 }
 
 pub fn main() -> Nil {
@@ -3881,16 +3884,12 @@ pub fn main() -> Nil {
   io.println("floats={r32},{r64}")
 
   let mut flags: U8 = 0b0011_0101
-  let check_zero = flags & 0x08 == 0
-  flags |= 0x08
-  flags &= 0x3F
-  flags ^= 0x03
-  flags <<= 1u8
-  flags >>= 1
-  io.println("bits={check_zero},{flags},{~0u8}")
+  let check_zero = bit.and(flags, 0x08) == 0
+  flags = flags |> bit.or(0x08) |> bit.and(0x3F) |> bit.xor(0x03) |> bit.shl(1u8) |> bit.shr(1)
+  io.println("bits={check_zero},{flags},{bit.not(0u8)}")
 
-  let signed_shift: I8 = -4i8 << 2
-  let signed_rshift: I8 = -16i8 >> 2
+  let signed_shift: I8 = -4i8 |> bit.shl(2)
+  let signed_rshift: I8 = -16i8 |> bit.shr(2)
   io.println("sshift={signed_shift},{signed_rshift}")
 
   let mut table: [U8; 4] = [0; 4]
@@ -4011,7 +4010,7 @@ pub fn main() -> Nil {
     assert_compile_error(
         r#"
 pub fn main() -> Nil {
-  let _ = 1.5 & 2.5
+  let _ = bit.and(1.5, 2.5)
 }
 "#,
         "integer type",
@@ -4020,10 +4019,37 @@ pub fn main() -> Nil {
     assert_compile_error(
         r#"
 pub fn main() -> Nil {
-  let _ = True | False
+  let _ = bit.or(True, False)
 }
 "#,
         "integer type",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = ~0
+}
+"#,
+        "unexpected character",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = 1 << 2
+}
+"#,
+        "unexpected token",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = 1 ^ 2
+}
+"#,
+        "unexpected character",
     );
 
     assert_compile_error(

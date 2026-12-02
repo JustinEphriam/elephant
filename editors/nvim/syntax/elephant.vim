@@ -15,7 +15,7 @@ syn keyword elephantBuiltinCtor  Some None Ok Err DirEntry
 syn keyword elephantBuiltin      clone debug echo
 syn match   elephantBuiltin      "\v<(i8|i16|i32|i64|int|u8|byte|u16|u32|u64|f32|f64|float)>\ze\("
 
-syn match elephantModule "\v<(vec|box|str|view|slice|arr|io|int|float|bool|fs|os|map|time|thread|chan|wg|mem)>\ze\."
+syn match elephantModule "\v<(vec|box|str|view|slice|arr|io|int|float|bool|fs|os|map|time|thread|chan|wg|mem|bit)>\ze\."
 
 syn match elephantFnName "\v<fn>\s+\zs[a-z_][a-zA-Z0-9_]*"
 syn match elephantFnCall "\v<[a-z_][a-zA-Z0-9_]*>\ze\("
@@ -28,7 +28,7 @@ syn match elephantNumber "\v<0[bB][01_]+([iu](8|16|32|64))?>"
 syn match elephantNumber "\v<0[oO][0-7_]+([iu](8|16|32|64))?>"
 syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*(f(32|64))?>"
 
-syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\<\<\=|\>\>\=|\<\<|\>\>|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\=|\|\=|\^\=|\&\&|\|\||[&|^~+\-*/%!=<>?]"
+syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&|+\-*/%!=<>?]"
 syn match elephantDelimiter "[{}()\[\],:.;]"
 
 syn match  elephantEscape contained "\\[ntr\\\"{}]"

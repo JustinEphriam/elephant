@@ -547,11 +547,6 @@ impl Parser {
             TokenKind::StarEq => BinaryOp::Mul,
             TokenKind::SlashEq => BinaryOp::Div,
             TokenKind::PercentEq => BinaryOp::Mod,
-            TokenKind::AmpEq => BinaryOp::BitAnd,
-            TokenKind::BarEq => BinaryOp::BitOr,
-            TokenKind::CaretEq => BinaryOp::BitXor,
-            TokenKind::ShlEq => BinaryOp::Shl,
-            TokenKind::ShrEq => BinaryOp::Shr,
             _ => return None,
         };
         self.advance();
@@ -623,16 +618,6 @@ impl Parser {
             TokenKind::AndAnd => Some((5, 6)),
             TokenKind::EqEq | TokenKind::NotEq => Some((7, 8)),
             TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => Some((9, 10)),
-            TokenKind::Bar => Some((11, 12)),
-            TokenKind::Caret => Some((13, 14)),
-            TokenKind::Amp => {
-                if tok.newline_before {
-                    None
-                } else {
-                    Some((15, 16))
-                }
-            }
-            TokenKind::Shl | TokenKind::Shr => Some((17, 18)),
             TokenKind::Concat => Some((19, 20)),
             TokenKind::Plus => Some((21, 22)),
             TokenKind::Minus => {
@@ -714,11 +699,6 @@ impl Parser {
                 TokenKind::LtEq => BinaryOp::LtEq,
                 TokenKind::Gt => BinaryOp::Gt,
                 TokenKind::GtEq => BinaryOp::GtEq,
-                TokenKind::Bar => BinaryOp::BitOr,
-                TokenKind::Caret => BinaryOp::BitXor,
-                TokenKind::Amp => BinaryOp::BitAnd,
-                TokenKind::Shl => BinaryOp::Shl,
-                TokenKind::Shr => BinaryOp::Shr,
                 TokenKind::Concat => BinaryOp::Concat,
                 TokenKind::Plus => BinaryOp::Add,
                 TokenKind::Minus => BinaryOp::Sub,
@@ -764,18 +744,6 @@ impl Parser {
                 Expr {
                     kind: ExprKind::Unary {
                         op: UnaryOp::Not,
-                        expr: Box::new(inner),
-                    },
-                    span,
-                }
-            }
-            TokenKind::Tilde => {
-                self.advance();
-                let inner = self.parse_expr(25)?;
-                let span = tok.span.merge(inner.span);
-                Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::BitNot,
                         expr: Box::new(inner),
                     },
                     span,

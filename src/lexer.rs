@@ -63,21 +63,12 @@ pub enum TokenKind {
     Question,
     Amp,
     Bar,
-    Caret,
-    Tilde,
-    Shl,
-    Shr,
     Eq,
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
     PercentEq,
-    AmpEq,
-    BarEq,
-    CaretEq,
-    ShlEq,
-    ShrEq,
 
     Eof,
 }
@@ -425,27 +416,6 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        let three = if i + 2 < len {
-            Some(&bytes[i..i + 3])
-        } else {
-            None
-        };
-        let three_kind = match three {
-            Some(b"<<=") => Some(TokenKind::ShlEq),
-            Some(b">>=") => Some(TokenKind::ShrEq),
-            _ => None,
-        };
-        if let Some(kind) = three_kind {
-            i += 3;
-            tokens.push(Token {
-                kind,
-                span: Span::new(start, i),
-                newline_before,
-            });
-            newline_before = false;
-            continue;
-        }
-
         let two = if i + 1 < len {
             Some(&bytes[i..i + 2])
         } else {
@@ -467,11 +437,6 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             Some(b"*=") => Some(TokenKind::StarEq),
             Some(b"/=") => Some(TokenKind::SlashEq),
             Some(b"%=") => Some(TokenKind::PercentEq),
-            Some(b"&=") => Some(TokenKind::AmpEq),
-            Some(b"|=") => Some(TokenKind::BarEq),
-            Some(b"^=") => Some(TokenKind::CaretEq),
-            Some(b"<<") => Some(TokenKind::Shl),
-            Some(b">>") => Some(TokenKind::Shr),
             _ => None,
         };
         if let Some(kind) = two_kind {
@@ -507,8 +472,6 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b'?' => TokenKind::Question,
             b'&' => TokenKind::Amp,
             b'|' => TokenKind::Bar,
-            b'^' => TokenKind::Caret,
-            b'~' => TokenKind::Tilde,
             b'=' => TokenKind::Eq,
             other => {
                 return Err(Diagnostic::new(

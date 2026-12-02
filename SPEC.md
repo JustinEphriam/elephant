@@ -18,13 +18,13 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
-  - Bitwise: `&`, `|`, `^`, `~`, `<<`, `>>` (evaluated above comparisons so `flags & mask == 0` parses as `(flags & mask) == 0`; `<<` and `>>` panic on out-of-range or negative shift counts)
+  - Bitwise (`bit` module): `bit.and(a, b)`, `bit.or(a, b)`, `bit.xor(a, b)`, `bit.not(a)`, `bit.shl(a, n)`, `bit.shr(a, n)` (pipe-friendly with `|>`; `bit.shl` and `bit.shr` panic on negative or out-of-range shift counts)
   - String concatenation: `<>`
   - Range: `..`
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
-  - Borrows / Assignment: `&`, `mut`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
+  - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
   - Numeric literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Unsuffixed literals infer from context and default to `Int` / `Float`.
   - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->`
@@ -303,6 +303,13 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.to_lower(s: &String) -> String`
   - `str.with_capacity(cap: Int) -> String`
   - `str.eq_slices(a: &String, a_start: Int, b: &String, b_start: Int, len: Int) -> Bool`
+- **Bitwise operations (`bit`)**:
+  - `bit.and(a: T, b: T) -> T` *(for any integer type `T`)*
+  - `bit.or(a: T, b: T) -> T` *(for any integer type `T`)*
+  - `bit.xor(a: T, b: T) -> T` *(for any integer type `T`)*
+  - `bit.not(a: T) -> T` *(for any integer type `T`)*
+  - `bit.shl(a: T, shift: S) -> T` *(integer shift left; panics on negative or out-of-range `shift`)*
+  - `bit.shr(a: T, shift: S) -> T` *(integer shift right; panics on negative or out-of-range `shift`)*
 - **Conversions & I/O (`int`, `float`, `bool`, `io`)**:
   - Explicit numeric conversions: `i8(x)`, `i16(x)`, `i32(x)`, `i64(x)`, `int(x)`, `u8(x)`, `byte(x)`, `u16(x)`, `u32(x)`, `u64(x)`, `f32(x)`, `f64(x)`, `float(x)` (accept any numeric type, including via `|>`)
   - `int.to_string(n: Int) -> String`

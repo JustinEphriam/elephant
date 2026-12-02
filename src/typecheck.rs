@@ -2344,34 +2344,6 @@ impl<'a> Checker<'a> {
                             ))
                         }
                     }
-                    UnaryOp::BitNot => {
-                        let r = self.unifier.resolve(&inner_t.ty);
-                        if r.is_int() || r == Type::Never {
-                            Ok(TypedExpr {
-                                kind: TypedExprKind::Unary {
-                                    op: *op,
-                                    expr: Box::new(inner_t),
-                                },
-                                ty: r,
-                                span: expr.span,
-                            })
-                        } else if matches!(r, Type::Var(_)) {
-                            self.int_op_checks.push((r.clone(), expr.span, "~"));
-                            Ok(TypedExpr {
-                                kind: TypedExprKind::Unary {
-                                    op: *op,
-                                    expr: Box::new(inner_t),
-                                },
-                                ty: r,
-                                span: expr.span,
-                            })
-                        } else {
-                            Err(Diagnostic::new(
-                                format!("bitwise `~` requires an integer type, found `{}`", r.display()),
-                                expr.span,
-                            ))
-                        }
-                    }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, expr.span),
@@ -2903,22 +2875,15 @@ impl<'a> Checker<'a> {
                     span,
                 })
             }
-            BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            BinaryOp::Mod => {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
-                let op_label = match op {
-                    BinaryOp::Mod => "%",
-                    BinaryOp::BitAnd => "&",
-                    BinaryOp::BitOr => "|",
-                    BinaryOp::BitXor => "^",
-                    _ => unreachable!(),
-                };
                 if !r.is_int() && r != Type::Never {
                     if matches!(r, Type::Var(_)) {
-                        self.int_op_checks.push((r.clone(), span, op_label));
+                        self.int_op_checks.push((r.clone(), span, "%"));
                     } else {
                         return Err(Diagnostic::new(
-                            format!("`{}` requires an integer type, found `{}`", op_label, r.display()),
+                            format!("`%` requires an integer type, found `{}`", r.display()),
                             span,
                         ));
                     }
@@ -2935,44 +2900,123 @@ impl<'a> Checker<'a> {
                     span,
                 })
             }
-            BinaryOp::Shl | BinaryOp::Shr => {
-                let l = self.unifier.resolve(&lhs_t.ty);
-                let r = self.unifier.resolve(&rhs_t.ty);
-                let op_label = if op == BinaryOp::Shl { "<<" } else { ">>" };
-                if !l.is_int() && l != Type::Never {
-                    if matches!(l, Type::Var(_)) {
-                        self.int_op_checks.push((l.clone(), lhs_t.span, op_label));
-                    } else {
-                        return Err(Diagnostic::new(
-                            format!("`{}` requires an integer type, found `{}`", op_label, l.display()),
-                            lhs_t.span,
-                        ));
-                    }
-                }
-                if !r.is_int() && r != Type::Never {
-                    if matches!(r, Type::Var(_)) {
-                        self.int_op_checks.push((r.clone(), rhs_t.span, op_label));
-                    } else {
-                        return Err(Diagnostic::new(
-                            format!("`{}` shift amount must be an integer type, found `{}`", op_label, r.display()),
-                            rhs_t.span,
-                        ));
-                    }
-                }
-                let res_ty = if r == Type::Never { Type::Never } else { l };
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op,
-                        lhs: Box::new(lhs_t),
-                        rhs: Box::new(rhs_t),
-                        lhs_borrow: None,
-                        rhs_borrow: None,
-                    },
-                    ty: res_ty,
+        }
+    }
+
+    fn require_int_type(
+        &mut self,
+        ty: &Type,
+        op_label: &'static str,
+        noun: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !ty.is_int() && *ty != Type::Never {
+            if matches!(ty, Type::Var(_)) {
+                self.int_op_checks.push((ty.clone(), span, op_label));
+            } else {
+                return Err(Diagnostic::new(
+                    format!("`{}` {} integer type, found `{}`", op_label, noun, ty.display()),
                     span,
-                })
+                ));
             }
         }
+        Ok(())
+    }
+
+    fn check_bit_call(
+        &mut self,
+        fn_name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let (kind, expected_args, op_label) = match fn_name {
+            "bit.not" => (BuiltinFn::BitNot, 1, "bit.not"),
+            "bit.and" => (BuiltinFn::BitAnd, 2, "bit.and"),
+            "bit.or" => (BuiltinFn::BitOr, 2, "bit.or"),
+            "bit.xor" => (BuiltinFn::BitXor, 2, "bit.xor"),
+            "bit.shl" => (BuiltinFn::BitShl, 2, "bit.shl"),
+            "bit.shr" => (BuiltinFn::BitShr, 2, "bit.shr"),
+            _ => unreachable!(),
+        };
+        if args.len() != expected_args {
+            return Err(Diagnostic::new(
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    fn_name,
+                    expected_args,
+                    args.len()
+                ),
+                span,
+            ));
+        }
+
+        if kind == BuiltinFn::BitNot {
+            let ty_var = self.unifier.fresh_var();
+            let arg = self.check_call_arg(&args[0], ParamMode::Owned, &ty_var)?;
+            let r = self.unifier.resolve(&ty_var);
+            self.require_int_type(&r, op_label, "requires an", args[0].span)?;
+            let res_ty = if arg.expr.ty == Type::Never { Type::Never } else { r };
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: Callee::Builtin {
+                        kind,
+                        type_args: Vec::new(),
+                    },
+                    args: vec![arg],
+                },
+                ty: res_ty,
+                span,
+            });
+        }
+
+        if matches!(kind, BuiltinFn::BitShl | BuiltinFn::BitShr) {
+            let lhs_var = self.unifier.fresh_var();
+            let rhs_var = self.unifier.fresh_var();
+            let a0 = self.check_call_arg(&args[0], ParamMode::Owned, &lhs_var)?;
+            let a1 = self.check_call_arg(&args[1], ParamMode::Owned, &rhs_var)?;
+            let l = self.unifier.resolve(&lhs_var);
+            let r = self.unifier.resolve(&rhs_var);
+            self.require_int_type(&l, op_label, "requires an", args[0].span)?;
+            self.require_int_type(&r, op_label, "shift amount must be an", args[1].span)?;
+            let res_ty = if a0.expr.ty == Type::Never || a1.expr.ty == Type::Never {
+                Type::Never
+            } else {
+                l
+            };
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: Callee::Builtin {
+                        kind,
+                        type_args: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                },
+                ty: res_ty,
+                span,
+            });
+        }
+
+        let ty_var = self.unifier.fresh_var();
+        let a0 = self.check_call_arg(&args[0], ParamMode::Owned, &ty_var)?;
+        let a1 = self.check_call_arg(&args[1], ParamMode::Owned, &ty_var)?;
+        let r = self.unifier.resolve(&ty_var);
+        self.require_int_type(&r, op_label, "requires an", span)?;
+        let res_ty = if a0.expr.ty == Type::Never || a1.expr.ty == Type::Never {
+            Type::Never
+        } else {
+            r
+        };
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::Builtin {
+                    kind,
+                    type_args: Vec::new(),
+                },
+                args: vec![a0, a1],
+            },
+            ty: res_ty,
+            span,
+        })
     }
 
     fn resolve_callee_name(&self, callee: &Expr) -> Result<String, Diagnostic> {
@@ -3001,6 +3045,12 @@ impl<'a> Checker<'a> {
         let fn_name = self.resolve_callee_name(callee)?;
         if fn_name == "arr.as_slice" || fn_name == "arr.slice" {
             return self.check_arr_slice_call(&fn_name, args, span);
+        }
+        if matches!(
+            fn_name.as_str(),
+            "bit.and" | "bit.or" | "bit.xor" | "bit.not" | "bit.shl" | "bit.shr"
+        ) {
+            return self.check_bit_call(&fn_name, args, span);
         }
         if let Some(target_ty) = numeric_cast_target(&fn_name) {
             if args.len() != 1 {
@@ -5268,6 +5318,107 @@ fn cast_const_val(val: ConstVal, target: &Type, span: Span) -> Result<ConstVal, 
     Ok(ConstVal::Int(mask_const_int(n, target), Some(target.clone())))
 }
 
+fn eval_const_bit_call(
+    op: &str,
+    args: &[Expr],
+    span: Span,
+    defs: &HashMap<String, &ConstDef>,
+    env: &TypeEnv,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, (Type, ConstVal)>,
+) -> Result<ConstVal, Diagnostic> {
+    let expected = if op == "not" { 1 } else { 2 };
+    if args.len() != expected
+        && matches!(op, "not" | "and" | "or" | "xor" | "shl" | "shr")
+    {
+        return Err(Diagnostic::new(
+            format!("function `bit.{}` expects {} argument(s), found {}", op, expected, args.len()),
+            span,
+        ));
+    }
+    match op {
+        "not" => match eval_const_expr(&args[0], defs, env, visiting, resolved)? {
+            ConstVal::Int(n, ty_opt) => {
+                let t = ty_opt.clone().unwrap_or(Type::Int);
+                Ok(ConstVal::Int(mask_const_int(!n, &t), ty_opt))
+            }
+            other => Err(Diagnostic::new(
+                format!("`bit.not` requires an integer type, found `{}`", other.ty().display()),
+                args[0].span,
+            )),
+        },
+        "and" | "or" | "xor" => {
+            let lv = eval_const_expr(&args[0], defs, env, visiting, resolved)?;
+            let rv = eval_const_expr(&args[1], defs, env, visiting, resolved)?;
+            match (lv, rv) {
+                (ConstVal::Int(a, ta), ConstVal::Int(b, tb)) => {
+                    let ty_opt = merge_const_num_types(ta, tb, span)?;
+                    let val = match op {
+                        "and" => a & b,
+                        "or" => a | b,
+                        "xor" => a ^ b,
+                        _ => unreachable!(),
+                    };
+                    if let Some(ref ty) = ty_opt {
+                        check_int_range(ty, val, span)?;
+                    }
+                    Ok(ConstVal::Int(val, ty_opt))
+                }
+                (l, r) => Err(Diagnostic::new(
+                    format!(
+                        "invalid operands `{}` and `{}` for `bit.{}` in const expression",
+                        l.ty().display(),
+                        r.ty().display(),
+                        op
+                    ),
+                    span,
+                )),
+            }
+        }
+        "shl" | "shr" => {
+            let lv = eval_const_expr(&args[0], defs, env, visiting, resolved)?;
+            let rv = eval_const_expr(&args[1], defs, env, visiting, resolved)?;
+            match (lv, rv) {
+                (ConstVal::Int(a, ta), ConstVal::Int(b, _)) => {
+                    let check_ty = ta.clone().unwrap_or(Type::Int);
+                    let width = check_ty.int_bit_width().unwrap_or(64) as i128;
+                    if b < 0 || b >= width {
+                        return Err(Diagnostic::new(
+                            format!("shift amount `{}` out of range for `{}`", b, check_ty.display()),
+                            span,
+                        ));
+                    }
+                    let res = if op == "shl" {
+                        a.checked_shl(b as u32)
+                    } else {
+                        a.checked_shr(b as u32)
+                    }
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", span))?;
+                    let final_val = if let Some(ref ty) = ta {
+                        mask_const_int(res, ty)
+                    } else {
+                        res
+                    };
+                    Ok(ConstVal::Int(final_val, ta))
+                }
+                (l, r) => Err(Diagnostic::new(
+                    format!(
+                        "invalid operands `{}` and `{}` for `bit.{}` in const expression",
+                        l.ty().display(),
+                        r.ty().display(),
+                        op
+                    ),
+                    span,
+                )),
+            }
+        }
+        _ => Err(Diagnostic::new(
+            "expression is not a compile-time constant",
+            span,
+        )),
+    }
+}
+
 fn eval_const_expr(
     expr: &Expr,
     defs: &HashMap<String, &ConstDef>,
@@ -5321,6 +5472,20 @@ fn eval_const_expr(
                     let inner = eval_const_expr(&args[0], defs, env, visiting, resolved)?;
                     return cast_const_val(inner, &target_ty, expr.span);
                 }
+            } else if let ExprKind::FieldAccess { target, field } = &callee.kind {
+                if let ExprKind::Var(m) = &target.kind {
+                    if m == "bit" {
+                        return eval_const_bit_call(
+                            field,
+                            args,
+                            expr.span,
+                            defs,
+                            env,
+                            visiting,
+                            resolved,
+                        );
+                    }
+                }
             }
             Err(Diagnostic::new(
                 "expression is not a compile-time constant",
@@ -5364,10 +5529,6 @@ fn eval_const_expr(
                     Ok(ConstVal::Int(neg, ty_opt))
                 }
                 (UnaryOp::Neg, ConstVal::Float(f, ty_opt)) => Ok(ConstVal::Float(-f, ty_opt)),
-                (UnaryOp::BitNot, ConstVal::Int(n, ty_opt)) => {
-                    let t = ty_opt.clone().unwrap_or(Type::Int);
-                    Ok(ConstVal::Int(mask_const_int(!n, &t), ty_opt))
-                }
                 (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
                 (_, other) => Err(Diagnostic::new(
                     format!("invalid unary operand `{}` in const expression", other.ty().display()),
@@ -5379,37 +5540,8 @@ fn eval_const_expr(
             let lv = eval_const_expr(lhs, defs, env, visiting, resolved)?;
             let rv = eval_const_expr(rhs, defs, env, visiting, resolved)?;
             match (op, lv, rv) {
-                (BinaryOp::Shl | BinaryOp::Shr, ConstVal::Int(a, ta), ConstVal::Int(b, _)) => {
-                    let check_ty = ta.clone().unwrap_or(Type::Int);
-                    let width = check_ty.int_bit_width().unwrap_or(64) as i128;
-                    if b < 0 || b >= width {
-                        return Err(Diagnostic::new(
-                            format!("shift amount `{}` out of range for `{}`", b, check_ty.display()),
-                            expr.span,
-                        ));
-                    }
-                    let res = if *op == BinaryOp::Shl {
-                        a.checked_shl(b as u32)
-                    } else {
-                        a.checked_shr(b as u32)
-                    }
-                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))?;
-                    let final_val = if let Some(ref ty) = ta {
-                        mask_const_int(res, ty)
-                    } else {
-                        res
-                    };
-                    Ok(ConstVal::Int(final_val, ta))
-                }
                 (
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Div
-                    | BinaryOp::Mod
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
                     ConstVal::Int(a, ta),
                     ConstVal::Int(b, tb),
                 ) => {
@@ -5430,9 +5562,6 @@ fn eval_const_expr(
                             }
                             a.checked_rem(b)
                         }
-                        BinaryOp::BitAnd => Some(a & b),
-                        BinaryOp::BitOr => Some(a | b),
-                        BinaryOp::BitXor => Some(a ^ b),
                         _ => unreachable!(),
                     }
                     .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))?;

@@ -755,6 +755,12 @@ pub enum BuiltinFn {
     Echo,
     Display,
     NumCast,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    BitShl,
+    BitShr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

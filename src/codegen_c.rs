@@ -3086,7 +3086,6 @@ impl<'a> Codegen<'a> {
                 match op {
                     UnaryOp::Neg => format!("(({})(-({})))", c_type_name(&expr.ty), iv),
                     UnaryOp::Not => format!("(!({}))", iv),
-                    UnaryOp::BitNot => format!("(({})(~({})))", c_type_name(&expr.ty), iv),
                 }
             }
             CheckedExprKind::Try {
@@ -3233,50 +3232,19 @@ impl<'a> Codegen<'a> {
                         return format!("(!el_str_view_eq({}, {}))", lv, rv);
                     }
                 }
-                if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
-                    let width = expr.ty.int_bit_width().unwrap_or(64);
-                    let shift_check = if rhs.ty.is_unsigned_int() {
-                        format!("el_check_shift_u((uint64_t)({}), {}ULL)", rv, width)
-                    } else {
-                        format!("el_check_shift_s((int64_t)({}), {}ULL)", rv, width)
-                    };
-                    if *op == BinaryOp::Shl {
-                        let u_cast = match expr.ty {
-                            Type::Int | Type::U64 => "uint64_t",
-                            _ => "uint32_t",
-                        };
-                        return format!(
-                            "(({})((({})({})) << ({})))",
-                            c_type_name(&expr.ty),
-                            u_cast,
-                            lv,
-                            shift_check
-                        );
-                    } else {
-                        return format!(
-                            "(({})(({}) >> ({})))",
-                            c_type_name(&expr.ty),
-                            lv,
-                            shift_check
-                        );
-                    }
-                }
                 let cop = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
-                    BinaryOp::BitAnd => "&",
-                    BinaryOp::BitOr => "|",
-                    BinaryOp::BitXor => "^",
                     BinaryOp::Eq => "==",
                     BinaryOp::NotEq => "!=",
                     BinaryOp::Lt => "<",
                     BinaryOp::LtEq => "<=",
                     BinaryOp::Gt => ">",
                     BinaryOp::GtEq => ">=",
-                    BinaryOp::Shl | BinaryOp::Shr | BinaryOp::And | BinaryOp::Or | BinaryOp::Concat => {
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::Concat => {
                         unreachable!()
                     }
                 };
@@ -4517,6 +4485,41 @@ impl<'a> Codegen<'a> {
                 }
                 BuiltinFn::NumCast => {
                     format!("(({})({}))", c_type_name(&type_args[0]), c_args[0])
+                }
+                BuiltinFn::BitNot => {
+                    format!("(({})(~({})))", c_type_name(ret_ty), c_args[0])
+                }
+                BuiltinFn::BitAnd => {
+                    format!("(({})(({}) & ({})))", c_type_name(ret_ty), c_args[0], c_args[1])
+                }
+                BuiltinFn::BitOr => {
+                    format!("(({})(({}) | ({})))", c_type_name(ret_ty), c_args[0], c_args[1])
+                }
+                BuiltinFn::BitXor => {
+                    format!("(({})(({}) ^ ({})))", c_type_name(ret_ty), c_args[0], c_args[1])
+                }
+                BuiltinFn::BitShl | BuiltinFn::BitShr => {
+                    let width = ret_ty.int_bit_width().unwrap_or(64);
+                    let shift_check = if args[1].expr.ty.is_unsigned_int() {
+                        format!("el_check_shift_u((uint64_t)({}), {}ULL)", c_args[1], width)
+                    } else {
+                        format!("el_check_shift_s((int64_t)({}), {}ULL)", c_args[1], width)
+                    };
+                    if *kind == BuiltinFn::BitShl {
+                        let u_cast = match ret_ty {
+                            Type::Int | Type::U64 => "uint64_t",
+                            _ => "uint32_t",
+                        };
+                        format!(
+                            "(({})((({})({})) << ({})))",
+                            c_type_name(ret_ty),
+                            u_cast,
+                            c_args[0],
+                            shift_check
+                        )
+                    } else {
+                        format!("(({})(({}) >> ({})))", c_type_name(ret_ty), c_args[0], shift_check)
+                    }
                 }
             },
         };
