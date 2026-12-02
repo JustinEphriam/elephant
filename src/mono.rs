@@ -1666,6 +1666,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             var_name,
             start,
             end,
+            inclusive,
             body,
             span,
         } => CheckedStmt::ForRange {
@@ -1673,6 +1674,7 @@ fn subst_stmt(stmt: &CheckedStmt, sub: &HashMap<String, Type>) -> CheckedStmt {
             var_name: var_name.clone(),
             start: subst_expr(start, sub),
             end: subst_expr(end, sub),
+            inclusive: *inclusive,
             body: subst_block(body, sub),
             span: *span,
         },
@@ -1965,6 +1967,15 @@ fn subst_pattern(pat: &CheckedPattern, sub: &HashMap<String, Type>) -> CheckedPa
             mode: *mode,
         },
         CheckedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
+        CheckedPatternKind::IntRange {
+            start,
+            end,
+            inclusive,
+        } => CheckedPatternKind::IntRange {
+            start: *start,
+            end: *end,
+            inclusive: *inclusive,
+        },
         CheckedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
         CheckedPatternKind::Nil => CheckedPatternKind::Nil,
         CheckedPatternKind::Or(alts) => {

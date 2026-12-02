@@ -28,7 +28,7 @@ syn match elephantNumber "\v<0[bB][01_]+([iu](8|16|32|64))?>"
 syn match elephantNumber "\v<0[oO][0-7_]+([iu](8|16|32|64))?>"
 syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*(f(32|64))?>"
 
-syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&|+\-*/%!=<>?]"
+syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.\<|\.\.\=|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&|+\-*/%!=<>?]"
 syn match elephantDelimiter "[{}()\[\],:.;]"
 
 syn match  elephantEscape contained "\\[ntr\\\"{}]"

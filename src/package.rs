@@ -762,9 +762,14 @@ impl<'a> Rewriter<'a> {
                 span,
             } => {
                 let riter = match iter {
-                    ForIter::Range { start, end } => ForIter::Range {
+                    ForIter::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => ForIter::Range {
                         start: self.rewrite_expr(start)?,
                         end: self.rewrite_expr(end)?,
+                        inclusive: *inclusive,
                     },
                     ForIter::Collection(expr) => ForIter::Collection(self.rewrite_expr(expr)?),
                 };
@@ -1070,6 +1075,15 @@ impl<'a> Rewriter<'a> {
                     }
                 }
             }
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            } => PatternKind::Range {
+                start: Box::new(self.rewrite_pattern(start)?),
+                end: Box::new(self.rewrite_pattern(end)?),
+                inclusive: *inclusive,
+            },
             PatternKind::Or(alts) => {
                 let mut ralts = Vec::with_capacity(alts.len());
                 for alt in alts {
@@ -1236,7 +1250,7 @@ fn shift_block_spans(b: &mut Block, off: usize) {
                 shift_span(var_span, off);
                 shift_span(span, off);
                 match iter {
-                    ForIter::Range { start, end } => {
+                    ForIter::Range { start, end, .. } => {
                         shift_expr_spans(start, off);
                         shift_expr_spans(end, off);
                     }
@@ -1356,6 +1370,10 @@ fn shift_pattern_spans(p: &mut Pattern, off: usize) {
                 }
                 shift_pattern_spans(&mut a.pattern, off);
             }
+        }
+        PatternKind::Range { start, end, .. } => {
+            shift_pattern_spans(start, off);
+            shift_pattern_spans(end, off);
         }
         PatternKind::Or(alts) => {
             for alt in alts {

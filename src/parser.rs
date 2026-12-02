@@ -622,9 +622,25 @@ impl Parser {
         let (var, var_span) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "`in`")?;
         let first = self.parse_expr(0)?;
-        let iter = if self.eat(&TokenKind::DotDot) {
+        let iter = if self.eat(&TokenKind::DotDotLt) {
             let end = self.parse_expr(0)?;
-            ForIter::Range { start: first, end }
+            ForIter::Range {
+                start: first,
+                end,
+                inclusive: false,
+            }
+        } else if self.eat(&TokenKind::DotDotEq) {
+            let end = self.parse_expr(0)?;
+            ForIter::Range {
+                start: first,
+                end,
+                inclusive: true,
+            }
+        } else if self.check(&TokenKind::DotDot) {
+            return Err(Diagnostic::new(
+                "use `..<` for exclusive ranges or `..=` for inclusive ranges",
+                self.peek().span,
+            ));
         } else {
             ForIter::Collection(first)
         };
@@ -1281,20 +1297,54 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
-        let first = self.parse_pattern_atom()?;
+        let first = self.parse_pattern_range()?;
         if !self.check(&TokenKind::Bar) {
             return Ok(first);
         }
         let start = first.span;
         let mut alts = vec![first];
         while self.eat(&TokenKind::Bar) {
-            alts.push(self.parse_pattern_atom()?);
+            alts.push(self.parse_pattern_range()?);
         }
         let end = alts.last().unwrap().span;
         Ok(Pattern {
             kind: PatternKind::Or(alts),
             span: start.merge(end),
         })
+    }
+
+    fn parse_pattern_range(&mut self) -> Result<Pattern, Diagnostic> {
+        let atom = self.parse_pattern_atom()?;
+        if self.eat(&TokenKind::DotDotLt) {
+            let end = self.parse_pattern_atom()?;
+            let span = atom.span.merge(end.span);
+            Ok(Pattern {
+                kind: PatternKind::Range {
+                    start: Box::new(atom),
+                    end: Box::new(end),
+                    inclusive: false,
+                },
+                span,
+            })
+        } else if self.eat(&TokenKind::DotDotEq) {
+            let end = self.parse_pattern_atom()?;
+            let span = atom.span.merge(end.span);
+            Ok(Pattern {
+                kind: PatternKind::Range {
+                    start: Box::new(atom),
+                    end: Box::new(end),
+                    inclusive: true,
+                },
+                span,
+            })
+        } else if self.check(&TokenKind::DotDot) {
+            Err(Diagnostic::new(
+                "use `..<` for exclusive range patterns or `..=` for inclusive range patterns",
+                self.peek().span,
+            ))
+        } else {
+            Ok(atom)
+        }
     }
 
     fn parse_pattern_atom(&mut self) -> Result<Pattern, Diagnostic> {

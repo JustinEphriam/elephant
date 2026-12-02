@@ -2820,6 +2820,7 @@ impl<'a> Codegen<'a> {
                 var_id,
                 start,
                 end,
+                inclusive,
                 body,
                 ..
             } => {
@@ -2837,13 +2838,26 @@ impl<'a> Codegen<'a> {
                 let etmp = self.fresh_tmp();
                 Self::indent(buf, depth);
                 writeln!(buf, "int64_t {} = {};", etmp, eval).unwrap();
-                Self::indent(buf, depth);
-                writeln!(
-                    buf,
-                    "for (int64_t v_{} = {}; v_{} < {}; v_{}++) {{",
-                    var_id.0, stmp, var_id.0, etmp, var_id.0
-                )
-                .unwrap();
+                if *inclusive {
+                    let gotmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool {} = ({} <= {});", gotmp, stmp, etmp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "for (int64_t v_{} = {}; {}; {} = (v_{} < {}), v_{} = {} ? (v_{} + 1) : v_{}) {{",
+                        var_id.0, stmp, gotmp, gotmp, var_id.0, etmp, var_id.0, gotmp, var_id.0, var_id.0
+                    )
+                    .unwrap();
+                } else {
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "for (int64_t v_{} = {}; v_{} < {}; v_{}++) {{",
+                        var_id.0, stmp, var_id.0, etmp, var_id.0
+                    )
+                    .unwrap();
+                }
                 let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
                 Self::indent(buf, depth);
                 writeln!(buf, "}}").unwrap();
@@ -4665,6 +4679,39 @@ impl<'a> Codegen<'a> {
                 };
                 format!("({} == {})", lhs, Self::emit_int_literal(*v, &pat.ty))
             }
+            CheckedPatternKind::IntRange {
+                start,
+                end,
+                inclusive,
+            } => {
+                let lhs = if is_ptr {
+                    format!("(*({}))", val_expr)
+                } else {
+                    val_expr.to_string()
+                };
+                let (ty_min, ty_max) = pat
+                    .ty
+                    .int_range()
+                    .unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                let mut parts = Vec::new();
+                if *start > ty_min {
+                    parts.push(format!("({} >= {})", lhs, Self::emit_int_literal(*start, &pat.ty)));
+                }
+                if !*inclusive || *end < ty_max {
+                    let op = if *inclusive { "<=" } else { "<" };
+                    parts.push(format!(
+                        "({} {} {})",
+                        lhs,
+                        op,
+                        Self::emit_int_literal(*end, &pat.ty)
+                    ));
+                }
+                if parts.is_empty() {
+                    "true".into()
+                } else {
+                    format!("({})", parts.join(" && "))
+                }
+            }
             CheckedPatternKind::Bool(v) => {
                 let lhs = if is_ptr {
                     format!("(*({}))", val_expr)
@@ -4728,9 +4775,10 @@ impl<'a> Codegen<'a> {
                 drop_temp_id.is_some() && !self.prog.env.is_copy(&pat.ty)
             }
             CheckedPatternKind::Var { .. } => true,
-            CheckedPatternKind::Int(_) | CheckedPatternKind::Bool(_) | CheckedPatternKind::Nil => {
-                false
-            }
+            CheckedPatternKind::Int(_)
+            | CheckedPatternKind::IntRange { .. }
+            | CheckedPatternKind::Bool(_)
+            | CheckedPatternKind::Nil => false,
             CheckedPatternKind::Constructor { args, .. } => {
                 args.iter().any(|a| self.pattern_needs_binds(a))
             }
@@ -4904,6 +4952,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             CheckedPatternKind::Int(_)
+            | CheckedPatternKind::IntRange { .. }
             | CheckedPatternKind::Bool(_)
             | CheckedPatternKind::Nil => {}
         }

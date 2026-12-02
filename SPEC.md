@@ -20,7 +20,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - Bitwise (`bit` module): `bit.and(a, b)`, `bit.or(a, b)`, `bit.xor(a, b)`, `bit.not(a)`, `bit.shl(a, n)`, `bit.shr(a, n)` (pipe-friendly with `|>`; `bit.shl` and `bit.shr` panic on negative or out-of-range shift counts)
   - String concatenation: `<>`
-  - Range: `..`
+  - Range: `..<` (exclusive), `..=` (inclusive)
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
@@ -182,7 +182,7 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
-- Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`) and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
+- Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`), range patterns (`'a'..='z' ->`, `0..<10 ->`), and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
   - `Copy` fields bind as owned copies.
@@ -200,8 +200,12 @@ while i < 5 {
   i += 1
 }
 
-for j in 0..5 {
+for j in 0..<5 {
   vec.push(mut nums, j)
+}
+
+for c in 'a'..='c' {
+  io.println("{c}")
 }
 
 for item in &items {
@@ -212,7 +216,7 @@ for owned in items {
   consume(owned)
 }
 ```
-- `for i in start..end`: half-open integer range (`start <= i < end`). `continue` advances to the next integer safely.
+- `for i in start..<end`: half-open integer range (`start <= i < end`). `for i in start..=end`: inclusive integer range (`start <= i <= end`). `continue` advances to the next integer safely (including up to `Int::MAX`).
 - `for item in &vec`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing `vec` against mutation, moves, or `mut` borrows for the loop body.
 - `for item in vec`: consuming iteration moving elements out one by one; any unvisited elements are automatically dropped on `break` or early `return`.
 - Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops, but **cannot be moved** out across loop iterations.

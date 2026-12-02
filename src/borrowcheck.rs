@@ -105,6 +105,7 @@ pub enum CheckedStmt {
         var_name: String,
         start: CheckedExpr,
         end: CheckedExpr,
+        inclusive: bool,
         body: CheckedBlock,
         span: Span,
     },
@@ -293,6 +294,11 @@ pub enum CheckedPatternKind {
         mode: ParamMode,
     },
     Int(i128),
+    IntRange {
+        start: i128,
+        end: i128,
+        inclusive: bool,
+    },
     Bool(bool),
     Nil,
     Or(Vec<CheckedPattern>),
@@ -915,6 +921,7 @@ impl<'a> BorrowChecker<'a> {
                 var_name,
                 start,
                 end,
+                inclusive,
                 body,
                 span,
             } => {
@@ -946,6 +953,7 @@ impl<'a> BorrowChecker<'a> {
                     var_name: var_name.clone(),
                     start: start_c,
                     end: end_c,
+                    inclusive: *inclusive,
                     body: body_c,
                     span: *span,
                 })
@@ -2219,6 +2227,15 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             TypedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
+            TypedPatternKind::IntRange {
+                start,
+                end,
+                inclusive,
+            } => CheckedPatternKind::IntRange {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            },
             TypedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
             TypedPatternKind::Nil => CheckedPatternKind::Nil,
             TypedPatternKind::Or(alts) => {

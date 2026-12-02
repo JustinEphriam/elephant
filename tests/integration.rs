@@ -1680,7 +1680,7 @@ fn for_loops_range_borrowed_and_owned_asan() {
     let src = r#"
 fn make_strings(prefix: &String, count: Int) -> Vec(String) {
   let mut out = vec.new()
-  for i in 0..count {
+  for i in 0..<count {
     vec.push(mut out, clone(prefix) <> "_" <> int.to_string(i))
   }
   out
@@ -1715,7 +1715,7 @@ fn sum_borrowed(nums: &Vec(Int)) -> Int {
 
 pub fn main() -> Nil {
   let mut range_sum = 0
-  for i in 0..8 {
+  for i in 0..<8 {
     if i == 2 {
       continue
     }
@@ -1726,7 +1726,7 @@ pub fn main() -> Nil {
   }
 
   let mut nums = vec.new()
-  for i in 1..5 {
+  for i in 1..<5 {
     vec.push(mut nums, i * 10)
   }
   let mut nsum = 0
@@ -1832,7 +1832,7 @@ fn take(s: String) -> Nil {
 
 pub fn main() -> Nil {
   let s = "outer"
-  for i in 0..2 {
+  for i in 0..<2 {
     take(s)
   }
 }
@@ -2495,7 +2495,7 @@ fn try_defer_test(log: mut String, fail: Bool) -> Result(Int, String) {
 }
 
 fn loop_defer_test(log: mut String) -> Nil {
-  for i in 0..4 {
+  for i in 0..<4 {
     defer str.push(mut log, int.to_string(i))
     if i == 1 {
       str.push(mut log, "c")
@@ -3664,7 +3664,7 @@ pub fn main() -> Nil {
   io.println("pm={pm[&Point(10, 20)]},{map.has(&pm, &Point(99, 0))}")
 
   let mut um: Map(User, Int) = map.new()
-  for i in 0..24 {
+  for i in 0..<24 {
     let k = make_user("k_{i}")
     map.set(mut um, k, i)
   }
@@ -4537,5 +4537,209 @@ pub fn main() -> Nil {
 }
 "#,
         "type mismatch",
+    );
+}
+
+#[test]
+fn odin_ranges_and_range_patterns_asan() {
+    let src = r#"
+const LO: Int = 10
+const HI: Int = 20
+
+fn classify_char(b: U8) -> String {
+  case b {
+    'a'..='z' | 'A'..='Z' | '_' -> "ident"
+    '0'..='9' -> "digit"
+    0u8..<32u8 -> "ctrl"
+    _ -> "other"
+  }
+}
+
+fn classify_u8_full(b: U8) -> Int {
+  case b {
+    0u8..=255u8 -> 1
+    _ -> 0
+  }
+}
+
+fn classify_u8_half(b: U8) -> Int {
+  case b {
+    0u8..<128u8 -> 1
+    _ -> 2
+  }
+}
+
+fn classify_i8(x: I8) -> String {
+  case x {
+    -128i8..=-1i8 -> "neg"
+    0 -> "zero"
+    1..=127 -> "pos"
+    _ -> "other"
+  }
+}
+
+fn classify_num(x: Int) -> String {
+  case x {
+    0..<LO -> "low"
+    LO..=HI -> "mid"
+    _ -> "high"
+  }
+}
+
+fn check_digit_opt(o: Option(U8)) -> String {
+  case o {
+    Some('0'..='9') -> "digit_opt"
+    Some(_) -> "other_opt"
+    None -> "none"
+  }
+}
+
+fn require_ascii_letter(b: U8) -> String {
+  let 'a'..='z' | 'A'..='Z' = b else { return "not_letter" }
+  "letter"
+}
+
+pub fn main() -> Nil {
+  let mut inc_sum = 0
+  for i in 1..=5 {
+    inc_sum += i
+  }
+
+  let mut exc_sum = 0
+  for i in 1..<5 {
+    exc_sum += i
+  }
+
+  let mut empty_cnt = 0
+  for _ in 5..<5 {
+    empty_cnt += 1
+  }
+  for _ in 5..=4 {
+    empty_cnt += 1
+  }
+
+  let mut single = 0
+  for i in 5..=5 {
+    single += i
+  }
+
+  let mut az_count = 0
+  for _ in 'a'..='z' {
+    az_count += 1
+  }
+
+  let mut max_sum = 0
+  for i in 9223372036854775805..=9223372036854775807 {
+    if i == 9223372036854775806 {
+      continue
+    }
+    max_sum += 1
+    if i == 9223372036854775807 {
+      break
+    }
+  }
+
+  let c1 = classify_char('m')
+  let c2 = classify_char('Z')
+  let c3 = classify_char('_')
+  let c4 = classify_char('7')
+  let c5 = classify_char('\n')
+  let c6 = classify_char('!')
+
+  let u1 = classify_u8_full(200)
+  let u2 = classify_u8_half(127)
+  let u3 = classify_u8_half(128)
+  let i1 = classify_i8(-128)
+  let i2 = classify_i8(0)
+  let i3 = classify_i8(42)
+
+  let n1 = classify_num(9)
+  let n2 = classify_num(10)
+  let n3 = classify_num(20)
+  let n4 = classify_num(21)
+
+  let d1 = check_digit_opt(Some('5'))
+  let d2 = check_digit_opt(Some('a'))
+  let l1 = require_ascii_letter('k')
+  let l2 = require_ascii_letter('3')
+
+  io.println("loops={inc_sum},{exc_sum},{empty_cnt},{single},{az_count},{max_sum}")
+  io.println("chars={c1},{c2},{c3},{c4},{c5},{c6}")
+  io.println("ints={u1},{u2},{u3},{i1},{i2},{i3}|{n1},{n2},{n3},{n4}")
+  io.println("extra={d1},{d2},{l1},{l2}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "odin_ranges.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "odin_ranges.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "loops=15,10,0,5,26,2\n",
+            "chars=ident,ident,ident,digit,ctrl,other\n",
+            "ints=1,1,2,neg,zero,pos|low,mid,mid,high\n",
+            "extra=digit_opt,other_opt,letter,not_letter\n",
+        )
+    );
+}
+
+#[test]
+fn negative_ranges_and_range_patterns() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  for i in 0..5 {
+    io.println("{i}")
+  }
+}
+"#,
+        "use `..<` for exclusive ranges",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  case 3 {
+    0..5 -> Nil
+    _ -> Nil
+  }
+}
+"#,
+        "use `..<` for exclusive range patterns",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  case 5 {
+    5..=3 -> Nil
+    _ -> Nil
+  }
+}
+"#,
+        "empty range pattern",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  case 5 {
+    5..<5 -> Nil
+    _ -> Nil
+  }
+}
+"#,
+        "empty range pattern",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  case True {
+    True..=False -> Nil
+    _ -> Nil
+  }
+}
+"#,
+        "range pattern bounds",
     );
 }

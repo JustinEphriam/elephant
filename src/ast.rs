@@ -122,7 +122,11 @@ pub struct AssignTarget {
 
 #[derive(Debug, Clone)]
 pub enum ForIter {
-    Range { start: Expr, end: Expr },
+    Range {
+        start: Expr,
+        end: Expr,
+        inclusive: bool,
+    },
     Collection(Expr),
 }
 
@@ -327,6 +331,11 @@ pub enum PatternKind {
     Const {
         module: Option<String>,
         name: String,
+    },
+    Range {
+        start: Box<Pattern>,
+        end: Box<Pattern>,
+        inclusive: bool,
     },
     Or(Vec<Pattern>),
     Constructor {

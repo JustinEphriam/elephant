@@ -4091,7 +4091,11 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
         match iter {
-            ForIter::Range { start, end } => {
+            ForIter::Range {
+                start,
+                end,
+                inclusive,
+            } => {
                 let start_t = self.check_expr(start)?;
                 self.unifier.unify(&Type::Int, &start_t.ty, start_t.span)?;
                 let end_t = self.check_expr(end)?;
@@ -4119,6 +4123,7 @@ impl<'a> Checker<'a> {
                     var_name: var.to_string(),
                     start: start_t,
                     end: end_t,
+                    inclusive: *inclusive,
                     body: body_t,
                     span,
                 })
@@ -4451,6 +4456,43 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 self.check_const_pattern(name, &resolved_exp, pat.span)
+            }
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let start_t = self.check_pattern(start, &resolved_exp, borrowed)?;
+                let end_t = self.check_pattern(end, &resolved_exp, borrowed)?;
+                let (TypedPatternKind::Int(sv), TypedPatternKind::Int(ev)) =
+                    (&start_t.kind, &end_t.kind)
+                else {
+                    return Err(Diagnostic::new(
+                        "range pattern bounds must be integer literals, character literals, or integer constants",
+                        pat.span,
+                    ));
+                };
+                if (*inclusive && *sv > *ev) || (!*inclusive && *sv >= *ev) {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "empty range pattern: `{}` {} `{}`",
+                            sv,
+                            if *inclusive { "..=" } else { "..<" },
+                            ev
+                        ),
+                        pat.span,
+                    ));
+                }
+                self.unifier.unify(&start_t.ty, &end_t.ty, pat.span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::IntRange {
+                        start: *sv,
+                        end: *ev,
+                        inclusive: *inclusive,
+                    },
+                    ty: self.unifier.resolve(&start_t.ty),
+                    span: pat.span,
+                })
             }
             PatternKind::Or(alts) => {
                 self.push_scope();
@@ -5200,7 +5242,7 @@ fn collect_mutated_vars_in_block(
                 var, iter, body, ..
             } => {
                 match iter {
-                    ForIter::Range { start, end } => {
+                    ForIter::Range { start, end, .. } => {
                         collect_mutated_vars_in_expr(start, &shadowed, out);
                         collect_mutated_vars_in_expr(end, &shadowed, out);
                     }
@@ -5241,7 +5283,8 @@ fn collect_pattern_bound_names(pat: &Pattern, out: &mut HashSet<String>) {
         | PatternKind::Int(..)
         | PatternKind::Bool(_)
         | PatternKind::Nil
-        | PatternKind::Const { .. } => {}
+        | PatternKind::Const { .. }
+        | PatternKind::Range { .. } => {}
     }
 }
 
@@ -5514,7 +5557,9 @@ fn is_irrefutable_pattern(pat: &TypedPattern, env: &TypeEnv) -> bool {
                 .is_some_and(|sig| sig.variants.len() == 1)
                 && args.iter().all(|sub| is_irrefutable_pattern(sub, env))
         }
-        TypedPatternKind::Int(_) | TypedPatternKind::Bool(_) => false,
+        TypedPatternKind::Int(_)
+        | TypedPatternKind::IntRange { .. }
+        | TypedPatternKind::Bool(_) => false,
     }
 }
 

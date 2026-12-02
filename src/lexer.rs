@@ -44,6 +44,8 @@ pub enum TokenKind {
     Semicolon,
     Dot,
     DotDot,
+    DotDotLt,
+    DotDotEq,
     Arrow,
     Pipe,
     Concat,
@@ -520,6 +522,27 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
                 _ => TokenKind::Ident(text.to_string()),
             };
+            tokens.push(Token {
+                kind,
+                span: Span::new(start, i),
+                newline_before,
+            });
+            newline_before = false;
+            continue;
+        }
+
+        let three = if i + 2 < len {
+            Some(&bytes[i..i + 3])
+        } else {
+            None
+        };
+        let three_kind = match three {
+            Some(b"..<") => Some(TokenKind::DotDotLt),
+            Some(b"..=") => Some(TokenKind::DotDotEq),
+            _ => None,
+        };
+        if let Some(kind) = three_kind {
+            i += 3;
             tokens.push(Token {
                 kind,
                 span: Span::new(start, i),
