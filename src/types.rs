@@ -754,6 +754,9 @@ pub enum BuiltinFn {
     BitNot,
     BitShl,
     BitShr,
+    Assert,
+    AssertEq,
+    AssertNe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -171,6 +171,38 @@ static inline ElNil el_io_eprintln(ElStrView s) {
     return el_nil();
 }
 
+static inline void el_assert_fail(const char* file, int64_t line, ElStrView msg) {
+    if (msg.data && msg.len > 0) {
+        fprintf(stderr, "assertion failed at %s:%lld: %.*s\n", file, (long long)line, (int)msg.len, msg.data);
+    } else {
+        fprintf(stderr, "assertion failed at %s:%lld\n", file, (long long)line);
+    }
+    fflush(stderr);
+    _exit(1);
+}
+
+static inline void el_assert_eq_fail(
+    const char* file,
+    int64_t line,
+    bool expect_eq,
+    ElStrView left,
+    ElStrView right
+) {
+    fprintf(
+        stderr,
+        "assertion failed at %s:%lld: %s\n  left:  %.*s\n  right: %.*s\n",
+        file,
+        (long long)line,
+        expect_eq ? "left != right" : "left == right",
+        (int)left.len,
+        left.data ? left.data : "",
+        (int)right.len,
+        right.data ? right.data : ""
+    );
+    fflush(stderr);
+    _exit(1);
+}
+
 static inline ElNil el_io_println_int(int64_t n) {
     printf("%lld\n", (long long)n);
     return el_nil();

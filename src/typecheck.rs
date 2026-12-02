@@ -3197,6 +3197,12 @@ impl<'a> Checker<'a> {
         if fn_name == "arr.as_slice" || fn_name == "arr.slice" {
             return self.check_arr_slice_call(&fn_name, args, span);
         }
+        if fn_name == "assert" {
+            return self.check_assert_call(args, span);
+        }
+        if fn_name == "assert_eq" || fn_name == "assert_ne" {
+            return self.check_assert_eq_call(&fn_name, args, span);
+        }
         if matches!(
             fn_name.as_str(),
             "bit.and" | "bit.or" | "bit.xor" | "bit.not" | "bit.shl" | "bit.shr"
@@ -3462,6 +3468,203 @@ impl<'a> Checker<'a> {
                 args: typed_args,
             },
             ty: Type::Slice(elem_ty),
+            span,
+        })
+    }
+
+    fn check_assert_call(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        if args.len() != 1 && args.len() != 2 {
+            return Err(Diagnostic::new(
+                format!("function `assert` expects 1 or 2 arguments, found {}", args.len()),
+                span,
+            ));
+        }
+        let cond_arg = self.check_call_arg(&args[0], ParamMode::Owned, &Type::Bool)?;
+        let mut typed_args = vec![cond_arg];
+        if args.len() == 2 {
+            typed_args.push(self.check_call_arg(&args[1], ParamMode::Owned, &Type::StrView)?);
+        }
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::Builtin {
+                    kind: BuiltinFn::Assert,
+                    type_args: Vec::new(),
+                },
+                args: typed_args,
+            },
+            ty: Type::Nil,
+            span,
+        })
+    }
+
+    fn check_assert_eq_operand(
+        &mut self,
+        fn_name: &str,
+        arg: &Expr,
+    ) -> Result<TypedExpr, Diagnostic> {
+        match &arg.kind {
+            ExprKind::Borrow { mutable: true, .. } => Err(Diagnostic::new(
+                format!("cannot use `mut` borrow in `{}`", fn_name),
+                arg.span,
+            )),
+            ExprKind::Borrow {
+                mutable: false,
+                inner,
+            } => self.check_expr(inner),
+            _ => self.check_expr(arg),
+        }
+    }
+
+    fn to_assert_str_view_arg(&self, expr: TypedExpr) -> TypedCallArg {
+        let span = expr.span;
+        if let TypedExprKind::String(s) = expr.kind {
+            return TypedCallArg {
+                expr: TypedExpr {
+                    kind: TypedExprKind::StrViewLit(s),
+                    ty: Type::StrView,
+                    span,
+                },
+                pass_mode: ArgPassMode::Move,
+                deref_box: false,
+                view_coercion: ViewCoercion::None,
+                param_mode: ParamMode::Owned,
+                span,
+            };
+        }
+        if expr.ty == Type::StrView {
+            return TypedCallArg {
+                expr,
+                pass_mode: ArgPassMode::Move,
+                deref_box: false,
+                view_coercion: ViewCoercion::None,
+                param_mode: ParamMode::Owned,
+                span,
+            };
+        }
+        let pass_mode = classify_auto_borrow(&expr);
+        TypedCallArg {
+            expr,
+            pass_mode,
+            deref_box: false,
+            view_coercion: ViewCoercion::StrToView,
+            param_mode: ParamMode::Owned,
+            span,
+        }
+    }
+
+    fn check_assert_eq_call(
+        &mut self,
+        fn_name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        if args.len() != 2 {
+            return Err(Diagnostic::new(
+                format!("function `{}` expects 2 argument(s), found {}", fn_name, args.len()),
+                span,
+            ));
+        }
+        let kind = if fn_name == "assert_eq" {
+            BuiltinFn::AssertEq
+        } else {
+            BuiltinFn::AssertNe
+        };
+        let lhs_t = self.check_assert_eq_operand(fn_name, &args[0])?;
+        let rhs_t = self.check_assert_eq_operand(fn_name, &args[1])?;
+        let lt = self.unifier.resolve(&lhs_t.ty);
+        let rt = self.unifier.resolve(&rhs_t.ty);
+        if (lt == Type::StrView && rt == Type::String)
+            || (lt == Type::String && rt == Type::StrView)
+        {
+            let a0 = self.to_assert_str_view_arg(lhs_t);
+            let a1 = self.to_assert_str_view_arg(rhs_t);
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: Callee::Builtin {
+                        kind,
+                        type_args: vec![Type::StrView],
+                    },
+                    args: vec![a0, a1],
+                },
+                ty: Type::Nil,
+                span,
+            });
+        }
+        self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
+        let eq_ty = if self.unifier.resolve(&lhs_t.ty) == Type::Never {
+            rhs_t.ty.clone()
+        } else {
+            lhs_t.ty.clone()
+        };
+        let r = self.unifier.resolve(&eq_ty);
+        if !(r.is_numeric()
+            || matches!(r, Type::Bool | Type::StrView | Type::Never)
+            || self.unifier.is_int_var(&r)
+            || self.unifier.is_float_var(&r))
+        {
+            if self.env.is_eq_type_pending(&r) {
+                self.eq_checks.push((r.clone(), span));
+            } else {
+                return Err(Diagnostic::new(
+                    format!("`{}` is not supported for type `{}`", fn_name, r.display()),
+                    span,
+                ));
+            }
+        }
+        let typed_args = if r == Type::StrView {
+            vec![
+                TypedCallArg {
+                    span: lhs_t.span,
+                    expr: lhs_t,
+                    pass_mode: ArgPassMode::Move,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Owned,
+                },
+                TypedCallArg {
+                    span: rhs_t.span,
+                    expr: rhs_t,
+                    pass_mode: ArgPassMode::Move,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Owned,
+                },
+            ]
+        } else {
+            let m0 = classify_auto_borrow(&lhs_t);
+            let m1 = classify_auto_borrow(&rhs_t);
+            vec![
+                TypedCallArg {
+                    span: lhs_t.span,
+                    expr: lhs_t,
+                    pass_mode: m0,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Ref,
+                },
+                TypedCallArg {
+                    span: rhs_t.span,
+                    expr: rhs_t,
+                    pass_mode: m1,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Ref,
+                },
+            ]
+        };
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::Builtin {
+                    kind,
+                    type_args: vec![eq_ty],
+                },
+                args: typed_args,
+            },
+            ty: Type::Nil,
             span,
         })
     }

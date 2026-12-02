@@ -3343,7 +3343,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             CheckedExprKind::Call { callee, args } => {
-                self.emit_call(callee, args, &expr.ty, drop_flags, ret_sink, buf, depth)
+                self.emit_call(callee, args, &expr.ty, expr.span, drop_flags, ret_sink, buf, depth)
             }
             CheckedExprKind::FieldAccess {
                 target,
@@ -4121,6 +4121,7 @@ impl<'a> Codegen<'a> {
         callee: &Callee,
         args: &[CheckedCallArg],
         ret_ty: &Type,
+        call_span: Span,
         drop_flags: &HashSet<VarId>,
         ret_sink: Option<&str>,
         buf: &mut String,
@@ -4655,6 +4656,109 @@ impl<'a> Codegen<'a> {
                     } else {
                         format!("(({})(({}) >> ({})))", c_type_name(ret_ty), c_args[0], shift_check)
                     }
+                }
+                BuiltinFn::Assert => {
+                    let (file, line) = self
+                        .source_map
+                        .lookup(call_span.start)
+                        .unwrap_or(("<unknown>", 0));
+                    let file_lit = c_string_literal(file);
+                    let msg_expr = if c_args.len() == 2 {
+                        c_args[1].clone()
+                    } else {
+                        "((ElStrView){ .data = NULL, .len = 0 })".into()
+                    };
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "if (!({})) el_assert_fail({}, (int64_t){}, {});",
+                        c_args[0], file_lit, line, msg_expr
+                    )
+                    .unwrap();
+                    "el_nil()".into()
+                }
+                BuiltinFn::AssertEq | BuiltinFn::AssertNe => {
+                    let (file, line) = self
+                        .source_map
+                        .lookup(call_span.start)
+                        .unwrap_or(("<unknown>", 0));
+                    let file_lit = c_string_literal(file);
+                    let expect_eq = *kind == BuiltinFn::AssertEq;
+                    let eq_ty = &type_args[0];
+                    if *eq_ty == Type::StrView {
+                        let al = self.fresh_tmp();
+                        let ar = self.fresh_tmp();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "ElStrView {} = {};", al, c_args[0]).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "ElStrView {} = {};", ar, c_args[1]).unwrap();
+                        let cond = if expect_eq {
+                            format!("!el_str_view_eq({}, {})", al, ar)
+                        } else {
+                            format!("el_str_view_eq({}, {})", al, ar)
+                        };
+                        Self::indent(buf, depth);
+                        writeln!(buf, "if ({}) {{", cond).unwrap();
+                        let dl = self.fresh_tmp();
+                        let dr = self.fresh_tmp();
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "ElString {} = el_str_view_debug(&{});", dl, al).unwrap();
+                        Self::indent(buf, depth + 1);
+                        writeln!(buf, "ElString {} = el_str_view_debug(&{});", dr, ar).unwrap();
+                        Self::indent(buf, depth + 1);
+                        writeln!(
+                            buf,
+                            "el_assert_eq_fail({}, (int64_t){}, {}, el_str_as_view(&{}), el_str_as_view(&{}));",
+                            file_lit, line, expect_eq, dl, dr
+                        )
+                        .unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "}}").unwrap();
+                    } else {
+                        let cty = c_type_name(eq_ty);
+                        let al = self.fresh_tmp();
+                        let ar = self.fresh_tmp();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "const {}* {} = {};", cty, al, c_args[0]).unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "const {}* {} = {};", cty, ar, c_args[1]).unwrap();
+                        let eq_expr = self.c_eq_expr(eq_ty, &al, &ar);
+                        let cond = if expect_eq {
+                            format!("!({})", eq_expr)
+                        } else {
+                            eq_expr
+                        };
+                        Self::indent(buf, depth);
+                        writeln!(buf, "if ({}) {{", cond).unwrap();
+                        let dl = self.fresh_tmp();
+                        let dr = self.fresh_tmp();
+                        Self::indent(buf, depth + 1);
+                        writeln!(
+                            buf,
+                            "ElString {} = {};",
+                            dl,
+                            self.c_debug_expr(eq_ty, &al)
+                        )
+                        .unwrap();
+                        Self::indent(buf, depth + 1);
+                        writeln!(
+                            buf,
+                            "ElString {} = {};",
+                            dr,
+                            self.c_debug_expr(eq_ty, &ar)
+                        )
+                        .unwrap();
+                        Self::indent(buf, depth + 1);
+                        writeln!(
+                            buf,
+                            "el_assert_eq_fail({}, (int64_t){}, {}, el_str_as_view(&{}), el_str_as_view(&{}));",
+                            file_lit, line, expect_eq, dl, dr
+                        )
+                        .unwrap();
+                        Self::indent(buf, depth);
+                        writeln!(buf, "}}").unwrap();
+                    }
+                    "el_nil()".into()
                 }
             },
         };

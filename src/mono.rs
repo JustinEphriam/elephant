@@ -410,6 +410,23 @@ fn validate_mono_expr(expr: &CheckedExpr, env: &TypeEnv) -> Result<(), Diagnosti
         }
         CheckedExprKind::Call { callee, args } => {
             if let Callee::Builtin {
+                kind: BuiltinFn::AssertEq | BuiltinFn::AssertNe,
+                type_args,
+            } = callee
+            {
+                if let Some(ty) = type_args.first() {
+                    if !env.is_eq_type(ty) {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "`assert_eq` / `assert_ne` is not supported for type `{}`",
+                                ty.display()
+                            ),
+                            expr.span,
+                        ));
+                    }
+                }
+            }
+            if let Callee::Builtin {
                 kind:
                     BuiltinFn::MapNew
                     | BuiltinFn::MapSet

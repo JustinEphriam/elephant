@@ -245,6 +245,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - `clone(x: &a) -> a`
 - `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
 - `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
+- `assert(cond: Bool)` / `assert(cond: Bool, msg: StrView) -> Nil` *(exits with status `1` and source location if `cond` is `False`)*
+- `assert_eq(left, right) -> Nil` / `assert_ne(left, right) -> Nil` *(structural comparison without moving variables; prints `debug` representations on failure and exits with status `1`)*
 - **Memory movement (`mem`)**:
   - `mem.swap(a: mut a, b: mut a) -> Nil` *(swaps two non-overlapping `mut` places without cloning)*
   - `mem.replace(place: mut a, val: a) -> a` *(replaces `place` with `val` and returns the previous value)*

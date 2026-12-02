@@ -5103,3 +5103,160 @@ pub fn main() -> Nil {
         "not a `mut` borrow",
     );
 }
+
+#[test]
+fn assertions_pass_and_fail_diagnostics_asan() {
+    let pass_src = r#"
+type Point {
+  Point(x: Int, y: Int)
+}
+
+pub fn main() -> Nil {
+  assert(True)
+  assert(1 < 2, "ok")
+
+  assert_eq(42, 42)
+  assert_ne(10, 20)
+  assert_eq(5u8, 5u8)
+  assert_ne(1.5, 2.5)
+  assert_eq(True, !False)
+  assert_eq(Nil, Nil)
+
+  let s = "elephant"
+  let v = str.view(&s, 0, 3)
+  assert_eq(s, "elephant")
+  assert_eq(&s, &"elephant")
+  assert_ne(s, "gleam")
+  assert_eq(v, "ele")
+  assert_eq("ele", v)
+  assert_ne(v, "ant")
+  assert_eq(str.view(&s, 0, 3), v)
+
+  let p1 = Point(x: 1, y: 2)
+  let p2 = Point(x: 1, y: 2)
+  let p3 = Point(x: 1, y: 9)
+  assert_eq(p1, p2)
+  assert_ne(p1, p3)
+  assert_eq(Some(Point(x: 3, y: 4)), Some(Point(x: 3, y: 4)))
+  assert_ne(Some(1), None)
+
+  let a1 = [1, 2, 3]
+  let a2 = [1, 2, 3]
+  assert_eq(a1, a2)
+
+  let nums = vec.new() |> vec.with(10) |> vec.with(20)
+  let copy_nums = vec.new() |> vec.with(10) |> vec.with(20)
+  assert_eq(nums, copy_nums)
+  assert_eq(vec.len(&nums), 2)
+  assert_eq(str.len(&s), 8)
+  io.println("asserts_ok")
+}
+"#;
+    let c_pass = elephant::compile_to_c(pass_src, "assert_pass.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_pass, "assert_pass.elph");
+    assert_eq!(out, "asserts_ok\n");
+
+    let run_expect_fail = |src: &str, name: &str| -> String {
+        let c_src = elephant::compile_to_c(src, name).unwrap();
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = env::temp_dir().join(format!("elephant_assert_fail_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("main.c");
+        let bin_path = tmp_dir.join("prog");
+        fs::write(&c_path, &c_src).unwrap();
+        let asan_ok = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O1")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-Wno-unused-parameter")
+            .arg("-Wno-unused-variable")
+            .arg("-pthread")
+            .arg("-fsanitize=address")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !asan_ok {
+            let status = Command::new("cc")
+                .arg("-std=c11")
+                .arg("-O1")
+                .arg("-Wall")
+                .arg("-Wextra")
+                .arg("-Werror")
+                .arg("-Wno-unused-parameter")
+                .arg("-Wno-unused-variable")
+                .arg("-pthread")
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "C compilation failed for {}", name);
+        }
+        let res = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(!res.status.success(), "expected failure for {}", name);
+        assert_eq!(res.status.code(), Some(1), "expected exit code 1 for {}", name);
+        String::from_utf8_lossy(&res.stderr).to_string()
+    };
+
+    let err_plain = run_expect_fail(
+        "pub fn main() -> Nil {\n  assert(False)\n}\n",
+        "assert_plain.elph",
+    );
+    assert!(err_plain.contains("assertion failed at assert_plain.elph:2"), "got: {}", err_plain);
+
+    let err_msg = run_expect_fail(
+        "pub fn main() -> Nil {\n  let n = 7\n  assert(n == 8, \"boom {n}\")\n}\n",
+        "assert_msg.elph",
+    );
+    assert!(err_msg.contains("assertion failed at assert_msg.elph:3: boom 7"), "got: {}", err_msg);
+
+    let err_eq = run_expect_fail(
+        "type Point {\n  Point(x: Int, y: Int)\n}\npub fn main() -> Nil {\n  assert_eq(Point(x: 1, y: 2), Point(x: 1, y: 9))\n}\n",
+        "assert_eq_fail.elph",
+    );
+    assert!(err_eq.contains("assertion failed at assert_eq_fail.elph:5: left != right"), "got: {}", err_eq);
+    assert!(err_eq.contains("left:  Point(x: 1, y: 2)"), "got: {}", err_eq);
+    assert!(err_eq.contains("right: Point(x: 1, y: 9)"), "got: {}", err_eq);
+
+    let err_ne = run_expect_fail(
+        "pub fn main() -> Nil {\n  assert_ne(\"hi\", \"hi\")\n}\n",
+        "assert_ne_fail.elph",
+    );
+    assert!(err_ne.contains("assertion failed at assert_ne_fail.elph:2: left == right"), "got: {}", err_ne);
+    assert!(err_ne.contains("left:  \"hi\""), "got: {}", err_ne);
+    assert!(err_ne.contains("right: \"hi\""), "got: {}", err_ne);
+}
+
+#[test]
+fn negative_assertions_type_errors() {
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  assert(1)\n}\n",
+        "type mismatch",
+    );
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  assert()\n}\n",
+        "expects 1 or 2 arguments",
+    );
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  assert_eq(1)\n}\n",
+        "expects 2 argument(s)",
+    );
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  assert_eq(1, \"one\")\n}\n",
+        "type mismatch",
+    );
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  let c: Chan(Int) = chan.unbounded()\n  assert_eq(c, c)\n}\n",
+        "not supported",
+    );
+    assert_compile_error(
+        "pub fn main() -> Nil {\n  let mut x = 1\n  assert_eq(mut x, 1)\n}\n",
+        "mut",
+    );
+}
