@@ -417,11 +417,17 @@ static inline int64_t el_string_find_sub(const ElString* s, const ElString* need
     if (from < 0) from = 0;
     if (needle->len == 0) return (size_t)from <= s->len ? from : -1;
     if (!s->data || !needle->data || (size_t)from + needle->len > s->len) return -1;
+    size_t pos = (size_t)from;
     size_t limit = s->len - needle->len;
-    for (size_t i = (size_t)from; i <= limit; i++) {
-        if (s->data[i] == needle->data[0] && memcmp(s->data + i, needle->data, needle->len) == 0) {
-            return (int64_t)i;
+    unsigned char first = (unsigned char)needle->data[0];
+    while (pos <= limit) {
+        const char* hit = (const char*)memchr(s->data + pos, (int)first, limit - pos + 1);
+        if (!hit) return -1;
+        size_t idx = (size_t)(hit - s->data);
+        if (needle->len == 1 || memcmp(hit + 1, needle->data + 1, needle->len - 1) == 0) {
+            return (int64_t)idx;
         }
+        pos = idx + 1;
     }
     return -1;
 }
@@ -803,12 +809,10 @@ static inline bool el_str_view_starts_with(ElStrView v, const ElString* p) {
 }
 
 static inline int64_t el_str_view_find_byte_raw(ElStrView v, int64_t start, int64_t byte) {
-    if (start < 0 || start >= v.len) return -1;
-    unsigned char target = (unsigned char)(byte & 0xFF);
-    for (int64_t i = start; i < v.len; i++) {
-        if ((unsigned char)v.data[i] == target) return i;
-    }
-    return -1;
+    if (start < 0 || !v.data || start >= v.len) return -1;
+    const void* found = memchr(v.data + start, (int)(byte & 0xFF), (size_t)(v.len - start));
+    if (!found) return -1;
+    return (int64_t)((const char*)found - v.data);
 }
 
 static inline ElString el_str_view_to_string(ElStrView v) {
