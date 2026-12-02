@@ -23,42 +23,50 @@ pub fn main() -> Nil {
     os.exit(1)
   }
 
-  let num_workers = if is_directory { thread.cpu_count() } else { 1 }
+  let totals = if !is_directory {
+    let mut single = new_worker_result()
+    let mut buf = str.with_capacity(65536)
+    single.files_found = 1
+    if analyze_file_into(&target, &tables, mut buf, mut single.parse) {
+      single.files_processed = 1
+    }
+    single
+  } else {
+    let num_workers = thread.cpu_count()
+    let jobs: Chan(PathBatch) = chan.new(256)
+    let dirs: Chan(String) = chan.unbounded()
+    let walk_err: Mutex(Option(String)) = mutex.new(None)
+    let walk_wg = wg.new()
 
-  let jobs: Chan(Vec(String)) = chan.new(256)
-  let dirs: Chan(String) = chan.unbounded()
-  let walk_errs: Chan(String) = chan.unbounded()
-  let walk_wg = wg.new()
-
-  if is_directory {
     wg.add(&walk_wg, 1)
     let _ = chan.send(&dirs, clone(&target))
-  }
 
-  let totals = thread.scope {
-    let mut handles = vec.new()
-    for _ in 0..<num_workers {
-      let h = spawn {
-        let mut local = new_worker_result()
-        let mut buf = str.with_capacity(65536)
-        while let Some(batch) = chan.recv(&jobs) {
-          for p in batch {
-            local.files_found += 1
-            if analyze_file_into(&p, &tables, mut buf, mut local.parse) {
-              local.files_processed += 1
+    let merged = thread.scope {
+      let mut handles = vec.with_capacity(num_workers)
+      for _ in 0..<num_workers {
+        let h = spawn {
+          let mut local = new_worker_result()
+          let mut file_buf = str.with_capacity(65536)
+          let mut path_buf = str.with_capacity(512)
+          while let Some(batch) = chan.recv(&jobs) {
+            for p in arena.slice(&batch.arena, batch.paths) {
+              local.files_found += 1
+              str.clear(mut path_buf)
+              str.push(mut path_buf, arena.str(&batch.arena, p))
+              if analyze_file_into(&path_buf, &tables, mut file_buf, mut local.parse) {
+                local.files_processed += 1
+              }
             }
           }
+          local
         }
-        local
+        vec.push(mut handles, h)
       }
-      vec.push(mut handles, h)
-    }
 
-    if is_directory {
-      let mut walkers = vec.new()
+      let mut walkers = vec.with_capacity(num_workers)
       for _ in 0..<num_workers {
         let wh = spawn {
-          walk_worker(&dirs, &jobs, &walk_wg, &walk_errs)
+          walk_worker(&dirs, &jobs, &walk_wg, &walk_err)
         }
         vec.push(mut walkers, wh)
       }
@@ -67,30 +75,25 @@ pub fn main() -> Nil {
       for wh in walkers {
         let _ = thread.join(wh)
       }
-    } else {
-      let mut single = vec.new()
-      vec.push(mut single, clone(&target))
-      let _ = chan.send(&jobs, single)
-      chan.close(&dirs)
-    }
-    chan.close(&jobs)
-    chan.close(&walk_errs)
+      chan.close(&jobs)
 
-    let mut merged = new_worker_result()
-    for h in handles {
-      let w = thread.join(h)
-      merge_worker_result(mut merged, &w)
+      let mut acc = new_worker_result()
+      for h in handles {
+        let w = thread.join(h)
+        merge_worker_result(mut acc, &w)
+      }
+      acc
+    }
+
+    case mutex.replace(&walk_err, None) {
+      Some(e) -> {
+        io.eprintln("Error walking directory: {e}")
+        os.exit(1)
+      }
+      None -> Nil
     }
 
     merged
-  }
-
-  case chan.recv(&walk_errs) {
-    Some(e) -> {
-      io.eprintln("Error walking directory: {e}")
-      os.exit(1)
-    }
-    None -> Nil
   }
 
   if totals.files_found == 0 {
