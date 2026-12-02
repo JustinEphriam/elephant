@@ -312,6 +312,11 @@ pub enum PatternKind {
     Int(i128, Option<IntSuffix>),
     Bool(bool),
     Nil,
+    Const {
+        module: Option<String>,
+        name: String,
+    },
+    Or(Vec<Pattern>),
     Constructor {
         module: Option<String>,
         name: String,

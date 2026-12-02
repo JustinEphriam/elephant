@@ -934,6 +934,13 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::CharLit(b) => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::Int(b as u64, None),
+                    span: tok.span,
+                })
+            }
             TokenKind::IntLit(v, suffix) => {
                 self.advance();
                 Ok(Expr {
@@ -1239,6 +1246,23 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let first = self.parse_pattern_atom()?;
+        if !self.check(&TokenKind::Bar) {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut alts = vec![first];
+        while self.eat(&TokenKind::Bar) {
+            alts.push(self.parse_pattern_atom()?);
+        }
+        let end = alts.last().unwrap().span;
+        Ok(Pattern {
+            kind: PatternKind::Or(alts),
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_pattern_atom(&mut self) -> Result<Pattern, Diagnostic> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Ident(ref s) if s == "_" => {
@@ -1251,28 +1275,57 @@ impl Parser {
             TokenKind::Ident(s) => {
                 self.advance();
                 if self.eat(&TokenKind::Dot) {
-                    let (ctor, ctor_span) = self.expect_upper_ident("constructor name")?;
-                    let mut args = Vec::new();
-                    let mut has_rest = false;
-                    let mut end = ctor_span;
-                    if !self.peek().newline_before && self.eat(&TokenKind::LParen) {
-                        (args, has_rest, end) = self.parse_ctor_pattern_args()?;
+                    let next = self.peek().clone();
+                    match next.kind {
+                        TokenKind::UpperIdent(ctor) => {
+                            self.advance();
+                            let mut args = Vec::new();
+                            let mut has_rest = false;
+                            let mut end = next.span;
+                            if !self.peek().newline_before && self.eat(&TokenKind::LParen) {
+                                (args, has_rest, end) = self.parse_ctor_pattern_args()?;
+                            }
+                            Ok(Pattern {
+                                kind: PatternKind::Constructor {
+                                    module: Some(s),
+                                    name: ctor,
+                                    args,
+                                    has_rest,
+                                },
+                                span: tok.span.merge(end),
+                            })
+                        }
+                        TokenKind::Ident(cname) => {
+                            self.advance();
+                            Ok(Pattern {
+                                kind: PatternKind::Const {
+                                    module: Some(s),
+                                    name: cname,
+                                },
+                                span: tok.span.merge(next.span),
+                            })
+                        }
+                        other => Err(Diagnostic::new(
+                            format!(
+                                "expected constructor or constant name after `.`, found {:?}",
+                                other
+                            ),
+                            next.span,
+                        )),
                     }
-                    Ok(Pattern {
-                        kind: PatternKind::Constructor {
-                            module: Some(s),
-                            name: ctor,
-                            args,
-                            has_rest,
-                        },
-                        span: tok.span.merge(end),
-                    })
                 } else {
                     Ok(Pattern {
                         kind: PatternKind::Var(s),
                         span: tok.span,
                     })
                 }
+            }
+            TokenKind::CharLit(b) => {
+                self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::Int(b as i128, None),
+                    span: tok.span,
+                })
             }
             TokenKind::IntLit(v, suffix) => {
                 self.advance();

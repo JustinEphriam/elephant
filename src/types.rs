@@ -1066,6 +1066,7 @@ pub enum TypedPatternKind {
     Int(i128),
     Bool(bool),
     Nil,
+    Or(Vec<TypedPattern>),
     Constructor {
         type_name: String,
         type_args: Vec<Type>,

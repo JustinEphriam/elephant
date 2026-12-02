@@ -27,6 +27,7 @@ pub enum TokenKind {
 
     Ident(String),
     UpperIdent(String),
+    CharLit(u8),
     IntLit(u64, Option<IntSuffix>),
     FloatLit(f64, Option<FloatSuffix>),
     StringLit(String),
@@ -167,6 +168,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         let expr_start = i;
                         let mut depth = 1usize;
                         let mut in_str = false;
+                        let mut in_char = false;
                         while i < len && depth > 0 {
                             let b_inner = bytes[i];
                             if in_str {
@@ -178,8 +180,20 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                                     in_str = false;
                                 }
                                 i += 1;
+                            } else if in_char {
+                                if b_inner == b'\\' && i + 1 < len {
+                                    i += 2;
+                                    continue;
+                                }
+                                if b_inner == b'\'' {
+                                    in_char = false;
+                                }
+                                i += 1;
                             } else if b_inner == b'"' {
                                 in_str = true;
+                                i += 1;
+                            } else if b_inner == b'\'' {
+                                in_char = true;
                                 i += 1;
                             } else if b_inner == b'{' {
                                 depth += 1;
@@ -249,6 +263,105 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             };
             tokens.push(Token {
                 kind,
+                span: Span::new(start, i),
+                newline_before,
+            });
+            newline_before = false;
+            continue;
+        }
+
+        if b == b'\'' {
+            i += 1;
+            if i >= len {
+                return Err(Diagnostic::new(
+                    "unterminated character literal",
+                    Span::new(start, i),
+                ));
+            }
+            if bytes[i] == b'\'' {
+                return Err(Diagnostic::new(
+                    "empty character literal",
+                    Span::new(start, i + 1),
+                ));
+            }
+            let val = if bytes[i] == b'\\' {
+                i += 1;
+                if i >= len {
+                    return Err(Diagnostic::new(
+                        "unterminated escape sequence in character literal",
+                        Span::new(start, i),
+                    ));
+                }
+                let esc = bytes[i];
+                i += 1;
+                match esc {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'0' => 0,
+                    b'\\' => b'\\',
+                    b'\'' => b'\'',
+                    b'"' => b'"',
+                    b'x' => {
+                        if i + 2 > len {
+                            return Err(Diagnostic::new(
+                                "incomplete hex escape in character literal",
+                                Span::new(i - 2, len),
+                            ));
+                        }
+                        let hex = &source[i..i + 2];
+                        let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                            Diagnostic::new(
+                                format!("invalid hex escape '\\x{}' in character literal", hex),
+                                Span::new(i - 2, i + 2),
+                            )
+                        })?;
+                        i += 2;
+                        byte
+                    }
+                    other => {
+                        return Err(Diagnostic::new(
+                            format!("unknown escape sequence '\\{}' in character literal", other as char),
+                            Span::new(i - 2, i),
+                        ));
+                    }
+                }
+            } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                return Err(Diagnostic::new(
+                    "unterminated character literal",
+                    Span::new(start, i),
+                ));
+            } else if bytes[i] >= 0x80 {
+                let ch = source[i..].chars().next().unwrap();
+                return Err(Diagnostic::new(
+                    "character literal must be a single ASCII byte",
+                    Span::new(start, i + ch.len_utf8()),
+                ));
+            } else {
+                let v = bytes[i];
+                i += 1;
+                v
+            };
+
+            if i >= len || bytes[i] == b'\n' || bytes[i] == b'\r' {
+                return Err(Diagnostic::new(
+                    "unterminated character literal",
+                    Span::new(start, i),
+                ));
+            }
+            if bytes[i] != b'\'' {
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                let end = if i < len && bytes[i] == b'\'' { i + 1 } else { i };
+                return Err(Diagnostic::new(
+                    "character literal may only contain a single ASCII byte",
+                    Span::new(start, end),
+                ));
+            }
+            i += 1;
+            tokens.push(Token {
+                kind: TokenKind::CharLit(val),
                 span: Span::new(start, i),
                 newline_before,
             });

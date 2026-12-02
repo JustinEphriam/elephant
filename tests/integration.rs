@@ -4084,3 +4084,243 @@ pub fn main() -> Nil {
         "out of range",
     );
 }
+
+#[test]
+fn char_literals_const_and_or_patterns_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_char_or_pat_{}_{}", std::process::id(), id));
+    let sub = root.join("tok");
+    fs::create_dir_all(&sub).unwrap();
+
+    fs::write(
+        sub.join("tok.elph"),
+        r#"
+pub const TOK_IDENT: U8 = 1
+pub const TOK_SLASH: U8 = '/'
+pub const code_lower: Int = 77
+pub const YES_FLAG: Bool = True
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("main.elph"),
+        r#"
+import "tok"
+
+const LOCAL_MIN: I8 = -1
+const LOCAL_MAX: I8 = 100
+const BYTE_A: U8 = 'a'
+const UNIT_VAL = Nil
+
+type PairBox {
+  Left(tag: Int, text: String, extra: String)
+  Right(text: String, tag: Int)
+}
+
+fn classify_byte(b: U8) -> String {
+  case b {
+    tok.TOK_IDENT -> "ident"
+    tok.TOK_SLASH -> "slash"
+    '\n' | '\r' | '\t' -> "ws"
+    '\xFF' -> "ff"
+    BYTE_A -> "byte_a"
+    '"' | '\'' | '\\' -> "punct"
+    _ -> "other"
+  }
+}
+
+fn classify_pair_owned(p: PairBox) -> String {
+  case p {
+    Left(text:, extra: _, ..) | Right(text:, ..) -> text
+  }
+}
+
+fn classify_pair_borrowed(p: &PairBox) -> String {
+  case p {
+    Left(text:, ..) | Right(text:, ..) -> clone(text)
+  }
+}
+
+fn unwrap_result(r: Result(String, String)) -> String {
+  case r {
+    Ok(s) | Err(s) -> s
+  }
+}
+
+pub fn main() -> Nil {
+  let u: U8 = 'z'
+  let n: Int = '\0'
+  let h: Byte = '\xFF'
+  let q = '\''
+  let dq = '"'
+  let rbrace_interp = "{'}'}"
+  io.println("chars={u},{n},{h},{q},{dq},{rbrace_interp}")
+
+  let r_bytes = classify_byte(1)
+    <> "|"
+    <> classify_byte('/')
+    <> "|"
+    <> classify_byte('\n')
+    <> "|"
+    <> classify_byte('\xFF')
+    <> "|"
+    <> classify_byte('a')
+    <> "|"
+    <> classify_byte('\\')
+    <> "|"
+    <> classify_byte('?')
+  io.println("cbytes={r_bytes}")
+
+  let neg_v: I8 = -1
+  let k1 = case neg_v {
+    LOCAL_MIN -> "min"
+    LOCAL_MAX -> "max"
+    _ -> "mid"
+  }
+  let k2 = case 77 {
+    tok.code_lower -> "lower_const"
+    _ -> "other"
+  }
+  let k3 = case True {
+    tok.YES_FLAG -> "yes"
+    False -> "no"
+  }
+  let k4 = case Nil {
+    UNIT_VAL -> "unit"
+  }
+  io.println("consts={k1},{k2},{k3},{k4}")
+
+  let o1: Option(Int) = Some(2)
+  let o_res = case o1 {
+    Some(1 | 2) -> "small"
+    Some(_) | None -> "big_or_none"
+  }
+  let o2: Option(Int) = None
+  let o_res2 = case o2 {
+    Some(1 | 2) -> "small"
+    Some(_) | None -> "big_or_none"
+  }
+
+  let pb = Left(tag: 1, text: "hello_" <> "left", extra: "dropped_" <> "extra")
+  let pb_b = classify_pair_borrowed(&pb)
+  let pb_o = classify_pair_owned(pb)
+  let pb2 = Right(text: "right_" <> "ok", tag: 2)
+  let pb2_o = classify_pair_owned(pb2)
+
+  let ok_s: Result(String, String) = Ok("ok_" <> "val")
+  let err_s: Result(String, String) = Err("err_" <> "val")
+  let rs1 = unwrap_result(ok_s)
+  let rs2 = unwrap_result(err_s)
+  io.println("or={o_res},{o_res2},{pb_b},{pb_o},{pb2_o},{rs1},{rs2}")
+}
+"#,
+    )
+    .unwrap();
+
+    let c_src = elephant::compile_path_to_c(&root).unwrap();
+    let out = run_c_with_optional_asan(&c_src, "char_or_pat_main");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(
+        out,
+        concat!(
+            "chars=122,0,255,39,34,125\n",
+            "cbytes=ident|slash|ws|ff|byte_a|punct|other\n",
+            "consts=min,lower_const,yes,unit\n",
+            "or=small,big_or_none,hello_left,hello_left,right_ok,ok_val,err_val\n",
+        )
+    );
+}
+
+#[test]
+fn negative_char_const_or_patterns() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = ''
+}
+"#,
+        "empty character literal",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = 'ab'
+}
+"#,
+        "single ASCII byte",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = 'é'
+}
+"#,
+        "single ASCII byte",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let _ = case o {
+    Some(x) | None -> x
+  }
+}
+"#,
+        "not bound in all alternatives",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let _ = case o {
+    None | Some(x) -> x
+  }
+}
+"#,
+        "not bound in all alternatives",
+    );
+
+    assert_compile_error(
+        r#"
+const NAME = "abc"
+pub fn main() -> Nil {
+  let _ = case "abc" {
+    NAME -> 1
+    _ -> 0
+  }
+}
+"#,
+        "cannot be used in a pattern",
+    );
+
+    assert_compile_error(
+        r#"
+const F = 1.5
+pub fn main() -> Nil {
+  let _ = case 1.5 {
+    F -> 1
+    _ -> 0
+  }
+}
+"#,
+        "cannot be used in a pattern",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let _ = case o {
+    Some(1 | 2) -> 1
+    None -> 0
+  }
+}
+"#,
+        "non-exhaustive",
+    );
+}

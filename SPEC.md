@@ -25,7 +25,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
-  - Numeric literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Unsuffixed literals infer from context and default to `Int` / `Float`.
+  - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`.
   - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->`
 - **Newline Rules (No Semicolons)**:
@@ -182,6 +182,7 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
+- Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`) and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
   - `Copy` fields bind as owned copies.

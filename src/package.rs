@@ -1013,12 +1013,53 @@ impl<'a> Rewriter<'a> {
             PatternKind::Int(v, suffix) => PatternKind::Int(*v, *suffix),
             PatternKind::Bool(v) => PatternKind::Bool(*v),
             PatternKind::Nil => PatternKind::Nil,
+            PatternKind::Const { module, name } => {
+                if let Some(alias) = module {
+                    if !self.imports.contains_key(alias) {
+                        return Err(self.err(Diagnostic::new(
+                            format!("unknown package `{}`", alias),
+                            pat.span,
+                        )));
+                    }
+                }
+                match self.resolve_const_name(module, name, pat.span)? {
+                    Some(mangled) => PatternKind::Const {
+                        module: None,
+                        name: mangled,
+                    },
+                    None => {
+                        let msg = match module {
+                            Some(alias) => format!("package `{}` has no constant `{}`", alias, name),
+                            None => format!("unknown constant `{}` in pattern", name),
+                        };
+                        return Err(self.err(Diagnostic::new(msg, pat.span)));
+                    }
+                }
+            }
+            PatternKind::Or(alts) => {
+                let mut ralts = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    ralts.push(self.rewrite_pattern(alt)?);
+                }
+                PatternKind::Or(ralts)
+            }
             PatternKind::Constructor {
                 module,
                 name,
                 args,
                 has_rest,
             } => {
+                if args.is_empty() && !has_rest {
+                    if let Some(mangled) = self.resolve_const_name(module, name, pat.span)? {
+                        return Ok(Pattern {
+                            kind: PatternKind::Const {
+                                module: None,
+                                name: mangled,
+                            },
+                            span: pat.span,
+                        });
+                    }
+                }
                 let rname = self.resolve_ctor_name(module, name, pat.span)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1251,12 +1292,20 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
 
 fn shift_pattern_spans(p: &mut Pattern, off: usize) {
     shift_span(&mut p.span, off);
-    if let PatternKind::Constructor { args, .. } = &mut p.kind {
-        for a in args {
-            if let Some((_, sp)) = &mut a.label {
-                shift_span(sp, off);
+    match &mut p.kind {
+        PatternKind::Constructor { args, .. } => {
+            for a in args {
+                if let Some((_, sp)) = &mut a.label {
+                    shift_span(sp, off);
+                }
+                shift_pattern_spans(&mut a.pattern, off);
             }
-            shift_pattern_spans(&mut a.pattern, off);
         }
+        PatternKind::Or(alts) => {
+            for alt in alts {
+                shift_pattern_spans(alt, off);
+            }
+        }
+        _ => {}
     }
 }

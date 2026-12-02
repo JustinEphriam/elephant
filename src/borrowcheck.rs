@@ -295,6 +295,7 @@ pub enum CheckedPatternKind {
     Int(i128),
     Bool(bool),
     Nil,
+    Or(Vec<CheckedPattern>),
     Constructor {
         type_name: String,
         type_args: Vec<Type>,
@@ -2189,6 +2190,15 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn bind_pattern(&mut self, pat: &TypedPattern, borrowed: bool) -> Result<CheckedPattern, Diagnostic> {
+        self.bind_pattern_inner(pat, borrowed, true)
+    }
+
+    fn bind_pattern_inner(
+        &mut self,
+        pat: &TypedPattern,
+        borrowed: bool,
+        register_vars: bool,
+    ) -> Result<CheckedPattern, Diagnostic> {
         let kind = match &pat.kind {
             TypedPatternKind::Wildcard => {
                 let drop_temp_id = if !borrowed && !self.env.is_copy(&pat.ty) {
@@ -2199,7 +2209,9 @@ impl<'a> BorrowChecker<'a> {
                 CheckedPatternKind::Wildcard { drop_temp_id }
             }
             TypedPatternKind::Var { id, name, mode } => {
-                self.add_var(*id, name.clone(), pat.ty.clone(), false, *mode);
+                if register_vars {
+                    self.add_var(*id, name.clone(), pat.ty.clone(), false, *mode);
+                }
                 CheckedPatternKind::Var {
                     id: *id,
                     name: name.clone(),
@@ -2209,6 +2221,13 @@ impl<'a> BorrowChecker<'a> {
             TypedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
             TypedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
             TypedPatternKind::Nil => CheckedPatternKind::Nil,
+            TypedPatternKind::Or(alts) => {
+                let mut calts = Vec::with_capacity(alts.len());
+                for (i, alt) in alts.iter().enumerate() {
+                    calts.push(self.bind_pattern_inner(alt, borrowed, register_vars && i == 0)?);
+                }
+                CheckedPatternKind::Or(calts)
+            }
             TypedPatternKind::Constructor {
                 type_name,
                 type_args,
@@ -2219,7 +2238,7 @@ impl<'a> BorrowChecker<'a> {
             } => {
                 let mut cargs = Vec::with_capacity(args.len());
                 for a in args {
-                    cargs.push(self.bind_pattern(a, *pat_borrowed)?);
+                    cargs.push(self.bind_pattern_inner(a, *pat_borrowed, register_vars)?);
                 }
                 CheckedPatternKind::Constructor {
                     type_name: type_name.clone(),

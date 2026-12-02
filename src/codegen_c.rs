@@ -4674,6 +4674,17 @@ impl<'a> Codegen<'a> {
                 format!("({} == {})", lhs, if *v { "true" } else { "false" })
             }
             CheckedPatternKind::Nil => "true".into(),
+            CheckedPatternKind::Or(alts) => {
+                let mut parts = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    let c = self.pattern_cond(alt, val_expr, is_ptr);
+                    if c == "true" {
+                        return "true".into();
+                    }
+                    parts.push(c);
+                }
+                format!("({})", parts.join(" || "))
+            }
             CheckedPatternKind::Constructor {
                 type_name,
                 variant_idx,
@@ -4711,6 +4722,48 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn pattern_needs_binds(&self, pat: &CheckedPattern) -> bool {
+        match &pat.kind {
+            CheckedPatternKind::Wildcard { drop_temp_id } => {
+                drop_temp_id.is_some() && !self.prog.env.is_copy(&pat.ty)
+            }
+            CheckedPatternKind::Var { .. } => true,
+            CheckedPatternKind::Int(_) | CheckedPatternKind::Bool(_) | CheckedPatternKind::Nil => {
+                false
+            }
+            CheckedPatternKind::Constructor { args, .. } => {
+                args.iter().any(|a| self.pattern_needs_binds(a))
+            }
+            CheckedPatternKind::Or(alts) => alts.iter().any(|a| self.pattern_needs_binds(a)),
+        }
+    }
+
+    fn collect_pattern_vars(
+        &self,
+        pat: &CheckedPattern,
+        vars: &mut Vec<(VarId, Type)>,
+        seen: &mut HashSet<VarId>,
+    ) {
+        match &pat.kind {
+            CheckedPatternKind::Var { id, .. } => {
+                if seen.insert(*id) {
+                    vars.push((*id, pat.ty.clone()));
+                }
+            }
+            CheckedPatternKind::Constructor { args, .. } => {
+                for a in args {
+                    self.collect_pattern_vars(a, vars, seen);
+                }
+            }
+            CheckedPatternKind::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.collect_pattern_vars(first, vars, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn emit_pattern_binds(
         &self,
         pat: &CheckedPattern,
@@ -4719,6 +4772,20 @@ impl<'a> Codegen<'a> {
         drop_flags: &HashSet<VarId>,
         buf: &mut String,
         depth: usize,
+    ) {
+        self.emit_pattern_binds_inner(pat, val_expr, is_ptr, drop_flags, buf, depth, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_binds_inner(
+        &self,
+        pat: &CheckedPattern,
+        val_expr: &str,
+        is_ptr: bool,
+        drop_flags: &HashSet<VarId>,
+        buf: &mut String,
+        depth: usize,
+        assign_only: bool,
     ) {
         match &pat.kind {
             CheckedPatternKind::Wildcard { drop_temp_id } => {
@@ -4738,7 +4805,17 @@ impl<'a> Codegen<'a> {
             CheckedPatternKind::Var { id, .. } => {
                 let cty = c_type_name(&pat.ty);
                 Self::indent(buf, depth);
-                if is_ptr {
+                if assign_only {
+                    if is_ptr {
+                        if self.prog.env.is_copy(&pat.ty) {
+                            writeln!(buf, "v_{} = *({});", id.0, val_expr).unwrap();
+                        } else {
+                            writeln!(buf, "v_{} = {};", id.0, val_expr).unwrap();
+                        }
+                    } else {
+                        writeln!(buf, "v_{} = {};", id.0, val_expr).unwrap();
+                    }
+                } else if is_ptr {
                     if self.prog.env.is_copy(&pat.ty) {
                         writeln!(buf, "{} v_{} = *({});", cty, id.0, val_expr).unwrap();
                     } else {
@@ -4750,6 +4827,54 @@ impl<'a> Codegen<'a> {
                         Self::indent(buf, depth);
                         writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
                     }
+                }
+            }
+            CheckedPatternKind::Or(alts) => {
+                if !alts.iter().any(|a| self.pattern_needs_binds(a)) {
+                    return;
+                }
+                if !assign_only {
+                    let mut vars = Vec::new();
+                    let mut seen = HashSet::new();
+                    if let Some(first) = alts.first() {
+                        self.collect_pattern_vars(first, &mut vars, &mut seen);
+                    }
+                    for (id, ty) in vars {
+                        let cty = c_type_name(&ty);
+                        Self::indent(buf, depth);
+                        if is_ptr && !self.prog.env.is_copy(&ty) {
+                            writeln!(buf, "const {}* v_{} = NULL;", cty, id.0).unwrap();
+                        } else {
+                            writeln!(buf, "{} v_{} = {{0}};", cty, id.0).unwrap();
+                            if !is_ptr && drop_flags.contains(&id) {
+                                Self::indent(buf, depth);
+                                writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
+                            }
+                        }
+                    }
+                }
+                for (i, alt) in alts.iter().enumerate() {
+                    Self::indent(buf, depth);
+                    if i == 0 {
+                        let cond = self.pattern_cond(alt, val_expr, is_ptr);
+                        writeln!(buf, "if ({}) {{", cond).unwrap();
+                    } else if i == alts.len() - 1 {
+                        writeln!(buf, "else {{").unwrap();
+                    } else {
+                        let cond = self.pattern_cond(alt, val_expr, is_ptr);
+                        writeln!(buf, "else if ({}) {{", cond).unwrap();
+                    }
+                    self.emit_pattern_binds_inner(
+                        alt,
+                        val_expr,
+                        is_ptr,
+                        drop_flags,
+                        buf,
+                        depth + 1,
+                        true,
+                    );
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
                 }
             }
             CheckedPatternKind::Constructor {
@@ -4767,7 +4892,15 @@ impl<'a> Codegen<'a> {
                         *variant_idx,
                         fi,
                     );
-                    self.emit_pattern_binds(sub, &field_expr, is_ptr, drop_flags, buf, depth);
+                    self.emit_pattern_binds_inner(
+                        sub,
+                        &field_expr,
+                        is_ptr,
+                        drop_flags,
+                        buf,
+                        depth,
+                        assign_only,
+                    );
                 }
             }
             CheckedPatternKind::Int(_)

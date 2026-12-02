@@ -1610,6 +1610,10 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
+    fn pop_scope_bindings(&mut self) -> HashMap<String, BindingInfo> {
+        self.scopes.pop().unwrap_or_default()
+    }
+
     fn insert_binding(&mut self, name: String, info: BindingInfo) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, info);
@@ -4253,12 +4257,73 @@ impl<'a> Checker<'a> {
                     span: pat.span,
                 })
             }
+            PatternKind::Const { module, name } => {
+                if let Some(pkg) = module {
+                    return Err(Diagnostic::new(
+                        format!("unknown package `{}` for constant `{}`", pkg, name),
+                        pat.span,
+                    ));
+                }
+                self.check_const_pattern(name, &resolved_exp, pat.span)
+            }
+            PatternKind::Or(alts) => {
+                self.push_scope();
+                let first_pat = self.check_pattern(&alts[0], &resolved_exp, borrowed)?;
+                let b0 = self.pop_scope_bindings();
+                let mut typed_alts = Vec::with_capacity(alts.len());
+                typed_alts.push(first_pat);
+
+                for alt in &alts[1..] {
+                    self.push_scope();
+                    let mut pi = self.check_pattern(alt, &resolved_exp, borrowed)?;
+                    let bi = self.pop_scope_bindings();
+
+                    let mut missing: Vec<&String> = b0.keys().filter(|k| !bi.contains_key(*k)).collect();
+                    missing.sort();
+                    if let Some(m) = missing.first() {
+                        return Err(Diagnostic::new(
+                            format!("variable `{}` is not bound in all alternatives of `|` pattern", m),
+                            alt.span,
+                        ));
+                    }
+                    let mut extra: Vec<&String> = bi.keys().filter(|k| !b0.contains_key(*k)).collect();
+                    extra.sort();
+                    if let Some(e) = extra.first() {
+                        return Err(Diagnostic::new(
+                            format!("variable `{}` is not bound in all alternatives of `|` pattern", e),
+                            alt.span,
+                        ));
+                    }
+
+                    let mut id_remap = HashMap::with_capacity(bi.len());
+                    for (vname, info_i) in &bi {
+                        let info_0 = &b0[vname];
+                        self.unifier.unify(&info_0.ty, &info_i.ty, alt.span)?;
+                        id_remap.insert(info_i.id, (info_0.id, info_0.mode));
+                    }
+                    remap_typed_pattern_vars(&mut pi, &id_remap);
+                    typed_alts.push(pi);
+                }
+
+                for (vname, info_0) in b0 {
+                    self.insert_binding(vname, info_0);
+                }
+
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Or(typed_alts),
+                    ty: self.unifier.resolve(&resolved_exp),
+                    span: pat.span,
+                })
+            }
             PatternKind::Constructor {
                 module,
                 name,
                 args,
                 has_rest,
             } => {
+                if module.is_none() && args.is_empty() && !has_rest && self.consts.contains_key(name) {
+                    return self.check_const_pattern(name, &resolved_exp, pat.span);
+                }
                 if let Some(pkg) = module {
                     return Err(Diagnostic::new(
                         format!("unknown package `{}` for constructor `{}`", pkg, name),
@@ -4333,6 +4398,55 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_const_pattern(
+        &mut self,
+        name: &str,
+        resolved_exp: &Type,
+        span: Span,
+    ) -> Result<TypedPattern, Diagnostic> {
+        let Some((cty, cval)) = self.consts.get(name) else {
+            return Err(Diagnostic::new(
+                format!("unknown constant `{}` in pattern", name),
+                span,
+            ));
+        };
+        let (cty, cval) = (cty.clone(), cval.clone());
+        match cval {
+            ConstVal::Int(n, _) => {
+                self.unifier.unify(&cty, resolved_exp, span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Int(n),
+                    ty: cty,
+                    span,
+                })
+            }
+            ConstVal::Bool(b) => {
+                self.unifier.unify(&Type::Bool, resolved_exp, span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Bool(b),
+                    ty: Type::Bool,
+                    span,
+                })
+            }
+            ConstVal::Nil => {
+                self.unifier.unify(&Type::Nil, resolved_exp, span)?;
+                Ok(TypedPattern {
+                    kind: TypedPatternKind::Nil,
+                    ty: Type::Nil,
+                    span,
+                })
+            }
+            ConstVal::Float(_, _) | ConstVal::String(_) => Err(Diagnostic::new(
+                format!(
+                    "constant `{}` of type `{}` cannot be used in a pattern",
+                    name,
+                    cty.display()
+                ),
+                span,
+            )),
+        }
+    }
+
     fn check_exhaustiveness(
         &mut self,
         scrut_ty: &Type,
@@ -4352,11 +4466,7 @@ impl<'a> Checker<'a> {
                 let mut seen_true = false;
                 let mut seen_false = false;
                 for a in arms {
-                    match a.pattern.kind {
-                        TypedPatternKind::Bool(true) => seen_true = true,
-                        TypedPatternKind::Bool(false) => seen_false = true,
-                        _ => {}
-                    }
+                    mark_covered_bool(&a.pattern, &mut seen_true, &mut seen_false);
                 }
                 if !seen_true || !seen_false {
                     return Err(Diagnostic::new(
@@ -4367,7 +4477,7 @@ impl<'a> Checker<'a> {
                 Ok(())
             }
             Type::Nil => {
-                if arms.iter().any(|a| matches!(a.pattern.kind, TypedPatternKind::Nil)) {
+                if arms.iter().any(|a| has_nil_pattern(&a.pattern)) {
                     Ok(())
                 } else {
                     Err(Diagnostic::new("non-exhaustive `case` on `Nil`", span))
@@ -4377,16 +4487,7 @@ impl<'a> Checker<'a> {
                 let sig = self.env.types.get(&name).unwrap();
                 let mut covered = vec![false; sig.variants.len()];
                 for a in arms {
-                    if let TypedPatternKind::Constructor {
-                        variant_idx, args, ..
-                    } = &a.pattern.kind
-                    {
-                        let irrefutable_args =
-                            args.iter().all(|sub| is_irrefutable_pattern(sub, self.env));
-                        if irrefutable_args {
-                            covered[*variant_idx] = true;
-                        }
-                    }
+                    mark_covered_adt(&a.pattern, self.env, &mut covered);
                 }
                 let missing: Vec<&str> = sig
                     .variants
@@ -4566,11 +4667,22 @@ impl<'a> Checker<'a> {
                 }
             }
             TypedExprKind::Case {
-                scrutinee, arms, ..
+                scrutinee,
+                scrutinee_borrowed,
+                arms,
+                ..
             } => {
                 self.resolve_expr(scrutinee)?;
+                let sb = *scrutinee_borrowed;
                 for arm in arms {
                     self.resolve_pattern(&mut arm.pattern)?;
+                    if sb {
+                        let mut to_owned = HashSet::new();
+                        fix_copy_pattern_vars(&mut arm.pattern, self.env, &mut to_owned);
+                        if !to_owned.is_empty() {
+                            fix_owned_modes_in_expr(&mut arm.body, &to_owned);
+                        }
+                    }
                     self.resolve_expr(&mut arm.body)?;
                 }
             }
@@ -4635,16 +4747,23 @@ impl<'a> Checker<'a> {
 
     fn resolve_pattern(&mut self, pat: &mut TypedPattern) -> Result<(), Diagnostic> {
         pat.ty = self.resolve_ty_strict(&pat.ty, pat.span)?;
-        if let TypedPatternKind::Constructor {
-            type_args, args, ..
-        } = &mut pat.kind
-        {
-            for ta in type_args {
-                *ta = self.resolve_ty_strict(ta, pat.span)?;
+        match &mut pat.kind {
+            TypedPatternKind::Constructor {
+                type_args, args, ..
+            } => {
+                for ta in type_args {
+                    *ta = self.resolve_ty_strict(ta, pat.span)?;
+                }
+                for a in args {
+                    self.resolve_pattern(a)?;
+                }
             }
-            for a in args {
-                self.resolve_pattern(a)?;
+            TypedPatternKind::Or(alts) => {
+                for alt in alts {
+                    self.resolve_pattern(alt)?;
+                }
             }
+            _ => {}
         }
         Ok(())
     }
@@ -4906,7 +5025,16 @@ fn collect_pattern_bound_names(pat: &Pattern, out: &mut HashSet<String>) {
                 collect_pattern_bound_names(&a.pattern, out);
             }
         }
-        PatternKind::Wildcard | PatternKind::Int(..) | PatternKind::Bool(_) | PatternKind::Nil => {}
+        PatternKind::Or(alts) => {
+            for alt in alts {
+                collect_pattern_bound_names(alt, out);
+            }
+        }
+        PatternKind::Wildcard
+        | PatternKind::Int(..)
+        | PatternKind::Bool(_)
+        | PatternKind::Nil
+        | PatternKind::Const { .. } => {}
     }
 }
 
@@ -5081,9 +5209,96 @@ fn typed_block_diverges(block: &TypedBlock) -> bool {
         .is_some_and(|t| typed_expr_diverges(t))
 }
 
+fn remap_typed_pattern_vars(
+    pat: &mut TypedPattern,
+    remap: &HashMap<VarId, (VarId, ParamMode)>,
+) {
+    match &mut pat.kind {
+        TypedPatternKind::Var { id, mode, .. } => {
+            if let Some(&(target_id, target_mode)) = remap.get(id) {
+                *id = target_id;
+                *mode = target_mode;
+            }
+        }
+        TypedPatternKind::Constructor { args, .. } => {
+            for a in args {
+                remap_typed_pattern_vars(a, remap);
+            }
+        }
+        TypedPatternKind::Or(alts) => {
+            for alt in alts {
+                remap_typed_pattern_vars(alt, remap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fix_copy_pattern_vars(pat: &mut TypedPattern, env: &TypeEnv, to_owned: &mut HashSet<VarId>) {
+    match &mut pat.kind {
+        TypedPatternKind::Var { id, mode, .. } => {
+            if *mode == ParamMode::Ref && env.is_copy(&pat.ty) {
+                *mode = ParamMode::Owned;
+                to_owned.insert(*id);
+            }
+        }
+        TypedPatternKind::Constructor { args, .. } => {
+            for a in args {
+                fix_copy_pattern_vars(a, env, to_owned);
+            }
+        }
+        TypedPatternKind::Or(alts) => {
+            for alt in alts {
+                fix_copy_pattern_vars(alt, env, to_owned);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_covered_bool(pat: &TypedPattern, seen_true: &mut bool, seen_false: &mut bool) {
+    match &pat.kind {
+        TypedPatternKind::Bool(true) => *seen_true = true,
+        TypedPatternKind::Bool(false) => *seen_false = true,
+        TypedPatternKind::Or(alts) => {
+            for alt in alts {
+                mark_covered_bool(alt, seen_true, seen_false);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_nil_pattern(pat: &TypedPattern) -> bool {
+    match &pat.kind {
+        TypedPatternKind::Nil => true,
+        TypedPatternKind::Or(alts) => alts.iter().any(has_nil_pattern),
+        _ => false,
+    }
+}
+
+fn mark_covered_adt(pat: &TypedPattern, env: &TypeEnv, covered: &mut [bool]) {
+    match &pat.kind {
+        TypedPatternKind::Constructor {
+            variant_idx, args, ..
+        } => {
+            if args.iter().all(|sub| is_irrefutable_pattern(sub, env)) {
+                covered[*variant_idx] = true;
+            }
+        }
+        TypedPatternKind::Or(alts) => {
+            for alt in alts {
+                mark_covered_adt(alt, env, covered);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn is_irrefutable_pattern(pat: &TypedPattern, env: &TypeEnv) -> bool {
     match &pat.kind {
         TypedPatternKind::Wildcard | TypedPatternKind::Var { .. } | TypedPatternKind::Nil => true,
+        TypedPatternKind::Or(alts) => alts.iter().any(|alt| is_irrefutable_pattern(alt, env)),
         TypedPatternKind::Constructor {
             type_name, args, ..
         } => {

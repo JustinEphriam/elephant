@@ -1444,10 +1444,18 @@ fn collect_from_expr(
 
 fn collect_from_pattern(pat: &CheckedPattern, env: &TypeEnv, seen: &mut HashSet<Type>) {
     collect_type(&pat.ty, env, seen);
-    if let CheckedPatternKind::Constructor { args, .. } = &pat.kind {
-        for a in args {
-            collect_from_pattern(a, env, seen);
+    match &pat.kind {
+        CheckedPatternKind::Constructor { args, .. } => {
+            for a in args {
+                collect_from_pattern(a, env, seen);
+            }
         }
+        CheckedPatternKind::Or(alts) => {
+            for alt in alts {
+                collect_from_pattern(alt, env, seen);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1959,6 +1967,9 @@ fn subst_pattern(pat: &CheckedPattern, sub: &HashMap<String, Type>) -> CheckedPa
         CheckedPatternKind::Int(v) => CheckedPatternKind::Int(*v),
         CheckedPatternKind::Bool(v) => CheckedPatternKind::Bool(*v),
         CheckedPatternKind::Nil => CheckedPatternKind::Nil,
+        CheckedPatternKind::Or(alts) => {
+            CheckedPatternKind::Or(alts.iter().map(|a| subst_pattern(a, sub)).collect())
+        }
         CheckedPatternKind::Constructor {
             type_name,
             type_args,

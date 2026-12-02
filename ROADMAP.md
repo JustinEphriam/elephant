@@ -40,11 +40,11 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Scope-exit protocol cleanup (`defer wg.done(&w)`, `defer chan.close(&jobs)`) executing in reverse order before early returns, complementing RAII memory drops.
 - [x] **Compiler-derived `debug(&x)` / `echo` & string interpolation**
   - Monomorphized structural pretty-printing (`debug(&x) -> String`) for any type, plus concise string interpolation (`"files={n}"`).
-- [ ] **Byte/character literals & `const`/or-patterns in `case`**
-  - ASCII byte/char literals (`'a'`, `'/'`, `'\n'`, `'\\'`) plus matching `const` names (`TOK_IDENT ->`) and `|` or-patterns (`'c' | 'h' ->`) in `case` arms.
+- [x] **Byte/character literals & `const`/or-patterns in `case`**
+  - ASCII byte/char literals (`'a'`, `'/'`, `'\n'`, `'\\'`, `'\xFF'`) plus matching `const` names (`TOK_IDENT ->`) and `|` or-patterns (`'c' | 'h' ->`, `Ok(x) | Err(x) ->`) in `case` arms.
 - [ ] **`while let` and `let ... else` pattern bindings**
   - Concise loop/early-exit unwrapping for `Option`/`Result` (`while let Some(x) = chan.recv(ch) { ... }`, `let Some(p) = vec.pop(mut v) else { break }`).
-- [ ] **Record construction field punning**
+- [x] **Record construction field punning**
   - Allow `Tables(token_kind:, ident_cont:, ...)` shorthand to mirror partial field patterns.
 
 ## 2. Runtime & Standard Library

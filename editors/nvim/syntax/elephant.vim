@@ -33,6 +33,8 @@ syn match elephantDelimiter "[{}()\[\],:.;]"
 
 syn match  elephantEscape contained "\\[ntr\\\"{}]"
 syn region elephantString start=+"+ skip=+\\\\\|\\"+ end=+"+ contains=elephantEscape
+syn match  elephantCharEscape contained "\\[ntr0\\'\"]\|\\x[0-9a-fA-F]\{2}"
+syn region elephantChar start=+'+ skip=+\\\\\|\\'+ end=+'+ contains=elephantCharEscape oneline
 
 syn keyword elephantTodo contained TODO FIXME NOTE XXX
 syn match   elephantComment "//.*$" contains=elephantTodo
@@ -41,6 +43,8 @@ hi def link elephantComment     Comment
 hi def link elephantTodo        Todo
 hi def link elephantString      String
 hi def link elephantEscape      SpecialChar
+hi def link elephantChar        Character
+hi def link elephantCharEscape  SpecialChar
 hi def link elephantNumber      Number
 hi def link elephantFloat       Float
 hi def link elephantStorage     StorageClass
