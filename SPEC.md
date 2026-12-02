@@ -53,7 +53,8 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
 - `Vec(a)`: growable owned dynamic array of `a`.
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
-- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
+- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, `Handle(a)`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, `Pool`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
+- `Pool(a)`: owned generational slot-map container providing stable `Copy` `Handle(a)` references to contiguous storage (breaking cycles in graphs and parent-linked trees with O(1) lookup, reuse, and stale-handle detection).
 - `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
 - `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
 - `WaitGroup`: mutex-guarded reference-counted atomic task counter (`clone(&wg)` shares the counter across threads; `wg.add`, `wg.done`, `wg.wait`).
@@ -92,10 +93,10 @@ pub type Tree(a) {
 - Direct recursive cycles without `Box(...)` (e.g., `type Bad { Bad(Bad) }`) are rejected at compile time.
 
 ### 2.5 `Copy` vs `Move`
-- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply.
-- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)` is always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and does not trigger recursive ADT size cycle errors (`Option(Handle(Node))` is valid inside `Node`).
+- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
 
-- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
+- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
@@ -104,7 +105,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
 - **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy).
-- **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), and `m[&k]` perform bounds/key-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, container place borrows (`&v[i]`, `mut v[i]`), and `case &m[&k]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
+- **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), `m[&k]`, and `p[h]` (generational `Handle(a)`) perform bounds/key/generation-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, `p[h] = x`, container place borrows (`&v[i]`, `mut v[i]`, `&p[h]`, `mut p[h]`), and `case &m[&k]` / `case &p[h]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
 
 ---
 
@@ -217,7 +218,7 @@ for owned in items {
 }
 ```
 - `for i in start..<end`: half-open integer range (`start <= i < end`). `for i in start..=end`: inclusive integer range (`start <= i <= end`). `continue` advances to the next integer safely (including up to `Int::MAX`).
-- `for item in &vec`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing `vec` against mutation, moves, or `mut` borrows for the loop body.
+- `for item in &vec` / `for item in &pool`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing the container against mutation, moves, or `mut` borrows for the loop body (`for item in &pool` visits all currently occupied slots).
 - `for item in vec`: consuming iteration moving elements out one by one; any unvisited elements are automatically dropped on `break` or early `return`.
 - Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops, but **cannot be moved** out across loop iterations.
 - Loop-local Move variables are dropped at the end of every iteration.
@@ -286,6 +287,19 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `map.remove(m: mut Map(k, v), key: &k) -> Option(v)`
   - `map.len(m: &Map(k, v)) -> Int`
   - `map.keys(m: &Map(k, v)) -> Vec(k)`
+- **Generational Pools (`pool`)**:
+  - `pool.new() -> Pool(a)`
+  - `pool.with_capacity(cap: Int) -> Pool(a)`
+  - `pool.insert(p: mut Pool(a), item: a) -> Handle(a)`
+  - `pool.remove(p: mut Pool(a), h: Handle(a)) -> Option(a)`
+  - `pool.contains(p: &Pool(a), h: Handle(a)) -> Bool`
+  - `pool.get(p: &Pool(a), h: Handle(a)) -> Option(a)` *(requires `a` to be `Copy`)*
+  - `pool.get_clone(p: &Pool(a), h: Handle(a)) -> Option(a)` *(works for any `a`)*
+  - `pool.set(p: mut Pool(a), h: Handle(a), item: a) -> Bool` *(returns `False` and drops `item` if `h` is stale)*
+  - `pool.len(p: &Pool(a)) -> Int`
+  - `pool.is_empty(p: &Pool(a)) -> Bool`
+  - `pool.handles(p: &Pool(a)) -> Vec(Handle(a))`
+  - `pool.clear(p: mut Pool(a)) -> Nil`
 - **Boxes (`box`)**:
   - `box.new(val: a) -> Box(a)`
   - `box.unbox(b: Box(a)) -> a`

@@ -5491,3 +5491,274 @@ fn negative_test_blocks_errors() {
         "use of moved value",
     );
 }
+
+#[test]
+fn pool_and_handle_basics_and_graph_asan() {
+    let src = r#"
+type Node {
+  Node(label: String, parent: Option(Handle(Node)), children: Vec(Handle(Node)))
+}
+
+type Tag {
+  EmptyTag
+  LabelTag(String)
+}
+
+fn read_node_label(n: &Node) -> String {
+  clone(&n.label)
+}
+
+fn bump_int(x: mut Int) -> Nil {
+  x += 10
+}
+
+pub fn main() -> Nil {
+  let mut ints = pool.new()
+  assert(pool.is_empty(&ints))
+  assert_eq(pool.len(&ints), 0)
+
+  let h1 = pool.insert(mut ints, 10)
+  let h2 = pool.insert(mut ints, 20)
+  let h3 = pool.insert(mut ints, 30)
+  assert(!pool.is_empty(&ints))
+  assert_eq(pool.len(&ints), 3)
+  assert(pool.contains(&ints, h1))
+  assert(pool.contains(&ints, h2))
+  assert(pool.contains(&ints, h3))
+  assert_eq(ints[h1], 10)
+  assert_eq(ints[h2], 20)
+  assert_eq(pool.get(&ints, h2), Some(20))
+  assert_eq(debug(&h1), "Handle(0:1)")
+
+  let removed = pool.remove(mut ints, h2)
+  assert_eq(removed, Some(20))
+  assert_eq(pool.remove(mut ints, h2), None)
+  assert(!pool.contains(&ints, h2))
+  assert_eq(pool.get(&ints, h2), None)
+  assert_eq(pool.len(&ints), 2)
+
+  let h4 = pool.insert(mut ints, 25)
+  assert(h4 != h2)
+  assert(!pool.contains(&ints, h2))
+  assert(pool.contains(&ints, h4))
+  assert_eq(ints[h4], 25)
+
+  assert(pool.set(mut ints, h1, 15))
+  assert(!pool.set(mut ints, h2, 999))
+  assert_eq(ints[h1], 15)
+
+  bump_int(mut ints[h4])
+  assert_eq(ints[h4], 35)
+
+  let mut sum = 0
+  for v in &ints {
+    sum += v
+  }
+  assert_eq(sum, 80)
+
+  let hs = pool.handles(&ints)
+  assert_eq(vec.len(&hs), 3)
+  let ints_copy = clone(&ints)
+  assert_eq(ints_copy, ints)
+  assert_eq(ints_copy[h4], 35)
+
+  let mut m = map.new()
+  map.set(mut m, h1, 100)
+  map.set(mut m, h4, 400)
+  assert_eq(m[&h1], 100)
+  assert_eq(m[&h4], 400)
+  assert(!map.has(&m, &h2))
+
+  pool.clear(mut ints)
+  assert(pool.is_empty(&ints))
+  assert_eq(pool.len(&ints), 0)
+  assert(!pool.contains(&ints, h1))
+  assert(!pool.contains(&ints, h4))
+  let h5 = pool.insert(mut ints, 77)
+  assert(h5 != h1)
+  assert(h5 != h4)
+  assert_eq(ints[h5], 77)
+
+  let mut nodes = pool.with_capacity(4)
+  let root_h = pool.insert(mut nodes, Node(label: "root", parent: None, children: vec.new()))
+  let c1_h = pool.insert(mut nodes, Node(label: "child1", parent: Some(root_h), children: vec.new()))
+  let c2_h = pool.insert(mut nodes, Node(label: "child2", parent: Some(root_h), children: vec.new()))
+  vec.push(mut nodes[root_h].children, c1_h)
+  vec.push(mut nodes[root_h].children, c2_h)
+  nodes[c2_h].label = "second_child"
+
+  assert_eq(read_node_label(&nodes[c2_h]), "second_child")
+  let c1_clone = pool.get_clone(&nodes, c1_h)
+  case c1_clone {
+    Some(n) -> {
+      assert_eq(n.label, "child1")
+      assert_eq(n.parent, Some(root_h))
+    }
+    None -> assert(False, "expected c1")
+  }
+  assert_eq(pool.get_clone(&nodes, c1_h) != None, True)
+
+  let removed_c1 = pool.remove(mut nodes, c1_h)
+  case removed_c1 {
+    Some(n) -> assert_eq(n.label, "child1")
+    None -> assert(False, "expected removed c1")
+  }
+  assert(!pool.set(mut nodes, c1_h, Node(label: "stale_dropped", parent: None, children: vec.new())))
+
+  let mut tags = pool.new()
+  let th = pool.insert(mut tags, LabelTag("first"))
+  case &tags[th] {
+    LabelTag(s) -> assert_eq(s, &"first")
+    EmptyTag -> assert(False)
+  }
+  tags[th] = LabelTag("replaced")
+  case &tags[th] {
+    LabelTag(s) -> assert_eq(s, &"replaced")
+    EmptyTag -> assert(False)
+  }
+
+  let mut labels = ""
+  for n in &nodes {
+    str.push(mut labels, &n.label)
+    str.push(mut labels, ",")
+  }
+  assert_eq(labels, "root,second_child,")
+  io.println("pool_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "pool_basics.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "pool_basics.elph");
+    assert_eq!(out, "pool_ok\n");
+}
+
+#[test]
+fn pool_stale_handle_index_panics() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let h = pool.insert(mut p, "alpha")
+  let _ = pool.remove(mut p, h)
+  io.println(&p[h])
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "pool_stale.elph").unwrap();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_pool_stale_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("main.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, &c_src).unwrap();
+    let status = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "C compilation failed");
+    let run_out = Command::new(&bin_path).output().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert!(!run_out.status.success(), "expected stale handle panic");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        stderr.contains("stale or invalid pool handle"),
+        "expected stale handle diagnostic, got:\n{}",
+        stderr
+    );
+}
+
+#[test]
+fn negative_pool_and_handle_errors() {
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad(p: Pool(StrView))
+}
+pub fn main() -> Nil { Nil }
+"#,
+        "cannot be stored inside",
+    );
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad(h: Handle(StrView))
+}
+pub fn main() -> Nil { Nil }
+"#,
+        "cannot be stored inside",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let h = pool.insert(mut p, "hi")
+  let _ = pool.get(&p, h)
+}
+"#,
+        "Copy",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let h = pool.insert(mut p, "hi")
+  let _s = p[h]
+}
+"#,
+        "cannot move owned element out of container",
+    );
+    assert_compile_error(
+        r#"
+fn take2(a: mut Int, b: mut Int) -> Nil {
+  a += 1
+  b += 1
+}
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let h1 = pool.insert(mut p, 1)
+  let h2 = pool.insert(mut p, 2)
+  take2(mut p[h1], mut p[h2])
+}
+"#,
+        "cannot borrow `p` as `mut`",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let _h = pool.insert(mut p, 1)
+  for _x in &p {
+    let _ = pool.insert(mut p, 2)
+  }
+}
+"#,
+        "borrowed by a `for` loop",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  for _x in pool.new() {
+    Nil
+  }
+}
+"#,
+        "for x in &pool",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut p = pool.new()
+  let h = pool.insert(mut p, spawn { 1 })
+  let _ = pool.get_clone(&p, h)
+}
+"#,
+        "Thread",
+    );
+}

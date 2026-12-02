@@ -197,6 +197,9 @@ impl<'a> Codegen<'a> {
             if let Type::Map(k, v) = ty {
                 self.emit_map_decls(k, v, &cname);
             }
+            if let Type::Pool(inner) = ty {
+                self.emit_pool_decls(inner, &cname);
+            }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_decls(inner, &cname);
             }
@@ -261,6 +264,9 @@ impl<'a> Codegen<'a> {
             }
             if let Type::Map(k, v) = ty {
                 self.emit_map_impls(k, v);
+            }
+            if let Type::Pool(inner) = ty {
+                self.emit_pool_impls(inner);
             }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_impls(inner);
@@ -370,6 +376,23 @@ impl<'a> Codegen<'a> {
                     self.out,
                     "struct {} {{ uint8_t* states; {}* keys; {}* vals; size_t len; size_t filled; size_t cap; }};",
                     cname, ck, cv
+                )
+                .unwrap();
+            }
+            Type::Pool(inner) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ {}* data; uint32_t* generations; uint8_t* occupied; uint32_t* free_list; size_t slot_len; size_t slot_cap; size_t free_len; size_t free_cap; size_t live_len; }};",
+                    cname, c_inner
+                )
+                .unwrap();
+            }
+            Type::Handle(_) => {
+                writeln!(
+                    self.out,
+                    "struct {} {{ uint32_t idx; uint32_t gen; }};",
+                    cname
                 )
                 .unwrap();
             }
@@ -694,7 +717,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.out, "    return out;\n}}").unwrap();
                 }
             }
-            Type::Slice(_) | Type::Fn { .. } => {
+            Type::Slice(_) | Type::Handle(_) | Type::Fn { .. } => {
                 writeln!(
                     self.out,
                     "static inline void {}_drop({}* p) {{\n    (void)p;\n}}",
@@ -707,6 +730,107 @@ impl<'a> Codegen<'a> {
                     cname, cname, cname
                 )
                 .unwrap();
+            }
+            Type::Pool(inner) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                let c_inner = c_type_name(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(self.out, "    if (!p) return;").unwrap();
+                if !inner_copy {
+                    writeln!(self.out, "    for (size_t i = 0; i < p->slot_len; i++) {{").unwrap();
+                    writeln!(self.out, "        if (p->occupied[i]) {{").unwrap();
+                    writeln!(
+                        self.out,
+                        "            {};",
+                        self.c_drop_stmt(inner, "&p->data[i]")
+                    )
+                    .unwrap();
+                    writeln!(self.out, "        }}").unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "    free(p->data);\n    free(p->generations);\n    free(p->occupied);\n    free(p->free_list);\n    p->data = NULL;\n    p->generations = NULL;\n    p->occupied = NULL;\n    p->free_list = NULL;\n    p->slot_len = 0;\n    p->slot_cap = 0;\n    p->free_len = 0;\n    p->free_cap = 0;\n    p->live_len = 0;\n}}"
+                )
+                .unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{",
+                    cname, cname, cname
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "    {} out = {{ NULL, NULL, NULL, NULL, p->slot_len, p->slot_cap, p->free_len, p->free_cap, p->live_len }};",
+                    cname
+                )
+                .unwrap();
+                writeln!(self.out, "    if (p->slot_cap > 0) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "        out.data = ({}*)malloc(sizeof({}) * p->slot_cap);",
+                    c_inner, c_inner
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        out.generations = (uint32_t*)calloc(p->slot_cap, sizeof(uint32_t));"
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        out.occupied = (uint8_t*)calloc(p->slot_cap, 1);"
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        if (!out.data || !out.generations || !out.occupied) el_panic(\"out of memory\");"
+                )
+                .unwrap();
+                writeln!(self.out, "        if (p->slot_len > 0) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "            memcpy(out.generations, p->generations, sizeof(uint32_t) * p->slot_len);"
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "            memcpy(out.occupied, p->occupied, p->slot_len);"
+                )
+                .unwrap();
+                writeln!(self.out, "            for (size_t i = 0; i < p->slot_len; i++) {{").unwrap();
+                writeln!(self.out, "                if (p->occupied[i]) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "                    out.data[i] = {};",
+                    self.c_clone_expr(inner, "&p->data[i]")
+                )
+                .unwrap();
+                writeln!(self.out, "                }}").unwrap();
+                writeln!(self.out, "            }}").unwrap();
+                writeln!(self.out, "        }}").unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(self.out, "    if (p->free_cap > 0) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "        out.free_list = (uint32_t*)malloc(sizeof(uint32_t) * p->free_cap);"
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "        if (!out.free_list) el_panic(\"out of memory\");"
+                )
+                .unwrap();
+                writeln!(self.out, "        if (p->free_len > 0) {{").unwrap();
+                writeln!(
+                    self.out,
+                    "            memcpy(out.free_list, p->free_list, sizeof(uint32_t) * p->free_len);"
+                )
+                .unwrap();
+                writeln!(self.out, "        }}").unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(self.out, "    return out;\n}}").unwrap();
             }
             Type::Map(k, v) => {
                 let ck = c_type_name(k);
@@ -1355,7 +1479,13 @@ impl<'a> Codegen<'a> {
             Type::Bool => format!("el_bool_hash(*({}))", ptr),
             Type::Nil | Type::Never => "0x9e3779b97f4a7c15ULL".into(),
             Type::String => format!("el_string_hash({})", ptr),
-            Type::Vec(_) | Type::Array(_, _) | Type::Box(_) | Type::Map(_, _) | Type::Adt { .. } => {
+            Type::Vec(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
+            | Type::Adt { .. } => {
                 format!("{}_hash({})", c_type_name(ty), ptr)
             }
             _ => unreachable!("unhashable type in codegen: {}", ty.display()),
@@ -1383,6 +1513,8 @@ impl<'a> Codegen<'a> {
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
             | Type::Adt { .. } => format!("{}_eq({}, {})", c_type_name(ty), a_ptr, b_ptr),
             _ => unreachable!("unsupported eq type in codegen: {}", ty.display()),
         }
@@ -1663,6 +1795,252 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_pool_decls(&mut self, inner: &Type, pname: &str) {
+        let hty = Type::Handle(Box::new(inner.clone()));
+        let hname = c_type_name(&hty);
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline bool {}_is_live(const {}* p, {} h);",
+            pname, pname, hname
+        )
+        .unwrap();
+        writeln!(self.out, "static inline {} {}_new(void);", pname, pname).unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_with_capacity(int64_t cap);",
+            pname, pname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_insert({}* p, {} item);",
+            hname, pname, pname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_contains(const {}* p, {} h);",
+            pname, pname, hname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_set({}* p, {} h, {} item);",
+            pname, pname, hname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const {}* p);",
+            pname, pname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty(const {}* p);",
+            pname, pname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_clear({}* p);",
+            pname, pname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* p, {} h);",
+            c_inner, pname, pname, hname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* p, {} h);",
+            c_inner, pname, pname, hname
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* p, {} h);",
+                opt_name, pname, pname, hname
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* p, {} h);",
+                opt_name, pname, pname, hname
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_remove({}* p, {} h);",
+                opt_name, pname, pname, hname
+            )
+            .unwrap();
+        }
+        if self.has_vec(&hty) {
+            let vec_name = format!("El_Vec__{}", mangle_type(&hty));
+            writeln!(
+                self.out,
+                "static inline {} {}_handles(const {}* p);",
+                vec_name, pname, pname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_pool_impls(&mut self, inner: &Type) {
+        let ptype = Type::Pool(Box::new(inner.clone()));
+        let hty = Type::Handle(Box::new(inner.clone()));
+        let pname = c_type_name(&ptype);
+        let hname = c_type_name(&hty);
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+
+        writeln!(
+            self.out,
+            "static inline bool {}_is_live(const {}* p, {} h) {{\n    return h.gen != 0 && (size_t)h.idx < p->slot_len && p->occupied[h.idx] && p->generations[h.idx] == h.gen;\n}}",
+            pname, pname, hname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new(void) {{\n    {} p = {{ NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0 }};\n    return p;\n}}",
+            pname, pname, pname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_with_capacity(int64_t cap) {{\n    if (cap <= 0) return {}_new();\n    if ((uint64_t)cap > (uint64_t)UINT32_MAX) el_panic(\"pool capacity overflow\");\n    size_t scap = (size_t)cap;\n    {}* dbuf = ({}*)malloc(sizeof({}) * scap);\n    uint32_t* gbuf = (uint32_t*)calloc(scap, sizeof(uint32_t));\n    uint8_t* obuf = (uint8_t*)calloc(scap, 1);\n    if (!dbuf || !gbuf || !obuf) el_panic(\"out of memory\");\n    {} p = {{ dbuf, gbuf, obuf, NULL, 0, scap, 0, 0, 0 }};\n    return p;\n}}",
+            pname, pname, pname, c_inner, c_inner, c_inner, pname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_insert({}* p, {} item) {{\n    if (p->free_len > 0) {{\n        uint32_t idx = p->free_list[--p->free_len];\n        p->data[idx] = item;\n        p->occupied[idx] = 1;\n        p->live_len++;\n        return ({}){{ idx, p->generations[idx] }};\n    }}\n    if (p->slot_len >= (size_t)UINT32_MAX) el_panic(\"pool capacity overflow\");\n    if (p->slot_len == p->slot_cap) {{\n        size_t new_cap = p->slot_cap == 0 ? 4 : p->slot_cap * 2;\n        if (new_cap > (size_t)UINT32_MAX) new_cap = (size_t)UINT32_MAX;\n        {}* dbuf = ({}*)realloc(p->data, sizeof({}) * new_cap);\n        uint32_t* gbuf = (uint32_t*)realloc(p->generations, sizeof(uint32_t) * new_cap);\n        uint8_t* obuf = (uint8_t*)realloc(p->occupied, new_cap);\n        if (!dbuf || !gbuf || !obuf) el_panic(\"out of memory\");\n        p->data = dbuf;\n        p->generations = gbuf;\n        p->occupied = obuf;\n        p->slot_cap = new_cap;\n    }}\n    uint32_t idx = (uint32_t)p->slot_len++;\n    p->data[idx] = item;\n    p->generations[idx] = 1;\n    p->occupied[idx] = 1;\n    p->live_len++;\n    return ({}){{ idx, 1 }};\n}}",
+            hname, pname, pname, c_inner, hname, c_inner, c_inner, c_inner, hname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_contains(const {}* p, {} h) {{\n    return {}_is_live(p, h);\n}}",
+            pname, pname, hname, pname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_set({}* p, {} h, {} item) {{\n    if (!{}_is_live(p, h)) {{",
+            pname, pname, hname, c_inner, pname
+        )
+        .unwrap();
+        if !inner_copy {
+            writeln!(self.out, "        {};", self.c_drop_stmt(inner, "&item")).unwrap();
+        }
+        writeln!(self.out, "        return false;\n    }}").unwrap();
+        if !inner_copy {
+            writeln!(
+                self.out,
+                "    {};",
+                self.c_drop_stmt(inner, "&p->data[h.idx]")
+            )
+            .unwrap();
+        }
+        writeln!(
+            self.out,
+            "    p->data[h.idx] = item;\n    return true;\n}}"
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const {}* p) {{\n    return (int64_t)p->live_len;\n}}",
+            pname, pname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty(const {}* p) {{\n    return p->live_len == 0;\n}}",
+            pname, pname
+        )
+        .unwrap();
+
+        writeln!(self.out, "static inline ElNil {}_clear({}* p) {{", pname, pname).unwrap();
+        writeln!(self.out, "    for (size_t i = 0; i < p->slot_len; i++) {{").unwrap();
+        writeln!(self.out, "        if (p->occupied[i]) {{").unwrap();
+        if !inner_copy {
+            writeln!(self.out, "            {};", self.c_drop_stmt(inner, "&p->data[i]")).unwrap();
+        }
+        writeln!(
+            self.out,
+            "            p->occupied[i] = 0;\n            p->generations[i]++;\n            if (p->generations[i] == 0) p->generations[i] = 1;\n            if (p->free_len == p->free_cap) {{\n                size_t new_cap = p->free_cap == 0 ? 4 : p->free_cap * 2;\n                uint32_t* fbuf = (uint32_t*)realloc(p->free_list, sizeof(uint32_t) * new_cap);\n                if (!fbuf) el_panic(\"out of memory\");\n                p->free_list = fbuf;\n                p->free_cap = new_cap;\n            }}\n            p->free_list[p->free_len++] = (uint32_t)i;"
+        )
+        .unwrap();
+        writeln!(self.out, "        }}").unwrap();
+        writeln!(self.out, "    }}").unwrap();
+        writeln!(self.out, "    p->live_len = 0;\n    return el_nil();\n}}").unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut({}* p, {} h) {{\n    if (!{}_is_live(p, h)) el_panic(\"stale or invalid pool handle\");\n    return &p->data[h.idx];\n}}",
+            c_inner, pname, pname, hname, pname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const {}* p, {} h) {{\n    if (!{}_is_live(p, h)) el_panic(\"stale or invalid pool handle\");\n    return &p->data[h.idx];\n}}",
+            c_inner, pname, pname, hname, pname
+        )
+        .unwrap();
+
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* p, {} h) {{\n    if (!{}_is_live(p, h)) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = p->data[h.idx] }} }} }};\n}}",
+                opt_name, pname, pname, hname, pname, opt_name, opt_name
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const {}* p, {} h) {{\n    if (!{}_is_live(p, h)) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n}}",
+                opt_name,
+                pname,
+                pname,
+                hname,
+                pname,
+                opt_name,
+                opt_name,
+                self.c_clone_expr(inner, "&p->data[h.idx]")
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline {} {}_remove({}* p, {} h) {{\n    if (!{}_is_live(p, h)) return ({}){{ .tag = 1 }};\n    {} out = p->data[h.idx];\n    p->occupied[h.idx] = 0;\n    p->generations[h.idx]++;\n    if (p->generations[h.idx] == 0) p->generations[h.idx] = 1;\n    if (p->free_len == p->free_cap) {{\n        size_t new_cap = p->free_cap == 0 ? 4 : p->free_cap * 2;\n        uint32_t* fbuf = (uint32_t*)realloc(p->free_list, sizeof(uint32_t) * new_cap);\n        if (!fbuf) el_panic(\"out of memory\");\n        p->free_list = fbuf;\n        p->free_cap = new_cap;\n    }}\n    p->free_list[p->free_len++] = h.idx;\n    p->live_len--;\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = out }} }} }};\n}}",
+                opt_name, pname, pname, hname, pname, opt_name, c_inner, opt_name
+            )
+            .unwrap();
+        }
+        if self.has_vec(&hty) {
+            let vec_name = format!("El_Vec__{}", mangle_type(&hty));
+            writeln!(
+                self.out,
+                "static inline {} {}_handles(const {}* p) {{\n    {}* buf = NULL;\n    if (p->live_len > 0) {{\n        buf = ({}*)malloc(sizeof({}) * p->live_len);\n        if (!buf) el_panic(\"out of memory\");\n    }}\n    size_t n = 0;\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) buf[n++] = ({}){{ (uint32_t)i, p->generations[i] }};\n    }}\n    {} out = {{ buf, n, n }};\n    return out;\n}}",
+                vec_name, pname, pname, hname, hname, hname, hname, vec_name
+            )
+            .unwrap();
+        }
+    }
+
     fn emit_box_eq(&mut self, inner: &Type) {
         let bname = format!("El_Box__{}", mangle_type(inner));
         writeln!(
@@ -1736,6 +2114,25 @@ impl<'a> Codegen<'a> {
                     cv,
                     cname,
                     self.c_eq_expr(v, "&a->vals[i]", "bv")
+                )
+                .unwrap();
+            }
+            Type::Handle(_) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    return a->idx == b->idx && a->gen == b->gen;\n}}",
+                    cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::Pool(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;\n    if (a->live_len != b->live_len) return false;\n    for (size_t i = 0; i < a->slot_len; i++) {{\n        if (a->occupied[i]) {{\n            if (i >= b->slot_len || !b->occupied[i] || a->generations[i] != b->generations[i] || !({})) return false;\n        }}\n    }}\n    return true;\n}}",
+                    cname,
+                    cname,
+                    cname,
+                    self.c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
                 )
                 .unwrap();
             }
@@ -1824,6 +2221,24 @@ impl<'a> Codegen<'a> {
                     cname,
                     self.c_hash_expr(k, "&p->keys[i]"),
                     self.c_hash_expr(v, "&p->vals[i]")
+                )
+                .unwrap();
+            }
+            Type::Handle(_) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    return el_u64_hash((((uint64_t)p->gen) << 32) | (uint64_t)p->idx);\n}}",
+                    cname, cname
+                )
+                .unwrap();
+            }
+            Type::Pool(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->live_len);\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            uint64_t kh = el_u64_hash((((uint64_t)p->generations[i]) << 32) | (uint64_t)i);\n            uint64_t vh = {};\n            h = el_hash_combine(h, el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}",
+                    cname,
+                    cname,
+                    self.c_hash_expr(inner, "&p->data[i]")
                 )
                 .unwrap();
             }
@@ -1948,6 +2363,26 @@ impl<'a> Codegen<'a> {
                     cname,
                     self.c_debug_into_stmt(k, "out", "&p->keys[i]"),
                     self.c_debug_into_stmt(v, "out", "&p->vals[i]")
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Handle(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Handle(0:0)\"); return; }}\n    el_string_push_cstr(out, \"Handle(\");\n    el_debug_append_u64(out, (uint64_t)p->idx);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, (uint64_t)p->gen);\n    el_string_push_cstr(out, \")\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::Pool(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Pool{{}}\"); return; }}\n    el_string_push_cstr(out, \"Pool{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            el_debug_append_u64(out, (uint64_t)i);\n            el_string_push_cstr(out, \":\");\n            el_debug_append_u64(out, (uint64_t)p->generations[i]);\n            el_string_push_cstr(out, \" => \");\n            {};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}",
+                    cname,
+                    cname,
+                    self.c_debug_into_stmt(inner, "out", "&p->data[i]")
                 )
                 .unwrap();
                 self.emit_debug_wrapper(&cname);
@@ -2165,6 +2600,7 @@ impl<'a> Codegen<'a> {
             | Type::Never
             | Type::StrView
             | Type::Slice(_)
+            | Type::Handle(_)
             | Type::Fn { .. } => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
@@ -2172,6 +2608,7 @@ impl<'a> Codegen<'a> {
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Adt { .. } => {
@@ -2202,6 +2639,8 @@ impl<'a> Codegen<'a> {
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -2233,6 +2672,8 @@ impl<'a> Codegen<'a> {
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -2260,6 +2701,7 @@ impl<'a> Codegen<'a> {
             | Type::Never
             | Type::StrView
             | Type::Slice(_)
+            | Type::Handle(_)
             | Type::Fn { .. } => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
@@ -2267,6 +2709,7 @@ impl<'a> Codegen<'a> {
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Adt { .. } => {
@@ -2973,6 +3416,16 @@ impl<'a> Codegen<'a> {
                                 iv, iv, vp, iv
                             )
                             .unwrap();
+                        }
+                        ForIterKind::Pool => {
+                            writeln!(
+                                buf,
+                                "for (size_t {} = 0; {} < {}->slot_len; {}++) {{",
+                                iv, iv, vp, iv
+                            )
+                            .unwrap();
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "if (!{}->occupied[{}]) continue;", vp, iv).unwrap();
                         }
                     }
                     Self::indent(buf, depth + 1);
@@ -4564,6 +5017,65 @@ impl<'a> Codegen<'a> {
                         Box::new(type_args[1].clone())
                     )),
                     c_args.join(", ")
+                ),
+                BuiltinFn::PoolNew => format!(
+                    "{}_new()",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone())))
+                ),
+                BuiltinFn::PoolWithCapacity => format!(
+                    "{}_with_capacity({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::PoolInsert => format!(
+                    "{}_insert({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolRemove => format!(
+                    "{}_remove({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolContains => format!(
+                    "{}_contains({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolSet => format!(
+                    "{}_set({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::PoolLen => format!(
+                    "{}_len({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::PoolIsEmpty => format!(
+                    "{}_is_empty({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::PoolHandles => format!(
+                    "{}_handles({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::PoolClear => format!(
+                    "{}_clear({})",
+                    c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
+                    c_args[0]
                 ),
                 BuiltinFn::ThreadJoin => format!(
                     "{}_join({})",

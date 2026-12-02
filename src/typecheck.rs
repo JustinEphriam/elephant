@@ -102,6 +102,8 @@ impl Unifier {
             Type::Array(inner, len) => Type::Array(Box::new(self.resolve(inner)), *len),
             Type::Box(inner) => Type::Box(Box::new(self.resolve(inner))),
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Type::Pool(inner) => Type::Pool(Box::new(self.resolve(inner))),
+            Type::Handle(inner) => Type::Handle(Box::new(self.resolve(inner))),
             Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
             Type::Chan(inner) => Type::Chan(Box::new(self.resolve(inner))),
             Type::Fn { params, ret } => Type::Fn {
@@ -127,6 +129,8 @@ impl Unifier {
             | Type::Slice(inner)
             | Type::Array(inner, _)
             | Type::Box(inner)
+            | Type::Pool(inner)
+            | Type::Handle(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => {
                 self.occurs(var_id, &inner)
@@ -233,6 +237,8 @@ impl Unifier {
             (Type::Slice(i1), Type::Slice(i2)) => self.unify(&i1, &i2, span),
             (Type::Array(e1, n1), Type::Array(e2, n2)) if n1 == n2 => self.unify(&e1, &e2, span),
             (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
+            (Type::Pool(i1), Type::Pool(i2)) => self.unify(&i1, &i2, span),
+            (Type::Handle(i1), Type::Handle(i2)) => self.unify(&i1, &i2, span),
             (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
             (Type::Chan(i1), Type::Chan(i2)) => self.unify(&i1, &i2, span),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => {
@@ -753,6 +759,18 @@ fn resolve_type_expr(
             reject_view_in_container(&inner, "Box", te.args[0].span)?;
             Ok(Type::Box(Box::new(inner)))
         }
+        "Pool" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Pool", te.args[0].span)?;
+            Ok(Type::Pool(Box::new(inner)))
+        }
+        "Handle" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Handle", te.args[0].span)?;
+            Ok(Type::Handle(Box::new(inner)))
+        }
         "Thread" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
@@ -840,6 +858,9 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let box_a = || Type::Box(Box::new(a()));
     let thread_a = || Type::Thread(Box::new(a()));
     let chan_a = || Type::Chan(Box::new(a()));
+    let pool_a = || Type::Pool(Box::new(a()));
+    let handle_a = || Type::Handle(Box::new(a()));
+    let vec_handle_a = || Type::Vec(Box::new(handle_a()));
     let map_kv = || Type::Map(Box::new(k()), Box::new(v()));
     let opt = |t: Type| Type::Adt {
         name: "Option".into(),
@@ -1384,6 +1405,100 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Ref, map_kv())],
         vec_k(),
         BuiltinFn::MapKeys,
+        None,
+    );
+
+    add("pool.new", vec!["a"], vec![], pool_a(), BuiltinFn::PoolNew, None);
+    add(
+        "pool.with_capacity",
+        vec!["a"],
+        vec![(ParamMode::Owned, Type::Int)],
+        pool_a(),
+        BuiltinFn::PoolWithCapacity,
+        None,
+    );
+    add(
+        "pool.insert",
+        vec!["a"],
+        vec![(ParamMode::Mut, pool_a()), (ParamMode::Owned, a())],
+        handle_a(),
+        BuiltinFn::PoolInsert,
+        None,
+    );
+    add(
+        "pool.remove",
+        vec!["a"],
+        vec![(ParamMode::Mut, pool_a()), (ParamMode::Owned, handle_a())],
+        opt(a()),
+        BuiltinFn::PoolRemove,
+        None,
+    );
+    add(
+        "pool.contains",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a()), (ParamMode::Owned, handle_a())],
+        Type::Bool,
+        BuiltinFn::PoolContains,
+        None,
+    );
+    add(
+        "pool.get",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a()), (ParamMode::Owned, handle_a())],
+        opt(a()),
+        BuiltinFn::PoolGet,
+        Some(0),
+    );
+    add(
+        "pool.get_clone",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a()), (ParamMode::Owned, handle_a())],
+        opt(a()),
+        BuiltinFn::PoolGetClone,
+        None,
+    );
+    add(
+        "pool.set",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, pool_a()),
+            (ParamMode::Owned, handle_a()),
+            (ParamMode::Owned, a()),
+        ],
+        Type::Bool,
+        BuiltinFn::PoolSet,
+        None,
+    );
+    add(
+        "pool.len",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a())],
+        Type::Int,
+        BuiltinFn::PoolLen,
+        None,
+    );
+    add(
+        "pool.is_empty",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a())],
+        Type::Bool,
+        BuiltinFn::PoolIsEmpty,
+        None,
+    );
+    add(
+        "pool.handles",
+        vec!["a"],
+        vec![(ParamMode::Ref, pool_a())],
+        vec_handle_a(),
+        BuiltinFn::PoolHandles,
+        None,
+    );
+    add(
+        "pool.clear",
+        vec!["a"],
+        vec![(ParamMode::Mut, pool_a())],
+        Type::Nil,
+        BuiltinFn::PoolClear,
         None,
     );
 
@@ -2767,6 +2882,12 @@ impl<'a> Checker<'a> {
                 let arg = self.check_call_arg(index, ParamMode::Ref, &k)?;
                 Ok((arg.expr, Some(arg.pass_mode), IndexKind::Map, *v))
             }
+            Type::Pool(elem) => {
+                let idx_t = self.check_expr(index)?;
+                let expected_handle = Type::Handle(elem.clone());
+                self.unifier.unify(&expected_handle, &idx_t.ty, idx_t.span)?;
+                Ok((idx_t, None, IndexKind::Pool, *elem))
+            }
             other => Err(Diagnostic::new(
                 format!("cannot index into value of type `{}`", other.display()),
                 span,
@@ -3428,7 +3549,10 @@ impl<'a> Checker<'a> {
                 self.map_key_checks.push((kty.clone(), span));
             }
         }
-        if sig.builtin == Some(BuiltinFn::Clone) {
+        if matches!(
+            sig.builtin,
+            Some(BuiltinFn::Clone | BuiltinFn::PoolGetClone)
+        ) {
             if let Some(ty) = inst_vars.first() {
                 self.clone_checks.push((ty.clone(), span));
             }
@@ -4625,6 +4749,10 @@ impl<'a> Checker<'a> {
                                 elem_ty = *slice_elem;
                                 ForIterKind::Slice
                             }
+                            Type::Pool(pool_elem) => {
+                                elem_ty = *pool_elem;
+                                ForIterKind::Pool
+                            }
                             _ => {
                                 self.unifier.unify(&expected_vec, &it.ty, it.span)?;
                                 ForIterKind::Vec
@@ -4658,6 +4786,16 @@ impl<'a> Checker<'a> {
                             Type::Slice(slice_elem) => {
                                 elem_ty = *slice_elem;
                                 (it, true, ForIterKind::Slice, None)
+                            }
+                            Type::Pool(pool_elem) => {
+                                if borrowed_var.is_none() {
+                                    return Err(Diagnostic::new(
+                                        "use `for x in &pool` to iterate over a `Pool`, or iterate over `pool.handles(&pool)`",
+                                        iter_expr.span,
+                                    ));
+                                }
+                                elem_ty = *pool_elem;
+                                (it, true, ForIterKind::Pool, borrowed_var)
                             }
                             _ => {
                                 self.unifier.unify(&expected_vec, &it.ty, it.span)?;
@@ -5487,6 +5625,8 @@ fn contains_unresolved_var(ty: &Type) -> bool {
         | Type::Slice(inner)
         | Type::Array(inner, _)
         | Type::Box(inner)
+        | Type::Pool(inner)
+        | Type::Handle(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => contains_unresolved_var(inner),
         Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
@@ -5526,6 +5666,7 @@ fn check_no_chan_of_thread_inner(
         | Type::Slice(inner)
         | Type::Array(inner, _)
         | Type::Box(inner)
+        | Type::Pool(inner)
         | Type::Thread(inner) => {
             check_no_chan_of_thread_inner(inner, env, span, visiting)
         }

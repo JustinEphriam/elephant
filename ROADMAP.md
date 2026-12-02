@@ -56,7 +56,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 
 - [ ] **Explicit `Arena` / bump allocator**
   - `arena.new()`, `arena.reset()` / region-scoped bump allocation for allocation-heavy CPU workloads (especially AST/IR allocation in a self-hosted compiler).
-- [ ] **Generational `Pool(a)` / `SlotMap(a)`**
+- [x] **Generational `Pool(a)` / `SlotMap(a)`**
   - Typed `Copy` generational `Handle(a)` values backed by contiguous `Pool(a)` storage for graphs, parent-linked trees, caches, and entity systems without `Rc`/`Arc` or cycles.
 - [ ] **Owned `Mutex(a)`**
   - Single-owner-guarded `Mutex(a)` where locking is scoped and data cannot be accessed without holding the lock, complementing `Chan(a)` if shared mutable state is needed.

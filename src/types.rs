@@ -28,6 +28,8 @@ pub enum Type {
     Array(Box<Type>, usize),
     Box(Box<Type>),
     Map(Box<Type>, Box<Type>),
+    Pool(Box<Type>),
+    Handle(Box<Type>),
     Thread(Box<Type>),
     Chan(Box<Type>),
     Fn {
@@ -63,6 +65,8 @@ impl Type {
             Type::Array(inner, len) => format!("[{}; {}]", inner.display(), len),
             Type::Box(inner) => format!("Box({})", inner.display()),
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
+            Type::Pool(inner) => format!("Pool({})", inner.display()),
+            Type::Handle(inner) => format!("Handle({})", inner.display()),
             Type::Thread(inner) => format!("Thread({})", inner.display()),
             Type::Chan(inner) => format!("Chan({})", inner.display()),
             Type::Fn { params, ret } => {
@@ -176,6 +180,8 @@ impl Type {
             Type::Vec(inner)
             | Type::Array(inner, _)
             | Type::Box(inner)
+            | Type::Pool(inner)
+            | Type::Handle(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => inner.contains_second_class(),
             Type::Map(k, v) => k.contains_second_class() || v.contains_second_class(),
@@ -226,6 +232,8 @@ impl Type {
             Type::Array(inner, len) => Type::Array(Box::new(inner.substitute(map)), *len),
             Type::Box(inner) => Type::Box(Box::new(inner.substitute(map))),
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
+            Type::Pool(inner) => Type::Pool(Box::new(inner.substitute(map))),
+            Type::Handle(inner) => Type::Handle(Box::new(inner.substitute(map))),
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
             Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
             Type::Fn { params, ret } => Type::Fn {
@@ -389,7 +397,8 @@ impl TypeEnv {
             | Type::Bool
             | Type::Nil
             | Type::Never
-            | Type::String => true,
+            | Type::String
+            | Type::Handle(_) => true,
             Type::Float | Type::F32 | Type::StrView => !require_hash,
             Type::Param(_) => allow_params,
             Type::Var(_) => allow_vars,
@@ -404,7 +413,7 @@ impl TypeEnv {
                         visiting,
                     )
             }
-            Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) => self
+            Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) | Type::Pool(inner) => self
                 .supports_structural_inner(inner, require_hash, allow_params, allow_vars, visiting),
             Type::Map(k, v) => {
                 self.supports_structural_inner(k, require_hash, allow_params, allow_vars, visiting)
@@ -460,9 +469,11 @@ impl TypeEnv {
             | Type::Slice(inner)
             | Type::Array(inner, _)
             | Type::Box(inner)
+            | Type::Pool(inner)
             | Type::Chan(inner) => {
                 self.contains_thread_inner(inner, visiting)
             }
+            Type::Handle(_) => false,
             Type::Map(k, v) => {
                 self.contains_thread_inner(k, visiting) || self.contains_thread_inner(v, visiting)
             }
@@ -555,12 +566,14 @@ impl TypeEnv {
             | Type::Never
             | Type::StrView
             | Type::Slice(_)
+            | Type::Handle(_)
             | Type::Fn { .. } => true,
             Type::Array(inner, _) => self.is_copy_inner(inner, visiting),
             Type::String
             | Type::Vec(_)
             | Type::Box(_)
             | Type::Map(_, _)
+            | Type::Pool(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::WaitGroup
@@ -628,7 +641,13 @@ impl TypeEnv {
         state: &mut HashMap<String, u8>,
     ) -> Result<(), Diagnostic> {
         match ty {
-            Type::Box(_) | Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => Ok(()),
+            Type::Box(_)
+            | Type::Vec(_)
+            | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
+            | Type::Thread(_)
+            | Type::Chan(_) => Ok(()),
             Type::Array(inner, _) => self.check_field_cycle(inner, field_span, origin_span, state),
             Type::Adt { name, args } => {
                 match state.get(name).copied().unwrap_or(0) {
@@ -733,6 +752,18 @@ pub enum BuiltinFn {
     MapRemove,
     MapLen,
     MapKeys,
+    PoolNew,
+    PoolWithCapacity,
+    PoolInsert,
+    PoolRemove,
+    PoolContains,
+    PoolGet,
+    PoolGetClone,
+    PoolSet,
+    PoolLen,
+    PoolIsEmpty,
+    PoolHandles,
+    PoolClear,
     ThreadJoin,
     ThreadCpuCount,
     ChanNew,
@@ -875,6 +906,7 @@ pub enum IndexKind {
     Array(usize),
     Slice,
     Map,
+    Pool,
     StringByte,
     StrViewByte,
 }
@@ -884,6 +916,7 @@ pub enum ForIterKind {
     Vec,
     Array(usize),
     Slice,
+    Pool,
 }
 
 #[derive(Debug, Clone)]

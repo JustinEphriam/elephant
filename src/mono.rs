@@ -82,6 +82,8 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Array(inner, len) => format!("Array__{}__{}", mangle_type(inner), len),
         Type::Box(inner) => format!("Box__{}", mangle_type(inner)),
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
+        Type::Pool(inner) => format!("Pool__{}", mangle_type(inner)),
+        Type::Handle(inner) => format!("Handle__{}", mangle_type(inner)),
         Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
         Type::Chan(inner) => format!("Chan__{}", mangle_type(inner)),
         Type::Fn { params, ret } => {
@@ -133,6 +135,8 @@ pub fn c_type_name(ty: &Type) -> String {
         | Type::Array(_, _)
         | Type::Box(_)
         | Type::Map(_, _)
+        | Type::Pool(_)
+        | Type::Handle(_)
         | Type::Thread(_)
         | Type::Chan(_)
         | Type::Fn { .. }
@@ -295,6 +299,8 @@ fn monomorphize_roots(
             | Type::Slice(_)
             | Type::Array(_, _)
             | Type::Map(_, _)
+            | Type::Pool(_)
+            | Type::Handle(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -351,6 +357,8 @@ fn validate_map_keys_in_type_inner(
         | Type::Slice(inner)
         | Type::Array(inner, _)
         | Type::Box(inner)
+        | Type::Pool(inner)
+        | Type::Handle(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => validate_map_keys_in_type_inner(inner, env, span, visiting),
         Type::Fn { params, ret } => {
@@ -616,9 +624,14 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
         | Type::Slice(inner)
         | Type::Array(inner, _)
         | Type::Box(inner)
+        | Type::Handle(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => {
             collect_type(inner, env, seen)
+        }
+        Type::Pool(inner) => {
+            collect_type(inner, env, seen);
+            collect_type(&Type::Handle(inner.clone()), env, seen);
         }
         Type::Map(k, v) => {
             collect_type(k, env, seen);
@@ -1127,6 +1140,42 @@ fn collect_from_expr(
                             collect_type(&Type::Vec(Box::new(type_args[0].clone())), env, seen);
                         }
                     }
+                    if matches!(
+                        kind,
+                        BuiltinFn::PoolNew
+                            | BuiltinFn::PoolWithCapacity
+                            | BuiltinFn::PoolInsert
+                            | BuiltinFn::PoolRemove
+                            | BuiltinFn::PoolContains
+                            | BuiltinFn::PoolGet
+                            | BuiltinFn::PoolGetClone
+                            | BuiltinFn::PoolSet
+                            | BuiltinFn::PoolLen
+                            | BuiltinFn::PoolIsEmpty
+                            | BuiltinFn::PoolHandles
+                            | BuiltinFn::PoolClear
+                    ) && !type_args.is_empty()
+                    {
+                        let pty = Type::Pool(Box::new(type_args[0].clone()));
+                        collect_type(&pty, env, seen);
+                        if matches!(
+                            kind,
+                            BuiltinFn::PoolGet | BuiltinFn::PoolGetClone | BuiltinFn::PoolRemove
+                        ) {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![type_args[0].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        if matches!(kind, BuiltinFn::PoolHandles) {
+                            let hty = Type::Handle(Box::new(type_args[0].clone()));
+                            collect_type(&Type::Vec(Box::new(hty)), env, seen);
+                        }
+                    }
                     match kind {
                         BuiltinFn::StrByteAt | BuiltinFn::StrFindByte | BuiltinFn::StrFindSub => {
                             collect_type(
@@ -1576,7 +1625,7 @@ fn topo_visit(
     }
     state.insert(ty.clone(), 1);
     match ty {
-        Type::Vec(_) | Type::Map(_, _) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Vec(_) | Type::Map(_, _) | Type::Pool(_) | Type::Handle(_) | Type::Thread(_) | Type::Chan(_) => {}
         Type::Fn { params, ret } => {
             for (_, pty) in params {
                 if all.contains(pty) {
@@ -1594,6 +1643,8 @@ fn topo_visit(
                     | Type::Slice(_)
                     | Type::Array(_, _)
                     | Type::Map(_, _)
+                    | Type::Pool(_)
+                    | Type::Handle(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
                     | Type::Adt { .. }
@@ -1609,6 +1660,8 @@ fn topo_visit(
                     | Type::Slice(_)
                     | Type::Array(_, _)
                     | Type::Map(_, _)
+                    | Type::Pool(_)
+                    | Type::Handle(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
                     | Type::Adt { .. }
@@ -1634,6 +1687,8 @@ fn topo_visit(
                                 | Type::Slice(_)
                                 | Type::Array(_, _)
                                 | Type::Map(_, _)
+                                | Type::Pool(_)
+                                | Type::Handle(_)
                                 | Type::Thread(_)
                                 | Type::Chan(_)
                                 | Type::Adt { .. }
