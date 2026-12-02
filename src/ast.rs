@@ -135,6 +135,12 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    LetElse {
+        pattern: Pattern,
+        value: Expr,
+        else_body: Block,
+        span: Span,
+    },
     Assign {
         target: AssignTarget,
         value: Expr,
@@ -142,6 +148,12 @@ pub enum Stmt {
     },
     While {
         cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    WhileLet {
+        pattern: Pattern,
+        scrutinee: Expr,
         body: Block,
         span: Span,
     },

@@ -189,6 +189,9 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
   - Move fields bind as shared borrows (`&FieldType`).
   - While inside the arms of `case &x`, `x` is **frozen** (cannot be moved, mutated, or borrowed as `mut`).
 
+- **`let ... else` pattern bindings**: `let pat = expr else { diverge }` binds `pat`'s variables in the remainder of the enclosing block or executes the diverging `else` block (`return`, `break`, `continue`, or diverging expression). Supports both owned and `&`-borrowed scrutinees (`let Some(s) = &opt else { return }` freezes `opt` for the rest of the scope).
+- **While-let loops (`while let pat = expr { ... }`)**: repeatedly evaluates `expr` (owned or `&`-borrowed) and runs the loop body while it matches `pat`, dropping any unmatched Move value before breaking.
+
 ### 5.3 `while` and `for` Loops
 ```gleam
 let mut i = 0

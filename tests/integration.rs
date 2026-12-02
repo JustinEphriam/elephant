@@ -4324,3 +4324,218 @@ pub fn main() -> Nil {
         "non-exhaustive",
     );
 }
+
+#[test]
+fn while_let_and_let_else_asan() {
+    let src = r#"
+type Step {
+  Low
+  Mid(String)
+  High(String)
+}
+
+fn next_res(idx: mut Int) -> Result(String, String) {
+  idx += 1
+  if idx <= 2 {
+    Ok("item_" <> int.to_string(idx))
+  } else {
+    Err("stop_" <> "drop")
+  }
+}
+
+fn next_step(idx: mut Int) -> Step {
+  idx += 1
+  case idx {
+    1 -> Mid("m_" <> "1")
+    2 -> High("h_" <> "2")
+    _ -> Low
+  }
+}
+
+fn combine_opts(a: Option(String), b: Option(Int), log: mut String) -> String {
+  defer str.push(mut log, "[outer]")
+  let Some(sa) = a else {
+    str.push(mut log, "[miss_a]")
+    return "no_a"
+  }
+  defer str.push(mut log, "[after_sa]")
+  let Some(nb) = b else {
+    str.push(mut log, "[miss_b]")
+    return "no_b"
+  }
+  "{sa}:{nb}"
+}
+
+fn read_borrowed(opt: &Option(String)) -> String {
+  let Some(s) = opt else { return "empty" }
+  clone(s)
+}
+
+fn extract_step_or(st: Step) -> String {
+  let Mid(s) | High(s) = st else { return "low" }
+  s
+}
+
+fn unwrap_or_drop_err(r: Result(Int, String)) -> Int {
+  let Ok(n) = r else { return -1 }
+  n
+}
+
+fn apply_fn(f: fn(Int) -> Nil, x: Int) -> Nil {
+  f(x)
+}
+
+pub fn main() -> Nil {
+  let mut stack = vec.new()
+  vec.push(mut stack, "a_" <> "1")
+  vec.push(mut stack, "b_" <> "2")
+  vec.push(mut stack, "c_" <> "3")
+  let mut popped_out = ""
+  while let Some(s) = vec.pop(mut stack) {
+    defer str.push(mut popped_out, ";")
+    if s == "b_2" {
+      continue
+    }
+    str.push(mut popped_out, &s)
+  }
+
+  let mut r_idx = 0
+  let mut r_acc = ""
+  while let Ok(item) = next_res(mut r_idx) {
+    str.push(mut r_acc, &item)
+    str.push(mut r_acc, ",")
+  }
+
+  let mut s_idx = 0
+  let mut s_acc = ""
+  while let Mid(tag) | High(tag) = next_step(mut s_idx) {
+    str.push(mut s_acc, &tag)
+    str.push(mut s_acc, "|")
+  }
+
+  let mut b_opt: Option(String) = Some("borrow_" <> "val")
+  let mut b_seen = 0
+  while let Some(bs) = &b_opt {
+    let cur = clone(bs)
+    b_seen += str.len(&cur)
+    break
+  }
+
+  let mut loop_sum = 0
+  let mut items = vec.new()
+  vec.push(mut items, Some(10))
+  vec.push(mut items, None)
+  vec.push(mut items, Some(20))
+  vec.push(mut items, None)
+  while vec.len(&items) > 0 {
+    let Some(entry) = vec.pop(mut items) else { break }
+    let Some(val) = entry else { continue }
+    apply_fn(fn(k: Int) { loop_sum += k }, val)
+  }
+
+  let mut log = ""
+  let c1 = combine_opts(Some("ok_" <> "1"), Some(7), mut log)
+  let c2 = combine_opts(Some("ok_" <> "2"), None, mut log)
+  let c3 = combine_opts(None, Some(9), mut log)
+
+  let rb1 = read_borrowed(&b_opt)
+  let rb2 = read_borrowed(&None)
+  let eo1 = extract_step_or(High("peak_" <> "ok"))
+  let eo2 = extract_step_or(Low)
+  let ud = unwrap_or_drop_err(Err("unused_" <> "err"))
+
+  io.println("pop={popped_out}")
+  io.println("res={r_acc}|step={s_acc}|bs={b_seen}|ls={loop_sum}")
+  io.println("comb={c1},{c2},{c3}|log={log}")
+  io.println("misc={rb1},{rb2},{eo1},{eo2},{ud}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "while_let_let_else.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "while_let_let_else.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "pop=c_3;;a_1;\n",
+            "res=item_1,item_2,|step=m_1|h_2||bs=10|ls=30\n",
+            "comb=ok_1:7,no_b,no_a|log=[after_sa][outer][miss_b][after_sa][outer][miss_a][outer]\n",
+            "misc=borrow_val,empty,peak_ok,low,-1\n",
+        )
+    );
+}
+
+#[test]
+fn negative_while_let_and_let_else() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let Some(x) = o else {
+    io.println("missing")
+  }
+  io.println("{x}")
+}
+"#,
+        "must diverge",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let Some(x) = o else { break }
+  io.println("{x}")
+}
+"#,
+        "`break`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut o: Option(String) = Some("hi")
+  let Some(s) = &o else { return }
+  o = None
+  io.println(s)
+}
+"#,
+        "borrowed",
+    );
+
+    assert_compile_error(
+        r#"
+fn bad(o: &Option(String)) -> String {
+  let Some(s) = o else { return "none" }
+  s
+}
+pub fn main() -> Nil {
+  let _ = bad(&None)
+}
+"#,
+        "cannot move owned value",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(String) = Some("hi")
+  while let Some(s) = o {
+    io.println(&s)
+  }
+}
+"#,
+        "while",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, 1)
+  while let Some(x) = vec.pop(mut v) {
+    x + 1
+  }
+}
+"#,
+        "type mismatch",
+    );
+}

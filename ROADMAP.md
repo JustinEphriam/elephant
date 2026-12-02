@@ -42,7 +42,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Monomorphized structural pretty-printing (`debug(&x) -> String`) for any type, plus concise string interpolation (`"files={n}"`).
 - [x] **Byte/character literals & `const`/or-patterns in `case`**
   - ASCII byte/char literals (`'a'`, `'/'`, `'\n'`, `'\\'`, `'\xFF'`) plus matching `const` names (`TOK_IDENT ->`) and `|` or-patterns (`'c' | 'h' ->`, `Ok(x) | Err(x) ->`) in `case` arms.
-- [ ] **`while let` and `let ... else` pattern bindings**
+- [x] **`while let` and `let ... else` pattern bindings**
   - Concise loop/early-exit unwrapping for `Option`/`Result` (`while let Some(x) = chan.recv(ch) { ... }`, `let Some(p) = vec.pop(mut v) else { break }`).
 - [x] **Record construction field punning**
   - Allow `Tables(token_kind:, ident_cont:, ...)` shorthand to mirror partial field patterns.

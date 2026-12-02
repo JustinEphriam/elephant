@@ -691,6 +691,22 @@ impl<'a> Rewriter<'a> {
                     span: *span,
                 })
             }
+            Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                span,
+            } => {
+                let rval = self.rewrite_expr(value)?;
+                let relse = self.rewrite_block(else_body)?;
+                let rpat = self.rewrite_pattern(pattern)?;
+                Ok(Stmt::LetElse {
+                    pattern: rpat,
+                    value: rval,
+                    else_body: relse,
+                    span: *span,
+                })
+            }
             Stmt::Assign {
                 target,
                 value,
@@ -720,6 +736,24 @@ impl<'a> Rewriter<'a> {
                 body: self.rewrite_block(body)?,
                 span: *span,
             }),
+            Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                span,
+            } => {
+                let rscrut = self.rewrite_expr(scrutinee)?;
+                self.push_scope();
+                let rpat = self.rewrite_pattern(pattern)?;
+                let rbody = self.rewrite_block(body)?;
+                self.pop_scope();
+                Ok(Stmt::WhileLet {
+                    pattern: rpat,
+                    scrutinee: rscrut,
+                    body: rbody,
+                    span: *span,
+                })
+            }
             Stmt::For {
                 var,
                 var_span,
@@ -1155,6 +1189,17 @@ fn shift_block_spans(b: &mut Block, off: usize) {
                 }
                 shift_expr_spans(value, off);
             }
+            Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                span,
+            } => {
+                shift_span(span, off);
+                shift_pattern_spans(pattern, off);
+                shift_expr_spans(value, off);
+                shift_block_spans(else_body, off);
+            }
             Stmt::Assign { target, value, span } => {
                 shift_span(&mut target.span, off);
                 for step in &mut target.steps {
@@ -1168,6 +1213,17 @@ fn shift_block_spans(b: &mut Block, off: usize) {
             Stmt::While { cond, body, span } => {
                 shift_span(span, off);
                 shift_expr_spans(cond, off);
+                shift_block_spans(body, off);
+            }
+            Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                span,
+            } => {
+                shift_span(span, off);
+                shift_pattern_spans(pattern, off);
+                shift_expr_spans(scrutinee, off);
                 shift_block_spans(body, off);
             }
             Stmt::For {

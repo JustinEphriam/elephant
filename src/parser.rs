@@ -555,31 +555,66 @@ impl Parser {
 
     fn parse_let_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.expect(&TokenKind::Let, "`let`")?.span;
-        let mutable = self.eat(&TokenKind::Mut);
-        let (name, _) = self.expect_ident("variable name")?;
-        let ty = if self.eat(&TokenKind::Colon) {
-            Some(self.parse_type_expr()?)
+        let is_plain_let = self.check(&TokenKind::Mut)
+            || (matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(
+                    self.peek_next().map(|t| &t.kind),
+                    Some(TokenKind::Colon | TokenKind::Eq)
+                ));
+        if is_plain_let {
+            let mutable = self.eat(&TokenKind::Mut);
+            let (name, _) = self.expect_ident("variable name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let value = self.parse_expr(0)?;
+            let span = start.merge(value.span);
+            Ok(Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            })
         } else {
-            None
-        };
-        self.expect(&TokenKind::Eq, "`=`")?;
-        let value = self.parse_expr(0)?;
-        let span = start.merge(value.span);
-        Ok(Stmt::Let {
-            name,
-            mutable,
-            ty,
-            value,
-            span,
-        })
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let value = self.parse_expr(0)?;
+            self.expect(&TokenKind::Else, "`else`")?;
+            let else_body = self.parse_block()?;
+            let span = start.merge(else_body.span);
+            Ok(Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                span,
+            })
+        }
     }
 
     fn parse_while_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.expect(&TokenKind::While, "`while`")?.span;
-        let cond = self.parse_expr(0)?;
-        let body = self.parse_block()?;
-        let span = start.merge(body.span);
-        Ok(Stmt::While { cond, body, span })
+        if self.eat(&TokenKind::Let) {
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let scrutinee = self.parse_expr(0)?;
+            let body = self.parse_block()?;
+            let span = start.merge(body.span);
+            Ok(Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                span,
+            })
+        } else {
+            let cond = self.parse_expr(0)?;
+            let body = self.parse_block()?;
+            let span = start.merge(body.span);
+            Ok(Stmt::While { cond, body, span })
+        }
     }
 
     fn parse_for_stmt(&mut self) -> Result<Stmt, Diagnostic> {

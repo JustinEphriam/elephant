@@ -1972,18 +1972,120 @@ impl<'a> Checker<'a> {
         block: &Block,
         expected: Option<&Type>,
     ) -> Result<TypedBlock, Diagnostic> {
+        self.check_block_slice(&block.stmts, block.tail.as_deref(), block.span, expected)
+    }
+
+    fn check_block_slice(
+        &mut self,
+        stmts: &[Stmt],
+        tail: Option<&Expr>,
+        block_span: Span,
+        expected: Option<&Type>,
+    ) -> Result<TypedBlock, Diagnostic> {
         self.push_scope();
-        let mut stmts = Vec::new();
+        let mut typed_stmts = Vec::new();
         let mut stmts_diverge = false;
-        for s in &block.stmts {
+
+        for (idx, s) in stmts.iter().enumerate() {
+            if let Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                span,
+            } = s
+            {
+                let (scrut_t, scrut_borrowed, scrut_var) =
+                    self.check_case_scrutinee(value, "`let ... else`")?;
+                let scrut_ty = scrut_t.ty.clone();
+
+                let else_typed = self.check_block(else_body, None)?;
+                if !typed_block_diverges(&else_typed) {
+                    return Err(Diagnostic::new(
+                        "`else` branch of `let ... else` must diverge (using `return`, `break`, or `continue`)",
+                        else_body.span,
+                    ));
+                }
+
+                self.push_scope();
+                let typed_pat = self.check_pattern(pattern, &scrut_ty, scrut_borrowed)?;
+                let rest_block =
+                    self.check_block_slice(&stmts[idx + 1..], tail, block_span, expected)?;
+                self.pop_scope();
+
+                if let Some(ref te) = rest_block.tail {
+                    self.reject_raw_borrow_expr(te)?;
+                }
+
+                let arm0_diverges = stmts_diverge || typed_block_diverges(&rest_block);
+                let arm0_ty = rest_block.ty.clone();
+                let case_ty = if arm0_diverges {
+                    Type::Never
+                } else {
+                    arm0_ty.clone()
+                };
+                let rest_span = rest_block.span;
+                let else_span = else_typed.span;
+
+                let case_expr = TypedExpr {
+                    kind: TypedExprKind::Case {
+                        scrutinee: Box::new(scrut_t),
+                        scrutinee_borrowed: scrut_borrowed,
+                        scrutinee_var: scrut_var,
+                        arms: vec![
+                            TypedCaseArm {
+                                pattern: typed_pat,
+                                body: TypedExpr {
+                                    kind: TypedExprKind::Block(rest_block),
+                                    ty: arm0_ty,
+                                    span: rest_span,
+                                },
+                                span: *span,
+                            },
+                            TypedCaseArm {
+                                pattern: TypedPattern {
+                                    kind: TypedPatternKind::Wildcard,
+                                    ty: self.unifier.resolve(&scrut_ty),
+                                    span: else_span,
+                                },
+                                body: TypedExpr {
+                                    kind: TypedExprKind::Block(else_typed),
+                                    ty: Type::Never,
+                                    span: else_span,
+                                },
+                                span: else_span,
+                            },
+                        ],
+                    },
+                    ty: case_ty,
+                    span: block_span,
+                };
+
+                if let Some(exp) = expected {
+                    self.unifier.unify(exp, &case_expr.ty, case_expr.span)?;
+                }
+
+                let final_ty = if arm0_diverges {
+                    Type::Never
+                } else {
+                    self.unifier.resolve(&case_expr.ty)
+                };
+                self.pop_scope();
+                return Ok(TypedBlock {
+                    stmts: typed_stmts,
+                    tail: Some(Box::new(case_expr)),
+                    ty: final_ty,
+                    span: block_span,
+                });
+            }
+
             let ts = self.check_stmt(s)?;
             if typed_stmt_diverges(&ts) {
                 stmts_diverge = true;
             }
-            stmts.push(ts);
+            typed_stmts.push(ts);
         }
 
-        let (tail, ty) = if let Some(tail_expr) = &block.tail {
+        let (typed_tail, ty) = if let Some(tail_expr) = tail {
             let te = self.check_expr(tail_expr)?;
             if let Some(exp) = expected {
                 self.unifier.unify(exp, &te.ty, te.span)?;
@@ -1997,17 +2099,17 @@ impl<'a> Checker<'a> {
         } else {
             let block_ty = if stmts_diverge { Type::Never } else { Type::Nil };
             if let Some(exp) = expected {
-                self.unifier.unify(exp, &block_ty, block.span)?;
+                self.unifier.unify(exp, &block_ty, block_span)?;
             }
             (None, block_ty)
         };
 
         self.pop_scope();
         Ok(TypedBlock {
-            stmts,
-            tail,
+            stmts: typed_stmts,
+            tail: typed_tail,
             ty,
-            span: block.span,
+            span: block_span,
         })
     }
 
@@ -2133,6 +2235,7 @@ impl<'a> Checker<'a> {
                     span: *span,
                 })
             }
+            Stmt::LetElse { .. } => unreachable!("handled in check_block_slice"),
             Stmt::While { cond, body, span } => {
                 let cond_t = self.check_expr(cond)?;
                 self.unifier.unify(&Type::Bool, &cond_t.ty, cond_t.span)?;
@@ -2143,6 +2246,76 @@ impl<'a> Checker<'a> {
                 Ok(TypedStmt::While {
                     cond: cond_t,
                     body: body_t,
+                    span: *span,
+                })
+            }
+            Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                span,
+            } => {
+                let (scrut_t, scrut_borrowed, scrut_var) =
+                    self.check_case_scrutinee(scrutinee, "`while let`")?;
+                let scrut_ty = scrut_t.ty.clone();
+                let scrut_span = scrutinee.span;
+
+                self.push_scope();
+                let typed_pat = self.check_pattern(pattern, &scrut_ty, scrut_borrowed)?;
+                self.loop_depth += 1;
+                let body_res = self.check_block(body, Some(&Type::Nil));
+                self.loop_depth -= 1;
+                self.pop_scope();
+                let typed_body = body_res?;
+                let body_span = typed_body.span;
+                let arm_ty = typed_body.ty.clone();
+
+                let case_expr = TypedExpr {
+                    kind: TypedExprKind::Case {
+                        scrutinee: Box::new(scrut_t),
+                        scrutinee_borrowed: scrut_borrowed,
+                        scrutinee_var: scrut_var,
+                        arms: vec![
+                            TypedCaseArm {
+                                pattern: typed_pat,
+                                body: TypedExpr {
+                                    kind: TypedExprKind::Block(typed_body),
+                                    ty: arm_ty,
+                                    span: body_span,
+                                },
+                                span: *span,
+                            },
+                            TypedCaseArm {
+                                pattern: TypedPattern {
+                                    kind: TypedPatternKind::Wildcard,
+                                    ty: self.unifier.resolve(&scrut_ty),
+                                    span: scrut_span,
+                                },
+                                body: TypedExpr {
+                                    kind: TypedExprKind::Break,
+                                    ty: Type::Never,
+                                    span: scrut_span,
+                                },
+                                span: scrut_span,
+                            },
+                        ],
+                    },
+                    ty: Type::Nil,
+                    span: *span,
+                };
+
+                Ok(TypedStmt::While {
+                    cond: TypedExpr {
+                        kind: TypedExprKind::Bool(true),
+                        ty: Type::Bool,
+                        span: *span,
+                    },
+                    body: TypedBlock {
+                        stmts: vec![TypedStmt::Expr(case_expr)],
+                        tail: None,
+                        ty: Type::Nil,
+                        span: *span,
+                    },
                     span: *span,
                 })
             }
@@ -4110,6 +4283,42 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_case_scrutinee(
+        &mut self,
+        scrutinee: &Expr,
+        ctx: &str,
+    ) -> Result<(TypedExpr, bool, Option<VarId>), Diagnostic> {
+        match &scrutinee.kind {
+            ExprKind::Borrow { mutable: true, .. } => Err(Diagnostic::new(
+                format!(
+                    "{} scrutinee only supports shared borrow `&x` or owned value",
+                    ctx
+                ),
+                scrutinee.span,
+            )),
+            ExprKind::Borrow {
+                mutable: false,
+                inner,
+            } => {
+                let inner_t = self.check_expr(inner)?;
+                let var = extract_typed_place(&inner_t).map(|(id, ..)| id);
+                Ok((inner_t, true, var))
+            }
+            _ => {
+                let s = self.check_expr(scrutinee)?;
+                let borrowed_var = match extract_typed_place(&s) {
+                    Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
+                    _ => None,
+                };
+                if let Some(vid) = borrowed_var {
+                    Ok((s, true, Some(vid)))
+                } else {
+                    Ok((s, false, None))
+                }
+            }
+        }
+    }
+
     fn check_case(
         &mut self,
         scrutinee: &Expr,
@@ -4120,31 +4329,8 @@ impl<'a> Checker<'a> {
             return Err(Diagnostic::new("`case` expression must have at least one arm", span));
         }
 
-        let (scrut_t, scrut_borrowed, scrut_var) = match &scrutinee.kind {
-            ExprKind::Borrow { mutable: true, .. } => {
-                return Err(Diagnostic::new(
-                    "`case` scrutinee only supports shared borrow `&x` or owned value",
-                    scrutinee.span,
-                ));
-            }
-            ExprKind::Borrow { mutable: false, inner } => {
-                let inner_t = self.check_expr(inner)?;
-                let var = extract_typed_place(&inner_t).map(|(id, ..)| id);
-                (inner_t, true, var)
-            }
-            _ => {
-                let s = self.check_expr(scrutinee)?;
-                let borrowed_var = match extract_typed_place(&s) {
-                    Some((id, _, mode, _)) if mode != ParamMode::Owned => Some(id),
-                    _ => None,
-                };
-                if let Some(vid) = borrowed_var {
-                    (s, true, Some(vid))
-                } else {
-                    (s, false, None)
-                }
-            }
-        };
+        let (scrut_t, scrut_borrowed, scrut_var) =
+            self.check_case_scrutinee(scrutinee, "`case`")?;
 
         let result_ty = self.unifier.fresh_var();
         let mut typed_arms = Vec::new();
@@ -4974,6 +5160,16 @@ fn collect_mutated_vars_in_block(
                 collect_mutated_vars_in_expr(value, &shadowed, out);
                 shadowed.insert(name.clone());
             }
+            Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                ..
+            } => {
+                collect_mutated_vars_in_expr(value, &shadowed, out);
+                collect_mutated_vars_in_block(else_body, &shadowed, out);
+                collect_pattern_bound_names(pattern, &mut shadowed);
+            }
             Stmt::Assign { target, value, .. } => {
                 if !shadowed.contains(&target.root) {
                     out.insert(target.root.clone());
@@ -4988,6 +5184,17 @@ fn collect_mutated_vars_in_block(
             Stmt::While { cond, body, .. } => {
                 collect_mutated_vars_in_expr(cond, &shadowed, out);
                 collect_mutated_vars_in_block(body, &shadowed, out);
+            }
+            Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                ..
+            } => {
+                collect_mutated_vars_in_expr(scrutinee, &shadowed, out);
+                let mut inner_shadowed = shadowed.clone();
+                collect_pattern_bound_names(pattern, &mut inner_shadowed);
+                collect_mutated_vars_in_block(body, &inner_shadowed, out);
             }
             Stmt::For {
                 var, iter, body, ..
