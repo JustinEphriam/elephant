@@ -920,6 +920,7 @@ fn collect_from_expr(
                     if matches!(
                         kind,
                         BuiltinFn::VecNew
+                            | BuiltinFn::VecWithCapacity
                             | BuiltinFn::VecPush
                             | BuiltinFn::VecWith
                             | BuiltinFn::VecPop
@@ -1032,7 +1033,7 @@ fn collect_from_expr(
                         }
                     }
                     match kind {
-                        BuiltinFn::StrByteAt | BuiltinFn::ViewByteAt | BuiltinFn::ViewFindByte => {
+                        BuiltinFn::StrByteAt | BuiltinFn::StrFindByte | BuiltinFn::StrFindSub => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Option".into(),
@@ -1721,6 +1722,7 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
         CheckedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
         CheckedExprKind::Nil => CheckedExprKind::Nil,
         CheckedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+        CheckedExprKind::StrViewLit(s) => CheckedExprKind::StrViewLit(s.clone()),
         CheckedExprKind::ArrayLit { elem_ty, elems } => CheckedExprKind::ArrayLit {
             elem_ty: elem_ty.substitute(sub),
             elems: elems.iter().map(|e| subst_expr(e, sub)).collect(),
@@ -1814,6 +1816,7 @@ fn subst_expr(expr: &CheckedExpr, sub: &HashMap<String, Type>) -> CheckedExpr {
                     expr: subst_expr(&a.expr, sub),
                     pass_mode: a.pass_mode,
                     deref_box: a.deref_box,
+                    view_coercion: a.view_coercion,
                     param_mode: a.param_mode,
                     drop_temp: a.drop_temp,
                     span: a.span,

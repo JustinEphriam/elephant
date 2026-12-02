@@ -666,7 +666,7 @@ pub fn main() -> Nil {
   let mut s = "abc"
   str.push_byte(mut s, 68)
   io.println(&s)
-  io.println("slice=" <> str.slice(&s, 1, 3))
+  io.println("slice=" <> str.view(&s, 1, 3))
   case str.byte_at(&s, 3) {
     Some(b) -> io.println("b3=" <> int.to_string(b))
     None -> io.println("none")
@@ -961,11 +961,19 @@ pub fn main() -> Nil {{
   io.println("time_ok=" <> bool.to_string(t1 >= t0))
   io.println("fmt=" <> float.format(int.to_float(7) / 2.0, 2))
   let s = "hello\nworld\n"
+  let fb = case str.find_byte(&s, 119, 0) {{
+    Some(idx) -> idx
+    None -> -1
+  }}
+  let fs = case str.find_sub(&s, "world", 0) {{
+    Some(idx) -> idx
+    None -> -1
+  }}
   io.println("nl=" <> int.to_string(str.count_byte(&s, 10)))
-  io.println("fb=" <> int.to_string(str.find_byte(&s, 119, 0)))
-  io.println("fs=" <> int.to_string(str.find_sub(&s, "world", 0)))
-  io.println("eqs=" <> bool.to_string(str.eq_slice(&s, 6, 11, "world")))
-  io.println("low=" <> str.to_lower(&"AbC_123"))
+  io.println("fb=" <> int.to_string(fb))
+  io.println("fs=" <> int.to_string(fs))
+  io.println("eqs=" <> bool.to_string(str.view(&s, 6, 11) == "world"))
+  io.println("low=" <> str.to_lower("AbC_123"))
 }}
 "#,
         dstr
@@ -3027,17 +3035,17 @@ type Item {
 }
 
 fn tokenize(rest: StrView, acc: mut Vec(String)) -> Nil {
-  if view.is_empty(rest) {
+  if str.is_empty(rest) {
     return
   }
-  case view.find_byte(rest, 0, 58) {
+  case str.find_byte(rest, 58, 0) {
     Some(pos) -> {
-      let tok = view.slice(rest, 0, pos)
-      vec.push(mut acc, view.to_string(tok))
-      tokenize(view.slice(rest, pos + 1, view.len(rest)), mut acc)
+      let tok = str.view(rest, 0, pos)
+      vec.push(mut acc, str.to_string(tok))
+      tokenize(str.view(rest, pos + 1, str.len(rest)), mut acc)
     }
     None -> {
-      vec.push(mut acc, view.to_string(rest))
+      vec.push(mut acc, str.to_string(rest))
     }
   }
 }
@@ -3072,23 +3080,23 @@ pub fn main() -> Nil {
   let out_summary = {
     let full = str.as_view(&text)
     let prefix = str.view(&text, 0, 5)
-    let eq1 = prefix == view.slice(full, 0, 5)
-    let eq2 = prefix != view.slice(full, 6, 10)
-    let eq3 = view.eq(prefix, str.view(&text, 0, 5))
-    let eq4 = view.eq_str(prefix, "alpha")
-    let sw = view.starts_with(full, "alp")
+    let eq1 = prefix == str.view(full, 0, 5)
+    let eq2 = prefix != str.view(full, 6, 10)
+    let eq3 = str.eq(prefix, str.view(&text, 0, 5))
+    let eq4 = prefix == "alpha"
+    let sw = str.starts_with(full, "alp")
     let b0 = full[0]
-    let b_oob = case view.byte_at(prefix, 99) {
+    let b_oob = case str.byte_at(prefix, 99) {
       Some(_) -> -1
       None -> 77
     }
-    let empty_v = view.slice(full, 2, 2)
-    let empty_str_v = view.to_string(empty_v)
+    let empty_v = str.view(full, 2, 2)
+    let empty_str_v = str.to_string(empty_v)
     {
       let scoped_v = str.view(&text, 0, 5)
       io.println("scoped={scoped_v}")
     }
-    "eq=" <> bool.to_string(eq1 && eq2 && eq3 && eq4 && sw) <> "|b0=" <> int.to_string(b0) <> "|oob=" <> int.to_string(b_oob) <> "|empty=" <> bool.to_string(view.is_empty(empty_v)) <> ":" <> int.to_string(str.len(&empty_str_v))
+    "eq=" <> bool.to_string(eq1 && eq2 && eq3 && eq4 && sw) <> "|b0=" <> int.to_string(b0) <> "|oob=" <> int.to_string(b_oob) <> "|empty=" <> bool.to_string(str.is_empty(empty_v)) <> ":" <> int.to_string(str.len(&empty_str_v))
   }
   str.push(mut text, "!")
 
@@ -3218,7 +3226,7 @@ pub fn main() -> Nil {
   let mut s = "hello"
   let v = str.view(&s, 0, 2)
   str.push(mut s, "!")
-  let _ = view.len(v)
+  let _ = str.len(v)
 }
 "#,
         "borrowed by a view",
@@ -3370,10 +3378,10 @@ fn call_twice(x: Int, g: fn(Int) -> Int) -> Int {
 fn each_token(s: StrView, f: fn(StrView) -> Nil) -> Nil {
   let mut i = 0
   let mut start = 0
-  while i <= view.len(s) {
-    let at_sep = if i == view.len(s) { True } else { s[i] == 44 }
+  while i <= str.len(s) {
+    let at_sep = if i == str.len(s) { True } else { s[i] == 44 }
     if at_sep {
-      f(view.slice(s, start, i))
+      f(str.view(s, start, i))
       start = i + 1
     }
     i += 1
@@ -3407,8 +3415,8 @@ pub fn main() -> Nil {
 
   let csv = "red,green,blue"
   let mut toks = vec.new()
-  each_token(str.as_view(&csv), fn(tok) {
-    vec.push(mut toks, view.to_string(tok))
+  each_token(&csv, fn(tok) {
+    vec.push(mut toks, str.to_string(tok))
   })
 
   io.println("nums=" <> int.to_string(nums[0]) <> "," <> int.to_string(nums[4]) <> "|cmps=" <> int.to_string(cmp_count) <> "|evens=" <> int.to_string(vec.len(&evens)))
@@ -4741,5 +4749,178 @@ pub fn main() -> Nil {
 }
 "#,
         "range pattern bounds",
+    );
+}
+
+#[test]
+fn unified_str_view_and_vec_with_capacity_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = env::temp_dir().join(format!("elephant_strview_write_{}_{}.txt", std::process::id(), id));
+    let pstr = tmp_path.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+fn view_user(s: StrView) -> Int {{
+  str.len(s) + str.count_byte(s, 'a')
+}}
+
+fn reborrow_str_param(s: &String) -> Bool {{
+  let n = view_user(s)
+  let b = str.starts_with(s, "ban") && str.ends_with(s, "na")
+  n > 0 && b
+}}
+
+pub fn main() -> Nil {{
+  let owned = "banana"
+  let lit_len = view_user("abc")
+  let ref_len = view_user(&owned)
+  let temp_len = view_user("ba" <> "na")
+  let boxed = box.new("banana")
+  let box_len = view_user(&boxed)
+  let reborrow_ok = reborrow_str_param(&owned)
+
+  let hay = "xx_foo_bar_foo_yy"
+  let sub_view = str.view(&hay, 3, 14)
+  let fb_some = str.find_byte(&hay, 'f', 0) == Some(3)
+  let fb_from = str.find_byte(sub_view, 'f', 1) == Some(8)
+  let fb_none = str.find_byte(&hay, 'z', 0) == None
+  let fb_neg = str.find_byte(&hay, 'x', -1) == None
+  let fb_oob = str.find_byte(&hay, 'x', 99) == None
+
+  let fs_some = str.find_sub(&hay, "foo", 0) == Some(3)
+  let fs_from = str.find_sub(sub_view, "bar", 0) == Some(4)
+  let fs_second = str.find_sub(&hay, "foo", 4) == Some(11)
+  let fs_empty_ok = str.find_sub(&hay, "", 5) == Some(5)
+  let fs_empty_end = str.find_sub(&hay, "", 17) == Some(17)
+  let fs_empty_oob = str.find_sub(&hay, "", 18) == None
+  let fs_none = str.find_sub(&hay, "baz", 0) == None
+  let fs_neg = str.find_sub(&hay, "foo", -1) == None
+
+  let sw = str.starts_with(sub_view, "foo_") && str.starts_with(&hay, "xx_")
+  let ew = str.ends_with(sub_view, "_foo") && str.ends_with(&hay, "_yy")
+  let eq_lit1 = sub_view == "foo_bar_foo"
+  let eq_lit2 = "foo_bar_foo" == sub_view
+  let eq_str1 = str.view(&hay, 3, 6) == str.to_string(str.view(&hay, 11, 14))
+  let eq_str2 = str.to_string(str.view(&hay, 3, 6)) == str.view(&hay, 11, 14)
+  let cat_mixed = str.view(&hay, 3, 6) <> ":" <> owned
+
+  let mut built = str.with_capacity(8)
+  str.push(mut built, "hi ")
+  str.push(mut built, sub_view)
+  str.push(mut built, " ")
+  str.push(mut built, &owned)
+
+  let num_slice = str.view(&"val=-123456:9.25!", 4, 11)
+  let flt_slice = str.view(&"val=-123456:9.25!", 12, 16)
+  let parsed_i = case int.parse(num_slice) {{
+    Ok(v) -> v
+    Err(_) -> 0
+  }}
+  let parsed_f = case float.parse(flt_slice) {{
+    Ok(v) -> v
+    Err(_) -> 0.0
+  }}
+
+  io.println(sub_view)
+  let _ = fs.write_file(&"{}", sub_view)
+
+  let mut v0: Vec(Int) = vec.with_capacity(0)
+  let mut v_neg: Vec(Int) = vec.with_capacity(-5)
+  let mut v_cap = vec.with_capacity(2)
+  for i in 0..<6 {{
+    vec.push(mut v_cap, i * 10)
+    vec.push(mut v0, i)
+  }}
+  vec.push(mut v_neg, 42)
+
+  io.println("lens={{lit_len}},{{ref_len}},{{temp_len}},{{box_len}}|rb={{reborrow_ok}}")
+  io.println("fb={{fb_some && fb_from && fb_none && fb_neg && fb_oob}}|fs={{fs_some && fs_from && fs_second && fs_empty_ok && fs_empty_end && fs_empty_oob && fs_none && fs_neg}}")
+  io.println("cmp={{sw && ew && eq_lit1 && eq_lit2 && eq_str1 && eq_str2}}|cat={{cat_mixed}}")
+  io.println("built={{built}}")
+  io.println("parse={{parsed_i}},{{parsed_f}}|vecs={{vec.len(&v0)}},{{vec.len(&v_neg)}},{{vec.len(&v_cap)}},{{v_cap[5]}}")
+}}
+"#,
+        pstr
+    );
+    let c_src = elephant::compile_to_c(&src, "unified_str_view.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "unified_str_view.elph");
+    let written = fs::read_to_string(&tmp_path).unwrap_or_default();
+    let _ = fs::remove_file(&tmp_path);
+    assert_eq!(written, "foo_bar_foo");
+    assert_eq!(
+        out,
+        "foo_bar_foo\nlens=4,9,6,9|rb=True\nfb=True|fs=True\ncmp=True|cat=foo:banana\nbuilt=hi foo_bar_foo banana\nparse=-123456,9.25|vecs=6,1,6,50\n"
+    );
+}
+
+#[test]
+fn negative_str_view_coercion_and_removed_view() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  str.push(mut s, &s)
+}
+"#,
+        "cannot borrow `s` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  let v = str.as_view(&s)
+  str.push(mut s, v)
+}
+"#,
+        "cannot borrow `s` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  str.push(mut s, str.view(&s, 0, 2))
+}
+"#,
+        "cannot borrow `s` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let s = "abc"
+  let _ = str.len(s)
+}
+"#,
+        "without `&`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = str.view(&("a" <> "b"), 0, 2)
+}
+"#,
+        "temporary value",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  let _ = str.len(mut s)
+}
+"#,
+        "not a `mut` borrow",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let s = "abc"
+  let _ = view.len(str.as_view(&s))
+}
+"#,
+        "unknown function `view.len`",
     );
 }

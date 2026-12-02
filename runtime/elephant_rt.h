@@ -46,6 +46,16 @@ typedef struct {
     size_t cap;
 } ElString;
 
+typedef struct {
+    const char* data;
+    int64_t len;
+} ElStrView;
+
+static inline ElStrView el_str_as_view(const ElString* s) {
+    ElStrView v = { s->len > 0 ? s->data : NULL, (int64_t)s->len };
+    return v;
+}
+
 static inline ElString el_string_from_cstr(const char* s) {
     size_t len = strlen(s);
     size_t cap = len + 1;
@@ -77,31 +87,16 @@ static inline ElString el_string_clone(const ElString* s) {
     return out;
 }
 
-static inline int64_t el_string_len(const ElString* s) {
-    return (int64_t)s->len;
-}
-
-static inline ElString el_string_concat(const ElString* a, const ElString* b) {
-    size_t len = a->len + b->len;
-    size_t cap = len + 1;
-    char* buf = (char*)malloc(cap);
-    if (!buf) el_panic("out of memory");
-    if (a->data && a->len > 0) memcpy(buf, a->data, a->len);
-    if (b->data && b->len > 0) memcpy(buf + a->len, b->data, b->len);
-    buf[len] = '\0';
-    ElString out = { buf, len, cap };
-    return out;
-}
-
 static inline bool el_string_eq(const ElString* a, const ElString* b) {
     if (a->len != b->len) return false;
     if (a->len == 0) return true;
     return memcmp(a->data, b->data, a->len) == 0;
 }
 
-static inline ElNil el_string_push(ElString* s, const ElString* suffix) {
-    if (suffix->len == 0) return el_nil();
-    size_t new_len = s->len + suffix->len;
+static inline ElNil el_string_push(ElString* s, ElStrView suffix) {
+    if (suffix.len <= 0) return el_nil();
+    size_t slen = (size_t)suffix.len;
+    size_t new_len = s->len + slen;
     if (new_len + 1 > s->cap) {
         size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
         while (new_cap < new_len + 1) new_cap *= 2;
@@ -110,7 +105,7 @@ static inline ElNil el_string_push(ElString* s, const ElString* suffix) {
         s->data = buf;
         s->cap = new_cap;
     }
-    memcpy(s->data + s->len, suffix->data, suffix->len);
+    if (suffix.data) memcpy(s->data + s->len, suffix.data, slen);
     s->len = new_len;
     s->data[s->len] = '\0';
     return el_nil();
@@ -130,23 +125,6 @@ static inline ElNil el_string_push_byte(ElString* s, int64_t b) {
     s->len = new_len;
     s->data[s->len] = '\0';
     return el_nil();
-}
-
-static inline ElString el_string_slice(const ElString* s, int64_t start, int64_t end) {
-    int64_t slen = (int64_t)s->len;
-    if (start < 0) start = 0;
-    if (start > slen) start = slen;
-    if (end < start) end = start;
-    if (end > slen) end = slen;
-    size_t len = (size_t)(end - start);
-    char* buf = (char*)malloc(len + 1);
-    if (!buf) el_panic("out of memory");
-    if (s->data && len > 0) {
-        memcpy(buf, s->data + start, len);
-    }
-    buf[len] = '\0';
-    ElString out = { buf, len, len + 1 };
-    return out;
 }
 
 static inline uint64_t el_string_hash(const ElString* s) {
@@ -178,18 +156,18 @@ static inline uint64_t el_hash_combine(uint64_t seed, uint64_t val) {
     return seed ^ x;
 }
 
-static inline ElNil el_io_println(const ElString* s) {
-    printf("%.*s\n", (int)s->len, s->data ? s->data : "");
+static inline ElNil el_io_println(ElStrView s) {
+    printf("%.*s\n", (int)s.len, s.data ? s.data : "");
     return el_nil();
 }
 
-static inline ElNil el_io_print(const ElString* s) {
-    printf("%.*s", (int)s->len, s->data ? s->data : "");
+static inline ElNil el_io_print(ElStrView s) {
+    printf("%.*s", (int)s.len, s.data ? s.data : "");
     return el_nil();
 }
 
-static inline ElNil el_io_eprintln(const ElString* s) {
-    fprintf(stderr, "%.*s\n", (int)s->len, s->data ? s->data : "");
+static inline ElNil el_io_eprintln(ElStrView s) {
+    fprintf(stderr, "%.*s\n", (int)s.len, s.data ? s.data : "");
     return el_nil();
 }
 
@@ -237,24 +215,44 @@ static inline ElString el_bool_to_string(bool b) {
     return el_string_from_cstr(b ? "True" : "False");
 }
 
-static inline bool el_parse_int_raw(const ElString* s, int64_t* out) {
-    if (!s->data || s->len == 0) return false;
+static inline bool el_parse_int_raw(ElStrView v, int64_t* out) {
+    if (!v.data || v.len <= 0) return false;
+    if (memchr(v.data, '\0', (size_t)v.len) != NULL) return false;
+    char stack_buf[128];
+    char* buf = stack_buf;
+    if ((size_t)v.len >= sizeof(stack_buf)) {
+        buf = (char*)malloc((size_t)v.len + 1);
+        if (!buf) el_panic("out of memory");
+    }
+    memcpy(buf, v.data, (size_t)v.len);
+    buf[v.len] = '\0';
     errno = 0;
     char* end = NULL;
-    long long v = strtoll(s->data, &end, 10);
-    if (errno != 0 || end != s->data + s->len) return false;
-    *out = (int64_t)v;
-    return true;
+    long long val = strtoll(buf, &end, 10);
+    bool ok = errno == 0 && end == buf + v.len;
+    if (ok) *out = (int64_t)val;
+    if (buf != stack_buf) free(buf);
+    return ok;
 }
 
-static inline bool el_parse_float_raw(const ElString* s, double* out) {
-    if (!s->data || s->len == 0) return false;
+static inline bool el_parse_float_raw(ElStrView v, double* out) {
+    if (!v.data || v.len <= 0) return false;
+    if (memchr(v.data, '\0', (size_t)v.len) != NULL) return false;
+    char stack_buf[128];
+    char* buf = stack_buf;
+    if ((size_t)v.len >= sizeof(stack_buf)) {
+        buf = (char*)malloc((size_t)v.len + 1);
+        if (!buf) el_panic("out of memory");
+    }
+    memcpy(buf, v.data, (size_t)v.len);
+    buf[v.len] = '\0';
     errno = 0;
     char* end = NULL;
-    double v = strtod(s->data, &end);
-    if (errno != 0 || end != s->data + s->len) return false;
-    *out = v;
-    return true;
+    double val = strtod(buf, &end);
+    bool ok = errno == 0 && end == buf + v.len;
+    if (ok) *out = val;
+    if (buf != stack_buf) free(buf);
+    return ok;
 }
 
 static inline bool el_fs_exists(const ElString* path) {
@@ -299,16 +297,16 @@ static inline bool el_fs_read_raw(const ElString* path, ElString* out_content, E
     return true;
 }
 
-static inline bool el_fs_write_raw(const ElString* path, const ElString* content, ElString* out_err) {
+static inline bool el_fs_write_raw(const ElString* path, ElStrView content, ElString* out_err) {
     const char* p = path->data ? path->data : "";
     FILE* f = fopen(p, "wb");
     if (!f) {
         *out_err = el_string_from_cstr(strerror(errno));
         return false;
     }
-    if (content->len > 0 && content->data) {
-        size_t written = fwrite(content->data, 1, content->len, f);
-        if (written != content->len) {
+    if (content.len > 0 && content.data) {
+        size_t written = fwrite(content.data, 1, (size_t)content.len, f);
+        if (written != (size_t)content.len) {
             *out_err = el_string_from_cstr("write error");
             fclose(f);
             return false;
@@ -395,65 +393,6 @@ static inline ElString el_float_format(double f, int64_t decimals) {
     return el_string_from_cstr(buf);
 }
 
-static inline int64_t el_string_count_byte(const ElString* s, int64_t b) {
-    if (!s->data || s->len == 0) return 0;
-    unsigned char target = (unsigned char)(b & 0xFF);
-    int64_t count = 0;
-    for (size_t i = 0; i < s->len; i++) {
-        if ((unsigned char)s->data[i] == target) count++;
-    }
-    return count;
-}
-
-static inline int64_t el_string_find_byte(const ElString* s, int64_t b, int64_t from) {
-    if (from < 0) from = 0;
-    if (!s->data || (size_t)from >= s->len) return -1;
-    const void* found = memchr(s->data + from, (int)(b & 0xFF), s->len - (size_t)from);
-    if (!found) return -1;
-    return (int64_t)((const char*)found - s->data);
-}
-
-static inline int64_t el_string_find_sub(const ElString* s, const ElString* needle, int64_t from) {
-    if (from < 0) from = 0;
-    if (needle->len == 0) return (size_t)from <= s->len ? from : -1;
-    if (!s->data || !needle->data || (size_t)from + needle->len > s->len) return -1;
-    size_t pos = (size_t)from;
-    size_t limit = s->len - needle->len;
-    unsigned char first = (unsigned char)needle->data[0];
-    while (pos <= limit) {
-        const char* hit = (const char*)memchr(s->data + pos, (int)first, limit - pos + 1);
-        if (!hit) return -1;
-        size_t idx = (size_t)(hit - s->data);
-        if (needle->len == 1 || memcmp(hit + 1, needle->data + 1, needle->len - 1) == 0) {
-            return (int64_t)idx;
-        }
-        pos = idx + 1;
-    }
-    return -1;
-}
-
-static inline bool el_string_eq_slice(const ElString* s, int64_t start, int64_t end, const ElString* other) {
-    if (start < 0 || end < start || (size_t)end > s->len) return false;
-    size_t slen = (size_t)(end - start);
-    if (slen != other->len) return false;
-    if (slen == 0) return true;
-    return memcmp(s->data + start, other->data, slen) == 0;
-}
-
-static inline ElString el_string_to_lower(const ElString* s) {
-    size_t len = s->len;
-    char* buf = (char*)malloc(len + 1);
-    if (!buf) el_panic("out of memory");
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s->data[i];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
-        buf[i] = (char)c;
-    }
-    buf[len] = '\0';
-    ElString out = { buf, len, len + 1 };
-    return out;
-}
-
 static inline int64_t el_thread_cpu_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int64_t)n : 1;
@@ -466,20 +405,6 @@ static inline ElString el_string_with_capacity(int64_t cap) {
     buf[0] = '\0';
     ElString out = { buf, 0, c };
     return out;
-}
-
-static inline bool el_string_eq_slices(
-    const ElString* a,
-    int64_t a_start,
-    const ElString* b,
-    int64_t b_start,
-    int64_t len
-) {
-    if (len < 0 || a_start < 0 || b_start < 0) return false;
-    if ((size_t)a_start + (size_t)len > a->len) return false;
-    if ((size_t)b_start + (size_t)len > b->len) return false;
-    if (len == 0) return true;
-    return memcmp(a->data + a_start, b->data + b_start, (size_t)len) == 0;
 }
 
 static inline bool el_fs_is_real_dir(const ElString* path) {
@@ -739,7 +664,7 @@ static inline ElString el_debug_wg(const ElWaitGroup* p) {
 }
 
 static inline ElNil el_echo_finish(ElString s) {
-    el_io_println(&s);
+    el_io_println(el_str_as_view(&s));
     el_string_drop(&s);
     return el_nil();
 }
@@ -749,28 +674,23 @@ static inline int64_t el_string_byte_at_checked(const ElString* s, int64_t idx) 
     return (int64_t)(unsigned char)s->data[idx];
 }
 
-typedef struct {
-    const char* data;
-    int64_t len;
-} ElStrView;
-
-static inline ElStrView el_str_as_view(const ElString* s) {
-    ElStrView v = { s->len > 0 ? s->data : NULL, (int64_t)s->len };
-    return v;
-}
-
-static inline ElStrView el_str_view(const ElString* s, int64_t start, int64_t end) {
-    if (start < 0 || end < start || (size_t)end > s->len) {
-        el_panic("str.view slice out of bounds");
-    }
-    int64_t n = end - start;
-    ElStrView v = { (s->data && n > 0) ? (s->data + start) : NULL, n };
-    return v;
+static inline ElString el_str_view_concat(ElStrView a, ElStrView b) {
+    size_t alen = a.len > 0 ? (size_t)a.len : 0;
+    size_t blen = b.len > 0 ? (size_t)b.len : 0;
+    size_t len = alen + blen;
+    size_t cap = len + 1;
+    char* buf = (char*)malloc(cap);
+    if (!buf) el_panic("out of memory");
+    if (a.data && alen > 0) memcpy(buf, a.data, alen);
+    if (b.data && blen > 0) memcpy(buf + alen, b.data, blen);
+    buf[len] = '\0';
+    ElString out = { buf, len, cap };
+    return out;
 }
 
 static inline ElStrView el_str_view_slice(ElStrView v, int64_t start, int64_t end) {
     if (start < 0 || end < start || end > v.len) {
-        el_panic("view.slice out of bounds");
+        el_panic("str.view out of bounds");
     }
     int64_t n = end - start;
     ElStrView out = { (v.data && n > 0) ? (v.data + start) : NULL, n };
@@ -796,23 +716,66 @@ static inline bool el_str_view_eq(ElStrView a, ElStrView b) {
     return memcmp(a.data, b.data, (size_t)a.len) == 0;
 }
 
-static inline bool el_str_view_eq_str(ElStrView a, const ElString* b) {
-    if ((size_t)a.len != b->len) return false;
-    if (a.len == 0) return true;
-    return memcmp(a.data, b->data, (size_t)a.len) == 0;
+static inline bool el_str_view_starts_with(ElStrView v, ElStrView p) {
+    if (v.len < p.len) return false;
+    if (p.len == 0) return true;
+    return memcmp(v.data, p.data, (size_t)p.len) == 0;
 }
 
-static inline bool el_str_view_starts_with(ElStrView v, const ElString* p) {
-    if ((size_t)v.len < p->len) return false;
-    if (p->len == 0) return true;
-    return memcmp(v.data, p->data, p->len) == 0;
+static inline bool el_str_view_ends_with(ElStrView v, ElStrView suffix) {
+    if (v.len < suffix.len) return false;
+    if (suffix.len == 0) return true;
+    return memcmp(v.data + (v.len - suffix.len), suffix.data, (size_t)suffix.len) == 0;
 }
 
-static inline int64_t el_str_view_find_byte_raw(ElStrView v, int64_t start, int64_t byte) {
-    if (start < 0 || !v.data || start >= v.len) return -1;
-    const void* found = memchr(v.data + start, (int)(byte & 0xFF), (size_t)(v.len - start));
+static inline int64_t el_str_view_count_byte(ElStrView v, int64_t b) {
+    if (!v.data || v.len <= 0) return 0;
+    unsigned char target = (unsigned char)(b & 0xFF);
+    int64_t count = 0;
+    for (int64_t i = 0; i < v.len; i++) {
+        if ((unsigned char)v.data[i] == target) count++;
+    }
+    return count;
+}
+
+static inline int64_t el_str_view_find_byte_raw(ElStrView v, int64_t byte, int64_t from) {
+    if (from < 0 || !v.data || from >= v.len) return -1;
+    const void* found = memchr(v.data + from, (int)(byte & 0xFF), (size_t)(v.len - from));
     if (!found) return -1;
     return (int64_t)((const char*)found - v.data);
+}
+
+static inline int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, int64_t from) {
+    if (from < 0) return -1;
+    if (needle.len == 0) return from <= v.len ? from : -1;
+    if (!v.data || !needle.data || from > v.len - needle.len) return -1;
+    size_t pos = (size_t)from;
+    size_t limit = (size_t)(v.len - needle.len);
+    unsigned char first = (unsigned char)needle.data[0];
+    while (pos <= limit) {
+        const char* hit = (const char*)memchr(v.data + pos, (int)first, limit - pos + 1);
+        if (!hit) return -1;
+        size_t idx = (size_t)(hit - v.data);
+        if (needle.len == 1 || memcmp(hit + 1, needle.data + 1, (size_t)(needle.len - 1)) == 0) {
+            return (int64_t)idx;
+        }
+        pos = idx + 1;
+    }
+    return -1;
+}
+
+static inline ElString el_str_view_to_lower(ElStrView v) {
+    size_t len = v.len > 0 ? (size_t)v.len : 0;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) el_panic("out of memory");
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)v.data[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        buf[i] = (char)c;
+    }
+    buf[len] = '\0';
+    ElString out = { buf, len, len + 1 };
+    return out;
 }
 
 static inline ElString el_str_view_to_string(ElStrView v) {

@@ -934,6 +934,7 @@ impl<'a> Codegen<'a> {
     fn emit_vec_decls(&mut self, inner: &Type, vname: &str) {
         let c_inner = c_type_name(inner);
         writeln!(self.out, "static inline {} {}_new(void);", vname, vname).unwrap();
+        writeln!(self.out, "static inline {} {}_with_capacity(int64_t cap);", vname, vname).unwrap();
         writeln!(self.out, "static inline ElNil {}_push({}* v, {} item);", vname, vname, c_inner)
             .unwrap();
         writeln!(self.out, "static inline {} {}_with({} v, {} item);", vname, vname, vname, c_inner)
@@ -1173,6 +1174,13 @@ impl<'a> Codegen<'a> {
             self.out,
             "static inline {} {}_new(void) {{\n    {} v = {{ NULL, 0, 0 }};\n    return v;\n}}",
             vname, vname, vname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_with_capacity(int64_t cap) {{\n    if (cap <= 0) return {}_new();\n    {}* buf = ({}*)malloc(sizeof({}) * (size_t)cap);\n    if (!buf) el_panic(\"out of memory\");\n    {} v = {{ buf, 0, (size_t)cap }};\n    return v;\n}}",
+            vname, vname, vname, c_inner, c_inner, c_inner, vname
         )
         .unwrap();
 
@@ -2034,31 +2042,31 @@ impl<'a> Codegen<'a> {
         if self.has_option(&Type::Int) {
             writeln!(
                 self.out,
-                "static inline El_Option__Int el_rt_str_byte_at(const ElString* s, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= s->len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)s->data[idx] }} }} }};\n}}"
+                "static inline El_Option__Int el_rt_str_byte_at(ElStrView v, int64_t idx) {{\n    if (idx < 0 || idx >= v.len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)v.data[idx] }} }} }};\n}}"
             )
             .unwrap();
             writeln!(
                 self.out,
-                "static inline El_Option__Int el_rt_str_view_byte_at(ElStrView v, int64_t idx) {{\n    if (idx < 0 || idx >= v.len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)v.data[idx] }} }} }};\n}}"
+                "static inline El_Option__Int el_rt_str_find_byte(ElStrView v, int64_t byte, int64_t from) {{\n    int64_t pos = el_str_view_find_byte_raw(v, byte, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
             )
             .unwrap();
             writeln!(
                 self.out,
-                "static inline El_Option__Int el_rt_str_view_find_byte(ElStrView v, int64_t start, int64_t byte) {{\n    int64_t pos = el_str_view_find_byte_raw(v, start, byte);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
+                "static inline El_Option__Int el_rt_str_find_sub(ElStrView v, ElStrView needle, int64_t from) {{\n    int64_t pos = el_str_view_find_sub_raw(v, needle, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
             )
             .unwrap();
         }
         if self.has_result(&Type::Int, &Type::String) {
             writeln!(
                 self.out,
-                "static inline El_Result__Int__String el_rt_int_parse(const ElString* s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}"
+                "static inline El_Result__Int__String el_rt_int_parse(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}"
             )
             .unwrap();
         }
         if self.has_result(&Type::Float, &Type::String) {
             writeln!(
                 self.out,
-                "static inline El_Result__Float__String el_rt_float_parse(const ElString* s) {{\n    double v = 0.0;\n    if (el_parse_float_raw(s, &v)) return (El_Result__Float__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Float__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Float\") }} }} }};\n}}"
+                "static inline El_Result__Float__String el_rt_float_parse(ElStrView s) {{\n    double v = 0.0;\n    if (el_parse_float_raw(s, &v)) return (El_Result__Float__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Float__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Float\") }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -2072,7 +2080,7 @@ impl<'a> Codegen<'a> {
         if self.has_result(&Type::Nil, &Type::String) {
             writeln!(
                 self.out,
-                "static inline El_Result__Nil__String el_rt_fs_write_file(const ElString* path, const ElString* content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_write_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+                "static inline El_Result__Nil__String el_rt_fs_write_file(const ElString* path, ElStrView content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_write_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
             writeln!(
@@ -3073,6 +3081,13 @@ impl<'a> Codegen<'a> {
             CheckedExprKind::String(s) => {
                 format!("el_string_from_cstr({})", c_string_literal(s))
             }
+            CheckedExprKind::StrViewLit(s) => {
+                format!(
+                    "((ElStrView){{ .data = {}, .len = (int64_t){} }})",
+                    c_string_literal(s),
+                    s.len()
+                )
+            }
             CheckedExprKind::Var {
                 id,
                 mode,
@@ -3191,10 +3206,61 @@ impl<'a> Codegen<'a> {
 
                 if *op == BinaryOp::Concat
                     || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-                        && (lhs_borrow.is_some()
-                            || rhs_borrow.is_some()
-                            || (!lhs.ty.is_numeric()
-                                && !matches!(lhs.ty, Type::Bool | Type::StrView | Type::Never))))
+                        && (lhs.ty == Type::StrView || rhs.ty == Type::StrView))
+                {
+                    let temp_mark = self.active_temps.len();
+                    let mut post_drops = Vec::new();
+                    let lv = self.emit_str_view_operand(
+                        lhs,
+                        *lhs_borrow,
+                        *lhs_drop_temp,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        &mut post_drops,
+                    );
+                    if expr_diverges(lhs) {
+                        self.active_temps.truncate(temp_mark);
+                        return "el_nil()".into();
+                    }
+                    let rv = self.emit_str_view_operand(
+                        rhs,
+                        *rhs_borrow,
+                        *rhs_drop_temp,
+                        drop_flags,
+                        ret_sink,
+                        buf,
+                        depth,
+                        &mut post_drops,
+                    );
+                    self.active_temps.truncate(temp_mark);
+                    if expr_diverges(rhs) {
+                        return "el_nil()".into();
+                    }
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    match op {
+                        BinaryOp::Concat => writeln!(buf, "ElString {} = el_str_view_concat({}, {});", res, lv, rv).unwrap(),
+                        BinaryOp::Eq => writeln!(buf, "bool {} = el_str_view_eq({}, {});", res, lv, rv).unwrap(),
+                        BinaryOp::NotEq => writeln!(buf, "bool {} = (!el_str_view_eq({}, {}));", res, lv, rv).unwrap(),
+                        _ => unreachable!(),
+                    }
+                    for (tname, tty) in post_drops {
+                        let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+                        if !d.is_empty() {
+                            Self::indent(buf, depth);
+                            writeln!(buf, "{};", d).unwrap();
+                        }
+                    }
+                    return res;
+                }
+
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                    && (lhs_borrow.is_some()
+                        || rhs_borrow.is_some()
+                        || (!lhs.ty.is_numeric()
+                            && !matches!(lhs.ty, Type::Bool | Type::StrView | Type::Never)))
                 {
                     let temp_mark = self.active_temps.len();
                     let mut post_drops = Vec::new();
@@ -4014,6 +4080,42 @@ impl<'a> Codegen<'a> {
         format!("&{}", tmp)
     }
 
+    fn emit_str_view_operand(
+        &mut self,
+        expr: &CheckedExpr,
+        borrow: Option<ArgPassMode>,
+        drop_temp: bool,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+        post_drops: &mut Vec<(String, Type)>,
+    ) -> String {
+        if expr.ty == Type::StrView {
+            self.emit_expr(expr, drop_flags, ret_sink, buf, depth)
+        } else {
+            let ptr = self.emit_borrowed_operand(
+                expr,
+                borrow,
+                drop_temp,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                post_drops,
+            );
+            if expr_diverges(expr) {
+                return "((ElStrView){ .data = NULL, .len = 0 })".into();
+            }
+            if drop_temp && !self.prog.env.is_copy(&expr.ty) {
+                if let Some((tname, tty)) = post_drops.last() {
+                    self.active_temps.push((tname.clone(), tty.clone()));
+                }
+            }
+            format!("el_str_as_view({})", ptr)
+        }
+    }
+
     fn emit_call(
         &mut self,
         callee: &Callee,
@@ -4122,6 +4224,11 @@ impl<'a> Codegen<'a> {
                     }
                 }
             };
+            let carg = match a.view_coercion {
+                ViewCoercion::None => carg,
+                ViewCoercion::StrToView => format!("el_str_as_view({})", carg),
+                ViewCoercion::VecToSlice | ViewCoercion::ArrToSlice(_) => unreachable!(),
+            };
             c_args.push(carg);
         }
         self.active_temps.truncate(temp_mark);
@@ -4146,6 +4253,13 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::Clone => self.c_clone_expr(&type_args[0], &c_args[0]),
                 BuiltinFn::VecNew => {
                     format!("{}_new()", c_type_name(&Type::Vec(Box::new(type_args[0].clone()))))
+                }
+                BuiltinFn::VecWithCapacity => {
+                    format!(
+                        "{}_with_capacity({})",
+                        c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                        c_args[0]
+                    )
                 }
                 BuiltinFn::VecPush => format!(
                     "{}_push({})",
@@ -4273,65 +4387,41 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Box(Box::new(type_args[0].clone()))),
                     c_args.join(", ")
                 ),
-                BuiltinFn::StrLen => format!("el_string_len({})", c_args[0]),
-                BuiltinFn::StrConcat => format!("el_string_concat({}, {})", c_args[0], c_args[1]),
-                BuiltinFn::StrEq => format!("el_string_eq({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrLen => format!("el_str_view_len({})", c_args[0]),
+                BuiltinFn::StrIsEmpty => format!("el_str_view_is_empty({})", c_args[0]),
+                BuiltinFn::StrConcat => format!("el_str_view_concat({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrEq => format!("el_str_view_eq({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrStartsWith => {
+                    format!("el_str_view_starts_with({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrEndsWith => {
+                    format!("el_str_view_ends_with({}, {})", c_args[0], c_args[1])
+                }
                 BuiltinFn::StrPush => format!("el_string_push({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::StrByteAt => {
                     format!("el_rt_str_byte_at({}, {})", c_args[0], c_args[1])
-                }
-                BuiltinFn::StrSlice => {
-                    format!("el_string_slice({}, {}, {})", c_args[0], c_args[1], c_args[2])
                 }
                 BuiltinFn::StrPushByte => {
                     format!("el_string_push_byte({}, {})", c_args[0], c_args[1])
                 }
                 BuiltinFn::StrCountByte => {
-                    format!("el_string_count_byte({}, {})", c_args[0], c_args[1])
+                    format!("el_str_view_count_byte({}, {})", c_args[0], c_args[1])
                 }
                 BuiltinFn::StrFindByte => format!(
-                    "el_string_find_byte({}, {}, {})",
+                    "el_rt_str_find_byte({}, {}, {})",
                     c_args[0], c_args[1], c_args[2]
                 ),
                 BuiltinFn::StrFindSub => format!(
-                    "el_string_find_sub({}, {}, {})",
+                    "el_rt_str_find_sub({}, {}, {})",
                     c_args[0], c_args[1], c_args[2]
                 ),
-                BuiltinFn::StrEqSlice => format!(
-                    "el_string_eq_slice({}, {}, {}, {})",
-                    c_args[0], c_args[1], c_args[2], c_args[3]
-                ),
-                BuiltinFn::StrToLower => format!("el_string_to_lower({})", c_args[0]),
+                BuiltinFn::StrToLower => format!("el_str_view_to_lower({})", c_args[0]),
                 BuiltinFn::StrWithCapacity => format!("el_string_with_capacity({})", c_args[0]),
-                BuiltinFn::StrEqSlices => format!(
-                    "el_string_eq_slices({}, {}, {}, {}, {})",
-                    c_args[0], c_args[1], c_args[2], c_args[3], c_args[4]
-                ),
                 BuiltinFn::StrAsView => format!("el_str_as_view({})", c_args[0]),
                 BuiltinFn::StrView => {
-                    format!("el_str_view({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                    format!("el_str_view_slice({}, {}, {})", c_args[0], c_args[1], c_args[2])
                 }
-                BuiltinFn::ViewLen => format!("el_str_view_len({})", c_args[0]),
-                BuiltinFn::ViewIsEmpty => format!("el_str_view_is_empty({})", c_args[0]),
-                BuiltinFn::ViewSlice => format!(
-                    "el_str_view_slice({}, {}, {})",
-                    c_args[0], c_args[1], c_args[2]
-                ),
-                BuiltinFn::ViewByteAt => {
-                    format!("el_rt_str_view_byte_at({}, {})", c_args[0], c_args[1])
-                }
-                BuiltinFn::ViewEq => format!("el_str_view_eq({}, {})", c_args[0], c_args[1]),
-                BuiltinFn::ViewEqStr => {
-                    format!("el_str_view_eq_str({}, {})", c_args[0], c_args[1])
-                }
-                BuiltinFn::ViewStartsWith => {
-                    format!("el_str_view_starts_with({}, {})", c_args[0], c_args[1])
-                }
-                BuiltinFn::ViewFindByte => format!(
-                    "el_rt_str_view_find_byte({}, {}, {})",
-                    c_args[0], c_args[1], c_args[2]
-                ),
-                BuiltinFn::ViewToString => format!("el_str_view_to_string({})", c_args[0]),
+                BuiltinFn::StrToString => format!("el_str_view_to_string({})", c_args[0]),
                 BuiltinFn::IoPrintln => format!("el_io_println({})", c_args[0]),
                 BuiltinFn::IoPrint => format!("el_io_print({})", c_args[0]),
                 BuiltinFn::IoEprintln => format!("el_io_eprintln({})", c_args[0]),

@@ -135,6 +135,7 @@ pub struct CheckedCallArg {
     pub expr: CheckedExpr,
     pub pass_mode: ArgPassMode,
     pub deref_box: bool,
+    pub view_coercion: ViewCoercion,
     pub param_mode: ParamMode,
     pub drop_temp: bool,
     pub span: Span,
@@ -166,6 +167,7 @@ pub enum CheckedExprKind {
     Bool(bool),
     Nil,
     String(String),
+    StrViewLit(String),
     ArrayLit {
         elem_ty: Type,
         elems: Vec<CheckedExpr>,
@@ -570,21 +572,32 @@ impl<'a> BorrowChecker<'a> {
                 args,
             } => match kind {
                 BuiltinFn::StrAsView
-                | BuiltinFn::StrView
                 | BuiltinFn::VecAsSlice
                 | BuiltinFn::VecSlice
                 | BuiltinFn::ArrAsSlice
                 | BuiltinFn::ArrSlice => {
-                    if let Some((id, name, _, path)) = args.first().and_then(|a| extract_typed_place(&a.expr)) {
+                    if let Some((id, name, _, path)) =
+                        args.first().and_then(|a| extract_typed_place(&a.expr))
+                    {
                         vec![(id, path, name)]
                     } else {
                         Vec::new()
                     }
                 }
-                BuiltinFn::ViewSlice | BuiltinFn::SliceSub => {
-                    args.first()
-                        .map(|a| self.collect_view_sources(&a.expr))
-                        .unwrap_or_default()
+                BuiltinFn::StrView | BuiltinFn::SliceSub => {
+                    if let Some(a0) = args.first() {
+                        if a0.view_coercion != ViewCoercion::None {
+                            if let Some((id, name, _, path)) = extract_typed_place(&a0.expr) {
+                                vec![(id, path, name)]
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            self.collect_view_sources(&a0.expr)
+                        }
+                    } else {
+                        Vec::new()
+                    }
                 }
                 _ => Vec::new(),
             },
@@ -1270,6 +1283,7 @@ impl<'a> BorrowChecker<'a> {
             TypedExprKind::Bool(v) => CheckedExprKind::Bool(*v),
             TypedExprKind::Nil => CheckedExprKind::Nil,
             TypedExprKind::String(s) => CheckedExprKind::String(s.clone()),
+            TypedExprKind::StrViewLit(s) => CheckedExprKind::StrViewLit(s.clone()),
             TypedExprKind::ArrayLit { elem_ty, elems } => {
                 let mut celems = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -1677,9 +1691,15 @@ impl<'a> BorrowChecker<'a> {
                     | BuiltinFn::VecSlice
                     | BuiltinFn::ArrAsSlice
                     | BuiltinFn::ArrSlice
+                    | BuiltinFn::SliceSub
             ) {
                 if let Some(arg0) = args.first() {
-                    if extract_typed_place(&arg0.expr).is_none() {
+                    let is_temp = if matches!(kind, BuiltinFn::StrView | BuiltinFn::SliceSub) {
+                        arg0.pass_mode == ArgPassMode::TempBorrow
+                    } else {
+                        extract_typed_place(&arg0.expr).is_none()
+                    };
+                    if is_temp {
                         return Err(Diagnostic::new(
                             "cannot create a view from a temporary value; bind it to a variable first",
                             arg0.span,
@@ -1823,6 +1843,7 @@ impl<'a> BorrowChecker<'a> {
                 expr: expr_c,
                 pass_mode: a.pass_mode,
                 deref_box: a.deref_box,
+                view_coercion: a.view_coercion,
                 param_mode: a.param_mode,
                 drop_temp,
                 span: a.span,
@@ -2466,6 +2487,7 @@ fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
         | CheckedExprKind::Bool(_)
         | CheckedExprKind::Nil
         | CheckedExprKind::String(_)
+        | CheckedExprKind::StrViewLit(_)
         | CheckedExprKind::Break { .. }
         | CheckedExprKind::Continue { .. }
         | CheckedExprKind::Return { value: None, .. } => {}

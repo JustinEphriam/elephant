@@ -668,6 +668,7 @@ pub enum BuiltinFn {
     VecWith,
     VecPop,
     VecLen,
+    VecWithCapacity,
     VecGet,
     VecGetClone,
     VecSet,
@@ -679,30 +680,22 @@ pub enum BuiltinFn {
     BoxNew,
     BoxUnbox,
     StrLen,
+    StrIsEmpty,
     StrConcat,
     StrEq,
+    StrStartsWith,
+    StrEndsWith,
     StrPush,
     StrByteAt,
-    StrSlice,
     StrPushByte,
     StrCountByte,
     StrFindByte,
     StrFindSub,
-    StrEqSlice,
     StrToLower,
     StrWithCapacity,
-    StrEqSlices,
     StrAsView,
     StrView,
-    ViewLen,
-    ViewIsEmpty,
-    ViewSlice,
-    ViewByteAt,
-    ViewEq,
-    ViewEqStr,
-    ViewStartsWith,
-    ViewFindByte,
-    ViewToString,
+    StrToString,
     SliceLen,
     SliceIsEmpty,
     SliceSub,
@@ -813,11 +806,20 @@ pub enum ArgPassMode {
     TempBorrow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewCoercion {
+    None,
+    StrToView,
+    VecToSlice,
+    ArrToSlice(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedCallArg {
     pub expr: TypedExpr,
     pub pass_mode: ArgPassMode,
     pub deref_box: bool,
+    pub view_coercion: ViewCoercion,
     pub param_mode: ParamMode,
     pub span: Span,
 }
@@ -960,6 +962,7 @@ pub enum TypedExprKind {
     Bool(bool),
     Nil,
     String(String),
+    StrViewLit(String),
     ArrayLit {
         elem_ty: Type,
         elems: Vec<TypedExpr>,

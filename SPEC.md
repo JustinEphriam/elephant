@@ -250,6 +250,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `mem.replace(place: mut a, val: a) -> a` *(replaces `place` with `val` and returns the previous value)*
 - **Vectors (`vec`)**:
   - `vec.new() -> Vec(a)`
+  - `vec.with_capacity(cap: Int) -> Vec(a)`
   - `vec.push(v: mut Vec(a), item: a) -> Nil`
   - `vec.with(v: Vec(a), item: a) -> Vec(a)`
   - `vec.pop(v: mut Vec(a)) -> Option(a)`
@@ -265,18 +266,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`
 - **Second-class Views (`StrView`, `Slice(a)`)**:
   - Contiguous read-only fat-pointer views (`data + len`) that cannot be returned from functions, stored inside structs/enums/containers/`const`, declared `let mut`, passed by `&`/`mut`, captured in `spawn`, instantiated as generic type arguments, constructed from temporary rvalues, or returned out of blocks outliving a local source variable.
-  - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView`, and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
-  - `str.as_view(s: &String) -> StrView`
-  - `str.view(s: &String, start: Int, end: Int) -> StrView`
-  - `view.len(v: StrView) -> Int`
-  - `view.is_empty(v: StrView) -> Bool`
-  - `view.slice(v: StrView, start: Int, end: Int) -> StrView`
-  - `view.byte_at(v: StrView, idx: Int) -> Option(Int)`
-  - `view.eq(a: StrView, b: StrView) -> Bool`
-  - `view.eq_str(v: StrView, s: &String) -> Bool`
-  - `view.starts_with(v: StrView, prefix: &String) -> Bool`
-  - `view.find_byte(v: StrView, start: Int, byte: Int) -> Option(Int)`
-  - `view.to_string(v: StrView) -> String`
+  - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
+  - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement.
   - `slice.len(s: Slice(a)) -> Int`
   - `slice.is_empty(s: Slice(a)) -> Bool`
   - `slice.sub(s: Slice(a), start: Int, end: Int) -> Slice(a)`
@@ -296,21 +287,24 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `box.new(val: a) -> Box(a)`
   - `box.unbox(b: Box(a)) -> a`
 - **Strings (`str`) & `<>`**:
-  - `a <> b -> String` (accepts `String` or `&String` without moving variables)
-  - `str.len(s: &String) -> Int`
-  - `str.concat(a: &String, b: &String) -> String`
-  - `str.eq(a: &String, b: &String) -> Bool`
-  - `str.push(s: mut String, suffix: &String) -> Nil`
-  - `str.byte_at(s: &String, idx: Int) -> Option(Int)`
-  - `str.slice(s: &String, start: Int, end: Int) -> String`
+  - `a <> b -> String` (accepts `String`, `&String`, or `StrView` without moving variables)
+  - `str.len(s: StrView) -> Int`
+  - `str.is_empty(s: StrView) -> Bool`
+  - `str.concat(a: StrView, b: StrView) -> String`
+  - `str.eq(a: StrView, b: StrView) -> Bool`
+  - `str.starts_with(s: StrView, prefix: StrView) -> Bool`
+  - `str.ends_with(s: StrView, suffix: StrView) -> Bool`
+  - `str.push(s: mut String, suffix: StrView) -> Nil`
+  - `str.byte_at(s: StrView, idx: Int) -> Option(Int)`
   - `str.push_byte(s: mut String, b: Int) -> Nil`
-  - `str.count_byte(s: &String, b: Int) -> Int`
-  - `str.find_byte(s: &String, b: Int, from: Int) -> Int`
-  - `str.find_sub(s: &String, needle: &String, from: Int) -> Int`
-  - `str.eq_slice(s: &String, start: Int, end: Int, other: &String) -> Bool`
-  - `str.to_lower(s: &String) -> String`
+  - `str.count_byte(s: StrView, b: Int) -> Int`
+  - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
+  - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
+  - `str.to_lower(s: StrView) -> String`
   - `str.with_capacity(cap: Int) -> String`
-  - `str.eq_slices(a: &String, a_start: Int, b: &String, b_start: Int, len: Int) -> Bool`
+  - `str.as_view(s: &String) -> StrView`
+  - `str.view(s: StrView, start: Int, end: Int) -> StrView`
+  - `str.to_string(s: StrView) -> String`
 - **Bitwise operations (`bit`)**:
   - `bit.and(a: T, b: T) -> T` *(for any integer type `T`)*
   - `bit.or(a: T, b: T) -> T` *(for any integer type `T`)*
@@ -325,16 +319,16 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `float.to_string(f: Float) -> String`
   - `float.format(f: Float, decimals: Int) -> String`
   - `bool.to_string(b: Bool) -> String`
-  - `int.parse(s: &String) -> Result(Int, String)`
-  - `float.parse(s: &String) -> Result(Float, String)`
-  - `io.println(s: &String) -> Nil`
-  - `io.print(s: &String) -> Nil`
-  - `io.eprintln(s: &String) -> Nil`
+  - `int.parse(s: StrView) -> Result(Int, String)`
+  - `float.parse(s: StrView) -> Result(Float, String)`
+  - `io.println(s: StrView) -> Nil`
+  - `io.print(s: StrView) -> Nil`
+  - `io.eprintln(s: StrView) -> Nil`
   - `io.println_int(n: Int) -> Nil`
 - **Filesystem, Time & OS (`fs`, `time`, `os`)**:
   - `fs.read_file(path: &String) -> Result(String, String)`
   - `fs.read_file_into(path: &String, buf: mut String) -> Result(Nil, String)`
-  - `fs.write_file(path: &String, content: &String) -> Result(Nil, String)`
+  - `fs.write_file(path: &String, content: StrView) -> Result(Nil, String)`
   - `fs.exists(path: &String) -> Bool`
   - `fs.is_dir(path: &String) -> Bool`
   - `fs.is_real_dir(path: &String) -> Bool` *(does not follow symlinks)*

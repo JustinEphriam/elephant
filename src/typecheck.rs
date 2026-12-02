@@ -860,6 +860,14 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
 
     add("vec.new", vec!["a"], vec![], vec_a(), BuiltinFn::VecNew, None);
     add(
+        "vec.with_capacity",
+        vec!["a"],
+        vec![(ParamMode::Owned, Type::Int)],
+        vec_a(),
+        BuiltinFn::VecWithCapacity,
+        None,
+    );
+    add(
         "vec.push",
         vec!["a"],
         vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, a())],
@@ -1027,11 +1035,12 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
 
-    add("str.len", vec![], vec![(ParamMode::Ref, Type::String)], Type::Int, BuiltinFn::StrLen, None);
+    add("str.len", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Int, BuiltinFn::StrLen, None);
+    add("str.is_empty", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Bool, BuiltinFn::StrIsEmpty, None);
     add(
         "str.concat",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
         Type::String,
         BuiltinFn::StrConcat,
         None,
@@ -1039,15 +1048,31 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "str.eq",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
         Type::Bool,
         BuiltinFn::StrEq,
         None,
     );
     add(
+        "str.starts_with",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::StrStartsWith,
+        None,
+    );
+    add(
+        "str.ends_with",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::StrEndsWith,
+        None,
+    );
+    add(
         "str.push",
         vec![],
-        vec![(ParamMode::Mut, Type::String), (ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::StrView)],
         Type::Nil,
         BuiltinFn::StrPush,
         None,
@@ -1055,21 +1080,9 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "str.byte_at",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::Int)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
         opt(Type::Int),
         BuiltinFn::StrByteAt,
-        None,
-    );
-    add(
-        "str.slice",
-        vec![],
-        vec![
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Owned, Type::Int),
-        ],
-        Type::String,
-        BuiltinFn::StrSlice,
         None,
     );
     add(
@@ -1083,7 +1096,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "str.count_byte",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::Int)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
         Type::Int,
         BuiltinFn::StrCountByte,
         None,
@@ -1092,11 +1105,11 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         "str.find_byte",
         vec![],
         vec![
-            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::StrView),
             (ParamMode::Owned, Type::Int),
             (ParamMode::Owned, Type::Int),
         ],
-        Type::Int,
+        opt(Type::Int),
         BuiltinFn::StrFindByte,
         None,
     );
@@ -1104,31 +1117,18 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         "str.find_sub",
         vec![],
         vec![
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
             (ParamMode::Owned, Type::Int),
         ],
-        Type::Int,
+        opt(Type::Int),
         BuiltinFn::StrFindSub,
-        None,
-    );
-    add(
-        "str.eq_slice",
-        vec![],
-        vec![
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Ref, Type::String),
-        ],
-        Type::Bool,
-        BuiltinFn::StrEqSlice,
         None,
     );
     add(
         "str.to_lower",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         Type::String,
         BuiltinFn::StrToLower,
         None,
@@ -1139,20 +1139,6 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Owned, Type::Int)],
         Type::String,
         BuiltinFn::StrWithCapacity,
-        None,
-    );
-    add(
-        "str.eq_slices",
-        vec![],
-        vec![
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Owned, Type::Int),
-        ],
-        Type::Bool,
-        BuiltinFn::StrEqSlices,
         None,
     );
     add(
@@ -1167,7 +1153,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         "str.view",
         vec![],
         vec![
-            (ParamMode::Ref, Type::String),
+            (ParamMode::Owned, Type::StrView),
             (ParamMode::Owned, Type::Int),
             (ParamMode::Owned, Type::Int),
         ],
@@ -1176,89 +1162,17 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
-        "view.len",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView)],
-        Type::Int,
-        BuiltinFn::ViewLen,
-        None,
-    );
-    add(
-        "view.is_empty",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView)],
-        Type::Bool,
-        BuiltinFn::ViewIsEmpty,
-        None,
-    );
-    add(
-        "view.slice",
-        vec![],
-        vec![
-            (ParamMode::Owned, Type::StrView),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Owned, Type::Int),
-        ],
-        Type::StrView,
-        BuiltinFn::ViewSlice,
-        None,
-    );
-    add(
-        "view.byte_at",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
-        opt(Type::Int),
-        BuiltinFn::ViewByteAt,
-        None,
-    );
-    add(
-        "view.eq",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
-        Type::Bool,
-        BuiltinFn::ViewEq,
-        None,
-    );
-    add(
-        "view.eq_str",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Ref, Type::String)],
-        Type::Bool,
-        BuiltinFn::ViewEqStr,
-        None,
-    );
-    add(
-        "view.starts_with",
-        vec![],
-        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Ref, Type::String)],
-        Type::Bool,
-        BuiltinFn::ViewStartsWith,
-        None,
-    );
-    add(
-        "view.find_byte",
-        vec![],
-        vec![
-            (ParamMode::Owned, Type::StrView),
-            (ParamMode::Owned, Type::Int),
-            (ParamMode::Owned, Type::Int),
-        ],
-        opt(Type::Int),
-        BuiltinFn::ViewFindByte,
-        None,
-    );
-    add(
-        "view.to_string",
+        "str.to_string",
         vec![],
         vec![(ParamMode::Owned, Type::StrView)],
         Type::String,
-        BuiltinFn::ViewToString,
+        BuiltinFn::StrToString,
         None,
     );
 
-    add("io.println", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoPrintln, None);
-    add("io.print", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoPrint, None);
-    add("io.eprintln", vec![], vec![(ParamMode::Ref, Type::String)], Type::Nil, BuiltinFn::IoEprintln, None);
+    add("io.println", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrintln, None);
+    add("io.print", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrint, None);
+    add("io.eprintln", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoEprintln, None);
     add("io.println_int", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::IoPrintlnInt, None);
 
     add("int.to_string", vec![], vec![(ParamMode::Owned, Type::Int)], Type::String, BuiltinFn::IntToString, None);
@@ -1276,7 +1190,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "int.parse",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         res(Type::Int, Type::String),
         BuiltinFn::IntParse,
         None,
@@ -1284,7 +1198,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "float.parse",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         res(Type::Float, Type::String),
         BuiltinFn::FloatParse,
         None,
@@ -1309,7 +1223,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.write_file",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::StrView)],
         res(Type::Nil, Type::String),
         BuiltinFn::FsWriteFile,
         None,
@@ -2833,15 +2747,24 @@ impl<'a> Checker<'a> {
         parts: &[InterpPart],
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        let single_part = parts.len() == 1;
         let mut typed_parts = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
                 InterpPart::Lit(s) => {
-                    typed_parts.push(TypedExpr {
-                        kind: TypedExprKind::String(s.clone()),
-                        ty: Type::String,
-                        span,
-                    });
+                    if single_part {
+                        typed_parts.push(TypedExpr {
+                            kind: TypedExprKind::String(s.clone()),
+                            ty: Type::String,
+                            span,
+                        });
+                    } else {
+                        typed_parts.push(TypedExpr {
+                            kind: TypedExprKind::StrViewLit(s.clone()),
+                            ty: Type::StrView,
+                            span,
+                        });
+                    }
                 }
                 InterpPart::Expr(e) => {
                     let inner_expr = match &e.kind {
@@ -2882,6 +2805,7 @@ impl<'a> Checker<'a> {
                                 expr: inner_t,
                                 pass_mode,
                                 deref_box,
+                                view_coercion: ViewCoercion::None,
                                 param_mode: ParamMode::Ref,
                                 span: e.span,
                             }],
@@ -2901,19 +2825,52 @@ impl<'a> Checker<'a> {
             });
         };
         for next in iter {
+            let lhs_borrow = if acc.ty == Type::StrView {
+                None
+            } else {
+                Some(ArgPassMode::TempBorrow)
+            };
+            let rhs_borrow = if next.ty == Type::StrView {
+                None
+            } else {
+                Some(ArgPassMode::TempBorrow)
+            };
             acc = TypedExpr {
                 kind: TypedExprKind::Binary {
                     op: BinaryOp::Concat,
                     lhs: Box::new(acc),
                     rhs: Box::new(next),
-                    lhs_borrow: Some(ArgPassMode::TempBorrow),
-                    rhs_borrow: Some(ArgPassMode::TempBorrow),
+                    lhs_borrow,
+                    rhs_borrow,
                 },
                 ty: Type::String,
                 span,
             };
         }
         Ok(acc)
+    }
+
+    fn check_concat_operand(
+        &mut self,
+        expr: TypedExpr,
+    ) -> Result<(TypedExpr, Option<ArgPassMode>), Diagnostic> {
+        if let TypedExprKind::String(s) = expr.kind {
+            return Ok((
+                TypedExpr {
+                    kind: TypedExprKind::StrViewLit(s),
+                    ty: Type::StrView,
+                    span: expr.span,
+                },
+                None,
+            ));
+        }
+        let resolved = self.unifier.resolve(&expr.ty);
+        if resolved == Type::StrView {
+            return Ok((expr, None));
+        }
+        self.unifier.unify(&Type::String, &expr.ty, expr.span)?;
+        let mode = classify_auto_borrow(&expr);
+        Ok((expr, Some(mode)))
     }
 
     fn check_binary(
@@ -2928,17 +2885,15 @@ impl<'a> Checker<'a> {
 
         match op {
             BinaryOp::Concat => {
-                self.unifier.unify(&Type::String, &lhs_t.ty, lhs_t.span)?;
-                self.unifier.unify(&Type::String, &rhs_t.ty, rhs_t.span)?;
-                let lhs_mode = classify_auto_borrow(&lhs_t);
-                let rhs_mode = classify_auto_borrow(&rhs_t);
+                let (lhs_out, lhs_borrow) = self.check_concat_operand(lhs_t)?;
+                let (rhs_out, rhs_borrow) = self.check_concat_operand(rhs_t)?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Binary {
                         op,
-                        lhs: Box::new(lhs_t),
-                        rhs: Box::new(rhs_t),
-                        lhs_borrow: Some(lhs_mode),
-                        rhs_borrow: Some(rhs_mode),
+                        lhs: Box::new(lhs_out),
+                        rhs: Box::new(rhs_out),
+                        lhs_borrow,
+                        rhs_borrow,
                     },
                     ty: Type::String,
                     span,
@@ -2960,6 +2915,25 @@ impl<'a> Checker<'a> {
                 })
             }
             BinaryOp::Eq | BinaryOp::NotEq => {
+                let lt = self.unifier.resolve(&lhs_t.ty);
+                let rt = self.unifier.resolve(&rhs_t.ty);
+                if (lt == Type::StrView && rt == Type::String)
+                    || (lt == Type::String && rt == Type::StrView)
+                {
+                    let (lhs_out, lhs_borrow) = self.check_concat_operand(lhs_t)?;
+                    let (rhs_out, rhs_borrow) = self.check_concat_operand(rhs_t)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op,
+                            lhs: Box::new(lhs_out),
+                            rhs: Box::new(rhs_out),
+                            lhs_borrow,
+                            rhs_borrow,
+                        },
+                        ty: Type::Bool,
+                        span,
+                    });
+                }
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 match r {
@@ -3498,6 +3472,9 @@ impl<'a> Checker<'a> {
         param_mode: ParamMode,
         expected_ty: &Type,
     ) -> Result<TypedCallArg, Diagnostic> {
+        if param_mode == ParamMode::Owned && self.unifier.resolve(expected_ty) == Type::StrView {
+            return self.check_str_view_call_arg(arg, expected_ty);
+        }
         match (param_mode, &arg.kind) {
             (ParamMode::Owned, ExprKind::Borrow { mutable, .. }) => Err(Diagnostic::new(
                 format!(
@@ -3517,12 +3494,145 @@ impl<'a> Checker<'a> {
                     expr: expr_t,
                     pass_mode: ArgPassMode::Move,
                     deref_box: false,
+                    view_coercion: ViewCoercion::None,
                     param_mode,
                     span: arg.span,
                 })
             }
             (ParamMode::Ref, _) => self.check_ref_call_arg(arg, expected_ty),
             (ParamMode::Mut, _) => self.check_mut_call_arg(arg, expected_ty),
+        }
+    }
+
+    fn check_str_view_call_arg(
+        &mut self,
+        arg: &Expr,
+        expected_ty: &Type,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        match &arg.kind {
+            ExprKind::Borrow { mutable: true, .. } => Err(Diagnostic::new(
+                "parameter expects `StrView`, not a `mut` borrow",
+                arg.span,
+            )),
+            ExprKind::String(s) => Ok(TypedCallArg {
+                expr: TypedExpr {
+                    kind: TypedExprKind::StrViewLit(s.clone()),
+                    ty: Type::StrView,
+                    span: arg.span,
+                },
+                pass_mode: ArgPassMode::Move,
+                deref_box: false,
+                view_coercion: ViewCoercion::None,
+                param_mode: ParamMode::Owned,
+                span: arg.span,
+            }),
+            ExprKind::Borrow {
+                mutable: false,
+                inner,
+            } => {
+                if let ExprKind::String(s) = &inner.kind {
+                    return Ok(TypedCallArg {
+                        expr: TypedExpr {
+                            kind: TypedExprKind::StrViewLit(s.clone()),
+                            ty: Type::StrView,
+                            span: arg.span,
+                        },
+                        pass_mode: ArgPassMode::Move,
+                        deref_box: false,
+                        view_coercion: ViewCoercion::None,
+                        param_mode: ParamMode::Owned,
+                        span: arg.span,
+                    });
+                }
+                let inner_t = self.check_expr(inner)?;
+                let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, &Type::String);
+                self.unifier.unify(&Type::String, &effective_ty, arg.span)?;
+                let pass_mode = if extract_typed_place(&inner_t).is_some() {
+                    ArgPassMode::BorrowRef
+                } else {
+                    ArgPassMode::TempBorrow
+                };
+                Ok(TypedCallArg {
+                    expr: inner_t,
+                    pass_mode,
+                    deref_box,
+                    view_coercion: ViewCoercion::StrToView,
+                    param_mode: ParamMode::Owned,
+                    span: arg.span,
+                })
+            }
+            _ => {
+                let expr_t = self.check_expr(arg)?;
+                let resolved = self.unifier.resolve(&expr_t.ty);
+                if resolved == Type::StrView {
+                    return Ok(TypedCallArg {
+                        expr: expr_t,
+                        pass_mode: ArgPassMode::Move,
+                        deref_box: false,
+                        view_coercion: ViewCoercion::None,
+                        param_mode: ParamMode::Owned,
+                        span: arg.span,
+                    });
+                }
+                let (deref_box, effective_ty) = self.maybe_deref_box(&expr_t.ty, &Type::String);
+                if self.unifier.resolve(&effective_ty) == Type::String {
+                    if !deref_box {
+                        if let TypedExprKind::String(s) = expr_t.kind {
+                            return Ok(TypedCallArg {
+                                expr: TypedExpr {
+                                    kind: TypedExprKind::StrViewLit(s),
+                                    ty: Type::StrView,
+                                    span: arg.span,
+                                },
+                                pass_mode: ArgPassMode::Move,
+                                deref_box: false,
+                                view_coercion: ViewCoercion::None,
+                                param_mode: ParamMode::Owned,
+                                span: arg.span,
+                            });
+                        }
+                    }
+                    if let Some((_, name, mode, path)) = extract_typed_place(&expr_t) {
+                        if mode == ParamMode::Owned {
+                            let hint = if path.is_empty() {
+                                format!(
+                                    "cannot pass owned variable `{}` to `StrView` parameter without `&` (write `&{}`)",
+                                    name, name
+                                )
+                            } else {
+                                "cannot pass owned record field to `StrView` parameter without `&`".into()
+                            };
+                            return Err(Diagnostic::new(hint, arg.span));
+                        }
+                        return Ok(TypedCallArg {
+                            expr: expr_t,
+                            pass_mode: ArgPassMode::BorrowRef,
+                            deref_box,
+                            view_coercion: ViewCoercion::StrToView,
+                            param_mode: ParamMode::Owned,
+                            span: arg.span,
+                        });
+                    }
+                    return Ok(TypedCallArg {
+                        expr: expr_t,
+                        pass_mode: ArgPassMode::TempBorrow,
+                        deref_box,
+                        view_coercion: ViewCoercion::StrToView,
+                        param_mode: ParamMode::Owned,
+                        span: arg.span,
+                    });
+                }
+                self.reject_raw_borrow_expr(&expr_t)?;
+                self.unifier.unify(expected_ty, &expr_t.ty, arg.span)?;
+                Ok(TypedCallArg {
+                    expr: expr_t,
+                    pass_mode: ArgPassMode::Move,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Owned,
+                    span: arg.span,
+                })
+            }
         }
     }
 
@@ -3552,6 +3662,7 @@ impl<'a> Checker<'a> {
                     expr: inner_t,
                     pass_mode,
                     deref_box,
+                    view_coercion: ViewCoercion::None,
                     param_mode: ParamMode::Ref,
                     span: arg.span,
                 })
@@ -3582,6 +3693,7 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode,
                         deref_box,
+                        view_coercion: ViewCoercion::None,
                         param_mode: ParamMode::Ref,
                         span: arg.span,
                     })
@@ -3590,6 +3702,7 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode: ArgPassMode::TempBorrow,
                         deref_box,
+                        view_coercion: ViewCoercion::None,
                         param_mode: ParamMode::Ref,
                         span: arg.span,
                     })
@@ -3631,6 +3744,7 @@ impl<'a> Checker<'a> {
                     expr: inner_t,
                     pass_mode: ArgPassMode::BorrowMut,
                     deref_box,
+                    view_coercion: ViewCoercion::None,
                     param_mode: ParamMode::Mut,
                     span: arg.span,
                 })
@@ -3644,6 +3758,7 @@ impl<'a> Checker<'a> {
                         expr: inner_t,
                         pass_mode: ArgPassMode::BorrowMut,
                         deref_box,
+                        view_coercion: ViewCoercion::None,
                         param_mode: ParamMode::Mut,
                         span: arg.span,
                     })
@@ -3813,6 +3928,7 @@ impl<'a> Checker<'a> {
             },
             pass_mode: ArgPassMode::Move,
             deref_box: false,
+            view_coercion: ViewCoercion::None,
             param_mode: ParamMode::Owned,
             span,
         })
@@ -4840,6 +4956,7 @@ impl<'a> Checker<'a> {
             | TypedExprKind::Bool(_)
             | TypedExprKind::Nil
             | TypedExprKind::String(_)
+            | TypedExprKind::StrViewLit(_)
             | TypedExprKind::Var { .. } => {}
             TypedExprKind::Unary { expr: inner, .. } => self.resolve_expr(inner)?,
             TypedExprKind::Try {
