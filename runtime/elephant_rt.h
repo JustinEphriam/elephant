@@ -287,14 +287,40 @@ static inline bool el_parse_float_raw(ElStrView v, double* out) {
     return ok;
 }
 
-static inline bool el_fs_exists(const ElString* path) {
-    const char* p = path->data ? path->data : "";
-    return access(p, F_OK) == 0;
+static inline char* el_str_view_to_cpath(ElStrView v, char* stack_buf, size_t stack_cap) {
+    if (v.len < 0) return NULL;
+    if (v.len == 0) {
+        if (stack_cap == 0) return NULL;
+        stack_buf[0] = '\0';
+        return stack_buf;
+    }
+    size_t len = (size_t)v.len;
+    if (!v.data || memchr(v.data, '\0', len) != NULL) return NULL;
+    char* buf = len < stack_cap ? stack_buf : (char*)malloc(len + 1);
+    if (!buf) el_panic("out of memory");
+    memcpy(buf, v.data, len);
+    buf[len] = '\0';
+    return buf;
 }
 
-static inline bool el_fs_read_raw(const ElString* path, ElString* out_content, ElString* out_err) {
-    const char* p = path->data ? path->data : "";
+static inline bool el_fs_exists(ElStrView path) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) return false;
+    bool ok = access(p, F_OK) == 0;
+    if (p != stack_buf) free(p);
+    return ok;
+}
+
+static inline bool el_fs_read_raw(ElStrView path, ElString* out_content, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
     FILE* f = fopen(p, "rb");
+    if (p != stack_buf) free(p);
     if (!f) {
         *out_err = el_string_from_cstr(strerror(errno));
         return false;
@@ -329,9 +355,15 @@ static inline bool el_fs_read_raw(const ElString* path, ElString* out_content, E
     return true;
 }
 
-static inline bool el_fs_write_raw(const ElString* path, ElStrView content, ElString* out_err) {
-    const char* p = path->data ? path->data : "";
+static inline bool el_fs_write_raw(ElStrView path, ElStrView content, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
     FILE* f = fopen(p, "wb");
+    if (p != stack_buf) free(p);
     if (!f) {
         *out_err = el_string_from_cstr(strerror(errno));
         return false;
@@ -357,16 +389,21 @@ static inline ElNil el_os_exit(int64_t code) {
 }
 
 static inline bool el_os_exec_raw(
-    const ElString* cmd,
+    ElStrView cmd,
     const ElString* argv_items,
     size_t arg_count,
     int64_t* out_code,
     ElString* out_err
 ) {
-    const char* c = cmd->data ? cmd->data : "";
+    char stack_buf[512];
+    char* c = el_str_view_to_cpath(cmd, stack_buf, sizeof(stack_buf));
+    if (!c) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
     char** exec_argv = (char**)malloc(sizeof(char*) * (arg_count + 2));
     if (!exec_argv) el_panic("out of memory");
-    exec_argv[0] = (char*)c;
+    exec_argv[0] = c;
     for (size_t i = 0; i < arg_count; i++) {
         exec_argv[i + 1] = argv_items[i].data ? argv_items[i].data : (char*)"";
     }
@@ -376,6 +413,7 @@ static inline bool el_os_exec_raw(
     if (pid < 0) {
         *out_err = el_string_from_cstr(strerror(errno));
         free(exec_argv);
+        if (c != stack_buf) free(c);
         return false;
     }
     if (pid == 0) {
@@ -383,6 +421,7 @@ static inline bool el_os_exec_raw(
         _exit(127);
     }
     free(exec_argv);
+    if (c != stack_buf) free(c);
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) {
         *out_err = el_string_from_cstr(strerror(errno));
@@ -400,11 +439,14 @@ static inline bool el_os_exec_raw(
     return false;
 }
 
-static inline bool el_fs_is_dir(const ElString* path) {
-    const char* p = path->data ? path->data : "";
+static inline bool el_fs_is_dir(ElStrView path) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) return false;
     struct stat st;
-    if (stat(p, &st) != 0) return false;
-    return S_ISDIR(st.st_mode);
+    bool ok = stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+    if (p != stack_buf) free(p);
+    return ok;
 }
 
 static inline double el_time_now_secs(void) {
@@ -473,16 +515,25 @@ static inline int64_t el_string_capacity(const ElString* s) {
     return s->cap > 0 ? (int64_t)(s->cap - 1) : 0;
 }
 
-static inline bool el_fs_is_real_dir(const ElString* path) {
-    const char* p = path->data ? path->data : "";
+static inline bool el_fs_is_real_dir(ElStrView path) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) return false;
     struct stat st;
-    if (lstat(p, &st) != 0) return false;
-    return S_ISDIR(st.st_mode);
+    bool ok = lstat(p, &st) == 0 && S_ISDIR(st.st_mode);
+    if (p != stack_buf) free(p);
+    return ok;
 }
 
-static inline bool el_fs_read_into_raw(const ElString* path, ElString* buf, ElString* out_err) {
-    const char* p = path->data ? path->data : "";
+static inline bool el_fs_read_into_raw(ElStrView path, ElString* buf, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
     int fd = open(p, O_RDONLY);
+    if (p != stack_buf) free(p);
     if (fd < 0) {
         *out_err = el_string_from_cstr(strerror(errno));
         return false;

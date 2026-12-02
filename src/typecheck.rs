@@ -564,6 +564,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         thread_scope_depth: None,
         spawn_frames: Vec::new(),
         closure_frames: Vec::new(),
+        allow_once_closure_move: false,
     };
 
     let mut typed_fns = Vec::new();
@@ -1361,7 +1362,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.read_file",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         res(Type::String, Type::String),
         BuiltinFn::FsReadFile,
         None,
@@ -1369,7 +1370,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.read_file_into",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Mut, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Mut, Type::String)],
         res(Type::Nil, Type::String),
         BuiltinFn::FsReadFileInto,
         None,
@@ -1377,7 +1378,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.write_file",
         vec![],
-        vec![(ParamMode::Ref, Type::String), (ParamMode::Owned, Type::StrView)],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
         res(Type::Nil, Type::String),
         BuiltinFn::FsWriteFile,
         None,
@@ -1385,7 +1386,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.exists",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         Type::Bool,
         BuiltinFn::FsExists,
         None,
@@ -1393,7 +1394,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.is_dir",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         Type::Bool,
         BuiltinFn::FsIsDir,
         None,
@@ -1401,7 +1402,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.is_real_dir",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         Type::Bool,
         BuiltinFn::FsIsRealDir,
         None,
@@ -1409,7 +1410,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.list_dir",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         res(Type::Vec(Box::new(Type::String)), Type::String),
         BuiltinFn::FsListDir,
         None,
@@ -1417,7 +1418,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add(
         "fs.read_dir",
         vec![],
-        vec![(ParamMode::Ref, Type::String)],
+        vec![(ParamMode::Owned, Type::StrView)],
         res(
             Type::Vec(Box::new(Type::Adt {
                 name: "DirEntry".into(),
@@ -1442,14 +1443,89 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         "os.exec",
         vec![],
         vec![
-            (ParamMode::Ref, Type::String),
-            (ParamMode::Ref, Type::Vec(Box::new(Type::String))),
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::Slice(Box::new(Type::String))),
         ],
         res(Type::Int, Type::String),
         BuiltinFn::OsExec,
         None,
     );
     add("os.exit", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::OsExit, None);
+
+    let ok_p = || Type::Param("ok".into());
+    let err_p = || Type::Param("err".into());
+    add(
+        "option.is_some",
+        vec!["a"],
+        vec![(ParamMode::Ref, opt(a()))],
+        Type::Bool,
+        BuiltinFn::OptionIsSome,
+        None,
+    );
+    add(
+        "option.is_none",
+        vec!["a"],
+        vec![(ParamMode::Ref, opt(a()))],
+        Type::Bool,
+        BuiltinFn::OptionIsNone,
+        None,
+    );
+    add(
+        "option.take",
+        vec!["a"],
+        vec![(ParamMode::Mut, opt(a()))],
+        opt(a()),
+        BuiltinFn::OptionTake,
+        None,
+    );
+    add(
+        "option.unwrap_or",
+        vec!["a"],
+        vec![(ParamMode::Owned, opt(a())), (ParamMode::Owned, a())],
+        a(),
+        BuiltinFn::OptionUnwrapOr,
+        None,
+    );
+    add(
+        "result.is_ok",
+        vec!["ok", "err"],
+        vec![(ParamMode::Ref, res(ok_p(), err_p()))],
+        Type::Bool,
+        BuiltinFn::ResultIsOk,
+        None,
+    );
+    add(
+        "result.is_err",
+        vec!["ok", "err"],
+        vec![(ParamMode::Ref, res(ok_p(), err_p()))],
+        Type::Bool,
+        BuiltinFn::ResultIsErr,
+        None,
+    );
+    add(
+        "result.unwrap_or",
+        vec!["ok", "err"],
+        vec![(ParamMode::Owned, res(ok_p(), err_p())), (ParamMode::Owned, ok_p())],
+        ok_p(),
+        BuiltinFn::ResultUnwrapOr,
+        None,
+    );
+    add(
+        "result.ok",
+        vec!["ok", "err"],
+        vec![(ParamMode::Owned, res(ok_p(), err_p()))],
+        opt(ok_p()),
+        BuiltinFn::ResultOk,
+        None,
+    );
+    add(
+        "result.err",
+        vec!["ok", "err"],
+        vec![(ParamMode::Owned, res(ok_p(), err_p()))],
+        opt(err_p()),
+        BuiltinFn::ResultErr,
+        None,
+    );
 
     add("map.new", vec!["k", "v"], vec![], map_kv(), BuiltinFn::MapNew, None);
     add(
@@ -2096,7 +2172,9 @@ struct SpawnFrame {
 
 struct ClosureFrame {
     base_scope_depth: usize,
+    allow_once_move: bool,
     mutated_names: HashSet<String>,
+    moved_names: HashSet<String>,
     captures: Vec<TypedClosureCapture>,
     captured_map: HashMap<VarId, BindingInfo>,
 }
@@ -2128,6 +2206,7 @@ struct Checker<'a> {
     thread_scope_depth: Option<usize>,
     spawn_frames: Vec<SpawnFrame>,
     closure_frames: Vec<ClosureFrame>,
+    allow_once_closure_move: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -2244,8 +2323,15 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let resolved_ty = self.unifier.resolve(&cur_info.ty);
+                let can_move = self.closure_frames[ci].allow_once_move
+                    && cur_info.mode == ParamMode::Owned
+                    && !self.env.is_copy(&resolved_ty)
+                    && !resolved_ty.is_second_class()
+                    && self.closure_frames[ci].moved_names.contains(name);
                 let is_mut = resolved_ty.is_fn() || self.closure_frames[ci].mutated_names.contains(name);
-                let (capture_mode, inner_mode) = if is_mut {
+                let (capture_mode, inner_mode) = if can_move {
+                    (ClosureCaptureMode::Move, ParamMode::Owned)
+                } else if is_mut {
                     (ClosureCaptureMode::Mut, ParamMode::Mut)
                 } else {
                     (ClosureCaptureMode::Ref, ParamMode::Ref)
@@ -2303,6 +2389,7 @@ impl<'a> Checker<'a> {
         self.thread_scope_depth = None;
         self.spawn_frames.clear();
         self.closure_frames.clear();
+        self.allow_once_closure_move = false;
 
         self.current_ret_type = sig.ret_type.clone();
         self.push_scope();
@@ -3951,11 +4038,19 @@ impl<'a> Checker<'a> {
             inst_vars.push(fv);
         }
 
+        let is_once_closure_callee = matches!(
+            sig.builtin,
+            Some(BuiltinFn::MutexWith | BuiltinFn::MutexTryWith | BuiltinFn::ArenaScope)
+        );
         let mut typed_args = Vec::new();
         for (arg_expr, (param_mode, param_ty_raw)) in args.iter().zip(sig.params.iter()) {
             let expected_ty = param_ty_raw.substitute(&sub);
-            let typed_arg = self.check_call_arg(arg_expr, *param_mode, &expected_ty)?;
-            typed_args.push(typed_arg);
+            let prev_once = self.allow_once_closure_move;
+            self.allow_once_closure_move =
+                is_once_closure_callee && matches!(param_ty_raw, Type::Fn { .. });
+            let typed_arg_res = self.check_call_arg(arg_expr, *param_mode, &expected_ty);
+            self.allow_once_closure_move = prev_once;
+            typed_args.push(typed_arg_res?);
         }
 
         self.record_call_checks(&sig, &inst_vars, span);
@@ -4878,9 +4973,16 @@ impl<'a> Checker<'a> {
             ));
         }
 
+        let allow_once_move = self.allow_once_closure_move;
+        self.allow_once_closure_move = false;
+
         let mut mutated_names = HashSet::new();
         let initial_shadowed: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
         collect_mutated_vars_in_block(body, &initial_shadowed, &mut mutated_names);
+        let mut moved_names = HashSet::new();
+        if allow_once_move {
+            collect_moved_vars_in_block(body, &initial_shadowed, true, &mut moved_names);
+        }
 
         let prev_ret = self.current_ret_type.clone();
         let prev_loop = self.loop_depth;
@@ -4893,7 +4995,9 @@ impl<'a> Checker<'a> {
 
         self.closure_frames.push(ClosureFrame {
             base_scope_depth: self.scopes.len(),
+            allow_once_move,
             mutated_names,
+            moved_names,
             captures: Vec::new(),
             captured_map: HashMap::new(),
         });
@@ -4969,6 +5073,7 @@ impl<'a> Checker<'a> {
         self.thread_scope_depth = prev_ts;
 
         let typed_body = body_res?;
+        let captures = frame.captures;
         let final_ret = self.unifier.resolve(&exp_ret);
         let final_params: Vec<(ParamMode, Type)> = typed_params
             .iter()
@@ -4977,7 +5082,7 @@ impl<'a> Checker<'a> {
         Ok(TypedCallArg {
             expr: TypedExpr {
                 kind: TypedExprKind::Closure {
-                    captures: frame.captures,
+                    captures,
                     params: typed_params,
                     ret_type: final_ret.clone(),
                     body: typed_body,
@@ -6303,7 +6408,16 @@ fn fix_owned_modes_in_block(block: &mut TypedBlock, to_owned: &HashSet<VarId>) {
     for s in &mut block.stmts {
         match s {
             TypedStmt::Let { value, .. } => fix_owned_modes_in_expr(value, to_owned),
-            TypedStmt::Assign { steps, value, .. } => {
+            TypedStmt::Assign {
+                target_id,
+                root_mode,
+                steps,
+                value,
+                ..
+            } => {
+                if to_owned.contains(target_id) {
+                    *root_mode = ParamMode::Owned;
+                }
                 for step in steps {
                     if let TypedPlaceStep::Index { index, .. } = step {
                         fix_owned_modes_in_expr(index, to_owned);
@@ -6391,13 +6505,206 @@ fn fix_owned_modes_in_expr(expr: &mut TypedExpr, to_owned: &HashSet<VarId>) {
         TypedExprKind::Block(b) | TypedExprKind::ThreadScope { body: b } => {
             fix_owned_modes_in_block(b, to_owned);
         }
-        TypedExprKind::Spawn { body, .. } | TypedExprKind::Closure { body, .. } => {
+        TypedExprKind::Spawn { captures, body } => {
+            for c in captures {
+                if to_owned.contains(&c.outer_id) {
+                    c.outer_mode = ParamMode::Owned;
+                }
+            }
+            fix_owned_modes_in_block(body, to_owned);
+        }
+        TypedExprKind::Closure { captures, body, .. } => {
+            for c in captures {
+                if to_owned.contains(&c.outer_id) {
+                    c.outer_mode = ParamMode::Owned;
+                }
+            }
             fix_owned_modes_in_block(body, to_owned);
         }
         TypedExprKind::Return(Some(v)) => {
             fix_owned_modes_in_expr(v, to_owned);
         }
         _ => {}
+    }
+}
+
+fn collect_moved_vars_in_block(
+    block: &Block,
+    outer_shadowed: &HashSet<String>,
+    tail_is_value: bool,
+    out: &mut HashSet<String>,
+) {
+    let mut shadowed = outer_shadowed.clone();
+    for s in &block.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_moved_vars_in_expr(value, &shadowed, true, out);
+                shadowed.insert(name.clone());
+            }
+            Stmt::LetElse {
+                pattern,
+                value,
+                else_body,
+                ..
+            } => {
+                let val_moves = !matches!(value.kind, ExprKind::Borrow { .. });
+                collect_moved_vars_in_expr(value, &shadowed, val_moves, out);
+                collect_moved_vars_in_block(else_body, &shadowed, false, out);
+                collect_pattern_bound_names(pattern, &mut shadowed);
+            }
+            Stmt::Assign { target, value, .. } => {
+                for step in &target.steps {
+                    if let PlaceStep::Index(idx) = step {
+                        collect_moved_vars_in_expr(idx, &shadowed, false, out);
+                    }
+                }
+                collect_moved_vars_in_expr(value, &shadowed, true, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_moved_vars_in_expr(cond, &shadowed, false, out);
+                collect_moved_vars_in_block(body, &shadowed, false, out);
+            }
+            Stmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                ..
+            } => {
+                let s_moves = !matches!(scrutinee.kind, ExprKind::Borrow { .. });
+                collect_moved_vars_in_expr(scrutinee, &shadowed, s_moves, out);
+                let mut inner_shadowed = shadowed.clone();
+                collect_pattern_bound_names(pattern, &mut inner_shadowed);
+                collect_moved_vars_in_block(body, &inner_shadowed, false, out);
+            }
+            Stmt::For {
+                var, iter, body, ..
+            } => {
+                match iter {
+                    ForIter::Range { start, end, .. } => {
+                        collect_moved_vars_in_expr(start, &shadowed, false, out);
+                        collect_moved_vars_in_expr(end, &shadowed, false, out);
+                    }
+                    ForIter::Collection(c) => {
+                        let c_moves = !matches!(c.kind, ExprKind::Borrow { .. });
+                        collect_moved_vars_in_expr(c, &shadowed, c_moves, out);
+                    }
+                }
+                let mut inner_shadowed = shadowed.clone();
+                inner_shadowed.insert(var.clone());
+                collect_moved_vars_in_block(body, &inner_shadowed, false, out);
+            }
+            Stmt::Defer { expr, .. } => {
+                collect_moved_vars_in_expr(expr, &shadowed, false, out);
+            }
+            Stmt::Expr(expr) => {
+                collect_moved_vars_in_expr(expr, &shadowed, true, out);
+            }
+        }
+    }
+    if let Some(t) = &block.tail {
+        collect_moved_vars_in_expr(t, &shadowed, tail_is_value, out);
+    }
+}
+
+fn collect_moved_vars_in_expr(
+    expr: &Expr,
+    shadowed: &HashSet<String>,
+    in_value_pos: bool,
+    out: &mut HashSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Var(name) => {
+            if in_value_pos && !shadowed.contains(name) {
+                out.insert(name.clone());
+            }
+        }
+        ExprKind::Borrow { inner, .. } => {
+            collect_moved_vars_in_expr(inner, shadowed, false, out);
+        }
+        ExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    collect_moved_vars_in_expr(e, shadowed, false, out);
+                }
+            }
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                collect_moved_vars_in_expr(e, shadowed, true, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, .. } => {
+            collect_moved_vars_in_expr(value, shadowed, true, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_moved_vars_in_expr(target, shadowed, false, out);
+            collect_moved_vars_in_expr(index, shadowed, false, out);
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::FieldAccess { target: inner, .. } => {
+            collect_moved_vars_in_expr(inner, shadowed, false, out);
+        }
+        ExprKind::Try(inner) => {
+            collect_moved_vars_in_expr(inner, shadowed, true, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_moved_vars_in_expr(lhs, shadowed, false, out);
+            collect_moved_vars_in_expr(rhs, shadowed, false, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_moved_vars_in_expr(callee, shadowed, false, out);
+            let auto_borrows =
+                matches!(&callee.kind, ExprKind::Var(n) if n == "assert_eq" || n == "assert_ne");
+            for a in args {
+                collect_moved_vars_in_expr(a, shadowed, !auto_borrows, out);
+            }
+        }
+        ExprKind::Constructor { args, .. } => {
+            for a in args {
+                collect_moved_vars_in_expr(&a.value, shadowed, true, out);
+            }
+        }
+        ExprKind::Case { scrutinee, arms } => {
+            let s_moves = !matches!(scrutinee.kind, ExprKind::Borrow { .. });
+            collect_moved_vars_in_expr(scrutinee, shadowed, s_moves, out);
+            for arm in arms {
+                let mut inner_shadowed = shadowed.clone();
+                collect_pattern_bound_names(&arm.pattern, &mut inner_shadowed);
+                collect_moved_vars_in_expr(&arm.body, &inner_shadowed, in_value_pos, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_moved_vars_in_expr(cond, shadowed, false, out);
+            collect_moved_vars_in_block(then_branch, shadowed, in_value_pos, out);
+            if let Some(eb) = else_branch {
+                collect_moved_vars_in_expr(eb, shadowed, in_value_pos, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::ThreadScope(b) => {
+            collect_moved_vars_in_block(b, shadowed, in_value_pos, out);
+        }
+        ExprKind::Spawn(b) => {
+            collect_moved_vars_in_block(b, shadowed, true, out);
+        }
+        ExprKind::Closure { params, body, .. } => {
+            let mut inner_shadowed = shadowed.clone();
+            for p in params {
+                inner_shadowed.insert(p.name.clone());
+            }
+            collect_moved_vars_in_block(body, &inner_shadowed, true, out);
+        }
+        ExprKind::Return(Some(v)) => collect_moved_vars_in_expr(v, shadowed, true, out),
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::String(_)
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Return(None) => {}
     }
 }
 

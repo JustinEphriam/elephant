@@ -15,7 +15,7 @@ syn keyword elephantBuiltinCtor  Some None Ok Err DirEntry
 syn keyword elephantBuiltin      clone debug echo assert assert_eq assert_ne
 syn match   elephantBuiltin      "\v<(i8|i16|i32|i64|int|u8|byte|u16|u32|u64|f32|f64|float)>\ze\("
 
-syn match elephantModule "\v<(vec|box|str|slice|arr|io|int|float|bool|fs|os|map|pool|arena|mutex|time|thread|chan|wg|mem|bit)>\ze\."
+syn match elephantModule "\v<(vec|box|str|slice|arr|io|int|float|bool|fs|os|map|pool|arena|mutex|option|result|time|thread|chan|wg|mem|bit)>\ze\."
 
 syn match elephantFnName "\v<fn>\s+\zs[a-z_][a-zA-Z0-9_]*"
 syn match elephantFnCall "\v<[a-z_][a-zA-Z0-9_]*>\ze\("

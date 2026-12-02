@@ -1776,6 +1776,7 @@ impl<'a> BorrowChecker<'a> {
             if let TypedExprKind::Closure { captures, .. } = &a.expr.kind {
                 for cap in captures {
                     let uk = match cap.capture_mode {
+                        ClosureCaptureMode::Move => UseKind::Move,
                         ClosureCaptureMode::Mut => UseKind::Mut,
                         ClosureCaptureMode::Ref => UseKind::Ref,
                     };
@@ -1986,11 +1987,20 @@ impl<'a> BorrowChecker<'a> {
     ) -> Result<CheckedExprKind, Diagnostic> {
         let mut checked_captures = Vec::with_capacity(captures.len());
         for cap in captures {
-            let is_mut = cap.capture_mode == ClosureCaptureMode::Mut;
-            if is_mut && cap.ty.is_fn() {
-                self.ensure_var_usable(cap.outer_id, cap.span)?;
-            } else {
-                self.check_borrow_var(cap.outer_id, is_mut, cap.span)?;
+            match cap.capture_mode {
+                ClosureCaptureMode::Move => {
+                    self.move_var(cap.outer_id, cap.span)?;
+                }
+                ClosureCaptureMode::Mut => {
+                    if cap.ty.is_fn() {
+                        self.ensure_var_usable(cap.outer_id, cap.span)?;
+                    } else {
+                        self.check_borrow_var(cap.outer_id, true, cap.span)?;
+                    }
+                }
+                ClosureCaptureMode::Ref => {
+                    self.check_borrow_var(cap.outer_id, false, cap.span)?;
+                }
             }
             checked_captures.push(CheckedClosureCapture {
                 outer_id: cap.outer_id,
@@ -2018,6 +2028,10 @@ impl<'a> BorrowChecker<'a> {
         inner_bc.push_scope();
         for cap in &checked_captures {
             let (mutable, mode) = match cap.capture_mode {
+                ClosureCaptureMode::Move => {
+                    let outer_mut = self.vars.get(&cap.outer_id).is_some_and(|v| v.mutable);
+                    (outer_mut, ParamMode::Owned)
+                }
                 ClosureCaptureMode::Mut => (true, ParamMode::Mut),
                 ClosureCaptureMode::Ref => (false, ParamMode::Ref),
             };

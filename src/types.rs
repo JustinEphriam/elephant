@@ -924,6 +924,15 @@ pub enum BuiltinFn {
     Assert,
     AssertEq,
     AssertNe,
+    OptionIsSome,
+    OptionIsNone,
+    OptionTake,
+    OptionUnwrapOr,
+    ResultIsOk,
+    ResultIsErr,
+    ResultUnwrapOr,
+    ResultOk,
+    ResultErr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,6 +957,7 @@ pub struct TypedSpawnCapture {
 pub enum ClosureCaptureMode {
     Ref,
     Mut,
+    Move,
 }
 
 #[derive(Debug, Clone)]

@@ -1328,11 +1328,87 @@ fn collect_from_expr(
                                 seen,
                             );
                         }
-                        BuiltinFn::IntParse | BuiltinFn::OsExec => {
+                        BuiltinFn::IntParse => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Result".into(),
                                     args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OsExec => {
+                            collect_type(&Type::Slice(Box::new(Type::String)), env, seen);
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionIsSome
+                        | BuiltinFn::OptionIsNone
+                        | BuiltinFn::OptionTake
+                        | BuiltinFn::OptionUnwrapOr
+                            if !type_args.is_empty() =>
+                        {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![type_args[0].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultIsOk
+                        | BuiltinFn::ResultIsErr
+                        | BuiltinFn::ResultUnwrapOr
+                            if type_args.len() >= 2 =>
+                        {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![type_args[0].clone(), type_args[1].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultOk if type_args.len() >= 2 => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![type_args[0].clone(), type_args[1].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![type_args[0].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultErr if type_args.len() >= 2 => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![type_args[0].clone(), type_args[1].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![type_args[1].clone()],
                                 },
                                 env,
                                 seen,

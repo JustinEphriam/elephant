@@ -258,6 +258,18 @@ impl<'a> Codegen<'a> {
         }
         for cl in &self.prog.closures {
             writeln!(self.out, "{};", self.closure_fn_signature(cl)).unwrap();
+            if cl
+                .captures
+                .iter()
+                .any(|c| c.capture_mode == ClosureCaptureMode::Move)
+            {
+                writeln!(
+                    self.out,
+                    "static inline void {}_drop_uncalled(void* __raw_env);",
+                    cl.c_name
+                )
+                .unwrap();
+            }
         }
         self.out.push('\n');
 
@@ -321,6 +333,9 @@ impl<'a> Codegen<'a> {
             self.emit_box_debug(inner);
         }
         self.emit_stdlib_wrappers();
+        for cl in &self.prog.closures {
+            self.emit_closure_drop_uncalled(cl);
+        }
 
         for sp in &self.prog.spawns {
             self.emit_spawn_fn(sp);
@@ -523,6 +538,9 @@ impl<'a> Codegen<'a> {
                 }
                 ClosureCaptureMode::Mut => {
                     writeln!(self.out, "    {}* cap_{};", cty, i).unwrap();
+                }
+                ClosureCaptureMode::Move => {
+                    writeln!(self.out, "    {} cap_{};", cty, i).unwrap();
                 }
             }
         }
@@ -3301,19 +3319,19 @@ impl<'a> Codegen<'a> {
         if self.has_result(&Type::String, &Type::String) {
             writeln!(
                 self.out,
-                "static inline El_Result__String__String el_rt_fs_read_file(const ElString* path) {{\n    ElString content = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_raw(path, &content, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = content }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+                "static inline El_Result__String__String el_rt_fs_read_file(ElStrView path) {{\n    ElString content = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_raw(path, &content, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = content }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
         }
         if self.has_result(&Type::Nil, &Type::String) {
             writeln!(
                 self.out,
-                "static inline El_Result__Nil__String el_rt_fs_write_file(const ElString* path, ElStrView content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_write_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+                "static inline El_Result__Nil__String el_rt_fs_write_file(ElStrView path, ElStrView content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_write_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
             writeln!(
                 self.out,
-                "static inline El_Result__Nil__String el_rt_fs_read_file_into(const ElString* path, ElString* buf) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_into_raw(path, buf, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+                "static inline El_Result__Nil__String el_rt_fs_read_file_into(ElStrView path, ElString* buf) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_into_raw(path, buf, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -3324,10 +3342,14 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
-        if self.has_result(&Type::Int, &Type::String) && self.has_vec(&Type::String) {
+        if self.has_result(&Type::Int, &Type::String)
+            && self
+                .value_type_set
+                .contains(&Type::Slice(Box::new(Type::String)))
+        {
             writeln!(
                 self.out,
-                "static inline El_Result__Int__String el_rt_os_exec(const ElString* cmd, const El_Vec__String* args) {{\n    int64_t code = 0;\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_os_exec_raw(cmd, args->data, args->len, &code, &err)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = code }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+                "static inline El_Result__Int__String el_rt_os_exec(ElStrView cmd, El_Slice__String args) {{\n    int64_t code = 0;\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_os_exec_raw(cmd, args.data, (size_t)args.len, &code, &err)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = code }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -3336,7 +3358,7 @@ impl<'a> Codegen<'a> {
         {
             writeln!(
                 self.out,
-                "static inline El_Result__Vec__String__String el_rt_fs_list_dir(const ElString* path) {{\n    const char* p = path->data ? path->data : \"\";\n    DIR* d = opendir(p);\n    if (!d) return (El_Result__Vec__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    El_Vec__String entries = El_Vec__String_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        El_Vec__String_push(&entries, el_string_from_cstr(ent->d_name));\n    }}\n    closedir(d);\n    return (El_Result__Vec__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
+                "static inline El_Result__Vec__String__String el_rt_fs_list_dir(ElStrView path) {{\n    char stack_buf[512];\n    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));\n    if (!p) return (El_Result__Vec__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"path contains null byte\") }} }} }};\n    DIR* d = opendir(p);\n    if (p != stack_buf) free(p);\n    if (!d) return (El_Result__Vec__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    El_Vec__String entries = El_Vec__String_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        El_Vec__String_push(&entries, el_string_from_cstr(ent->d_name));\n    }}\n    closedir(d);\n    return (El_Result__Vec__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -3349,7 +3371,7 @@ impl<'a> Codegen<'a> {
         {
             writeln!(
                 self.out,
-                "static inline El_Result__Vec__DirEntry__String el_rt_fs_read_dir(const ElString* path) {{\n    const char* p = path->data ? path->data : \"\";\n    DIR* d = opendir(p);\n    if (!d) return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    El_Vec__DirEntry entries = El_Vec__DirEntry_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        bool is_d = el_dirent_is_dir(p, path->len, ent);\n        El_DirEntry item = {{ .f0 = el_string_from_cstr(ent->d_name), .f1 = is_d }};\n        El_Vec__DirEntry_push(&entries, item);\n    }}\n    closedir(d);\n    return (El_Result__Vec__DirEntry__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
+                "static inline El_Result__Vec__DirEntry__String el_rt_fs_read_dir(ElStrView path) {{\n    char stack_buf[512];\n    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));\n    if (!p) return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"path contains null byte\") }} }} }};\n    DIR* d = opendir(p);\n    if (!d) {{\n        if (p != stack_buf) free(p);\n        return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    }}\n    El_Vec__DirEntry entries = El_Vec__DirEntry_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        bool is_d = el_dirent_is_dir(p, (size_t)path.len, ent);\n        El_DirEntry item = {{ .f0 = el_string_from_cstr(ent->d_name), .f1 = is_d }};\n        El_Vec__DirEntry_push(&entries, item);\n    }}\n    closedir(d);\n    if (p != stack_buf) free(p);\n    return (El_Result__Vec__DirEntry__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -3614,6 +3636,37 @@ impl<'a> Codegen<'a> {
         format!("static {} {}({})", ret, cl.c_name, params.join(", "))
     }
 
+    fn emit_closure_drop_uncalled(&mut self, cl: &crate::mono::MonoClosure) {
+        if !cl
+            .captures
+            .iter()
+            .any(|c| c.capture_mode == ClosureCaptureMode::Move)
+        {
+            return;
+        }
+        writeln!(
+            self.out,
+            "static inline void {}_drop_uncalled(void* __raw_env) {{",
+            cl.c_name
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    {}_env* __env = ({}_env*)__raw_env;\n    (void)__env;",
+            cl.c_name, cl.c_name
+        )
+        .unwrap();
+        for (i, cap) in cl.captures.iter().enumerate().rev() {
+            if cap.capture_mode == ClosureCaptureMode::Move {
+                let dstmt = self.c_drop_stmt(&cap.ty, &format!("&__env->cap_{}", i));
+                if !dstmt.is_empty() {
+                    writeln!(self.out, "    {};", dstmt).unwrap();
+                }
+            }
+        }
+        writeln!(self.out, "}}\n").unwrap();
+    }
+
     fn emit_closure_fn(&mut self, cl: &crate::mono::MonoClosure) {
         self.last_line = None;
         let mut head = String::new();
@@ -3645,6 +3698,18 @@ impl<'a> Codegen<'a> {
                             cty, cap.inner_id.0, i
                         )
                         .unwrap();
+                    }
+                    ClosureCaptureMode::Move => {
+                        writeln!(
+                            body_buf,
+                            "    {} v_{} = __env->cap_{};",
+                            cty, cap.inner_id.0, i
+                        )
+                        .unwrap();
+                        if cl.drop_flag_vars.contains(&cap.inner_id) {
+                            writeln!(body_buf, "    bool v_{}__moved = false;", cap.inner_id.0)
+                                .unwrap();
+                        }
                     }
                 }
             }
@@ -4874,7 +4939,7 @@ impl<'a> Codegen<'a> {
             }
             CheckedExprKind::Closure {
                 mono_id, captures, ..
-            } => self.emit_closure_expr(*mono_id, captures, &expr.ty, buf, depth),
+            } => self.emit_closure_expr(*mono_id, captures, &expr.ty, drop_flags, buf, depth),
             CheckedExprKind::ArrayLit { elems, .. } => {
                 self.emit_array_lit_expr(&expr.ty, elems, drop_flags, ret_sink, buf, depth)
             }
@@ -4976,6 +5041,7 @@ impl<'a> Codegen<'a> {
         mono_id: u32,
         captures: &[CheckedClosureCapture],
         fn_ty: &Type,
+        drop_flags: &HashSet<VarId>,
         buf: &mut String,
         depth: usize,
     ) -> String {
@@ -4988,16 +5054,31 @@ impl<'a> Codegen<'a> {
         } else {
             let env_var = self.fresh_tmp();
             let mut fields = Vec::with_capacity(captures.len());
+            let mut moved_outer = Vec::new();
             for (i, cap) in captures.iter().enumerate() {
-                let ptr_expr = if cap.outer_mode == ParamMode::Owned {
-                    format!("&v_{}", cap.outer_id.0)
-                } else {
-                    format!("v_{}", cap.outer_id.0)
+                let field_val = match cap.capture_mode {
+                    ClosureCaptureMode::Move => {
+                        if drop_flags.contains(&cap.outer_id) {
+                            moved_outer.push(cap.outer_id);
+                        }
+                        format!("v_{}", cap.outer_id.0)
+                    }
+                    ClosureCaptureMode::Ref | ClosureCaptureMode::Mut => {
+                        if cap.outer_mode == ParamMode::Owned {
+                            format!("&v_{}", cap.outer_id.0)
+                        } else {
+                            format!("v_{}", cap.outer_id.0)
+                        }
+                    }
                 };
-                fields.push(format!(".cap_{} = {}", i, ptr_expr));
+                fields.push(format!(".cap_{} = {}", i, field_val));
             }
             Self::indent(buf, depth);
             writeln!(buf, "{}_env {} = {{ {} }};", cname, env_var, fields.join(", ")).unwrap();
+            for oid in moved_outer {
+                Self::indent(buf, depth);
+                writeln!(buf, "v_{}__moved = true;", oid.0).unwrap();
+            }
             Self::indent(buf, depth);
             writeln!(buf, "{} {} = {{ &{}, {} }};", fn_cty, res_var, env_var, cname).unwrap();
         }
@@ -5790,6 +5871,178 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::OsArgs => "el_rt_os_args()".into(),
                 BuiltinFn::OsExec => format!("el_rt_os_exec({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::OsExit => format!("el_os_exit({})", c_args[0]),
+                BuiltinFn::OptionIsSome => format!("(({})->tag == 0)", c_args[0]),
+                BuiltinFn::OptionIsNone => format!("(({})->tag == 1)", c_args[0]),
+                BuiltinFn::OptionTake => {
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let op = self.fresh_tmp();
+                    let old = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", opt_name, op, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = *{};", opt_name, old, op).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "*{} = ({}){{ .tag = 1 }};", op, opt_name).unwrap();
+                    old
+                }
+                BuiltinFn::OptionUnwrapOr => {
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let tname = c_type_name(&type_args[0]);
+                    let ov = self.fresh_tmp();
+                    let dv = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_name, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", tname, dv, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", tname, res).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    if !self.prog.env.is_copy(&type_args[0]) {
+                        let dd = self.c_drop_stmt(&type_args[0], &format!("&{}", dv));
+                        if !dd.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", dd).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.data.v0.f0;", res, ov).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", res, dv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    res
+                }
+                BuiltinFn::ResultIsOk => format!("(({})->tag == 0)", c_args[0]),
+                BuiltinFn::ResultIsErr => format!("(({})->tag == 1)", c_args[0]),
+                BuiltinFn::ResultUnwrapOr => {
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let ok_name = c_type_name(&type_args[0]);
+                    let rv = self.fresh_tmp();
+                    let dv = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_name, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", ok_name, dv, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", ok_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    if !self.prog.env.is_copy(&type_args[0]) {
+                        let dd = self.c_drop_stmt(&type_args[0], &format!("&{}", dv));
+                        if !dd.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", dd).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.data.v0.f0;", out, rv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    if !self.prog.env.is_copy(&type_args[1]) {
+                        let de = self.c_drop_stmt(&type_args[1], &format!("&{}.data.v1.f0", rv));
+                        if !de.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", de).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", out, dv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::ResultOk => {
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let rv = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_name, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {}.data.v0.f0 }} }} }};",
+                        out, opt_name, rv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    if !self.prog.env.is_copy(&type_args[1]) {
+                        let de = self.c_drop_stmt(&type_args[1], &format!("&{}.data.v1.f0", rv));
+                        if !de.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", de).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", out, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::ResultErr => {
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[1].clone()],
+                    });
+                    let rv = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_name, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 1) {{", rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {}.data.v1.f0 }} }} }};",
+                        out, opt_name, rv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    if !self.prog.env.is_copy(&type_args[0]) {
+                        let dok = self.c_drop_stmt(&type_args[0], &format!("&{}.data.v0.f0", rv));
+                        if !dok.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", dok).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", out, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
                 BuiltinFn::MapNew => format!(
                     "{}_new()",
                     c_type_name(&Type::Map(
@@ -6176,6 +6429,19 @@ impl<'a> Codegen<'a> {
                     .unwrap();
                     Self::indent(buf, depth);
                     writeln!(buf, "}} else {{").unwrap();
+                    if let CheckedExprKind::Closure {
+                        mono_id, captures, ..
+                    } = &args[1].expr.kind
+                    {
+                        if captures
+                            .iter()
+                            .any(|c| c.capture_mode == ClosureCaptureMode::Move)
+                        {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "el_clos_{}_drop_uncalled({}.env);", mono_id, fp)
+                                .unwrap();
+                        }
+                    }
                     Self::indent(buf, depth + 1);
                     writeln!(buf, "{} = ({}){{ .tag = 1 }};", res, opt_name).unwrap();
                     Self::indent(buf, depth);

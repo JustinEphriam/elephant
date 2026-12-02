@@ -170,8 +170,9 @@ Within a single call expression:
 
 ### 4.3 Second-Class Closures
 Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(a: &Int) -> Int { ... }`) are permitted strictly as function-call arguments where a `fn(...) -> ...` parameter type is expected:
-- Closures capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
-- Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed outer variable with another argument in the same call.
+- Reusable closures (e.g., `vec.sort_by` or user-defined higher-order functions) capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
+- At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`) additionally permit moving owned outer Move variables directly into the closure body (with drop-flag cleanup if the closure is not invoked, e.g., contended `mutex.try_with`).
+- Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed or moved outer variable with another argument in the same call.
 
 ---
 
@@ -386,18 +387,28 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `io.eprintln(s: StrView) -> Nil`
   - `io.println_int(n: Int) -> Nil`
 - **Filesystem, Time & OS (`fs`, `time`, `os`)**:
-  - `fs.read_file(path: &String) -> Result(String, String)`
-  - `fs.read_file_into(path: &String, buf: mut String) -> Result(Nil, String)`
-  - `fs.write_file(path: &String, content: StrView) -> Result(Nil, String)`
-  - `fs.exists(path: &String) -> Bool`
-  - `fs.is_dir(path: &String) -> Bool`
-  - `fs.is_real_dir(path: &String) -> Bool` *(does not follow symlinks)*
-  - `fs.list_dir(path: &String) -> Result(Vec(String), String)`
-  - `fs.read_dir(path: &String) -> Result(Vec(DirEntry), String)` *(uses `dirent.d_type` when available, falling back to `lstat`)*
+  - `fs.read_file(path: StrView) -> Result(String, String)`
+  - `fs.read_file_into(path: StrView, buf: mut String) -> Result(Nil, String)`
+  - `fs.write_file(path: StrView, content: StrView) -> Result(Nil, String)`
+  - `fs.exists(path: StrView) -> Bool`
+  - `fs.is_dir(path: StrView) -> Bool`
+  - `fs.is_real_dir(path: StrView) -> Bool` *(does not follow symlinks)*
+  - `fs.list_dir(path: StrView) -> Result(Vec(String), String)`
+  - `fs.read_dir(path: StrView) -> Result(Vec(DirEntry), String)` *(uses `dirent.d_type` when available, falling back to `lstat`)*
   - `time.now_secs() -> Float`
   - `os.args() -> Vec(String)`
-  - `os.exec(cmd: &String, args: &Vec(String)) -> Result(Int, String)`
+  - `os.exec(cmd: StrView, args: Slice(String)) -> Result(Int, String)` *(accepts `&Vec(String)` and `&[String; N]` coercions)*
   - `os.exit(code: Int) -> Nil`
+- **Option & Result (`option`, `result`)**:
+  - `option.is_some(opt: &Option(a)) -> Bool`
+  - `option.is_none(opt: &Option(a)) -> Bool`
+  - `option.take(opt: mut Option(a)) -> Option(a)` *(replaces `*opt` with `None` and returns the previous value)*
+  - `option.unwrap_or(opt: Option(a), default: a) -> a` *(drops `default` if `opt` is `Some`)*
+  - `result.is_ok(res: &Result(ok, err)) -> Bool`
+  - `result.is_err(res: &Result(ok, err)) -> Bool`
+  - `result.unwrap_or(res: Result(ok, err), default: ok) -> ok` *(drops unused `default` or `Err` payload)*
+  - `result.ok(res: Result(ok, err)) -> Option(ok)` *(drops `Err` payload if `Err`)*
+  - `result.err(res: Result(ok, err)) -> Option(err)` *(drops `Ok` payload if `Ok`)*
 - **Concurrency (`spawn`, `thread`, `chan`, `mutex`, `wg`)**:
   - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
   - `thread.scope { ... }`: structured concurrency block freezing outer variables against mutation/moves while allowing `spawn` inside it to borrow outer variables by shared `&T` reference without cloning; `Thread` handles cannot escape a `thread.scope`.

@@ -6434,3 +6434,259 @@ pub fn main() -> Nil {
     let out = run_c_with_optional_asan(&c_src, "buffer_reuse.elph");
     assert_eq!(out, "buffer_reuse_ok\n");
 }
+
+#[test]
+fn fs_str_view_and_os_exec_slice_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_fs_view_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let dir_str = tmp_dir.to_string_lossy().to_string();
+    let src = format!(
+        r#"
+pub fn main() -> Nil {{
+  let mut a = arena.new()
+  let d = "{dir}"
+  let p = arena.alloc_str(mut a, "{dir}/hello.txt")
+  assert_eq(fs.is_dir(&d), True)
+  assert_eq(fs.is_real_dir(&d), True)
+  assert_eq(fs.exists(arena.str(&a, p)), False)
+  assert_eq(fs.write_file(arena.str(&a, p), "hello strview fs"), Ok(Nil))
+  assert_eq(fs.exists(arena.str(&a, p)), True)
+
+  let padded = "{dir}/hello.txt_extra"
+  let sliced = str.view(&padded, 0, str.len(&padded) - 6)
+  case fs.read_file(sliced) {{
+    Ok(content) -> assert_eq(content, "hello strview fs")
+    Err(e) -> assert(False, "unexpected read error: {{e}}")
+  }}
+
+  let mut buf = str.with_capacity(64)
+  assert_eq(fs.read_file_into(arena.str(&a, p), mut buf), Ok(Nil))
+  assert_eq(buf, "hello strview fs")
+
+  case fs.list_dir(&d) {{
+    Ok(entries) -> {{
+      assert_eq(vec.len(&entries), 1)
+      assert_eq(entries[0], "hello.txt")
+    }}
+    Err(e) -> assert(False, "unexpected list_dir error: {{e}}")
+  }}
+
+  case fs.read_dir(&d) {{
+    Ok(entries) -> {{
+      assert_eq(vec.len(&entries), 1)
+      assert_eq(entries[0].name, "hello.txt")
+      assert_eq(entries[0].is_dir, False)
+    }}
+    Err(e) -> assert(False, "unexpected read_dir error: {{e}}")
+  }}
+
+  let mut bad_path = "bad"
+  str.push_byte(mut bad_path, 0)
+  str.push(mut bad_path, "path")
+  assert_eq(fs.exists(&bad_path), False)
+  assert(result.is_err(&fs.read_file(&bad_path)), "nul path must fail")
+
+  let exec_args = ["-c", "exit 0"]
+  assert_eq(os.exec("sh", &exec_args), Ok(0))
+  let mut bad_cmd = "bad"
+  str.push_byte(mut bad_cmd, 0)
+  str.push(mut bad_cmd, "cmd")
+  assert(result.is_err(&os.exec(&bad_cmd, &exec_args)), "nul cmd must fail")
+
+  io.println("fs_view_ok")
+}}
+"#,
+        dir = dir_str
+    );
+    let c_src = elephant::compile_to_c(&src, "fs_view.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "fs_view.elph");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert_eq!(out, "fs_view_ok\n");
+}
+
+#[test]
+fn option_and_result_helpers_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut o_copy: Option(Int) = Some(10)
+  assert_eq(option.is_some(&o_copy), True)
+  assert_eq(option.is_none(&o_copy), False)
+  assert_eq(option.take(mut o_copy), Some(10))
+  assert_eq(option.is_none(&o_copy), True)
+  assert_eq(option.unwrap_or(o_copy, 99), 99)
+  assert_eq(option.unwrap_or(Some(7), 99), 7)
+
+  let mut o_move: Option(String) = Some("kept")
+  assert_eq(option.is_some(&o_move), True)
+  let taken = option.take(mut o_move)
+  assert_eq(option.is_none(&o_move), True)
+  assert_eq(option.unwrap_or(taken, "dropped-default"), "kept")
+  assert_eq(option.unwrap_or(o_move, "used-default"), "used-default")
+
+  let r_ok: Result(String, Vec(Int)) = Ok("success")
+  assert_eq(result.is_ok(&r_ok), True)
+  assert_eq(result.is_err(&r_ok), False)
+  assert_eq(result.unwrap_or(r_ok, "unused-default"), "success")
+
+  let r_err: Result(String, Vec(Int)) = Err(vec.new() |> vec.with(1) |> vec.with(2))
+  assert_eq(result.is_ok(&r_err), False)
+  assert_eq(result.is_err(&r_err), True)
+  assert_eq(result.unwrap_or(r_err, "fallback"), "fallback")
+
+  let ok_src: Result(String, String) = Ok("val")
+  assert_eq(result.ok(ok_src), Some("val"))
+  let ok_src2: Result(String, String) = Ok("dropped-ok")
+  assert_eq(result.err(ok_src2), None)
+
+  let err_src: Result(String, String) = Err("boom")
+  assert_eq(result.err(err_src), Some("boom"))
+  let err_src2: Result(String, String) = Err("dropped-err")
+  assert_eq(result.ok(err_src2), None)
+
+  io.println("opt_res_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "opt_res.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "opt_res.elph");
+    assert_eq!(out, "opt_res_ok\n");
+}
+
+#[test]
+fn once_closure_move_captures_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  let m: Mutex(Option(String)) = mutex.new(None)
+  let s1 = "first-error"
+  mutex.with(&m, fn(slot) {
+    if option.is_none(slot) {
+      slot = Some(s1)
+    }
+  })
+  assert_eq(mutex.get_clone(&m), Some("first-error"))
+
+  let s2 = "second-dropped"
+  let mut mut_count = 0
+  let read_tag = "tag"
+  mutex.with(&m, fn(slot) {
+    mut_count += 1
+    if option.is_none(slot) {
+      slot = Some(s2)
+    } else {
+      assert_eq(str.len(&read_tag), 3)
+      Nil
+    }
+  })
+  assert_eq(read_tag, "tag")
+  assert_eq(mut_count, 1)
+  assert_eq(mutex.get_clone(&m), Some("first-error"))
+
+  let mut a = arena.new()
+  let moved_vec = vec.new() |> vec.with("a") |> vec.with("b")
+  let ar_len = arena.scope(mut a, fn(tmp) {
+    let r = arena.alloc(mut tmp, moved_vec)
+    vec.len(&tmp[r])
+  })
+  assert_eq(ar_len, 2)
+
+  let held = chan.new(1)
+  let release = chan.new(1)
+  let held_w = clone(&held)
+  let release_w = clone(&release)
+  let tm = mutex.new("init")
+  let tm_w = clone(&tm)
+  let holder = spawn {
+    mutex.with(&tm_w, fn(v) {
+      v = "held"
+      let _ = chan.send(&held_w, 1)
+      let _ = chan.recv(&release_w)
+      Nil
+    })
+  }
+  let _ = chan.recv(&held)
+  let uncalled_payload = "dropped-when-contended"
+  let res_contended = mutex.try_with(&tm, fn(v) {
+    v = uncalled_payload
+    1
+  })
+  assert_eq(res_contended, None)
+  let _ = chan.send(&release, 1)
+  thread.join(holder)
+
+  let called_payload = "applied-when-free"
+  let res_free = mutex.try_with(&tm, fn(v) {
+    v = called_payload
+    2
+  })
+  assert_eq(res_free, Some(2))
+  assert_eq(mutex.get_clone(&tm), "applied-when-free")
+
+  io.println("once_move_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "once_move.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "once_move.elph");
+    assert_eq!(out, "once_move_ok\n");
+}
+
+#[test]
+fn negative_once_closure_move_errors() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let m: Mutex(String) = mutex.new("a")
+  let s = "moved"
+  mutex.with(&m, fn(slot) {
+    slot = s
+  })
+  io.println(&s)
+}
+"#,
+        "use of moved value",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let m: Mutex(String) = mutex.new("a")
+  let s = "outer"
+  let mut i = 0
+  while i < 2 {
+    mutex.with(&m, fn(slot) {
+      slot = s
+    })
+    i += 1
+  }
+}
+"#,
+        "cannot move outer variable `s` inside a loop",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(2) |> vec.with(1)
+  let s = "reusable"
+  vec.sort_by(mut v, fn(a, b) {
+    let _drop = s
+    a - b
+  })
+}
+"#,
+        "cannot move owned value `s` out of a `&` borrow",
+    );
+    assert_compile_error(
+        r#"
+fn call_twice(f: fn() -> Nil) -> Nil {
+  f()
+  f()
+}
+pub fn main() -> Nil {
+  let s = "reusable"
+  call_twice(fn() {
+    let _drop = s
+    Nil
+  })
+}
+"#,
+        "cannot move owned value `s` out of a `&` borrow",
+    );
+}
