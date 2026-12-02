@@ -104,6 +104,8 @@ impl Unifier {
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             Type::Pool(inner) => Type::Pool(Box::new(self.resolve(inner))),
             Type::Handle(inner) => Type::Handle(Box::new(self.resolve(inner))),
+            Type::ArenaRef(inner) => Type::ArenaRef(Box::new(self.resolve(inner))),
+            Type::ArenaSlice(inner) => Type::ArenaSlice(Box::new(self.resolve(inner))),
             Type::Mutex(inner) => Type::Mutex(Box::new(self.resolve(inner))),
             Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
             Type::Chan(inner) => Type::Chan(Box::new(self.resolve(inner))),
@@ -132,6 +134,8 @@ impl Unifier {
             | Type::Box(inner)
             | Type::Pool(inner)
             | Type::Handle(inner)
+            | Type::ArenaRef(inner)
+            | Type::ArenaSlice(inner)
             | Type::Mutex(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => {
@@ -233,6 +237,9 @@ impl Unifier {
             | (Type::Nil, Type::Nil)
             | (Type::String, Type::String)
             | (Type::StrView, Type::StrView)
+            | (Type::Arena, Type::Arena)
+            | (Type::ArenaStr, Type::ArenaStr)
+            | (Type::ArenaMark, Type::ArenaMark)
             | (Type::WaitGroup, Type::WaitGroup) => Ok(()),
             (Type::Param(p1), Type::Param(p2)) if p1 == p2 => Ok(()),
             (Type::Vec(i1), Type::Vec(i2)) => self.unify(&i1, &i2, span),
@@ -241,6 +248,8 @@ impl Unifier {
             (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
             (Type::Pool(i1), Type::Pool(i2)) => self.unify(&i1, &i2, span),
             (Type::Handle(i1), Type::Handle(i2)) => self.unify(&i1, &i2, span),
+            (Type::ArenaRef(i1), Type::ArenaRef(i2)) => self.unify(&i1, &i2, span),
+            (Type::ArenaSlice(i1), Type::ArenaSlice(i2)) => self.unify(&i1, &i2, span),
             (Type::Mutex(i1), Type::Mutex(i2)) => self.unify(&i1, &i2, span),
             (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
             (Type::Chan(i1), Type::Chan(i2)) => self.unify(&i1, &i2, span),
@@ -312,6 +321,11 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     | "Map"
                     | "Thread"
                     | "Chan"
+                    | "Arena"
+                    | "ArenaRef"
+                    | "ArenaSlice"
+                    | "ArenaStr"
+                    | "ArenaMark"
                     | "WaitGroup"
             )
         {
@@ -386,6 +400,11 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
                     | "Map"
                     | "Thread"
                     | "Chan"
+                    | "Arena"
+                    | "ArenaRef"
+                    | "ArenaSlice"
+                    | "ArenaStr"
+                    | "ArenaMark"
                     | "WaitGroup"
             )
         {
@@ -532,6 +551,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         clone_checks: Vec::new(),
         chan_elem_checks: Vec::new(),
         mutex_elem_checks: Vec::new(),
+        arena_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
         no_view_checks: Vec::new(),
         int_lit_checks: Vec::new(),
@@ -739,6 +759,9 @@ fn resolve_type_expr(
         "Nil" => expect_arity(te, 0).map(|_| Type::Nil),
         "String" => expect_arity(te, 0).map(|_| Type::String),
         "StrView" => expect_arity(te, 0).map(|_| Type::StrView),
+        "Arena" => expect_arity(te, 0).map(|_| Type::Arena),
+        "ArenaStr" => expect_arity(te, 0).map(|_| Type::ArenaStr),
+        "ArenaMark" => expect_arity(te, 0).map(|_| Type::ArenaMark),
         "WaitGroup" => expect_arity(te, 0).map(|_| Type::WaitGroup),
         "Slice" => {
             expect_arity(te, 1)?;
@@ -774,6 +797,18 @@ fn resolve_type_expr(
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
             reject_view_in_container(&inner, "Handle", te.args[0].span)?;
             Ok(Type::Handle(Box::new(inner)))
+        }
+        "ArenaRef" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "ArenaRef", te.args[0].span)?;
+            Ok(Type::ArenaRef(Box::new(inner)))
+        }
+        "ArenaSlice" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "ArenaSlice", te.args[0].span)?;
+            Ok(Type::ArenaSlice(Box::new(inner)))
         }
         "Mutex" => {
             expect_arity(te, 1)?;
@@ -872,6 +907,8 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let pool_a = || Type::Pool(Box::new(a()));
     let handle_a = || Type::Handle(Box::new(a()));
     let vec_handle_a = || Type::Vec(Box::new(handle_a()));
+    let arena_ref_a = || Type::ArenaRef(Box::new(a()));
+    let arena_slice_a = || Type::ArenaSlice(Box::new(a()));
     let mutex_a = || Type::Mutex(Box::new(a()));
     let map_kv = || Type::Map(Box::new(k()), Box::new(v()));
     let opt = |t: Type| Type::Adt {
@@ -986,6 +1023,38 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         ],
         Type::Nil,
         BuiltinFn::VecSet,
+        None,
+    );
+    add(
+        "vec.clear",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a())],
+        Type::Nil,
+        BuiltinFn::VecClear,
+        None,
+    );
+    add(
+        "vec.reserve",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::VecReserve,
+        None,
+    );
+    add(
+        "vec.capacity",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a())],
+        Type::Int,
+        BuiltinFn::VecCapacity,
+        None,
+    );
+    add(
+        "vec.is_empty",
+        vec!["a"],
+        vec![(ParamMode::Ref, vec_a())],
+        Type::Bool,
+        BuiltinFn::VecIsEmpty,
         None,
     );
     add(
@@ -1230,6 +1299,30 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         BuiltinFn::StrToString,
         None,
     );
+    add(
+        "str.clear",
+        vec![],
+        vec![(ParamMode::Mut, Type::String)],
+        Type::Nil,
+        BuiltinFn::StrClear,
+        None,
+    );
+    add(
+        "str.reserve",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::StrReserve,
+        None,
+    );
+    add(
+        "str.capacity",
+        vec![],
+        vec![(ParamMode::Ref, Type::String)],
+        Type::Int,
+        BuiltinFn::StrCapacity,
+        None,
+    );
 
     add("io.println", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrintln, None);
     add("io.print", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrint, None);
@@ -1360,6 +1453,14 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
 
     add("map.new", vec!["k", "v"], vec![], map_kv(), BuiltinFn::MapNew, None);
     add(
+        "map.with_capacity",
+        vec!["k", "v"],
+        vec![(ParamMode::Owned, Type::Int)],
+        map_kv(),
+        BuiltinFn::MapWithCapacity,
+        None,
+    );
+    add(
         "map.set",
         vec!["k", "v"],
         vec![
@@ -1404,11 +1505,27 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
+        "map.clear",
+        vec!["k", "v"],
+        vec![(ParamMode::Mut, map_kv())],
+        Type::Nil,
+        BuiltinFn::MapClear,
+        None,
+    );
+    add(
         "map.len",
         vec!["k", "v"],
         vec![(ParamMode::Ref, map_kv())],
         Type::Int,
         BuiltinFn::MapLen,
+        None,
+    );
+    add(
+        "map.is_empty",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv())],
+        Type::Bool,
+        BuiltinFn::MapIsEmpty,
         None,
     );
     add(
@@ -1511,6 +1628,278 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Mut, pool_a())],
         Type::Nil,
         BuiltinFn::PoolClear,
+        None,
+    );
+
+    add("arena.new", vec![], vec![], Type::Arena, BuiltinFn::ArenaNew, None);
+    add(
+        "arena.with_capacity",
+        vec![],
+        vec![(ParamMode::Owned, Type::Int)],
+        Type::Arena,
+        BuiltinFn::ArenaWithCapacity,
+        None,
+    );
+    add(
+        "arena.fixed",
+        vec![],
+        vec![(ParamMode::Owned, Type::Int)],
+        Type::Arena,
+        BuiltinFn::ArenaFixed,
+        None,
+    );
+    add(
+        "arena.alloc",
+        vec!["a"],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, a())],
+        arena_ref_a(),
+        BuiltinFn::ArenaAlloc,
+        None,
+    );
+    add(
+        "arena.try_alloc",
+        vec!["a"],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, a())],
+        opt(arena_ref_a()),
+        BuiltinFn::ArenaTryAlloc,
+        None,
+    );
+    add(
+        "arena.get",
+        vec!["a"],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, arena_ref_a())],
+        opt(a()),
+        BuiltinFn::ArenaGet,
+        Some(0),
+    );
+    add(
+        "arena.get_clone",
+        vec!["a"],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, arena_ref_a())],
+        opt(a()),
+        BuiltinFn::ArenaGetClone,
+        None,
+    );
+    add(
+        "arena.set",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (ParamMode::Owned, arena_ref_a()),
+            (ParamMode::Owned, a()),
+        ],
+        Type::Bool,
+        BuiltinFn::ArenaSet,
+        None,
+    );
+    add(
+        "arena.contains",
+        vec!["a"],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, arena_ref_a())],
+        Type::Bool,
+        BuiltinFn::ArenaContains,
+        None,
+    );
+    add(
+        "arena.alloc_slice",
+        vec!["a"],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, slice_a())],
+        arena_slice_a(),
+        BuiltinFn::ArenaAllocSlice,
+        None,
+    );
+    add(
+        "arena.try_alloc_slice",
+        vec!["a"],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, slice_a())],
+        opt(arena_slice_a()),
+        BuiltinFn::ArenaTryAllocSlice,
+        None,
+    );
+    add(
+        "arena.alloc_repeat",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (ParamMode::Owned, a()),
+            (ParamMode::Owned, Type::Int),
+        ],
+        arena_slice_a(),
+        BuiltinFn::ArenaAllocRepeat,
+        Some(0),
+    );
+    add(
+        "arena.try_alloc_repeat",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (ParamMode::Owned, a()),
+            (ParamMode::Owned, Type::Int),
+        ],
+        opt(arena_slice_a()),
+        BuiltinFn::ArenaTryAllocRepeat,
+        Some(0),
+    );
+    add(
+        "arena.slice",
+        vec!["a"],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, arena_slice_a())],
+        slice_a(),
+        BuiltinFn::ArenaSlice,
+        None,
+    );
+    add(
+        "arena.slice_len",
+        vec!["a"],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, arena_slice_a())],
+        Type::Int,
+        BuiltinFn::ArenaSliceLen,
+        None,
+    );
+    add(
+        "arena.slice_get",
+        vec!["a"],
+        vec![
+            (ParamMode::Ref, Type::Arena),
+            (ParamMode::Owned, arena_slice_a()),
+            (ParamMode::Owned, Type::Int),
+        ],
+        opt(a()),
+        BuiltinFn::ArenaSliceGet,
+        Some(0),
+    );
+    add(
+        "arena.slice_get_clone",
+        vec!["a"],
+        vec![
+            (ParamMode::Ref, Type::Arena),
+            (ParamMode::Owned, arena_slice_a()),
+            (ParamMode::Owned, Type::Int),
+        ],
+        opt(a()),
+        BuiltinFn::ArenaSliceGetClone,
+        None,
+    );
+    add(
+        "arena.slice_set",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (ParamMode::Owned, arena_slice_a()),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, a()),
+        ],
+        Type::Bool,
+        BuiltinFn::ArenaSliceSet,
+        None,
+    );
+    add(
+        "arena.alloc_str",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, Type::StrView)],
+        Type::ArenaStr,
+        BuiltinFn::ArenaAllocStr,
+        None,
+    );
+    add(
+        "arena.try_alloc_str",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, Type::StrView)],
+        opt(Type::ArenaStr),
+        BuiltinFn::ArenaTryAllocStr,
+        None,
+    );
+    add(
+        "arena.concat_str",
+        vec![],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
+        ],
+        Type::ArenaStr,
+        BuiltinFn::ArenaConcatStr,
+        None,
+    );
+    add(
+        "arena.str",
+        vec![],
+        vec![(ParamMode::Ref, Type::Arena), (ParamMode::Owned, Type::ArenaStr)],
+        Type::StrView,
+        BuiltinFn::ArenaStr,
+        None,
+    );
+    add(
+        "arena.mark",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena)],
+        Type::ArenaMark,
+        BuiltinFn::ArenaMark,
+        None,
+    );
+    add(
+        "arena.rewind",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena), (ParamMode::Owned, Type::ArenaMark)],
+        Type::Nil,
+        BuiltinFn::ArenaRewind,
+        None,
+    );
+    add(
+        "arena.scope",
+        vec!["b"],
+        vec![
+            (ParamMode::Mut, Type::Arena),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Mut, Type::Arena)],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        b(),
+        BuiltinFn::ArenaScope,
+        None,
+    );
+    add(
+        "arena.reset",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena)],
+        Type::Nil,
+        BuiltinFn::ArenaReset,
+        None,
+    );
+    add(
+        "arena.clear",
+        vec![],
+        vec![(ParamMode::Mut, Type::Arena)],
+        Type::Nil,
+        BuiltinFn::ArenaClear,
+        None,
+    );
+    add(
+        "arena.bytes_used",
+        vec![],
+        vec![(ParamMode::Ref, Type::Arena)],
+        Type::Int,
+        BuiltinFn::ArenaBytesUsed,
+        None,
+    );
+    add(
+        "arena.bytes_allocated",
+        vec![],
+        vec![(ParamMode::Ref, Type::Arena)],
+        Type::Int,
+        BuiltinFn::ArenaBytesAllocated,
+        None,
+    );
+    add(
+        "arena.chunk_count",
+        vec![],
+        vec![(ParamMode::Ref, Type::Arena)],
+        Type::Int,
+        BuiltinFn::ArenaChunkCount,
         None,
     );
 
@@ -1726,6 +2115,7 @@ struct Checker<'a> {
     clone_checks: Vec<(Type, Span)>,
     chan_elem_checks: Vec<(Type, Span)>,
     mutex_elem_checks: Vec<(Type, Span)>,
+    arena_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
     no_view_checks: Vec<(Type, Span, &'static str)>,
     int_lit_checks: Vec<(Type, i128, Span)>,
@@ -1901,6 +2291,7 @@ impl<'a> Checker<'a> {
         self.clone_checks.clear();
         self.chan_elem_checks.clear();
         self.mutex_elem_checks.clear();
+        self.arena_elem_checks.clear();
         self.scope_escape_checks.clear();
         self.no_view_checks.clear();
         self.int_lit_checks.clear();
@@ -2061,6 +2452,15 @@ impl<'a> Checker<'a> {
                     span,
                 ));
             }
+            if self.env.contains_arena(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot `clone` value of type `{}` containing `Arena`; arenas represent unique allocation regions",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
         }
 
         for (ty, span) in self.chan_elem_checks.clone() {
@@ -2082,6 +2482,19 @@ impl<'a> Checker<'a> {
                 return Err(Diagnostic::new(
                     format!(
                         "`Mutex` cannot hold values of type `{}` containing `Thread`",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.arena_elem_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if self.env.contains_thread(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Arena` cannot hold values of type `{}` containing `Thread`",
                         resolved.display()
                     ),
                     span,
@@ -2990,6 +3403,14 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&expected_handle, &idx_t.ty, idx_t.span)?;
                 Ok((idx_t, None, IndexKind::Pool, *elem))
             }
+            Type::Arena => {
+                let idx_t = self.check_expr(index)?;
+                let elem = self.unifier.fresh_var();
+                let expected_ref = Type::ArenaRef(Box::new(elem.clone()));
+                self.unifier.unify(&expected_ref, &idx_t.ty, idx_t.span)?;
+                let resolved_elem = self.unifier.resolve(&elem);
+                Ok((idx_t, None, IndexKind::Arena, resolved_elem))
+            }
             other => Err(Diagnostic::new(
                 format!("cannot index into value of type `{}`", other.display()),
                 span,
@@ -3613,6 +4034,10 @@ impl<'a> Checker<'a> {
                     Some(BuiltinFn::MapGet) => "map.get",
                     Some(BuiltinFn::SliceGet) => "slice.get",
                     Some(BuiltinFn::PoolGet) => "pool.get",
+                    Some(BuiltinFn::ArenaGet) => "arena.get",
+                    Some(BuiltinFn::ArenaAllocRepeat) => "arena.alloc_repeat",
+                    Some(BuiltinFn::ArenaTryAllocRepeat) => "arena.try_alloc_repeat",
+                    Some(BuiltinFn::ArenaSliceGet) => "arena.slice_get",
                     Some(BuiltinFn::MutexGet) => "mutex.get",
                     _ => "vec.get",
                 };
@@ -3630,6 +4055,7 @@ impl<'a> Checker<'a> {
                 Some(BuiltinFn::Clone) => "clone",
                 Some(BuiltinFn::MemSwap) => "mem.swap",
                 Some(BuiltinFn::MemReplace) => "mem.replace",
+                Some(BuiltinFn::ArenaScope) => "arena.scope",
                 Some(_) => "container or slice operation",
             };
             for tv in inst_vars {
@@ -3640,12 +4066,15 @@ impl<'a> Checker<'a> {
             sig.builtin,
             Some(
                 BuiltinFn::MapNew
+                    | BuiltinFn::MapWithCapacity
                     | BuiltinFn::MapSet
                     | BuiltinFn::MapHas
                     | BuiltinFn::MapGet
                     | BuiltinFn::MapGetClone
                     | BuiltinFn::MapRemove
+                    | BuiltinFn::MapClear
                     | BuiltinFn::MapLen
+                    | BuiltinFn::MapIsEmpty
                     | BuiltinFn::MapKeys
             )
         ) {
@@ -3655,10 +4084,43 @@ impl<'a> Checker<'a> {
         }
         if matches!(
             sig.builtin,
-            Some(BuiltinFn::Clone | BuiltinFn::PoolGetClone)
+            Some(
+                BuiltinFn::Clone
+                    | BuiltinFn::PoolGetClone
+                    | BuiltinFn::VecGetClone
+                    | BuiltinFn::MutexGetClone
+                    | BuiltinFn::SliceGetClone
+                    | BuiltinFn::SliceToVec
+                    | BuiltinFn::ArenaGetClone
+                    | BuiltinFn::ArenaSliceGetClone
+                    | BuiltinFn::ArenaAllocSlice
+                    | BuiltinFn::ArenaTryAllocSlice
+            )
         ) {
             if let Some(ty) = inst_vars.first() {
                 self.clone_checks.push((ty.clone(), span));
+            }
+        }
+        if matches!(sig.builtin, Some(BuiltinFn::MapGetClone)) {
+            if let Some(ty) = inst_vars.get(1) {
+                self.clone_checks.push((ty.clone(), span));
+            }
+        }
+        if matches!(
+            sig.builtin,
+            Some(
+                BuiltinFn::ArenaAlloc
+                    | BuiltinFn::ArenaTryAlloc
+                    | BuiltinFn::ArenaAllocSlice
+                    | BuiltinFn::ArenaTryAllocSlice
+                    | BuiltinFn::ArenaAllocRepeat
+                    | BuiltinFn::ArenaTryAllocRepeat
+                    | BuiltinFn::ArenaSet
+                    | BuiltinFn::ArenaSliceSet
+            )
+        ) {
+            if let Some(ety) = inst_vars.first() {
+                self.arena_elem_checks.push((ety.clone(), span));
             }
         }
         if matches!(
@@ -5747,6 +6209,8 @@ fn contains_unresolved_var(ty: &Type) -> bool {
         | Type::Box(inner)
         | Type::Pool(inner)
         | Type::Handle(inner)
+        | Type::ArenaRef(inner)
+        | Type::ArenaSlice(inner)
         | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => contains_unresolved_var(inner),

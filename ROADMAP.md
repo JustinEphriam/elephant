@@ -54,8 +54,8 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 - [ ] **First-class C FFI (`extern fn`)**
   - `extern fn` bindings with C header includes and linker flags (`-lsqlite3`, `-lraylib`, `-lz`, etc.) to tap the C library ecosystem directly.
 
-- [ ] **Explicit `Arena` / bump allocator**
-  - `arena.new()`, `arena.reset()` / region-scoped bump allocation for allocation-heavy CPU workloads (especially AST/IR allocation in a self-hosted compiler).
+- [x] **Explicit `Arena` / bump allocator**
+  - Unified bump, stack (`arena.mark` / `arena.rewind` / `arena.scope`), and fixed-budget (`arena.fixed` + `try_alloc*`) `Arena` allocator with `Copy` generation-checked `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` handles, `a[r]` place indexing, zero-copy `arena.str`/`arena.slice` views, automatic `Move` drops, and reusable container buffers (`vec.clear`/`reserve`/`capacity`, `str.clear`/`reserve`/`capacity`, `map.with_capacity`/`clear`).
 - [x] **Generational `Pool(a)` / `SlotMap(a)`**
   - Typed `Copy` generational `Handle(a)` values backed by contiguous `Pool(a)` storage for graphs, parent-linked trees, caches, and entity systems without `Rc`/`Arc` or cycles.
 - [x] **Owned `Mutex(a)`**

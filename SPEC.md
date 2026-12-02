@@ -55,6 +55,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
 - `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, `Handle(a)`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, `Pool`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Mutex`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
 - `Pool(a)`: owned generational slot-map container providing stable `Copy` `Handle(a)` references to contiguous storage (breaking cycles in graphs and parent-linked trees with O(1) lookup, reuse, and stale-handle detection).
+- `Arena`: owned bump / stack / fixed-budget region allocator providing `Copy` `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` handles with O(1) bulk `reset`/`clear`/`rewind`, scoped `arena.scope`, automatic `Move` element drops, and generation-checked stale-handle detection (cannot be cloned or compared with `==`).
 - `Mutex(a)`: owned mutex-guarded synchronization container providing scoped exclusive lock access via `mutex.with` / `mutex.try_with` (`clone(&m)` shares the underlying mutex-guarded value safely across threads via reference counting). Cannot hold `Thread` values or second-class views.
 - `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
 - `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
@@ -94,10 +95,10 @@ pub type Tree(a) {
 - Direct recursive cycles without `Box(...)` (e.g., `type Bad { Bad(Bad) }`) are rejected at compile time.
 
 ### 2.5 `Copy` vs `Move`
-- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)` is always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and does not trigger recursive ADT size cycle errors (`Option(Handle(Node))` is valid inside `Node`).
-- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `Mutex(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+- **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, `ArenaMark`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` are always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and do not trigger recursive ADT size cycle errors (`Option(Handle(Node))` and `ArenaRef(Expr)` are valid inside recursive types).
+- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `Arena`, `Mutex(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
 
-- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
+- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
@@ -106,7 +107,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
 - **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy).
-- **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), `m[&k]`, and `p[h]` (generational `Handle(a)`) perform bounds/key/generation-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, `p[h] = x`, container place borrows (`&v[i]`, `mut v[i]`, `&p[h]`, `mut p[h]`), and `case &m[&k]` / `case &p[h]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
+- **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), `m[&k]`, `p[h]` (generational `Handle(a)`), and `a[r]` (generation-checked `ArenaRef(a)`) perform bounds/key/generation-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, `p[h] = x`, `a[r] = x`, container place borrows (`&v[i]`, `mut v[i]`, `&p[h]`, `mut p[h]`, `&a[r]`, `mut a[r]`), and `case &m[&k]` / `case &p[h]` / `case &a[r]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
 
 ---
 
@@ -262,6 +263,10 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `vec.get_clone(v: &Vec(a), idx: Int) -> Option(a)` *(works for any `a`)*
   - `vec.set(v: mut Vec(a), idx: Int, item: a) -> Nil`
+  - `vec.clear(v: mut Vec(a)) -> Nil` *(drops elements while retaining allocated buffer capacity)*
+  - `vec.reserve(v: mut Vec(a), additional: Int) -> Nil`
+  - `vec.capacity(v: &Vec(a)) -> Int`
+  - `vec.is_empty(v: &Vec(a)) -> Bool`
   - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
   - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
   - `vec.sort_by(v: mut Vec(a), cmp: fn(&a, &a) -> Int) -> Nil` *(in-place sort; negative `< 0` orders first)*
@@ -281,12 +286,15 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `slice.to_vec(s: Slice(a)) -> Vec(a)` *(clones elements into a new owned `Vec(a)`)*
 - **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types)*
   - `map.new() -> Map(k, v)`
+  - `map.with_capacity(cap: Int) -> Map(k, v)`
   - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`
   - `map.has(m: &Map(k, v), key: &k) -> Bool`
   - `map.get(m: &Map(k, v), key: &k) -> Option(v)` *(requires `v` to be `Copy`)*
   - `map.get_clone(m: &Map(k, v), key: &k) -> Option(v)` *(works for any `v`)*
   - `map.remove(m: mut Map(k, v), key: &k) -> Option(v)`
+  - `map.clear(m: mut Map(k, v)) -> Nil` *(drops entries while retaining table capacity)*
   - `map.len(m: &Map(k, v)) -> Int`
+  - `map.is_empty(m: &Map(k, v)) -> Bool`
   - `map.keys(m: &Map(k, v)) -> Vec(k)`
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
@@ -301,6 +309,37 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `pool.is_empty(p: &Pool(a)) -> Bool`
   - `pool.handles(p: &Pool(a)) -> Vec(Handle(a))`
   - `pool.clear(p: mut Pool(a)) -> Nil`
+- **Arenas (`arena`)**:
+  - `arena.new() -> Arena` *(growable bump arena with 64 KiB default slab size)*
+  - `arena.with_capacity(bytes: Int) -> Arena` *(growable arena pre-sized to `bytes`)*
+  - `arena.fixed(bytes: Int) -> Arena` *(fixed-budget zero-growth arena of `bytes`)*
+  - `arena.alloc(a: mut Arena, val: a) -> ArenaRef(a)`
+  - `arena.try_alloc(a: mut Arena, val: a) -> Option(ArenaRef(a))` *(returns `None` and drops `val` if fixed capacity is exceeded)*
+  - `arena.get(a: &Arena, r: ArenaRef(a)) -> Option(a)` *(requires `a` to be `Copy`)*
+  - `arena.get_clone(a: &Arena, r: ArenaRef(a)) -> Option(a)` *(works for any `a`)*
+  - `arena.set(a: mut Arena, r: ArenaRef(a), val: a) -> Bool` *(returns `False` and drops `val` if `r` is stale)*
+  - `arena.contains(a: &Arena, r: ArenaRef(a)) -> Bool`
+  - `arena.alloc_slice(a: mut Arena, xs: Slice(a)) -> ArenaSlice(a)` *(accepts `&Vec`/`&[T; N]` coercions)*
+  - `arena.try_alloc_slice(a: mut Arena, xs: Slice(a)) -> Option(ArenaSlice(a))`
+  - `arena.alloc_repeat(a: mut Arena, val: a, len: Int) -> ArenaSlice(a)` *(requires `a` to be `Copy`)*
+  - `arena.try_alloc_repeat(a: mut Arena, val: a, len: Int) -> Option(ArenaSlice(a))` *(requires `a` to be `Copy`)*
+  - `arena.slice(a: &Arena, s: ArenaSlice(a)) -> Slice(a)` *(zero-copy view; freezes `a` while live)*
+  - `arena.slice_len(a: &Arena, s: ArenaSlice(a)) -> Int`
+  - `arena.slice_get(a: &Arena, s: ArenaSlice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
+  - `arena.slice_get_clone(a: &Arena, s: ArenaSlice(a), idx: Int) -> Option(a)`
+  - `arena.slice_set(a: mut Arena, s: ArenaSlice(a), idx: Int, val: a) -> Bool` *(returns `False` and drops `val` if `s` is stale or `idx` is out of bounds)*
+  - `arena.alloc_str(a: mut Arena, s: StrView) -> ArenaStr` *(accepts `"lit"` / `&String` coercions)*
+  - `arena.try_alloc_str(a: mut Arena, s: StrView) -> Option(ArenaStr)`
+  - `arena.concat_str(a: mut Arena, left: StrView, right: StrView) -> ArenaStr`
+  - `arena.str(a: &Arena, s: ArenaStr) -> StrView` *(zero-copy view; freezes `a` while live)*
+  - `arena.mark(a: mut Arena) -> ArenaMark`
+  - `arena.rewind(a: mut Arena, mark: ArenaMark) -> Nil` *(runs Move drops back to `mark`, reclaims bump offset, and invalidates inner scope handles)*
+  - `arena.scope(a: mut Arena, f: fn(mut Arena) -> b) -> b` *(marks `a`, runs `f`, rewinds `a`, and returns `b`)*
+  - `arena.reset(a: mut Arena) -> Nil` *(runs Move drops and resets offsets while keeping allocated slabs warm)*
+  - `arena.clear(a: mut Arena) -> Nil` *(runs Move drops, resets offsets, and releases overflow slabs beyond the first chunk)*
+  - `arena.bytes_used(a: &Arena) -> Int`
+  - `arena.bytes_allocated(a: &Arena) -> Int`
+  - `arena.chunk_count(a: &Arena) -> Int`
 - **Boxes (`box`)**:
   - `box.new(val: a) -> Box(a)`
   - `box.unbox(b: Box(a)) -> a`
@@ -323,6 +362,9 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.as_view(s: &String) -> StrView`
   - `str.view(s: StrView, start: Int, end: Int) -> StrView`
   - `str.to_string(s: StrView) -> String`
+  - `str.clear(s: mut String) -> Nil` *(clears length to `0` while keeping allocated capacity)*
+  - `str.reserve(s: mut String, additional: Int) -> Nil`
+  - `str.capacity(s: &String) -> Int`
 - **Bitwise operations (`bit`)**:
   - `bit.and(a: T, b: T) -> T` *(for any integer type `T`)*
   - `bit.or(a: T, b: T) -> T` *(for any integer type `T`)*

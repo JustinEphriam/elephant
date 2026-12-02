@@ -439,6 +439,40 @@ static inline ElString el_string_with_capacity(int64_t cap) {
     return out;
 }
 
+static inline ElNil el_string_clear(ElString* s) {
+    s->len = 0;
+    if (s->data) s->data[0] = '\0';
+    return el_nil();
+}
+
+static inline ElNil el_string_reserve(ElString* s, int64_t additional) {
+    if (additional <= 0) return el_nil();
+    size_t add = (size_t)additional;
+    if (add > SIZE_MAX - s->len - 1) el_panic("out of memory");
+    size_t needed = s->len + add + 1;
+    if (needed > s->cap) {
+        size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        bool had_data = s->data != NULL;
+        char* buf = (char*)realloc(s->data, new_cap);
+        if (!buf) el_panic("out of memory");
+        if (!had_data) buf[0] = '\0';
+        s->data = buf;
+        s->cap = new_cap;
+    }
+    return el_nil();
+}
+
+static inline int64_t el_string_capacity(const ElString* s) {
+    return s->cap > 0 ? (int64_t)(s->cap - 1) : 0;
+}
+
 static inline bool el_fs_is_real_dir(const ElString* path) {
     const char* p = path->data ? path->data : "";
     struct stat st;
@@ -841,6 +875,454 @@ static inline void el_str_view_debug_into(ElString* out, const ElStrView* v) {
 static inline ElString el_str_view_debug(const ElStrView* v) {
     ElString out = { NULL, 0, 0 };
     el_str_view_debug_into(&out, v);
+    return out;
+}
+
+typedef struct {
+    uint8_t* data;
+    size_t used;
+    size_t cap;
+} ElArenaChunk;
+
+typedef struct {
+    void (*drop_fn)(void*);
+    void* ptr;
+    size_t count;
+    size_t stride;
+} ElArenaDrop;
+
+typedef struct {
+    size_t chunk_idx;
+    size_t chunk_used;
+    size_t drop_len;
+    size_t bytes_used;
+} ElArenaCheckpoint;
+
+typedef struct {
+    ElArenaChunk* chunks;
+    size_t chunk_len;
+    size_t chunk_cap;
+    size_t cur_chunk;
+    ElArenaDrop* drops;
+    size_t drop_len;
+    size_t drop_cap;
+    ElArenaCheckpoint* checkpoints;
+    size_t cp_len;
+    size_t cp_cap;
+    uint64_t* scope_gens;
+    uint32_t depth;
+    uint32_t scope_gen_cap;
+    uint64_t id;
+    uint64_t next_gen;
+    uint32_t next_seq;
+    size_t default_chunk_cap;
+    size_t bytes_used;
+    size_t bytes_allocated;
+    bool fixed;
+} ElArena;
+
+typedef struct {
+    const char* ptr;
+    int64_t len;
+    uint64_t arena_id;
+    uint64_t gen;
+    uint32_t depth;
+    uint32_t seq;
+} ElArenaStr;
+
+typedef struct {
+    uint64_t arena_id;
+    uint64_t gen;
+    uint32_t depth;
+} ElArenaMark;
+
+static pthread_mutex_t el_arena_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t el_arena_id_counter = 0;
+
+static inline uint64_t el_arena_next_id(void) {
+    pthread_mutex_lock(&el_arena_id_mu);
+    uint64_t id = ++el_arena_id_counter;
+    pthread_mutex_unlock(&el_arena_id_mu);
+    return id;
+}
+
+static inline size_t el_arena_align_up(size_t n, size_t align) {
+    if (align <= 1) return n;
+    size_t rem = n % align;
+    if (rem == 0) return n;
+    size_t add = align - rem;
+    if (n > SIZE_MAX - add) return SIZE_MAX;
+    return n + add;
+}
+
+static inline bool el_arena_is_valid_scope(
+    const ElArena* a,
+    uint64_t arena_id,
+    uint64_t gen,
+    uint32_t depth
+) {
+    return a && a->id != 0 && arena_id == a->id && depth <= a->depth && a->scope_gens && a->scope_gens[depth] == gen;
+}
+
+static inline void el_arena_run_drops(ElArena* a, size_t target_len) {
+    while (a->drop_len > target_len) {
+        ElArenaDrop d = a->drops[a->drop_len - 1];
+        a->drop_len--;
+        for (size_t k = d.count; k > 0; k--) {
+            d.drop_fn((uint8_t*)d.ptr + (k - 1) * d.stride);
+        }
+    }
+}
+
+static inline void el_arena_register_drop(
+    ElArena* a,
+    void (*drop_fn)(void*),
+    void* ptr,
+    size_t count,
+    size_t stride
+) {
+    if (count == 0) return;
+    if (a->drop_len == a->drop_cap) {
+        size_t new_cap = a->drop_cap == 0 ? 16 : a->drop_cap * 2;
+        ElArenaDrop* nd = (ElArenaDrop*)realloc(a->drops, sizeof(ElArenaDrop) * new_cap);
+        if (!nd) el_panic("out of memory");
+        a->drops = nd;
+        a->drop_cap = new_cap;
+    }
+    a->drops[a->drop_len++] = (ElArenaDrop){ drop_fn, ptr, count, stride };
+}
+
+static inline void el_arena_push_chunk(ElArena* a, size_t cap) {
+    uint8_t* data = cap > 0 ? (uint8_t*)malloc(cap) : NULL;
+    if (cap > 0 && !data) el_panic("out of memory");
+    if (a->chunk_len == a->chunk_cap) {
+        size_t new_cap = a->chunk_cap == 0 ? 4 : a->chunk_cap * 2;
+        ElArenaChunk* nc = (ElArenaChunk*)realloc(a->chunks, sizeof(ElArenaChunk) * new_cap);
+        if (!nc) el_panic("out of memory");
+        a->chunks = nc;
+        a->chunk_cap = new_cap;
+    }
+    a->chunks[a->chunk_len++] = (ElArenaChunk){ data, 0, cap };
+    a->bytes_allocated += cap;
+}
+
+static inline ElArena el_arena_init_base(size_t default_cap, bool fixed) {
+    ElArena a;
+    memset(&a, 0, sizeof(a));
+    a.scope_gen_cap = 16;
+    a.scope_gens = (uint64_t*)calloc(a.scope_gen_cap, sizeof(uint64_t));
+    if (!a.scope_gens) el_panic("out of memory");
+    a.scope_gens[0] = 1;
+    a.depth = 0;
+    a.id = el_arena_next_id();
+    a.next_gen = 1;
+    a.next_seq = 0;
+    a.default_chunk_cap = default_cap;
+    a.fixed = fixed;
+    return a;
+}
+
+static inline ElArena el_arena_new(void) {
+    return el_arena_init_base(65536, false);
+}
+
+static inline ElArena el_arena_with_capacity(int64_t bytes) {
+    if (bytes < 0) el_panic("arena.with_capacity negative size");
+    if (bytes == 0) return el_arena_init_base(65536, false);
+    ElArena a = el_arena_init_base((size_t)bytes, false);
+    el_arena_push_chunk(&a, (size_t)bytes);
+    return a;
+}
+
+static inline ElArena el_arena_fixed(int64_t bytes) {
+    if (bytes < 0) el_panic("arena.fixed negative size");
+    ElArena a = el_arena_init_base((size_t)bytes, true);
+    el_arena_push_chunk(&a, (size_t)bytes);
+    return a;
+}
+
+static inline void* el_arena_try_alloc_raw(ElArena* a, size_t size, size_t align) {
+    if (!a || a->id == 0 || size == 0) return NULL;
+    if (align == 0) align = 1;
+    if (a->chunk_len == 0) {
+        if (a->fixed) return NULL;
+        size_t cap = size > a->default_chunk_cap ? size : a->default_chunk_cap;
+        el_arena_push_chunk(a, cap);
+        a->cur_chunk = 0;
+    }
+    ElArenaChunk* c = &a->chunks[a->cur_chunk];
+    size_t off = el_arena_align_up(c->used, align);
+    if (off != SIZE_MAX && off <= c->cap && size <= c->cap - off) {
+        void* p = c->data + off;
+        size_t delta = (off + size) - c->used;
+        c->used = off + size;
+        a->bytes_used += delta;
+        return p;
+    }
+    if (a->fixed) return NULL;
+    while (a->cur_chunk + 1 < a->chunk_len) {
+        a->cur_chunk++;
+        ElArenaChunk* wc = &a->chunks[a->cur_chunk];
+        size_t woff = el_arena_align_up(wc->used, align);
+        if (woff != SIZE_MAX && woff <= wc->cap && size <= wc->cap - woff) {
+            void* p = wc->data + woff;
+            size_t delta = (woff + size) - wc->used;
+            wc->used = woff + size;
+            a->bytes_used += delta;
+            return p;
+        }
+    }
+    size_t prev_cap = a->chunks[a->chunk_len - 1].cap;
+    size_t new_cap = prev_cap < SIZE_MAX / 2 ? prev_cap * 2 : SIZE_MAX;
+    if (new_cap < a->default_chunk_cap) new_cap = a->default_chunk_cap;
+    if (new_cap < size) new_cap = size;
+    el_arena_push_chunk(a, new_cap);
+    a->cur_chunk = a->chunk_len - 1;
+    ElArenaChunk* nc = &a->chunks[a->cur_chunk];
+    nc->used = size;
+    a->bytes_used += size;
+    return nc->data;
+}
+
+static inline void* el_arena_alloc_raw(ElArena* a, size_t size, size_t align) {
+    if (size == 0) return NULL;
+    void* p = el_arena_try_alloc_raw(a, size, align);
+    if (!p) el_panic("arena out of memory (fixed capacity exceeded)");
+    return p;
+}
+
+static inline void el_arena_drop(ElArena* a) {
+    if (!a || a->id == 0) return;
+    el_arena_run_drops(a, 0);
+    for (size_t i = 0; i < a->chunk_len; i++) {
+        free(a->chunks[i].data);
+    }
+    free(a->chunks);
+    free(a->drops);
+    free(a->checkpoints);
+    free(a->scope_gens);
+    memset(a, 0, sizeof(*a));
+}
+
+static inline ElArena el_arena_clone(const ElArena* a) {
+    (void)a;
+    el_panic("cannot clone Arena");
+    ElArena z;
+    memset(&z, 0, sizeof(z));
+    return z;
+}
+
+static inline ElArenaMark el_arena_mark(ElArena* a) {
+    if (!a || a->id == 0) el_panic("invalid arena");
+    if (a->cp_len == a->cp_cap) {
+        size_t new_cap = a->cp_cap == 0 ? 8 : a->cp_cap * 2;
+        ElArenaCheckpoint* ncp = (ElArenaCheckpoint*)realloc(
+            a->checkpoints,
+            sizeof(ElArenaCheckpoint) * new_cap
+        );
+        if (!ncp) el_panic("out of memory");
+        a->checkpoints = ncp;
+        a->cp_cap = new_cap;
+    }
+    size_t cur_used = a->chunk_len > 0 ? a->chunks[a->cur_chunk].used : 0;
+    a->checkpoints[a->cp_len++] = (ElArenaCheckpoint){
+        a->cur_chunk,
+        cur_used,
+        a->drop_len,
+        a->bytes_used
+    };
+    a->depth++;
+    if (a->depth >= a->scope_gen_cap) {
+        uint32_t new_cap = a->scope_gen_cap * 2;
+        uint64_t* ng = (uint64_t*)realloc(a->scope_gens, sizeof(uint64_t) * new_cap);
+        if (!ng) el_panic("out of memory");
+        a->scope_gens = ng;
+        a->scope_gen_cap = new_cap;
+    }
+    uint64_t g = ++a->next_gen;
+    a->scope_gens[a->depth] = g;
+    return (ElArenaMark){ a->id, g, a->depth };
+}
+
+static inline ElNil el_arena_rewind(ElArena* a, ElArenaMark mark) {
+    if (mark.depth == 0 || !el_arena_is_valid_scope(a, mark.arena_id, mark.gen, mark.depth)) {
+        el_panic("stale or invalid arena mark");
+    }
+    ElArenaCheckpoint cp = a->checkpoints[mark.depth - 1];
+    el_arena_run_drops(a, cp.drop_len);
+    for (size_t k = cp.chunk_idx + 1; k <= a->cur_chunk && k < a->chunk_len; k++) {
+        a->chunks[k].used = 0;
+    }
+    if (cp.chunk_idx < a->chunk_len) {
+        a->chunks[cp.chunk_idx].used = cp.chunk_used;
+    }
+    a->cur_chunk = cp.chunk_idx;
+    a->bytes_used = cp.bytes_used;
+    a->cp_len = (size_t)(mark.depth - 1);
+    a->depth = mark.depth - 1;
+    return el_nil();
+}
+
+static inline ElNil el_arena_reset(ElArena* a) {
+    if (!a || a->id == 0) el_panic("invalid arena");
+    el_arena_run_drops(a, 0);
+    for (size_t i = 0; i < a->chunk_len; i++) {
+        a->chunks[i].used = 0;
+    }
+    a->cur_chunk = 0;
+    a->bytes_used = 0;
+    a->cp_len = 0;
+    a->depth = 0;
+    a->scope_gens[0] = ++a->next_gen;
+    return el_nil();
+}
+
+static inline ElNil el_arena_clear(ElArena* a) {
+    if (!a || a->id == 0) el_panic("invalid arena");
+    el_arena_run_drops(a, 0);
+    if (!a->fixed && a->chunk_len > 1) {
+        for (size_t i = 1; i < a->chunk_len; i++) {
+            free(a->chunks[i].data);
+        }
+        a->chunk_len = 1;
+        a->bytes_allocated = a->chunks[0].cap;
+    }
+    if (a->chunk_len > 0) {
+        a->chunks[0].used = 0;
+    }
+    a->cur_chunk = 0;
+    a->bytes_used = 0;
+    a->cp_len = 0;
+    a->depth = 0;
+    a->scope_gens[0] = ++a->next_gen;
+    return el_nil();
+}
+
+static inline int64_t el_arena_bytes_used(const ElArena* a) {
+    return a ? (int64_t)a->bytes_used : 0;
+}
+
+static inline int64_t el_arena_bytes_allocated(const ElArena* a) {
+    return a ? (int64_t)a->bytes_allocated : 0;
+}
+
+static inline int64_t el_arena_chunk_count(const ElArena* a) {
+    return a ? (int64_t)a->chunk_len : 0;
+}
+
+static inline bool el_arena_try_alloc_str_raw(ElArena* a, ElStrView s, ElArenaStr* out) {
+    if (!a || a->id == 0) return false;
+    if (s.len <= 0) {
+        *out = (ElArenaStr){ "", 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
+        return true;
+    }
+    size_t len = (size_t)s.len;
+    char* dst = (char*)el_arena_try_alloc_raw(a, len + 1, 1);
+    if (!dst) return false;
+    if (s.data) memcpy(dst, s.data, len);
+    dst[len] = '\0';
+    *out = (ElArenaStr){ dst, s.len, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
+    return true;
+}
+
+static inline ElArenaStr el_arena_alloc_str(ElArena* a, ElStrView s) {
+    ElArenaStr out;
+    if (!el_arena_try_alloc_str_raw(a, s, &out)) {
+        el_panic("arena out of memory (fixed capacity exceeded)");
+    }
+    return out;
+}
+
+static inline ElArenaStr el_arena_concat_str(ElArena* a, ElStrView left, ElStrView right) {
+    if (!a || a->id == 0) el_panic("invalid arena");
+    size_t llen = left.len > 0 ? (size_t)left.len : 0;
+    size_t rlen = right.len > 0 ? (size_t)right.len : 0;
+    if (llen > (size_t)INT64_MAX - rlen - 1) el_panic("out of memory");
+    size_t total = llen + rlen;
+    if (total == 0) {
+        return (ElArenaStr){ "", 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
+    }
+    char* dst = (char*)el_arena_alloc_raw(a, total + 1, 1);
+    if (llen > 0 && left.data) memcpy(dst, left.data, llen);
+    if (rlen > 0 && right.data) memcpy(dst + llen, right.data, rlen);
+    dst[total] = '\0';
+    return (ElArenaStr){ dst, (int64_t)total, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
+}
+
+static inline ElStrView el_arena_str_view(const ElArena* a, ElArenaStr s) {
+    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth)) {
+        el_panic("stale or invalid arena string");
+    }
+    return (ElStrView){ s.len > 0 ? s.ptr : NULL, s.len };
+}
+
+static inline void el_arena_debug_into(ElString* out, const ElArena* a) {
+    (void)a;
+    el_string_push_cstr(out, "<Arena>");
+}
+
+static inline ElString el_arena_debug(const ElArena* a) {
+    ElString out = { NULL, 0, 0 };
+    el_arena_debug_into(&out, a);
+    return out;
+}
+
+static inline bool el_arena_str_eq(const ElArenaStr* a, const ElArenaStr* b) {
+    bool same_buf = a->len == 0 ? b->len == 0 : (a->len == b->len && a->ptr == b->ptr);
+    return same_buf && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;
+}
+
+static inline uint64_t el_arena_str_hash(const ElArenaStr* s) {
+    uint64_t h = el_u64_hash(s->len == 0 ? 0ULL : (uint64_t)(uintptr_t)s->ptr);
+    h = el_hash_combine(h, el_int_hash(s->len));
+    h = el_hash_combine(h, el_u64_hash(s->arena_id));
+    h = el_hash_combine(h, el_u64_hash(s->gen));
+    return el_hash_combine(h, el_u64_hash((uint64_t)s->depth));
+}
+
+static inline void el_arena_str_debug_into(ElString* out, const ElArenaStr* s) {
+    if (!s) {
+        el_string_push_cstr(out, "ArenaStr(0:0)");
+        return;
+    }
+    el_string_push_cstr(out, "ArenaStr(");
+    el_debug_append_u64(out, (uint64_t)s->seq);
+    el_string_push_cstr(out, ":");
+    el_debug_append_u64(out, s->gen);
+    el_string_push_cstr(out, ")");
+}
+
+static inline ElString el_arena_str_debug(const ElArenaStr* s) {
+    ElString out = { NULL, 0, 0 };
+    el_arena_str_debug_into(&out, s);
+    return out;
+}
+
+static inline bool el_arena_mark_eq(const ElArenaMark* a, const ElArenaMark* b) {
+    return a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;
+}
+
+static inline uint64_t el_arena_mark_hash(const ElArenaMark* m) {
+    uint64_t h = el_u64_hash(m->arena_id);
+    h = el_hash_combine(h, el_u64_hash(m->gen));
+    return el_hash_combine(h, el_u64_hash((uint64_t)m->depth));
+}
+
+static inline void el_arena_mark_debug_into(ElString* out, const ElArenaMark* m) {
+    if (!m) {
+        el_string_push_cstr(out, "ArenaMark(0:0)");
+        return;
+    }
+    el_string_push_cstr(out, "ArenaMark(");
+    el_debug_append_u64(out, (uint64_t)m->depth);
+    el_string_push_cstr(out, ":");
+    el_debug_append_u64(out, m->gen);
+    el_string_push_cstr(out, ")");
+}
+
+static inline ElString el_arena_mark_debug(const ElArenaMark* m) {
+    ElString out = { NULL, 0, 0 };
+    el_arena_mark_debug_into(&out, m);
     return out;
 }
 

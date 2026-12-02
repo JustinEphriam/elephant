@@ -30,6 +30,11 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     Pool(Box<Type>),
     Handle(Box<Type>),
+    Arena,
+    ArenaRef(Box<Type>),
+    ArenaSlice(Box<Type>),
+    ArenaStr,
+    ArenaMark,
     Mutex(Box<Type>),
     Thread(Box<Type>),
     Chan(Box<Type>),
@@ -68,6 +73,11 @@ impl Type {
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
             Type::Pool(inner) => format!("Pool({})", inner.display()),
             Type::Handle(inner) => format!("Handle({})", inner.display()),
+            Type::Arena => "Arena".into(),
+            Type::ArenaRef(inner) => format!("ArenaRef({})", inner.display()),
+            Type::ArenaSlice(inner) => format!("ArenaSlice({})", inner.display()),
+            Type::ArenaStr => "ArenaStr".into(),
+            Type::ArenaMark => "ArenaMark".into(),
             Type::Mutex(inner) => format!("Mutex({})", inner.display()),
             Type::Thread(inner) => format!("Thread({})", inner.display()),
             Type::Chan(inner) => format!("Chan({})", inner.display()),
@@ -184,6 +194,8 @@ impl Type {
             | Type::Box(inner)
             | Type::Pool(inner)
             | Type::Handle(inner)
+            | Type::ArenaRef(inner)
+            | Type::ArenaSlice(inner)
             | Type::Mutex(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => inner.contains_second_class(),
@@ -203,6 +215,9 @@ impl Type {
             | Type::Nil
             | Type::Never
             | Type::String
+            | Type::Arena
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::WaitGroup
             | Type::Param(_)
             | Type::Var(_) => false,
@@ -226,6 +241,9 @@ impl Type {
             | Type::Never
             | Type::String
             | Type::StrView
+            | Type::Arena
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::WaitGroup
             | Type::Var(_) => {
                 self.clone()
@@ -237,6 +255,8 @@ impl Type {
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
             Type::Pool(inner) => Type::Pool(Box::new(inner.substitute(map))),
             Type::Handle(inner) => Type::Handle(Box::new(inner.substitute(map))),
+            Type::ArenaRef(inner) => Type::ArenaRef(Box::new(inner.substitute(map))),
+            Type::ArenaSlice(inner) => Type::ArenaSlice(Box::new(inner.substitute(map))),
             Type::Mutex(inner) => Type::Mutex(Box::new(inner.substitute(map))),
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
             Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
@@ -402,11 +422,15 @@ impl TypeEnv {
             | Type::Nil
             | Type::Never
             | Type::String
-            | Type::Handle(_) => true,
+            | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
+            | Type::ArenaStr
+            | Type::ArenaMark => true,
             Type::Float | Type::F32 | Type::StrView => !require_hash,
             Type::Param(_) => allow_params,
             Type::Var(_) => allow_vars,
-            Type::Thread(_) | Type::Chan(_) | Type::Mutex(_) | Type::WaitGroup | Type::Fn { .. } => false,
+            Type::Arena | Type::Thread(_) | Type::Chan(_) | Type::Mutex(_) | Type::WaitGroup | Type::Fn { .. } => false,
             Type::Slice(inner) => {
                 !require_hash
                     && self.supports_structural_inner(
@@ -478,7 +502,7 @@ impl TypeEnv {
             | Type::Chan(inner) => {
                 self.contains_thread_inner(inner, visiting)
             }
-            Type::Handle(_) => false,
+            Type::Handle(_) | Type::Arena | Type::ArenaRef(_) | Type::ArenaSlice(_) | Type::ArenaStr | Type::ArenaMark => false,
             Type::Map(k, v) => {
                 self.contains_thread_inner(k, visiting) || self.contains_thread_inner(v, visiting)
             }
@@ -499,6 +523,54 @@ impl TypeEnv {
                             v.fields.iter().any(|f| {
                                 let concrete = f.substitute(&sub);
                                 self.contains_thread_inner(&concrete, visiting)
+                            })
+                        });
+                    }
+                }
+                visiting.remove(name);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    pub fn contains_arena(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.contains_arena_inner(ty, &mut visiting)
+    }
+
+    fn contains_arena_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Arena => true,
+            Type::Vec(inner)
+            | Type::Slice(inner)
+            | Type::Array(inner, _)
+            | Type::Box(inner)
+            | Type::Pool(inner)
+            | Type::Mutex(inner)
+            | Type::Thread(inner)
+            | Type::Chan(inner) => self.contains_arena_inner(inner, visiting),
+            Type::Handle(_) | Type::ArenaRef(_) | Type::ArenaSlice(_) | Type::ArenaStr | Type::ArenaMark => false,
+            Type::Map(k, v) => {
+                self.contains_arena_inner(k, visiting) || self.contains_arena_inner(v, visiting)
+            }
+            Type::Adt { name, args } => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let mut found = args.iter().any(|a| self.contains_arena_inner(a, visiting));
+                if !found {
+                    if let Some(sig) = self.types.get(name) {
+                        let sub: HashMap<String, Type> = sig
+                            .type_params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        found = sig.variants.iter().any(|v| {
+                            v.fields.iter().any(|f| {
+                                let concrete = f.substitute(&sub);
+                                self.contains_arena_inner(&concrete, visiting)
                             })
                         });
                     }
@@ -572,6 +644,10 @@ impl TypeEnv {
             | Type::StrView
             | Type::Slice(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::Fn { .. } => true,
             Type::Array(inner, _) => self.is_copy_inner(inner, visiting),
             Type::String
@@ -579,6 +655,7 @@ impl TypeEnv {
             | Type::Box(_)
             | Type::Map(_, _)
             | Type::Pool(_)
+            | Type::Arena
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
@@ -652,6 +729,11 @@ impl TypeEnv {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::Arena
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_) => Ok(()),
@@ -698,6 +780,10 @@ pub enum BuiltinFn {
     VecGet,
     VecGetClone,
     VecSet,
+    VecClear,
+    VecReserve,
+    VecCapacity,
+    VecIsEmpty,
     VecSortBy,
     VecAsSlice,
     VecSlice,
@@ -722,6 +808,9 @@ pub enum BuiltinFn {
     StrAsView,
     StrView,
     StrToString,
+    StrClear,
+    StrReserve,
+    StrCapacity,
     SliceLen,
     SliceIsEmpty,
     SliceSub,
@@ -752,12 +841,15 @@ pub enum BuiltinFn {
     OsExec,
     OsExit,
     MapNew,
+    MapWithCapacity,
     MapSet,
     MapHas,
     MapGet,
     MapGetClone,
     MapRemove,
+    MapClear,
     MapLen,
+    MapIsEmpty,
     MapKeys,
     PoolNew,
     PoolWithCapacity,
@@ -771,6 +863,36 @@ pub enum BuiltinFn {
     PoolIsEmpty,
     PoolHandles,
     PoolClear,
+    ArenaNew,
+    ArenaWithCapacity,
+    ArenaFixed,
+    ArenaAlloc,
+    ArenaTryAlloc,
+    ArenaGet,
+    ArenaGetClone,
+    ArenaSet,
+    ArenaContains,
+    ArenaAllocSlice,
+    ArenaTryAllocSlice,
+    ArenaAllocRepeat,
+    ArenaTryAllocRepeat,
+    ArenaSlice,
+    ArenaSliceLen,
+    ArenaSliceGet,
+    ArenaSliceGetClone,
+    ArenaSliceSet,
+    ArenaAllocStr,
+    ArenaTryAllocStr,
+    ArenaConcatStr,
+    ArenaStr,
+    ArenaMark,
+    ArenaRewind,
+    ArenaScope,
+    ArenaReset,
+    ArenaClear,
+    ArenaBytesUsed,
+    ArenaBytesAllocated,
+    ArenaChunkCount,
     MutexNew,
     MutexWith,
     MutexTryWith,
@@ -921,6 +1043,7 @@ pub enum IndexKind {
     Slice,
     Map,
     Pool,
+    Arena,
     StringByte,
     StrViewByte,
 }

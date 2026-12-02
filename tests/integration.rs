@@ -5949,3 +5949,488 @@ pub fn main() -> Nil {
         "overlapping",
     );
 }
+
+#[test]
+fn arena_bump_ast_slices_strings_and_scopes_asan() {
+    let src = r#"
+type Expr {
+  Num(Int)
+  Add(ArenaRef(Expr), ArenaRef(Expr))
+  Block(ArenaSlice(Expr))
+}
+
+type Counter {
+  Counter(val: Int, label: String)
+}
+
+fn eval_expr_val(a: &Arena, e: &Expr) -> Int {
+  case e {
+    Num(n) -> n
+    Add(lhs, rhs) -> eval_expr(a, lhs) + eval_expr(a, rhs)
+    Block(stmts) -> {
+      let mut acc = 0
+      for child in arena.slice(a, stmts) {
+        acc += eval_expr_val(a, &child)
+      }
+      acc
+    }
+  }
+}
+
+fn eval_expr(a: &Arena, r: ArenaRef(Expr)) -> Int {
+  eval_expr_val(a, &a[r])
+}
+
+fn scratch_helper(a: mut Arena) -> Int {
+  let m = arena.mark(mut a)
+  defer arena.rewind(mut a, m)
+  let s = arena.alloc(mut a, "temp-early-return")
+  let len = str.len(arena.str(&a, arena.alloc_str(mut a, "early")))
+  if len == 5 {
+    return str.len(&a[s]) + len
+  }
+  0
+}
+
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  assert_eq(debug(&a), "<Arena>")
+  assert_eq(arena.bytes_used(&a), 0)
+  assert_eq(arena.chunk_count(&a), 0)
+
+  let n1 = arena.alloc(mut a, Num(10))
+  let n2 = arena.alloc(mut a, Num(20))
+  let n3 = arena.alloc(mut a, Num(12))
+  let add_n = arena.alloc(mut a, Add(n1, n2))
+  let list = [Num(5), Num(25)]
+  let blk = arena.alloc_slice(mut a, &list)
+  let bnode = arena.alloc(mut a, Block(blk))
+  let root = arena.alloc(mut a, Add(bnode, n3))
+
+  assert_eq(eval_expr(&a, add_n), 30)
+  assert_eq(eval_expr(&a, root), 42)
+  assert_eq(arena.contains(&a, root), True)
+  assert_eq(n1 == n1, True)
+  assert_ne(n1, n2)
+
+  let mut ref_scores: Map(ArenaRef(Expr), Int) = map.new()
+  map.set(mut ref_scores, n1, 100)
+  map.set(mut ref_scores, root, 420)
+  assert_eq(map.get(&ref_scores, &n1), Some(100))
+  assert_eq(map.get(&ref_scores, &root), Some(420))
+
+  let cr = arena.alloc(mut a, Counter(val: 5, label: "init"))
+  assert_eq(a[cr].val, 5)
+  a[cr].val += 10
+  a[cr].label = "updated"
+  assert_eq(a[cr].val, 15)
+  assert_eq(arena.get_clone(&a, cr), Some(Counter(val: 15, label: "updated")))
+  assert_eq(arena.set(mut a, cr, Counter(val: 99, label: "replaced")), True)
+  assert_eq(a[cr].val, 99)
+
+  let mut vs = vec.new()
+  vec.push(mut vs, "alpha")
+  vec.push(mut vs, "beta")
+  let sv = arena.alloc(mut a, vs)
+  vec.push(mut a[sv], "gamma")
+  assert_eq(vec.len(&a[sv]), 3)
+
+  let mut inner_arena = arena.with_capacity(64)
+  let _ = arena.alloc(mut inner_arena, "nested-arena-payload")
+  let nested_ref = arena.alloc(mut a, inner_arena)
+  let _ = arena.alloc(mut a[nested_ref], "second-payload")
+
+  let words = ["one", "two"]
+  let awords = arena.alloc_slice(mut a, &words)
+  assert_eq(arena.slice_len(&a, awords), 2)
+  assert_eq(arena.slice_get_clone(&a, awords, 0), Some("one"))
+  assert_eq(arena.slice_get_clone(&a, awords, 9), None)
+  assert_eq(arena.slice_set(mut a, awords, 1, "TWO"), True)
+  assert_eq(arena.slice_set(mut a, awords, 5, "leaked-if-not-dropped"), False)
+  let mut joined = ""
+  for w in arena.slice(&a, awords) {
+    str.push(mut joined, w)
+  }
+  assert_eq(joined, "oneTWO")
+
+  let rep = arena.alloc_repeat(mut a, 7, 4)
+  assert_eq(arena.slice_len(&a, rep), 4)
+  assert_eq(arena.slice_get(&a, rep, 2), Some(7))
+  assert_eq(arena.slice_set(mut a, rep, 2, 99), True)
+  assert_eq(arena.slice_get(&a, rep, 2), Some(99))
+
+  let s1 = arena.alloc_str(mut a, "hello ")
+  assert_eq(arena.str(&a, s1), "hello ")
+  let suffix = "arena"
+  let s2 = arena.concat_str(mut a, "hello ", &suffix)
+  assert_eq(arena.str(&a, s2), "hello arena")
+  let empty_s = arena.alloc_str(mut a, "")
+  assert_eq(arena.str(&a, empty_s), "")
+
+  let scoped_sum = arena.scope(mut a, fn(tmp) {
+    let local_s = arena.alloc(mut tmp, "scoped-string")
+    let local_n = arena.alloc(mut tmp, 100)
+    assert_eq(arena.contains(&tmp, root), True)
+    assert_eq(arena.contains(&tmp, local_n), True)
+    str.len(&tmp[local_s]) + tmp[local_n]
+  })
+  assert_eq(scoped_sum, 113)
+  assert_eq(arena.contains(&a, root), True)
+
+  let mk = arena.mark(mut a)
+  let inner_tmp = arena.alloc(mut a, "inside-mark")
+  assert_eq(arena.contains(&a, inner_tmp), True)
+  arena.rewind(mut a, mk)
+  assert_eq(arena.contains(&a, inner_tmp), False)
+  assert_eq(arena.contains(&a, root), True)
+  assert_eq(scratch_helper(mut a), 22)
+
+  let mut grow = arena.with_capacity(64)
+  for i in 0..<25 {
+    let _ = arena.alloc(mut grow, "chunk-item-{i}")
+  }
+  let chunks_after_grow = arena.chunk_count(&grow)
+  assert(chunks_after_grow > 1, "expected multi-chunk growth")
+  arena.reset(mut grow)
+  assert_eq(arena.bytes_used(&grow), 0)
+  assert_eq(arena.chunk_count(&grow), chunks_after_grow)
+  let _ = arena.alloc(mut grow, "warm-reuse")
+  assert_eq(arena.chunk_count(&grow), chunks_after_grow)
+  arena.clear(mut grow)
+  assert_eq(arena.bytes_used(&grow), 0)
+  assert_eq(arena.chunk_count(&grow), 1)
+
+  arena.reset(mut a)
+  assert_eq(arena.contains(&a, root), False)
+  assert_eq(arena.set(mut a, cr, Counter(val: 1, label: "stale-dropped")), False)
+  io.println("arena_bump_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "arena_bump.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "arena_bump.elph");
+    assert_eq!(out, "arena_bump_ok\n");
+}
+
+#[test]
+fn arena_fixed_budget_and_try_alloc_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut a = arena.fixed(48)
+  assert_eq(arena.bytes_allocated(&a), 48)
+  let r1 = arena.try_alloc(mut a, 111)
+  assert(r1 != None, "first alloc fits")
+  let s1 = arena.try_alloc_str(mut a, "abcd")
+  assert(s1 != None, "short str fits")
+  let empty_s = arena.try_alloc_str(mut a, "")
+  assert(empty_s != None, "empty str fits")
+  let fail_str = arena.try_alloc_str(mut a, "this string is much too large to fit in 48 bytes")
+  assert_eq(fail_str, None)
+  let _ = arena.try_alloc(mut a, 222)
+  let _ = arena.try_alloc(mut a, 333)
+  let _ = arena.try_alloc(mut a, 444)
+  let fail_move = arena.try_alloc(mut a, "dropped-move-string-when-arena-full")
+  assert_eq(fail_move, None)
+  let big_ints = [1, 2, 3, 4, 5, 6, 7, 8]
+  assert_eq(arena.try_alloc_slice(mut a, &big_ints), None)
+  assert_eq(arena.try_alloc_repeat(mut a, 9, 16), None)
+
+  arena.reset(mut a)
+  assert_eq(arena.bytes_used(&a), 0)
+  assert_eq(arena.chunk_count(&a), 1)
+  let r2 = arena.try_alloc(mut a, 222)
+  case r2 {
+    Some(h) -> assert_eq(a[h], 222)
+    None -> assert(False, "reset should allow reuse")
+  }
+  let rep = arena.try_alloc_repeat(mut a, 5, 4)
+  case rep {
+    Some(s) -> assert_eq(arena.slice_get(&a, s, 3), Some(5))
+    None -> assert(False, "4 ints fit in 48 bytes")
+  }
+  io.println("arena_fixed_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "arena_fixed.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "arena_fixed.elph");
+    assert_eq!(out, "arena_fixed_ok\n");
+}
+
+fn assert_runtime_panics(src: &str, file: &str, expected_err: &str) {
+    let c_src = elephant::compile_to_c(src, file).unwrap();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_panic_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("main.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, &c_src).unwrap();
+    let status = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "C compilation failed");
+    let run_out = Command::new(&bin_path).output().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert!(!run_out.status.success(), "expected runtime panic");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        stderr.contains(expected_err),
+        "expected `{}` in stderr, got:\n{}",
+        expected_err,
+        stderr
+    );
+}
+
+#[test]
+fn arena_stale_ref_and_mark_panics() {
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let r = arena.alloc(mut a, 42)
+  arena.reset(mut a)
+  io.println_int(a[r])
+}
+"#,
+        "arena_stale_reset.elph",
+        "stale or invalid arena ref",
+    );
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let stale = arena.scope(mut a, fn(s) {
+    arena.alloc(mut s, 10)
+  })
+  arena.scope(mut a, fn(s2) {
+    let _fresh = arena.alloc(mut s2, 99)
+    io.println_int(s2[stale])
+  })
+}
+"#,
+        "arena_stale_aba.elph",
+        "stale or invalid arena ref",
+    );
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let b = arena.new()
+  let r = arena.alloc(mut a, 7)
+  io.println_int(b[r])
+}
+"#,
+        "arena_cross_use.elph",
+        "stale or invalid arena ref",
+    );
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let m = arena.mark(mut a)
+  arena.rewind(mut a, m)
+  arena.rewind(mut a, m)
+}
+"#,
+        "arena_double_rewind.elph",
+        "stale or invalid arena mark",
+    );
+}
+
+#[test]
+fn negative_arena_errors() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let s = arena.alloc_str(mut a, "hi")
+  let v = arena.str(&a, s)
+  arena.reset(mut a)
+  io.println(v)
+}
+"#,
+        "while it is borrowed by a view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let xs = [1, 2, 3]
+  let s = arena.alloc_slice(mut a, &xs)
+  let sl = arena.slice(&a, s)
+  let _ = arena.alloc(mut a, 9)
+  io.println_int(slice.len(sl))
+}
+"#,
+        "while it is borrowed by a view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let v = {
+    let mut a = arena.new()
+    let s = arena.alloc_str(mut a, "escape")
+    arena.str(&a, s)
+  }
+  io.println(v)
+}
+"#,
+        "cannot return a view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = arena.new()
+  let _b = clone(&a)
+}
+"#,
+        "Arena",
+    );
+    assert_compile_error(
+        r#"
+type Holder {
+  Holder(a: Arena)
+}
+pub fn main() -> Nil {
+  let h = Holder(a: arena.new())
+  let _h2 = clone(&h)
+}
+"#,
+        "Arena",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let _r = arena.alloc(mut a, spawn { 1 })
+}
+"#,
+        "Thread",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let s = "hello"
+  let v = str.as_view(&s)
+  let _r = arena.alloc(mut a, v)
+}
+"#,
+        "view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let s = arena.alloc_str(mut a, "inner")
+  let _v = arena.scope(mut a, fn(tmp) { arena.str(&tmp, s) })
+}
+"#,
+        "view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let r = arena.alloc(mut a, "owned")
+  let _ = arena.get(&a, r)
+}
+"#,
+        "arena.get",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let _ = arena.alloc_repeat(mut a, "owned", 3)
+}
+"#,
+        "arena.alloc_repeat",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a = arena.new()
+  let s1 = arena.alloc_str(mut a, "hello")
+  let _ = arena.concat_str(mut a, arena.str(&a, s1), "!")
+}
+"#,
+        "cannot borrow `a` as `mut`",
+    );
+}
+
+#[test]
+fn container_buffer_reuse_clear_reserve_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  let mut nums: Vec(Int) = vec.new()
+  assert_eq(vec.is_empty(&nums), True)
+  vec.reserve(mut nums, 32)
+  let cap_before = vec.capacity(&nums)
+  assert(cap_before >= 32, "expected capacity >= 32")
+  for i in 0..<20 {
+    vec.push(mut nums, i)
+  }
+  assert_eq(vec.is_empty(&nums), False)
+  vec.clear(mut nums)
+  assert_eq(vec.len(&nums), 0)
+  assert_eq(vec.is_empty(&nums), True)
+  assert_eq(vec.capacity(&nums), cap_before)
+  vec.push(mut nums, 77)
+  assert_eq(nums[0], 77)
+
+  let mut words: Vec(String) = vec.new()
+  vec.reserve(mut words, 8)
+  let wcap = vec.capacity(&words)
+  vec.push(mut words, "first")
+  vec.push(mut words, "second")
+  vec.clear(mut words)
+  assert_eq(vec.is_empty(&words), True)
+  assert_eq(vec.capacity(&words), wcap)
+  vec.push(mut words, "reused")
+  assert_eq(words[0], "reused")
+
+  let mut s = str.with_capacity(16)
+  str.reserve(mut s, 64)
+  let scap = str.capacity(&s)
+  assert(scap >= 64, "expected string capacity >= 64")
+  str.push(mut s, "hello world")
+  assert_eq(str.len(&s), 11)
+  str.clear(mut s)
+  assert_eq(str.len(&s), 0)
+  assert_eq(str.is_empty(&s), True)
+  assert_eq(str.capacity(&s), scap)
+  str.push(mut s, "warm")
+  assert_eq(s, "warm")
+
+  let mut m: Map(String, Vec(Int)) = map.with_capacity(24)
+  assert_eq(map.is_empty(&m), True)
+  map.set(mut m, "a", vec.new() |> vec.with(1) |> vec.with(2))
+  map.set(mut m, "b", vec.new() |> vec.with(3))
+  assert_eq(map.len(&m), 2)
+  assert_eq(map.is_empty(&m), False)
+  map.clear(mut m)
+  assert_eq(map.len(&m), 0)
+  assert_eq(map.is_empty(&m), True)
+  map.set(mut m, "a", vec.new() |> vec.with(99))
+  assert_eq(m[&"a"][0], 99)
+
+  io.println("buffer_reuse_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "buffer_reuse.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "buffer_reuse.elph");
+    assert_eq!(out, "buffer_reuse_ok\n");
+}

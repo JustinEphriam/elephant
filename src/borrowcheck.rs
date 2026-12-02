@@ -596,7 +596,9 @@ impl<'a> BorrowChecker<'a> {
                 | BuiltinFn::VecAsSlice
                 | BuiltinFn::VecSlice
                 | BuiltinFn::ArrAsSlice
-                | BuiltinFn::ArrSlice => {
+                | BuiltinFn::ArrSlice
+                | BuiltinFn::ArenaStr
+                | BuiltinFn::ArenaSlice => {
                     if let Some((id, name, _, path)) =
                         args.first().and_then(|a| extract_typed_place(&a.expr))
                     {
@@ -1712,6 +1714,8 @@ impl<'a> BorrowChecker<'a> {
                     | BuiltinFn::VecSlice
                     | BuiltinFn::ArrAsSlice
                     | BuiltinFn::ArrSlice
+                    | BuiltinFn::ArenaStr
+                    | BuiltinFn::ArenaSlice
                     | BuiltinFn::SliceSub
             ) {
                 if let Some(arg0) = args.first() {

@@ -201,6 +201,12 @@ impl<'a> Codegen<'a> {
             if let Type::Pool(inner) = ty {
                 self.emit_pool_decls(inner, &cname);
             }
+            if let Type::ArenaRef(inner) = ty {
+                self.emit_arena_ref_decls(inner, &cname);
+            }
+            if let Type::ArenaSlice(inner) = ty {
+                self.emit_arena_slice_decls(inner, &cname);
+            }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_decls(inner, &cname);
             }
@@ -271,6 +277,12 @@ impl<'a> Codegen<'a> {
             }
             if let Type::Pool(inner) = ty {
                 self.emit_pool_impls(inner);
+            }
+            if let Type::ArenaRef(inner) = ty {
+                self.emit_arena_ref_impls(inner);
+            }
+            if let Type::ArenaSlice(inner) = ty {
+                self.emit_arena_slice_impls(inner);
             }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_impls(inner);
@@ -400,6 +412,24 @@ impl<'a> Codegen<'a> {
                     self.out,
                     "struct {} {{ uint32_t idx; uint32_t gen; }};",
                     cname
+                )
+                .unwrap();
+            }
+            Type::ArenaRef(inner) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ {}* ptr; uint64_t arena_id; uint64_t gen; uint32_t depth; uint32_t seq; }};",
+                    cname, c_inner
+                )
+                .unwrap();
+            }
+            Type::ArenaSlice(inner) => {
+                let c_inner = c_type_name(inner);
+                writeln!(
+                    self.out,
+                    "struct {} {{ {}* ptr; int64_t len; uint64_t arena_id; uint64_t gen; uint32_t depth; uint32_t seq; }};",
+                    cname, c_inner
                 )
                 .unwrap();
             }
@@ -834,7 +864,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.out, "    return out;\n}}").unwrap();
                 }
             }
-            Type::Slice(_) | Type::Handle(_) | Type::Fn { .. } => {
+            Type::Slice(_) | Type::Handle(_) | Type::ArenaRef(_) | Type::ArenaSlice(_) | Type::Fn { .. } => {
                 writeln!(
                     self.out,
                     "static inline void {}_drop({}* p) {{\n    (void)p;\n}}",
@@ -1232,6 +1262,10 @@ impl<'a> Codegen<'a> {
         writeln!(self.out, "static inline {} {}_with({} v, {} item);", vname, vname, vname, c_inner)
             .unwrap();
         writeln!(self.out, "static inline int64_t {}_len(const {}* v);", vname, vname).unwrap();
+        writeln!(self.out, "static inline ElNil {}_clear({}* v);", vname, vname).unwrap();
+        writeln!(self.out, "static inline ElNil {}_reserve({}* v, int64_t additional);", vname, vname).unwrap();
+        writeln!(self.out, "static inline int64_t {}_capacity(const {}* v);", vname, vname).unwrap();
+        writeln!(self.out, "static inline bool {}_is_empty(const {}* v);", vname, vname).unwrap();
         writeln!(
             self.out,
             "static inline ElNil {}_set({}* v, int64_t idx, {} item);",
@@ -1497,6 +1531,35 @@ impl<'a> Codegen<'a> {
         )
         .unwrap();
 
+        writeln!(self.out, "static inline ElNil {}_clear({}* v) {{", vname, vname).unwrap();
+        if !inner_copy {
+            writeln!(self.out, "    for (size_t i = 0; i < v->len; i++) {{").unwrap();
+            writeln!(self.out, "        {};", self.c_drop_stmt(inner, "&v->data[i]")).unwrap();
+            writeln!(self.out, "    }}").unwrap();
+        }
+        writeln!(self.out, "    v->len = 0;\n    return el_nil();\n}}").unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_reserve({}* v, int64_t additional) {{\n    if (additional <= 0) return el_nil();\n    size_t add = (size_t)additional;\n    if (add > SIZE_MAX - v->len) el_panic(\"out of memory\");\n    size_t needed = v->len + add;\n    if (needed > v->cap) {{\n        size_t new_cap = v->cap == 0 ? 4 : v->cap * 2;\n        while (new_cap < needed) {{\n            if (new_cap > SIZE_MAX / 2) {{ new_cap = needed; break; }}\n            new_cap *= 2;\n        }}\n        if (new_cap > SIZE_MAX / sizeof({})) el_panic(\"out of memory\");\n        {}* buf = ({}*)realloc(v->data, sizeof({}) * new_cap);\n        if (!buf) el_panic(\"out of memory\");\n        v->data = buf;\n        v->cap = new_cap;\n    }}\n    return el_nil();\n}}",
+            vname, vname, c_inner, c_inner, c_inner, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline int64_t {}_capacity(const {}* v) {{\n    return (int64_t)v->cap;\n}}",
+            vname, vname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty(const {}* v) {{\n    return v->len == 0;\n}}",
+            vname, vname
+        )
+        .unwrap();
+
         writeln!(
             self.out,
             "static inline ElNil {}_set({}* v, int64_t idx, {} item) {{",
@@ -1626,12 +1689,16 @@ impl<'a> Codegen<'a> {
             Type::Bool => format!("el_bool_hash(*({}))", ptr),
             Type::Nil | Type::Never => "0x9e3779b97f4a7c15ULL".into(),
             Type::String => format!("el_string_hash({})", ptr),
+            Type::ArenaStr => format!("el_arena_str_hash({})", ptr),
+            Type::ArenaMark => format!("el_arena_mark_hash({})", ptr),
             Type::Vec(_)
             | Type::Array(_, _)
             | Type::Box(_)
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
             | Type::Adt { .. } => {
                 format!("{}_hash({})", c_type_name(ty), ptr)
             }
@@ -1655,6 +1722,8 @@ impl<'a> Codegen<'a> {
             Type::Nil | Type::Never => "true".into(),
             Type::String => format!("el_string_eq({}, {})", a_ptr, b_ptr),
             Type::StrView => format!("el_str_view_eq(*({}), *({}))", a_ptr, b_ptr),
+            Type::ArenaStr => format!("el_arena_str_eq({}, {})", a_ptr, b_ptr),
+            Type::ArenaMark => format!("el_arena_mark_eq({}, {})", a_ptr, b_ptr),
             Type::Vec(_)
             | Type::Slice(_)
             | Type::Array(_, _)
@@ -1662,6 +1731,8 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
             | Type::Adt { .. } => format!("{}_eq({}, {})", c_type_name(ty), a_ptr, b_ptr),
             _ => unreachable!("unsupported eq type in codegen: {}", ty.display()),
         }
@@ -1671,6 +1742,7 @@ impl<'a> Codegen<'a> {
         let ck = c_type_name(k);
         let cv = c_type_name(v);
         writeln!(self.out, "static inline {} {}_new(void);", mname, mname).unwrap();
+        writeln!(self.out, "static inline {} {}_with_capacity(int64_t cap);", mname, mname).unwrap();
         writeln!(
             self.out,
             "static inline void {}_rehash({}* m, size_t new_cap);",
@@ -1692,6 +1764,18 @@ impl<'a> Codegen<'a> {
         writeln!(
             self.out,
             "static inline int64_t {}_len(const {}* m);",
+            mname, mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty(const {}* m);",
+            mname, mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_clear({}* m);",
             mname, mname
         )
         .unwrap();
@@ -1762,6 +1846,13 @@ impl<'a> Codegen<'a> {
 
         writeln!(
             self.out,
+            "static inline {} {}_with_capacity(int64_t cap) {{\n    if (cap <= 0) return {}_new();\n    size_t need = (size_t)cap;\n    size_t c = 8;\n    while ((need + 1) * 4 >= c * 3) {{\n        if (c > SIZE_MAX / 2) el_panic(\"out of memory\");\n        c *= 2;\n    }}\n    uint8_t* ns = (uint8_t*)calloc(c, 1);\n    {}* nk = ({}*)malloc(sizeof({}) * c);\n    {}* nv = ({}*)malloc(sizeof({}) * c);\n    if (!ns || !nk || !nv) el_panic(\"out of memory\");\n    {} m = {{ ns, nk, nv, 0, 0, c }};\n    return m;\n}}",
+            mname, mname, mname, ck, ck, ck, cv, cv, cv, mname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
             "static inline void {}_rehash({}* m, size_t new_cap) {{\n    uint8_t* ns = (uint8_t*)calloc(new_cap, 1);\n    {}* nk = ({}*)malloc(sizeof({}) * new_cap);\n    {}* nv = ({}*)malloc(sizeof({}) * new_cap);\n    if (!ns || !nk || !nv) el_panic(\"out of memory\");\n    size_t mask = new_cap - 1;\n    for (size_t i = 0; i < m->cap; i++) {{\n        if (m->states[i] == 1) {{\n            size_t idx = (size_t)({} & mask);\n            while (ns[idx] == 1) idx = (idx + 1) & mask;\n            ns[idx] = 1;\n            nk[idx] = m->keys[i];\n            nv[idx] = m->vals[i];\n        }}\n    }}\n    free(m->states);\n    free(m->keys);\n    free(m->vals);\n    m->states = ns;\n    m->keys = nk;\n    m->vals = nv;\n    m->cap = new_cap;\n    m->filled = m->len;\n}}",
             mname,
             mname,
@@ -1826,6 +1917,32 @@ impl<'a> Codegen<'a> {
             self.out,
             "static inline int64_t {}_len(const {}* m) {{\n    return (int64_t)m->len;\n}}",
             mname, mname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_is_empty(const {}* m) {{\n    return m->len == 0;\n}}",
+            mname, mname
+        )
+        .unwrap();
+
+        writeln!(self.out, "static inline ElNil {}_clear({}* m) {{", mname, mname).unwrap();
+        if !key_copy || !val_copy {
+            writeln!(self.out, "    for (size_t i = 0; i < m->cap; i++) {{").unwrap();
+            writeln!(self.out, "        if (m->states[i] == 1) {{").unwrap();
+            if !key_copy {
+                writeln!(self.out, "            {};", self.c_drop_stmt(k, "&m->keys[i]")).unwrap();
+            }
+            if !val_copy {
+                writeln!(self.out, "            {};", self.c_drop_stmt(v, "&m->vals[i]")).unwrap();
+            }
+            writeln!(self.out, "        }}").unwrap();
+            writeln!(self.out, "    }}").unwrap();
+        }
+        writeln!(
+            self.out,
+            "    if (m->states && m->cap > 0) memset(m->states, 0, m->cap);\n    m->len = 0;\n    m->filled = 0;\n    return el_nil();\n}}"
         )
         .unwrap();
 
@@ -2039,6 +2156,142 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_arena_ref_decls(&mut self, inner: &Type, rname: &str) {
+        let rty = Type::ArenaRef(Box::new(inner.clone()));
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_alloc(ElArena* a, {} val);",
+            rname, rname, c_inner
+        )
+        .unwrap();
+        if self.has_option(&rty) {
+            let opt_ref = format!("El_Option__{}", mangle_type(&rty));
+            writeln!(
+                self.out,
+                "static inline {} {}_try_alloc(ElArena* a, {} val);",
+                opt_ref, rname, c_inner
+            )
+            .unwrap();
+        }
+        writeln!(
+            self.out,
+            "static inline bool {}_contains(const ElArena* a, {} r);",
+            rname, rname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_set(ElArena* a, {} r, {} val);",
+            rname, rname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut(ElArena* a, {} r);",
+            c_inner, rname, rname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const ElArena* a, {} r);",
+            c_inner, rname, rname
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            if inner_copy {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get(const ElArena* a, {} r);",
+                    opt_name, rname, rname
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const ElArena* a, {} r);",
+                opt_name, rname, rname
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_arena_slice_decls(&mut self, inner: &Type, sname: &str) {
+        let asty = Type::ArenaSlice(Box::new(inner.clone()));
+        let slice_c = c_type_name(&Type::Slice(Box::new(inner.clone())));
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_alloc_slice(ElArena* a, {} xs);",
+            sname, sname, slice_c
+        )
+        .unwrap();
+        if self.has_option(&asty) {
+            let opt_slice = format!("El_Option__{}", mangle_type(&asty));
+            writeln!(
+                self.out,
+                "static inline {} {}_try_alloc_slice(ElArena* a, {} xs);",
+                opt_slice, sname, slice_c
+            )
+            .unwrap();
+        }
+        if inner_copy {
+            writeln!(
+                self.out,
+                "static inline {} {}_alloc_repeat(ElArena* a, {} val, int64_t len);",
+                sname, sname, c_inner
+            )
+            .unwrap();
+            if self.has_option(&asty) {
+                let opt_slice = format!("El_Option__{}", mangle_type(&asty));
+                writeln!(
+                    self.out,
+                    "static inline {} {}_try_alloc_repeat(ElArena* a, {} val, int64_t len);",
+                    opt_slice, sname, c_inner
+                )
+                .unwrap();
+            }
+        }
+        writeln!(
+            self.out,
+            "static inline {} {}_view(const ElArena* a, {} s);",
+            slice_c, sname, sname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const ElArena* a, {} s);",
+            sname, sname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline bool {}_set(ElArena* a, {} s, int64_t idx, {} val);",
+            sname, sname, c_inner
+        )
+        .unwrap();
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            if inner_copy {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get(const ElArena* a, {} s, int64_t idx);",
+                    opt_name, sname, sname
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const ElArena* a, {} s, int64_t idx);",
+                opt_name, sname, sname
+            )
+            .unwrap();
+        }
+    }
+
     fn emit_pool_impls(&mut self, inner: &Type) {
         let ptype = Type::Pool(Box::new(inner.clone()));
         let hty = Type::Handle(Box::new(inner.clone()));
@@ -2188,6 +2441,319 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_arena_ref_impls(&mut self, inner: &Type) {
+        let rty = Type::ArenaRef(Box::new(inner.clone()));
+        let rname = c_type_name(&rty);
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+        let dstmt = if !inner_copy {
+            self.c_drop_stmt(inner, &format!("({}*)raw", c_inner))
+        } else {
+            String::new()
+        };
+        let has_drop = !dstmt.is_empty();
+        if has_drop {
+            writeln!(
+                self.out,
+                "static void {}_drop_elem(void* raw) {{\n    {};\n}}",
+                rname, dstmt
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "static inline {} {}_alloc(ElArena* a, {} val) {{\n    if (!a || a->id == 0) el_panic(\"invalid arena\");\n    {}* p = ({}*)el_arena_alloc_raw(a, sizeof({}), _Alignof({}));\n    *p = val;",
+            rname, rname, c_inner, c_inner, c_inner, c_inner, c_inner
+        )
+        .unwrap();
+        if has_drop {
+            writeln!(
+                self.out,
+                "    el_arena_register_drop(a, {}_drop_elem, p, 1, sizeof({}));",
+                rname, c_inner
+            )
+            .unwrap();
+        }
+        writeln!(
+            self.out,
+            "    return ({}){{ p, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n}}",
+            rname
+        )
+        .unwrap();
+
+        if self.has_option(&rty) {
+            let opt_ref = format!("El_Option__{}", mangle_type(&rty));
+            writeln!(
+                self.out,
+                "static inline {} {}_try_alloc(ElArena* a, {} val) {{\n    if (!a || a->id == 0) {{",
+                opt_ref, rname, c_inner
+            )
+            .unwrap();
+            if !inner_copy {
+                let dv = self.c_drop_stmt(inner, "&val");
+                if !dv.is_empty() {
+                    writeln!(self.out, "        {};", dv).unwrap();
+                }
+            }
+            writeln!(
+                self.out,
+                "        return ({}){{ .tag = 1 }};\n    }}\n    {}* p = ({}*)el_arena_try_alloc_raw(a, sizeof({}), _Alignof({}));\n    if (!p) {{",
+                opt_ref, c_inner, c_inner, c_inner, c_inner
+            )
+            .unwrap();
+            if !inner_copy {
+                let dv = self.c_drop_stmt(inner, "&val");
+                if !dv.is_empty() {
+                    writeln!(self.out, "        {};", dv).unwrap();
+                }
+            }
+            writeln!(self.out, "        return ({}){{ .tag = 1 }};\n    }}\n    *p = val;", opt_ref)
+                .unwrap();
+            if has_drop {
+                writeln!(
+                    self.out,
+                    "    el_arena_register_drop(a, {}_drop_elem, p, 1, sizeof({}));",
+                    rname, c_inner
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "    {} r = ({}){{ p, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = r }} }} }};\n}}",
+                rname, rname, opt_ref
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "static inline bool {}_contains(const ElArena* a, {} r) {{\n    return r.ptr != NULL && el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth);\n}}",
+            rname, rname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_set(ElArena* a, {} r, {} val) {{\n    if (!r.ptr || !el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth)) {{",
+            rname, rname, c_inner
+        )
+        .unwrap();
+        if !inner_copy {
+            let dv = self.c_drop_stmt(inner, "&val");
+            if !dv.is_empty() {
+                writeln!(self.out, "        {};", dv).unwrap();
+            }
+        }
+        writeln!(self.out, "        return false;\n    }}").unwrap();
+        if !inner_copy {
+            let dp = self.c_drop_stmt(inner, "r.ptr");
+            if !dp.is_empty() {
+                writeln!(self.out, "    {};", dp).unwrap();
+            }
+        }
+        writeln!(self.out, "    *r.ptr = val;\n    return true;\n}}").unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {}* {}_ptr_mut(ElArena* a, {} r) {{\n    if (!r.ptr || !el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth)) el_panic(\"stale or invalid arena ref\");\n    return r.ptr;\n}}",
+            c_inner, rname, rname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_ptr_const(const ElArena* a, {} r) {{\n    if (!r.ptr || !el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth)) el_panic(\"stale or invalid arena ref\");\n    return r.ptr;\n}}",
+            c_inner, rname, rname
+        )
+        .unwrap();
+
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            if inner_copy {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get(const ElArena* a, {} r) {{\n    if (!r.ptr || !el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth)) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = *r.ptr }} }} }};\n}}",
+                    opt_name, rname, rname, opt_name, opt_name
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const ElArena* a, {} r) {{\n    if (!r.ptr || !el_arena_is_valid_scope(a, r.arena_id, r.gen, r.depth)) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n}}",
+                opt_name,
+                rname,
+                rname,
+                opt_name,
+                opt_name,
+                self.c_clone_expr(inner, "r.ptr")
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_arena_slice_impls(&mut self, inner: &Type) {
+        let asty = Type::ArenaSlice(Box::new(inner.clone()));
+        let sname = c_type_name(&asty);
+        let slice_c = c_type_name(&Type::Slice(Box::new(inner.clone())));
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+        let dstmt = if !inner_copy {
+            self.c_drop_stmt(inner, &format!("({}*)raw", c_inner))
+        } else {
+            String::new()
+        };
+        let has_drop = !dstmt.is_empty();
+        if has_drop {
+            writeln!(
+                self.out,
+                "static void {}_drop_elem(void* raw) {{\n    {};\n}}",
+                sname, dstmt
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "static inline {} {}_alloc_slice(ElArena* a, {} xs) {{\n    if (!a || a->id == 0) el_panic(\"invalid arena\");\n    if (xs.len <= 0) return ({}){{ NULL, 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n    size_t count = (size_t)xs.len;\n    if (count > SIZE_MAX / sizeof({})) el_panic(\"out of memory\");\n    {}* p = ({}*)el_arena_alloc_raw(a, count * sizeof({}), _Alignof({}));",
+            sname, sname, slice_c, sname, c_inner, c_inner, c_inner, c_inner, c_inner
+        )
+        .unwrap();
+        if inner_copy {
+            writeln!(self.out, "    memcpy(p, xs.data, count * sizeof({}));", c_inner).unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "    for (size_t i = 0; i < count; i++) {{\n        p[i] = {};\n    }}",
+                self.c_clone_expr(inner, "&xs.data[i]")
+            )
+            .unwrap();
+            if has_drop {
+                writeln!(
+                    self.out,
+                    "    el_arena_register_drop(a, {}_drop_elem, p, count, sizeof({}));",
+                    sname, c_inner
+                )
+                .unwrap();
+            }
+        }
+        writeln!(
+            self.out,
+            "    return ({}){{ p, xs.len, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n}}",
+            sname
+        )
+        .unwrap();
+
+        if self.has_option(&asty) {
+            let opt_slice = format!("El_Option__{}", mangle_type(&asty));
+            writeln!(
+                self.out,
+                "static inline {} {}_try_alloc_slice(ElArena* a, {} xs) {{\n    if (!a || a->id == 0) return ({}){{ .tag = 1 }};\n    if (xs.len <= 0) {{\n        {} s = ({}){{ NULL, 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n        return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s }} }} }};\n    }}\n    size_t count = (size_t)xs.len;\n    if (count > SIZE_MAX / sizeof({})) return ({}){{ .tag = 1 }};\n    {}* p = ({}*)el_arena_try_alloc_raw(a, count * sizeof({}), _Alignof({}));\n    if (!p) return ({}){{ .tag = 1 }};",
+                opt_slice, sname, slice_c, opt_slice, sname, sname, opt_slice, c_inner, opt_slice, c_inner, c_inner, c_inner, c_inner, opt_slice
+            )
+            .unwrap();
+            if inner_copy {
+                writeln!(self.out, "    memcpy(p, xs.data, count * sizeof({}));", c_inner).unwrap();
+            } else {
+                writeln!(
+                    self.out,
+                    "    for (size_t i = 0; i < count; i++) {{\n        p[i] = {};\n    }}",
+                    self.c_clone_expr(inner, "&xs.data[i]")
+                )
+                .unwrap();
+                if has_drop {
+                    writeln!(
+                        self.out,
+                        "    el_arena_register_drop(a, {}_drop_elem, p, count, sizeof({}));",
+                        sname, c_inner
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(
+                self.out,
+                "    {} s = ({}){{ p, xs.len, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s }} }} }};\n}}",
+                sname, sname, opt_slice
+            )
+            .unwrap();
+        }
+
+        if inner_copy {
+            writeln!(
+                self.out,
+                "static inline {} {}_alloc_repeat(ElArena* a, {} val, int64_t len) {{\n    if (!a || a->id == 0) el_panic(\"invalid arena\");\n    if (len < 0) el_panic(\"arena.alloc_repeat negative length\");\n    if (len == 0) return ({}){{ NULL, 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n    size_t count = (size_t)len;\n    if (count > SIZE_MAX / sizeof({})) el_panic(\"out of memory\");\n    {}* p = ({}*)el_arena_alloc_raw(a, count * sizeof({}), _Alignof({}));\n    for (size_t i = 0; i < count; i++) p[i] = val;\n    return ({}){{ p, len, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n}}",
+                sname, sname, c_inner, sname, c_inner, c_inner, c_inner, c_inner, c_inner, sname
+            )
+            .unwrap();
+            if self.has_option(&asty) {
+                let opt_slice = format!("El_Option__{}", mangle_type(&asty));
+                writeln!(
+                    self.out,
+                    "static inline {} {}_try_alloc_repeat(ElArena* a, {} val, int64_t len) {{\n    if (!a || a->id == 0 || len < 0) return ({}){{ .tag = 1 }};\n    if (len == 0) {{\n        {} s = ({}){{ NULL, 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n        return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s }} }} }};\n    }}\n    size_t count = (size_t)len;\n    if (count > SIZE_MAX / sizeof({})) return ({}){{ .tag = 1 }};\n    {}* p = ({}*)el_arena_try_alloc_raw(a, count * sizeof({}), _Alignof({}));\n    if (!p) return ({}){{ .tag = 1 }};\n    for (size_t i = 0; i < count; i++) p[i] = val;\n    {} s = ({}){{ p, len, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s }} }} }};\n}}",
+                    opt_slice, sname, c_inner, opt_slice, sname, sname, opt_slice, c_inner, opt_slice, c_inner, c_inner, c_inner, c_inner, opt_slice, sname, sname, opt_slice
+                )
+                .unwrap();
+            }
+        }
+
+        writeln!(
+            self.out,
+            "static inline {} {}_view(const ElArena* a, {} s) {{\n    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth) || s.len < 0 || (s.len > 0 && !s.ptr)) el_panic(\"stale or invalid arena slice\");\n    return ({}){{ s.len > 0 ? s.ptr : NULL, s.len }};\n}}",
+            slice_c, sname, sname, slice_c
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline int64_t {}_len(const ElArena* a, {} s) {{\n    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth) || s.len < 0 || (s.len > 0 && !s.ptr)) el_panic(\"stale or invalid arena slice\");\n    return s.len;\n}}",
+            sname, sname
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline bool {}_set(ElArena* a, {} s, int64_t idx, {} val) {{\n    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth) || idx < 0 || idx >= s.len || !s.ptr) {{",
+            sname, sname, c_inner
+        )
+        .unwrap();
+        if !inner_copy {
+            let dv = self.c_drop_stmt(inner, "&val");
+            if !dv.is_empty() {
+                writeln!(self.out, "        {};", dv).unwrap();
+            }
+        }
+        writeln!(self.out, "        return false;\n    }}").unwrap();
+        if !inner_copy {
+            let dp = self.c_drop_stmt(inner, "&s.ptr[idx]");
+            if !dp.is_empty() {
+                writeln!(self.out, "    {};", dp).unwrap();
+            }
+        }
+        writeln!(self.out, "    s.ptr[idx] = val;\n    return true;\n}}").unwrap();
+
+        if self.has_option(inner) {
+            let opt_name = format!("El_Option__{}", mangle_type(inner));
+            if inner_copy {
+                writeln!(
+                    self.out,
+                    "static inline {} {}_get(const ElArena* a, {} s, int64_t idx) {{\n    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth) || idx < 0 || idx >= s.len || !s.ptr) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = s.ptr[idx] }} }} }};\n}}",
+                    opt_name, sname, sname, opt_name, opt_name
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "static inline {} {}_get_clone(const ElArena* a, {} s, int64_t idx) {{\n    if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth) || idx < 0 || idx >= s.len || !s.ptr) return ({}){{ .tag = 1 }};\n    return ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};\n}}",
+                opt_name,
+                sname,
+                sname,
+                opt_name,
+                opt_name,
+                self.c_clone_expr(inner, "&s.ptr[idx]")
+            )
+            .unwrap();
+        }
+    }
+
     fn emit_box_eq(&mut self, inner: &Type) {
         let bname = format!("El_Box__{}", mangle_type(inner));
         writeln!(
@@ -2268,6 +2834,22 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "static inline bool {}_eq(const {}* a, const {}* b) {{\n    return a->idx == b->idx && a->gen == b->gen;\n}}",
+                    cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::ArenaRef(_) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    return a->ptr == b->ptr && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}",
+                    cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::ArenaSlice(_) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    bool same_buf = a->len == 0 ? b->len == 0 : (a->len == b->len && a->ptr == b->ptr);\n    return same_buf && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}",
                     cname, cname, cname
                 )
                 .unwrap();
@@ -2375,6 +2957,22 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "static inline uint64_t {}_hash(const {}* p) {{\n    return el_u64_hash((((uint64_t)p->gen) << 32) | (uint64_t)p->idx);\n}}",
+                    cname, cname
+                )
+                .unwrap();
+            }
+            Type::ArenaRef(_) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}",
+                    cname, cname
+                )
+                .unwrap();
+            }
+            Type::ArenaSlice(_) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash(p->len == 0 ? 0ULL : (uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_int_hash(p->len));\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}",
                     cname, cname
                 )
                 .unwrap();
@@ -2518,6 +3116,24 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Handle(0:0)\"); return; }}\n    el_string_push_cstr(out, \"Handle(\");\n    el_debug_append_u64(out, (uint64_t)p->idx);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, (uint64_t)p->gen);\n    el_string_push_cstr(out, \")\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::ArenaRef(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaRef(0:0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaRef(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \")\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
+            Type::ArenaSlice(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaSlice(0:0, len=0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaSlice(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \", len=\");\n    el_debug_append_int(out, p->len);\n    el_string_push_cstr(out, \")\");\n}}",
                     cname, cname
                 )
                 .unwrap();
@@ -2757,8 +3373,13 @@ impl<'a> Codegen<'a> {
             | Type::StrView
             | Type::Slice(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::Fn { .. } => String::new(),
             Type::String => format!("el_string_drop({})", ptr_expr),
+            Type::Arena => format!("el_arena_drop({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_drop({})", ptr_expr),
             Type::Vec(_)
             | Type::Array(_, _)
@@ -2790,6 +3411,9 @@ impl<'a> Codegen<'a> {
             Type::Nil | Type::Never => format!("el_debug_append_nil({})", out_ptr),
             Type::String => format!("el_debug_append_string({}, {})", out_ptr, val_ptr),
             Type::StrView => format!("el_str_view_debug_into({}, {})", out_ptr, val_ptr),
+            Type::Arena => format!("el_arena_debug_into({}, {})", out_ptr, val_ptr),
+            Type::ArenaStr => format!("el_arena_str_debug_into({}, {})", out_ptr, val_ptr),
+            Type::ArenaMark => format!("el_arena_mark_debug_into({}, {})", out_ptr, val_ptr),
             Type::WaitGroup => format!("el_string_push_cstr({}, \"<WaitGroup>\")", out_ptr),
             Type::Vec(_)
             | Type::Slice(_)
@@ -2798,6 +3422,8 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
@@ -2824,6 +3450,9 @@ impl<'a> Codegen<'a> {
             Type::Nil | Type::Never => format!("el_debug_nil({})", val_ptr),
             Type::String => format!("el_debug_string({})", val_ptr),
             Type::StrView => format!("el_str_view_debug({})", val_ptr),
+            Type::Arena => format!("el_arena_debug({})", val_ptr),
+            Type::ArenaStr => format!("el_arena_str_debug({})", val_ptr),
+            Type::ArenaMark => format!("el_arena_mark_debug({})", val_ptr),
             Type::WaitGroup => format!("el_debug_wg({})", val_ptr),
             Type::Vec(_)
             | Type::Slice(_)
@@ -2832,6 +3461,8 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
@@ -2861,8 +3492,13 @@ impl<'a> Codegen<'a> {
             | Type::StrView
             | Type::Slice(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
+            | Type::ArenaStr
+            | Type::ArenaMark
             | Type::Fn { .. } => format!("(*({}))", ptr_expr),
             Type::String => format!("el_string_clone({})", ptr_expr),
+            Type::Arena => format!("el_arena_clone({})", ptr_expr),
             Type::WaitGroup => format!("el_wg_clone({})", ptr_expr),
             Type::Vec(_)
             | Type::Array(_, _)
@@ -3366,7 +4002,12 @@ impl<'a> Codegen<'a> {
                                 }
                                 iv
                             };
-                            cur_ptr = format!("{}_ptr_mut({}, {})", c_type_name(container_ty), cur_ptr, idx_arg);
+                            let fn_prefix = if *kind == IndexKind::Arena {
+                                c_type_name(&index.ty)
+                            } else {
+                                c_type_name(container_ty)
+                            };
+                            cur_ptr = format!("{}_ptr_mut({}, {})", fn_prefix, cur_ptr, idx_arg);
                         }
                     }
                 }
@@ -4562,13 +5203,18 @@ impl<'a> Codegen<'a> {
                 iv
             };
             self.active_temps.truncate(temp_mark);
+            let fn_prefix = if kind == IndexKind::Arena {
+                c_type_name(&index.ty)
+            } else {
+                c_type_name(&target.ty)
+            };
             Self::indent(buf, depth);
             writeln!(
                 buf,
                 "{} {} = *({}_ptr_const({}, {}));",
                 c_type_name(&expr.ty),
                 res,
-                c_type_name(&target.ty),
+                fn_prefix,
                 tptr,
                 idx_arg
             )
@@ -4665,8 +5311,13 @@ impl<'a> Codegen<'a> {
                     }
                     iv
                 };
+                let fn_prefix = if *kind == IndexKind::Arena {
+                    c_type_name(&index.ty)
+                } else {
+                    c_type_name(&target.ty)
+                };
                 let suffix = if mutable { "ptr_mut" } else { "ptr_const" };
-                Some(format!("{}_{}({}, {})", c_type_name(&target.ty), suffix, base, idx_arg))
+                Some(format!("{}_{}({}, {})", fn_prefix, suffix, base, idx_arg))
             }
             _ => None,
         }
@@ -4962,6 +5613,27 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
                     c_args.join(", ")
                 ),
+                BuiltinFn::VecClear => format!(
+                    "{}_clear({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::VecReserve => format!(
+                    "{}_reserve({}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::VecCapacity => format!(
+                    "{}_capacity({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::VecIsEmpty => format!(
+                    "{}_is_empty({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
                 BuiltinFn::VecSortBy => format!(
                     "{}_sort_by({})",
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
@@ -5088,6 +5760,9 @@ impl<'a> Codegen<'a> {
                     format!("el_str_view_slice({}, {}, {})", c_args[0], c_args[1], c_args[2])
                 }
                 BuiltinFn::StrToString => format!("el_str_view_to_string({})", c_args[0]),
+                BuiltinFn::StrClear => format!("el_string_clear({})", c_args[0]),
+                BuiltinFn::StrReserve => format!("el_string_reserve({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrCapacity => format!("el_string_capacity({})", c_args[0]),
                 BuiltinFn::IoPrintln => format!("el_io_println({})", c_args[0]),
                 BuiltinFn::IoPrint => format!("el_io_print({})", c_args[0]),
                 BuiltinFn::IoEprintln => format!("el_io_eprintln({})", c_args[0]),
@@ -5121,6 +5796,14 @@ impl<'a> Codegen<'a> {
                         Box::new(type_args[0].clone()),
                         Box::new(type_args[1].clone())
                     ))
+                ),
+                BuiltinFn::MapWithCapacity => format!(
+                    "{}_with_capacity({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args[0]
                 ),
                 BuiltinFn::MapSet => format!(
                     "{}_set({})",
@@ -5162,6 +5845,14 @@ impl<'a> Codegen<'a> {
                     )),
                     c_args.join(", ")
                 ),
+                BuiltinFn::MapClear => format!(
+                    "{}_clear({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args[0]
+                ),
                 BuiltinFn::MapLen => format!(
                     "{}_len({})",
                     c_type_name(&Type::Map(
@@ -5169,6 +5860,14 @@ impl<'a> Codegen<'a> {
                         Box::new(type_args[1].clone())
                     )),
                     c_args.join(", ")
+                ),
+                BuiltinFn::MapIsEmpty => format!(
+                    "{}_is_empty({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args[0]
                 ),
                 BuiltinFn::MapKeys => format!(
                     "{}_keys({})",
@@ -5237,6 +5936,173 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
                     c_args[0]
                 ),
+                BuiltinFn::ArenaNew => "el_arena_new()".into(),
+                BuiltinFn::ArenaWithCapacity => {
+                    format!("el_arena_with_capacity({})", c_args[0])
+                }
+                BuiltinFn::ArenaFixed => format!("el_arena_fixed({})", c_args[0]),
+                BuiltinFn::ArenaAlloc => format!(
+                    "{}_alloc({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaTryAlloc => format!(
+                    "{}_try_alloc({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSet => format!(
+                    "{}_set({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaContains => format!(
+                    "{}_contains({})",
+                    c_type_name(&Type::ArenaRef(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaAllocSlice => format!(
+                    "{}_alloc_slice({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaTryAllocSlice => format!(
+                    "{}_try_alloc_slice({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaAllocRepeat => format!(
+                    "{}_alloc_repeat({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaTryAllocRepeat => format!(
+                    "{}_try_alloc_repeat({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSlice => format!(
+                    "{}_view({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSliceLen => format!(
+                    "{}_len({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSliceGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSliceGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaSliceSet => format!(
+                    "{}_set({})",
+                    c_type_name(&Type::ArenaSlice(Box::new(type_args[0].clone()))),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::ArenaAllocStr => {
+                    format!("el_arena_alloc_str({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ArenaTryAllocStr => {
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![Type::ArenaStr],
+                    });
+                    let ap = self.fresh_tmp();
+                    let sv = self.fresh_tmp();
+                    let raw = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElArena* {} = {};", ap, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElStrView {} = {};", sv, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElArenaStr {};", raw).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_name, res).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "if (el_arena_try_alloc_str_raw({}, {}, &{})) {{",
+                        ap, sv, raw
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        res, opt_name, raw
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", res, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    res
+                }
+                BuiltinFn::ArenaConcatStr => format!(
+                    "el_arena_concat_str({}, {}, {})",
+                    c_args[0], c_args[1], c_args[2]
+                ),
+                BuiltinFn::ArenaStr => {
+                    format!("el_arena_str_view({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ArenaMark => format!("el_arena_mark({})", c_args[0]),
+                BuiltinFn::ArenaRewind => {
+                    format!("el_arena_rewind({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::ArenaScope => {
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Mut, Type::Arena)],
+                        ret: Box::new(type_args[0].clone()),
+                    });
+                    let rname = c_type_name(&type_args[0]);
+                    let ap = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let mk = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElArena* {} = {};", ap, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElArenaMark {} = el_arena_mark({});", mk, ap).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "{} {} = {}.call({}.env, {});",
+                        rname, res, fp, fp, ap
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "el_arena_rewind({}, {});", ap, mk).unwrap();
+                    res
+                }
+                BuiltinFn::ArenaReset => format!("el_arena_reset({})", c_args[0]),
+                BuiltinFn::ArenaClear => format!("el_arena_clear({})", c_args[0]),
+                BuiltinFn::ArenaBytesUsed => format!("el_arena_bytes_used({})", c_args[0]),
+                BuiltinFn::ArenaBytesAllocated => {
+                    format!("el_arena_bytes_allocated({})", c_args[0])
+                }
+                BuiltinFn::ArenaChunkCount => format!("el_arena_chunk_count({})", c_args[0]),
                 BuiltinFn::MutexNew => format!(
                     "{}_new({})",
                     c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),

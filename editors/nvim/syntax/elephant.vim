@@ -10,12 +10,12 @@ syn keyword elephantConditional  case if else
 syn keyword elephantRepeat       while for in break continue
 syn keyword elephantBoolean      True False
 syn keyword elephantNil          Nil
-syn keyword elephantBuiltinType  Int I8 I16 I32 I64 U8 Byte U16 U32 U64 Float F32 F64 Bool String StrView Vec Slice Box Map Pool Handle Mutex Thread Chan WaitGroup DirEntry Option Result
+syn keyword elephantBuiltinType  Int I8 I16 I32 I64 U8 Byte U16 U32 U64 Float F32 F64 Bool String StrView Vec Slice Box Map Pool Handle Arena ArenaRef ArenaSlice ArenaStr ArenaMark Mutex Thread Chan WaitGroup DirEntry Option Result
 syn keyword elephantBuiltinCtor  Some None Ok Err DirEntry
 syn keyword elephantBuiltin      clone debug echo assert assert_eq assert_ne
 syn match   elephantBuiltin      "\v<(i8|i16|i32|i64|int|u8|byte|u16|u32|u64|f32|f64|float)>\ze\("
 
-syn match elephantModule "\v<(vec|box|str|slice|arr|io|int|float|bool|fs|os|map|pool|mutex|time|thread|chan|wg|mem|bit)>\ze\."
+syn match elephantModule "\v<(vec|box|str|slice|arr|io|int|float|bool|fs|os|map|pool|arena|mutex|time|thread|chan|wg|mem|bit)>\ze\."
 
 syn match elephantFnName "\v<fn>\s+\zs[a-z_][a-zA-Z0-9_]*"
 syn match elephantFnCall "\v<[a-z_][a-zA-Z0-9_]*>\ze\("

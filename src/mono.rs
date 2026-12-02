@@ -76,6 +76,9 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Never => "Never".into(),
         Type::String => "String".into(),
         Type::StrView => "StrView".into(),
+        Type::Arena => "Arena".into(),
+        Type::ArenaStr => "ArenaStr".into(),
+        Type::ArenaMark => "ArenaMark".into(),
         Type::WaitGroup => "WaitGroup".into(),
         Type::Vec(inner) => format!("Vec__{}", mangle_type(inner)),
         Type::Slice(inner) => format!("Slice__{}", mangle_type(inner)),
@@ -84,6 +87,8 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
         Type::Pool(inner) => format!("Pool__{}", mangle_type(inner)),
         Type::Handle(inner) => format!("Handle__{}", mangle_type(inner)),
+        Type::ArenaRef(inner) => format!("ArenaRef__{}", mangle_type(inner)),
+        Type::ArenaSlice(inner) => format!("ArenaSlice__{}", mangle_type(inner)),
         Type::Mutex(inner) => format!("Mutex__{}", mangle_type(inner)),
         Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
         Type::Chan(inner) => format!("Chan__{}", mangle_type(inner)),
@@ -130,6 +135,9 @@ pub fn c_type_name(ty: &Type) -> String {
         Type::Nil | Type::Never => "ElNil".into(),
         Type::String => "ElString".into(),
         Type::StrView => "ElStrView".into(),
+        Type::Arena => "ElArena".into(),
+        Type::ArenaStr => "ElArenaStr".into(),
+        Type::ArenaMark => "ElArenaMark".into(),
         Type::WaitGroup => "ElWaitGroup".into(),
         Type::Vec(_)
         | Type::Slice(_)
@@ -138,6 +146,8 @@ pub fn c_type_name(ty: &Type) -> String {
         | Type::Map(_, _)
         | Type::Pool(_)
         | Type::Handle(_)
+        | Type::ArenaRef(_)
+        | Type::ArenaSlice(_)
         | Type::Mutex(_)
         | Type::Thread(_)
         | Type::Chan(_)
@@ -303,6 +313,8 @@ fn monomorphize_roots(
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::ArenaRef(_)
+            | Type::ArenaSlice(_)
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
@@ -362,6 +374,8 @@ fn validate_map_keys_in_type_inner(
         | Type::Box(inner)
         | Type::Pool(inner)
         | Type::Handle(inner)
+        | Type::ArenaRef(inner)
+        | Type::ArenaSlice(inner)
         | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => validate_map_keys_in_type_inner(inner, env, span, visiting),
@@ -626,6 +640,17 @@ fn validate_mono_program(
                 ));
             }
         }
+        if let Type::ArenaRef(inner) | Type::ArenaSlice(inner) = ty {
+            if env.contains_thread(inner) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Arena` cannot hold values of type `{}` containing `Thread`",
+                        inner.display()
+                    ),
+                    Span::default(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -640,10 +665,15 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
         | Type::Array(inner, _)
         | Type::Box(inner)
         | Type::Handle(inner)
+        | Type::ArenaRef(inner)
         | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => {
             collect_type(inner, env, seen)
+        }
+        Type::ArenaSlice(inner) => {
+            collect_type(inner, env, seen);
+            collect_type(&Type::Slice(inner.clone()), env, seen);
         }
         Type::Pool(inner) => {
             collect_type(inner, env, seen);
@@ -1052,6 +1082,10 @@ fn collect_from_expr(
                             | BuiltinFn::VecGet
                             | BuiltinFn::VecGetClone
                             | BuiltinFn::VecSet
+                            | BuiltinFn::VecClear
+                            | BuiltinFn::VecReserve
+                            | BuiltinFn::VecCapacity
+                            | BuiltinFn::VecIsEmpty
                             | BuiltinFn::VecSortBy
                             | BuiltinFn::VecAsSlice
                             | BuiltinFn::VecSlice
@@ -1125,12 +1159,15 @@ fn collect_from_expr(
                     if matches!(
                         kind,
                         BuiltinFn::MapNew
+                            | BuiltinFn::MapWithCapacity
                             | BuiltinFn::MapSet
                             | BuiltinFn::MapHas
                             | BuiltinFn::MapGet
                             | BuiltinFn::MapGetClone
                             | BuiltinFn::MapRemove
+                            | BuiltinFn::MapClear
                             | BuiltinFn::MapLen
+                            | BuiltinFn::MapIsEmpty
                             | BuiltinFn::MapKeys
                     ) && type_args.len() >= 2
                     {
@@ -1193,6 +1230,94 @@ fn collect_from_expr(
                         }
                     }
                     match kind {
+                        BuiltinFn::ArenaAlloc
+                        | BuiltinFn::ArenaTryAlloc
+                        | BuiltinFn::ArenaGet
+                        | BuiltinFn::ArenaGetClone
+                        | BuiltinFn::ArenaSet
+                        | BuiltinFn::ArenaContains
+                            if !type_args.is_empty() =>
+                        {
+                            let rty = Type::ArenaRef(Box::new(type_args[0].clone()));
+                            collect_type(&rty, env, seen);
+                            if matches!(kind, BuiltinFn::ArenaTryAlloc) {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![rty],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            if matches!(kind, BuiltinFn::ArenaGet | BuiltinFn::ArenaGetClone) {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![type_args[0].clone()],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                        }
+                        BuiltinFn::ArenaAllocSlice
+                        | BuiltinFn::ArenaTryAllocSlice
+                        | BuiltinFn::ArenaAllocRepeat
+                        | BuiltinFn::ArenaTryAllocRepeat
+                        | BuiltinFn::ArenaSlice
+                        | BuiltinFn::ArenaSliceLen
+                        | BuiltinFn::ArenaSliceGet
+                        | BuiltinFn::ArenaSliceGetClone
+                        | BuiltinFn::ArenaSliceSet
+                            if !type_args.is_empty() =>
+                        {
+                            let asty = Type::ArenaSlice(Box::new(type_args[0].clone()));
+                            collect_type(&asty, env, seen);
+                            if matches!(
+                                kind,
+                                BuiltinFn::ArenaTryAllocSlice | BuiltinFn::ArenaTryAllocRepeat
+                            ) {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![asty],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            if matches!(
+                                kind,
+                                BuiltinFn::ArenaSliceGet | BuiltinFn::ArenaSliceGetClone
+                            ) {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![type_args[0].clone()],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                        }
+                        BuiltinFn::ArenaTryAllocStr => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![Type::ArenaStr],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ArenaScope if !type_args.is_empty() => {
+                            let fn_ty = Type::Fn {
+                                params: vec![(ParamMode::Mut, Type::Arena)],
+                                ret: Box::new(type_args[0].clone()),
+                            };
+                            collect_type(&fn_ty, env, seen);
+                        }
                         BuiltinFn::StrByteAt | BuiltinFn::StrFindByte | BuiltinFn::StrFindSub => {
                             collect_type(
                                 &Type::Adt {
@@ -1672,7 +1797,7 @@ fn topo_visit(
     }
     state.insert(ty.clone(), 1);
     match ty {
-        Type::Vec(_) | Type::Map(_, _) | Type::Pool(_) | Type::Handle(_) | Type::Mutex(_) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Vec(_) | Type::Map(_, _) | Type::Pool(_) | Type::Handle(_) | Type::ArenaRef(_) | Type::ArenaSlice(_) | Type::Mutex(_) | Type::Thread(_) | Type::Chan(_) => {}
         Type::Fn { params, ret } => {
             for (_, pty) in params {
                 if all.contains(pty) {
@@ -1692,6 +1817,8 @@ fn topo_visit(
                     | Type::Map(_, _)
                     | Type::Pool(_)
                     | Type::Handle(_)
+                    | Type::ArenaRef(_)
+                    | Type::ArenaSlice(_)
                     | Type::Mutex(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
@@ -1710,6 +1837,8 @@ fn topo_visit(
                     | Type::Map(_, _)
                     | Type::Pool(_)
                     | Type::Handle(_)
+                    | Type::ArenaRef(_)
+                    | Type::ArenaSlice(_)
                     | Type::Mutex(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
@@ -1738,6 +1867,8 @@ fn topo_visit(
                                 | Type::Map(_, _)
                                 | Type::Pool(_)
                                 | Type::Handle(_)
+                                | Type::ArenaRef(_)
+                                | Type::ArenaSlice(_)
                                 | Type::Mutex(_)
                                 | Type::Thread(_)
                                 | Type::Chan(_)
