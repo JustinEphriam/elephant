@@ -4924,3 +4924,182 @@ pub fn main() -> Nil {
         "unknown function `view.len`",
     );
 }
+
+#[test]
+fn slice_coercion_from_vec_and_array_asan() {
+    let src = r#"
+type Item {
+  Item(label: String, weight: Int)
+}
+
+fn sum_ints(xs: Slice(Int)) -> Int {
+  let mut total = 0
+  for x in xs {
+    total += x
+  }
+  total
+}
+
+fn count_any(xs: Slice(a)) -> Int {
+  slice.len(xs)
+}
+
+fn total_weight(xs: Slice(Item)) -> Int {
+  let mut total = 0
+  for it in xs {
+    total += it.weight
+  }
+  total
+}
+
+fn reborrow_vec(v: &Vec(Int)) -> Int {
+  sum_ints(v) + slice.len(v)
+}
+
+fn reborrow_arr(a: &[Int; 4]) -> Int {
+  sum_ints(a) + slice.len(a)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(10) |> vec.with(20) |> vec.with(30) |> vec.with(40)
+  let a3 = [1, 2, 3]
+  let a5 = [5, 10, 15, 20, 25]
+  let a4 = [2, 4, 6, 8]
+
+  let s_vec = sum_ints(&v)
+  let s_a3 = sum_ints(&a3)
+  let s_a5 = sum_ints(&a5)
+  let s_temp_arr = sum_ints([7, 8, 9])
+
+  let gen_counts = count_any(&v) + count_any(&a3) + count_any(&a5)
+
+  let boxed_v = box.new(vec.new() |> vec.with(11) |> vec.with(22))
+  let boxed_a = box.new([3, 6, 9])
+  let s_boxed = sum_ints(&boxed_v) + sum_ints(&boxed_a)
+
+  let rb_v = reborrow_vec(&v)
+  let rb_a = reborrow_arr(&a4)
+
+  let mut items = vec.new()
+  vec.push(mut items, Item(label: "x", weight: 5))
+  vec.push(mut items, Item(label: "y", weight: 15))
+  let w_vec = total_weight(&items)
+  let w_temp = total_weight([Item(label: "p", weight: 100), Item(label: "q", weight: 23)])
+
+  let sub_sum = {
+    let sub_v = slice.sub(&v, 1, 3)
+    let sub_a = slice.sub(&a5, 1, 4)
+    sum_ints(sub_v) + sum_ints(sub_a)
+  }
+  let got_a = case slice.get(&a3, 1) {
+    Some(x) -> x
+    None -> -1
+  }
+  let cloned_v = slice.to_vec(&a3)
+  vec.push(mut v, 50)
+
+  io.println("sums={s_vec},{s_a3},{s_a5},{s_temp_arr}|gen={gen_counts}|box={s_boxed}")
+  io.println("rb={rb_v},{rb_a}|w={w_vec},{w_temp}|sub={sub_sum},{got_a},{vec.len(&cloned_v)},{v[4]}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "slice_coercion.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "slice_coercion.elph");
+    assert_eq!(
+        out,
+        "sums=100,6,75,24|gen=12|box=51\nrb=104,24|w=20,123|sub=95,2,3,50\n"
+    );
+}
+
+#[test]
+fn negative_slice_coercion_ownership_and_aliasing() {
+    assert_compile_error(
+        r#"
+fn sum(xs: Slice(Int)) -> Int {
+  slice.len(xs)
+}
+
+pub fn main() -> Nil {
+  let v = vec.new() |> vec.with(1)
+  let _ = sum(v)
+}
+"#,
+        "without `&`",
+    );
+
+    assert_compile_error(
+        r#"
+fn sum(xs: Slice(Int)) -> Int {
+  slice.len(xs)
+}
+
+pub fn main() -> Nil {
+  let a = [1, 2, 3]
+  let _ = sum(a)
+}
+"#,
+        "without `&`",
+    );
+
+    assert_compile_error(
+        r#"
+fn take(v: mut Vec(Int), s: Slice(Int)) -> Int {
+  vec.push(mut v, 1)
+  slice.len(s)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  vec.push(mut v, 10)
+  let _ = take(mut v, &v)
+}
+"#,
+        "cannot borrow `v` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(1) |> vec.with(2)
+  let s = slice.sub(&v, 0, 2)
+  vec.push(mut v, 3)
+  let _ = slice.len(s)
+}
+"#,
+        "borrowed by a view",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = slice.sub([1, 2, 3], 0, 2)
+}
+"#,
+        "temporary value",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _s = {
+    let a = [1, 2]
+    slice.sub(&a, 0, 1)
+  }
+}
+"#,
+        "borrowing local variable `a`",
+    );
+
+    assert_compile_error(
+        r#"
+fn sum(xs: Slice(Int)) -> Int {
+  slice.len(xs)
+}
+
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  let _ = sum(mut v)
+}
+"#,
+        "not a `mut` borrow",
+    );
+}

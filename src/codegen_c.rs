@@ -4227,7 +4227,38 @@ impl<'a> Codegen<'a> {
             let carg = match a.view_coercion {
                 ViewCoercion::None => carg,
                 ViewCoercion::StrToView => format!("el_str_as_view({})", carg),
-                ViewCoercion::VecToSlice | ViewCoercion::ArrToSlice(_) => unreachable!(),
+                ViewCoercion::VecToSlice => {
+                    let inner = match &a.expr.ty {
+                        Type::Box(b) if a.deref_box => b.as_ref(),
+                        other => other,
+                    };
+                    let Type::Vec(elem) = inner else {
+                        unreachable!();
+                    };
+                    let vp = self.fresh_tmp();
+                    let vname = c_type_name(inner);
+                    let sname = c_type_name(&Type::Slice(elem.clone()));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", vname, vp, carg).unwrap();
+                    format!(
+                        "{}_from_ptr({}->data, (int64_t){}->len, 0, (int64_t){}->len)",
+                        sname, vp, vp, vp
+                    )
+                }
+                ViewCoercion::ArrToSlice(len) => {
+                    let inner = match &a.expr.ty {
+                        Type::Box(b) if a.deref_box => b.as_ref(),
+                        other => other,
+                    };
+                    let Type::Array(elem, _) = inner else {
+                        unreachable!();
+                    };
+                    let sname = c_type_name(&Type::Slice(elem.clone()));
+                    format!(
+                        "{}_from_ptr(({})->data, (int64_t){}, 0, (int64_t){})",
+                        sname, carg, len, len
+                    )
+                }
             };
             c_args.push(carg);
         }

@@ -901,6 +901,27 @@ fn collect_from_expr(
                     closures,
                     next_closure_id,
                 );
+                match a.view_coercion {
+                    ViewCoercion::VecToSlice => {
+                        let inner = match &a.expr.ty {
+                            Type::Box(b) if a.deref_box => b.as_ref(),
+                            other => other,
+                        };
+                        if let Type::Vec(elem) = inner {
+                            collect_type(&Type::Slice(elem.clone()), env, seen);
+                        }
+                    }
+                    ViewCoercion::ArrToSlice(_) => {
+                        let inner = match &a.expr.ty {
+                            Type::Box(b) if a.deref_box => b.as_ref(),
+                            other => other,
+                        };
+                        if let Type::Array(elem, _) = inner {
+                            collect_type(&Type::Slice(elem.clone()), env, seen);
+                        }
+                    }
+                    ViewCoercion::None | ViewCoercion::StrToView => {}
+                }
             }
             match callee {
                 Callee::ClosureVar { .. } => {}

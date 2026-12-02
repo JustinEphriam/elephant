@@ -3472,8 +3472,14 @@ impl<'a> Checker<'a> {
         param_mode: ParamMode,
         expected_ty: &Type,
     ) -> Result<TypedCallArg, Diagnostic> {
-        if param_mode == ParamMode::Owned && self.unifier.resolve(expected_ty) == Type::StrView {
-            return self.check_str_view_call_arg(arg, expected_ty);
+        if param_mode == ParamMode::Owned {
+            let resolved_exp = self.unifier.resolve(expected_ty);
+            if resolved_exp == Type::StrView {
+                return self.check_str_view_call_arg(arg, expected_ty);
+            }
+            if let Type::Slice(elem_expected) = resolved_exp {
+                return self.check_slice_call_arg(arg, expected_ty, &elem_expected);
+            }
         }
         match (param_mode, &arg.kind) {
             (ParamMode::Owned, ExprKind::Borrow { mutable, .. }) => Err(Diagnostic::new(
@@ -3618,6 +3624,121 @@ impl<'a> Checker<'a> {
                         pass_mode: ArgPassMode::TempBorrow,
                         deref_box,
                         view_coercion: ViewCoercion::StrToView,
+                        param_mode: ParamMode::Owned,
+                        span: arg.span,
+                    });
+                }
+                self.reject_raw_borrow_expr(&expr_t)?;
+                self.unifier.unify(expected_ty, &expr_t.ty, arg.span)?;
+                Ok(TypedCallArg {
+                    expr: expr_t,
+                    pass_mode: ArgPassMode::Move,
+                    deref_box: false,
+                    view_coercion: ViewCoercion::None,
+                    param_mode: ParamMode::Owned,
+                    span: arg.span,
+                })
+            }
+        }
+    }
+
+    fn check_slice_call_arg(
+        &mut self,
+        arg: &Expr,
+        expected_ty: &Type,
+        elem_expected: &Type,
+    ) -> Result<TypedCallArg, Diagnostic> {
+        match &arg.kind {
+            ExprKind::Borrow { mutable: true, .. } => Err(Diagnostic::new(
+                "parameter expects `Slice`, not a `mut` borrow",
+                arg.span,
+            )),
+            ExprKind::Borrow {
+                mutable: false,
+                inner,
+            } => {
+                let inner_t = self.check_expr(inner)?;
+                let (deref_box, effective_ty) = self.maybe_deref_box(&inner_t.ty, expected_ty);
+                let vc = match self.unifier.resolve(&effective_ty) {
+                    Type::Vec(elem_actual) => {
+                        self.unifier.unify(elem_expected, &elem_actual, arg.span)?;
+                        ViewCoercion::VecToSlice
+                    }
+                    Type::Array(elem_actual, n) => {
+                        self.unifier.unify(elem_expected, &elem_actual, arg.span)?;
+                        ViewCoercion::ArrToSlice(n)
+                    }
+                    _ => {
+                        self.unifier.unify(expected_ty, &effective_ty, arg.span)?;
+                        ViewCoercion::None
+                    }
+                };
+                let pass_mode = if extract_typed_place(&inner_t).is_some() {
+                    ArgPassMode::BorrowRef
+                } else {
+                    ArgPassMode::TempBorrow
+                };
+                Ok(TypedCallArg {
+                    expr: inner_t,
+                    pass_mode,
+                    deref_box,
+                    view_coercion: vc,
+                    param_mode: ParamMode::Owned,
+                    span: arg.span,
+                })
+            }
+            _ => {
+                let expr_t = self.check_expr(arg)?;
+                if let Type::Slice(elem_actual) = self.unifier.resolve(&expr_t.ty) {
+                    self.unifier.unify(elem_expected, &elem_actual, arg.span)?;
+                    return Ok(TypedCallArg {
+                        expr: expr_t,
+                        pass_mode: ArgPassMode::Move,
+                        deref_box: false,
+                        view_coercion: ViewCoercion::None,
+                        param_mode: ParamMode::Owned,
+                        span: arg.span,
+                    });
+                }
+                let (deref_box, effective_ty) = self.maybe_deref_box(&expr_t.ty, expected_ty);
+                let vc = match self.unifier.resolve(&effective_ty) {
+                    Type::Vec(elem_actual) => {
+                        self.unifier.unify(elem_expected, &elem_actual, arg.span)?;
+                        Some(ViewCoercion::VecToSlice)
+                    }
+                    Type::Array(elem_actual, n) => {
+                        self.unifier.unify(elem_expected, &elem_actual, arg.span)?;
+                        Some(ViewCoercion::ArrToSlice(n))
+                    }
+                    _ => None,
+                };
+                if let Some(vc) = vc {
+                    if let Some((_, name, mode, path)) = extract_typed_place(&expr_t) {
+                        if mode == ParamMode::Owned {
+                            let hint = if path.is_empty() {
+                                format!(
+                                    "cannot pass owned variable `{}` to `Slice` parameter without `&` (write `&{}`)",
+                                    name, name
+                                )
+                            } else {
+                                "cannot pass owned record field to `Slice` parameter without `&`".into()
+                            };
+                            return Err(Diagnostic::new(hint, arg.span));
+                        }
+                        return Ok(TypedCallArg {
+                            expr: expr_t,
+                            pass_mode: ArgPassMode::BorrowRef,
+                            deref_box,
+                            view_coercion: vc,
+                            param_mode: ParamMode::Owned,
+                            span: arg.span,
+                        });
+                    }
+                    return Ok(TypedCallArg {
+                        expr: expr_t,
+                        pass_mode: ArgPassMode::TempBorrow,
+                        deref_box,
+                        view_coercion: vc,
                         param_mode: ParamMode::Owned,
                         span: arg.span,
                     });

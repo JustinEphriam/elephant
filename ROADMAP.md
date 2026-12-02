@@ -50,7 +50,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 ## 2. Runtime & Standard Library
 
 - [x] **`str.*` / `view.*` API alignment & collection helpers**
-  - Unified all read-only string operations under `str.*` on `StrView` with automatic `&String`/literal coercion, `Option(Int)` returns for `str.find_byte` / `str.find_sub`, `str.starts_with` / `str.ends_with`, `str.push` accepting `StrView`, `StrView`-aware `io.*` / `int.parse` / `float.parse`, and `vec.with_capacity(n)`.
+  - Unified all read-only string operations under `str.*` on `StrView` with automatic `&String`/literal coercion, `Option(Int)` returns for `str.find_byte` / `str.find_sub`, `str.starts_with` / `str.ends_with`, `str.push` accepting `StrView`, `StrView`-aware `io.*` / `int.parse` / `float.parse`, `&Vec(a)`/`&[T; N]` coercion to `Slice(a)`, and `vec.with_capacity(n)`.
 - [ ] **First-class C FFI (`extern fn`)**
   - `extern fn` bindings with C header includes and linker flags (`-lsqlite3`, `-lraylib`, `-lz`, etc.) to tap the C library ecosystem directly.
 

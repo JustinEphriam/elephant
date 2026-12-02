@@ -268,6 +268,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - Contiguous read-only fat-pointer views (`data + len`) that cannot be returned from functions, stored inside structs/enums/containers/`const`, declared `let mut`, passed by `&`/`mut`, captured in `spawn`, instantiated as generic type arguments, constructed from temporary rvalues, or returned out of blocks outliving a local source variable.
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
   - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement.
+  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`.
   - `slice.len(s: Slice(a)) -> Int`
   - `slice.is_empty(s: Slice(a)) -> Bool`
   - `slice.sub(s: Slice(a), start: Int, end: Int) -> Slice(a)`
