@@ -53,8 +53,9 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
 - `Vec(a)`: growable owned dynamic array of `a`.
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
-- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, `Handle(a)`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, `Pool`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
+- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, `Handle(a)`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, `Pool`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Mutex`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
 - `Pool(a)`: owned generational slot-map container providing stable `Copy` `Handle(a)` references to contiguous storage (breaking cycles in graphs and parent-linked trees with O(1) lookup, reuse, and stale-handle detection).
+- `Mutex(a)`: owned mutex-guarded synchronization container providing scoped exclusive lock access via `mutex.with` / `mutex.try_with` (`clone(&m)` shares the underlying mutex-guarded value safely across threads via reference counting). Cannot hold `Thread` values or second-class views.
 - `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
 - `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
 - `WaitGroup`: mutex-guarded reference-counted atomic task counter (`clone(&wg)` shares the counter across threads; `wg.add`, `wg.done`, `wg.wait`).
@@ -94,9 +95,9 @@ pub type Tree(a) {
 
 ### 2.5 `Copy` vs `Move`
 - **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)` is always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and does not trigger recursive ADT size cycle errors (`Option(Handle(Node))` is valid inside `Node`).
-- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+- **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `Mutex(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
 
-- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
+- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
@@ -355,7 +356,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `os.args() -> Vec(String)`
   - `os.exec(cmd: &String, args: &Vec(String)) -> Result(Int, String)`
   - `os.exit(code: Int) -> Nil`
-- **Concurrency (`spawn`, `thread`, `chan`, `wg`)**:
+- **Concurrency (`spawn`, `thread`, `chan`, `mutex`, `wg`)**:
   - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
   - `thread.scope { ... }`: structured concurrency block freezing outer variables against mutation/moves while allowing `spawn` inside it to borrow outer variables by shared `&T` reference without cloning; `Thread` handles cannot escape a `thread.scope`.
   - `thread.join(t: Thread(a)) -> a`
@@ -365,6 +366,13 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `chan.send(c: &Chan(a), val: a) -> Bool` *(moves `val`; returns `False` if closed)*
   - `chan.recv(c: &Chan(a)) -> Option(a)` *(returns `None` when closed and empty)*
   - `chan.close(c: &Chan(a)) -> Nil`
+  - `mutex.new(val: a) -> Mutex(a)`
+  - `mutex.with(m: &Mutex(a), f: fn(mut a) -> b) -> b` *(acquires the mutex lock for the duration of `f` and returns `f`'s result; `a` and `b` cannot be second-class views or closures)*
+  - `mutex.try_with(m: &Mutex(a), f: fn(mut a) -> b) -> Option(b)` *(attempts non-blocking trylock, running `f` and returning `Some(res)` if uncontended or `None` if already locked)*
+  - `mutex.get(m: &Mutex(a)) -> a` *(requires `a` to be `Copy`)*
+  - `mutex.get_clone(m: &Mutex(a)) -> a` *(clones under the lock for any `a`)*
+  - `mutex.set(m: &Mutex(a), val: a) -> Nil` *(replaces the guarded value and drops the old value outside the lock)*
+  - `mutex.replace(m: &Mutex(a), val: a) -> a` *(swaps `val` in under the lock and returns the previous value without cloning)*
   - `wg.new() -> WaitGroup`
   - `wg.add(w: &WaitGroup, delta: Int) -> Nil`
   - `wg.done(w: &WaitGroup) -> Nil`

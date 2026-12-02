@@ -5762,3 +5762,190 @@ pub fn main() -> Nil {
         "Thread",
     );
 }
+
+#[test]
+fn mutex_scoped_threads_and_clone_asan() {
+    let src = r#"
+type State {
+  State(count: Int, items: Vec(String))
+}
+
+pub fn main() -> Nil {
+  let m = mutex.new(10)
+  assert_eq(debug(&m), "<Mutex>")
+  assert_eq(mutex.get(&m), 10)
+  mutex.with(&m, fn(x) { x += 5 })
+  assert_eq(mutex.get(&m), 15)
+  let doubled = mutex.with(&m, fn(x) {
+    x *= 2
+    x
+  })
+  assert_eq(doubled, 30)
+  mutex.set(&m, 99)
+  assert_eq(mutex.replace(&m, 7), 99)
+  assert_eq(mutex.get(&m), 7)
+
+  let sm = mutex.new("hello")
+  assert_eq(mutex.get_clone(&sm), "hello")
+  mutex.with(&sm, fn(s) {
+    str.push(mut s, " world")
+  })
+  assert_eq(mutex.get_clone(&sm), "hello world")
+  mutex.set(&sm, "replaced")
+  assert_eq(mutex.replace(&sm, "final"), "replaced")
+  assert_eq(mutex.get_clone(&sm), "final")
+
+  let counter = mutex.new(0)
+  thread.scope {
+    let t1 = spawn {
+      for _i in 0..<1000 {
+        mutex.with(&counter, fn(c) { c += 1 })
+      }
+    }
+    let t2 = spawn {
+      for _i in 0..<1000 {
+        mutex.with(&counter, fn(c) { c += 1 })
+      }
+    }
+    let t3 = spawn {
+      for _i in 0..<1000 {
+        mutex.with(&counter, fn(c) { c += 1 })
+      }
+    }
+    let t4 = spawn {
+      for _i in 0..<1000 {
+        mutex.with(&counter, fn(c) { c += 1 })
+      }
+    }
+    thread.join(t1)
+    thread.join(t2)
+    thread.join(t3)
+    thread.join(t4)
+  }
+  assert_eq(mutex.get(&counter), 4000)
+
+  let st = mutex.new(State(count: 0, items: vec.new()))
+  let mut threads = vec.new()
+  for i in 0..<4 {
+    let st_w = clone(&st)
+    let th = spawn {
+      for j in 0..<50 {
+        mutex.with(&st_w, fn(s) {
+          s.count += 1
+          vec.push(mut s.items, "w{i}:{j}")
+        })
+      }
+    }
+    vec.push(mut threads, th)
+  }
+  for th in threads {
+    thread.join(th)
+  }
+  let final_st = mutex.replace(&st, State(count: 0, items: vec.new()))
+  assert_eq(final_st.count, 200)
+  assert_eq(vec.len(&final_st.items), 200)
+
+  let held = chan.new(1)
+  let release = chan.new(1)
+  let held_w = clone(&held)
+  let release_w = clone(&release)
+  let tm = mutex.new(10)
+  let tm_w = clone(&tm)
+  let holder = spawn {
+    mutex.with(&tm_w, fn(v) {
+      v = 42
+      let _ = chan.send(&held_w, 1)
+      let _ = chan.recv(&release_w)
+      Nil
+    })
+  }
+  let _ = chan.recv(&held)
+  assert_eq(mutex.try_with(&tm, fn(v) { v }), None)
+  let _ = chan.send(&release, 1)
+  thread.join(holder)
+  assert_eq(mutex.try_with(&tm, fn(v) { v + 8 }), Some(50))
+
+  io.println("mutex_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "mutex_basics.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "mutex_basics.elph");
+    assert_eq!(out, "mutex_ok\n");
+}
+
+#[test]
+fn negative_mutex_errors() {
+    assert_compile_error(
+        r#"
+type Bad {
+  Bad(m: Mutex(StrView))
+}
+pub fn main() -> Nil { Nil }
+"#,
+        "cannot be stored inside",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _m: Mutex(Thread(Int)) = mutex.new(spawn { 1 })
+}
+"#,
+        "Thread",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _m = mutex.new(spawn { 1 })
+}
+"#,
+        "Thread",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let m = mutex.new("hi")
+  let _ = mutex.get(&m)
+}
+"#,
+        "mutex.get",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let m = mutex.new("hi")
+  let _v = mutex.with(&m, fn(s) { str.as_view(s) })
+}
+"#,
+        "view",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let m = mutex.new("hi")
+  let _s = mutex.with(&m, fn(s) { s })
+}
+"#,
+        "cannot move",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = mutex.new(1)
+  let b = mutex.new(1)
+  let _ = a == b
+}
+"#,
+        "not supported",
+    );
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m = mutex.new(1)
+  mutex.with(&m, fn(_x) {
+    m = mutex.new(2)
+  })
+}
+"#,
+        "overlapping",
+    );
+}

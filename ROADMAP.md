@@ -58,7 +58,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - `arena.new()`, `arena.reset()` / region-scoped bump allocation for allocation-heavy CPU workloads (especially AST/IR allocation in a self-hosted compiler).
 - [x] **Generational `Pool(a)` / `SlotMap(a)`**
   - Typed `Copy` generational `Handle(a)` values backed by contiguous `Pool(a)` storage for graphs, parent-linked trees, caches, and entity systems without `Rc`/`Arc` or cycles.
-- [ ] **Owned `Mutex(a)`**
+- [x] **Owned `Mutex(a)`**
   - Single-owner-guarded `Mutex(a)` where locking is scoped and data cannot be accessed without holding the lock, complementing `Chan(a)` if shared mutable state is needed.
 - [ ] **Explicit async I/O `Poller` (`epoll` / `io_uring`)**
   - Stdlib event-loop poller paired with OS worker threads for high-concurrency network servers without imposing an M:N goroutine runtime or `async`/`await` function coloring on every binary.

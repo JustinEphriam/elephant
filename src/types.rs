@@ -30,6 +30,7 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     Pool(Box<Type>),
     Handle(Box<Type>),
+    Mutex(Box<Type>),
     Thread(Box<Type>),
     Chan(Box<Type>),
     Fn {
@@ -67,6 +68,7 @@ impl Type {
             Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
             Type::Pool(inner) => format!("Pool({})", inner.display()),
             Type::Handle(inner) => format!("Handle({})", inner.display()),
+            Type::Mutex(inner) => format!("Mutex({})", inner.display()),
             Type::Thread(inner) => format!("Thread({})", inner.display()),
             Type::Chan(inner) => format!("Chan({})", inner.display()),
             Type::Fn { params, ret } => {
@@ -182,6 +184,7 @@ impl Type {
             | Type::Box(inner)
             | Type::Pool(inner)
             | Type::Handle(inner)
+            | Type::Mutex(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => inner.contains_second_class(),
             Type::Map(k, v) => k.contains_second_class() || v.contains_second_class(),
@@ -234,6 +237,7 @@ impl Type {
             Type::Map(k, v) => Type::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
             Type::Pool(inner) => Type::Pool(Box::new(inner.substitute(map))),
             Type::Handle(inner) => Type::Handle(Box::new(inner.substitute(map))),
+            Type::Mutex(inner) => Type::Mutex(Box::new(inner.substitute(map))),
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
             Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
             Type::Fn { params, ret } => Type::Fn {
@@ -402,7 +406,7 @@ impl TypeEnv {
             Type::Float | Type::F32 | Type::StrView => !require_hash,
             Type::Param(_) => allow_params,
             Type::Var(_) => allow_vars,
-            Type::Thread(_) | Type::Chan(_) | Type::WaitGroup | Type::Fn { .. } => false,
+            Type::Thread(_) | Type::Chan(_) | Type::Mutex(_) | Type::WaitGroup | Type::Fn { .. } => false,
             Type::Slice(inner) => {
                 !require_hash
                     && self.supports_structural_inner(
@@ -470,6 +474,7 @@ impl TypeEnv {
             | Type::Array(inner, _)
             | Type::Box(inner)
             | Type::Pool(inner)
+            | Type::Mutex(inner)
             | Type::Chan(inner) => {
                 self.contains_thread_inner(inner, visiting)
             }
@@ -574,6 +579,7 @@ impl TypeEnv {
             | Type::Box(_)
             | Type::Map(_, _)
             | Type::Pool(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::WaitGroup
@@ -646,6 +652,7 @@ impl TypeEnv {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_) => Ok(()),
             Type::Array(inner, _) => self.check_field_cycle(inner, field_span, origin_span, state),
@@ -764,6 +771,13 @@ pub enum BuiltinFn {
     PoolIsEmpty,
     PoolHandles,
     PoolClear,
+    MutexNew,
+    MutexWith,
+    MutexTryWith,
+    MutexGet,
+    MutexGetClone,
+    MutexSet,
+    MutexReplace,
     ThreadJoin,
     ThreadCpuCount,
     ChanNew,

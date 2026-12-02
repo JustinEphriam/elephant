@@ -84,6 +84,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Map(k, v) => format!("Map__{}__{}", mangle_type(k), mangle_type(v)),
         Type::Pool(inner) => format!("Pool__{}", mangle_type(inner)),
         Type::Handle(inner) => format!("Handle__{}", mangle_type(inner)),
+        Type::Mutex(inner) => format!("Mutex__{}", mangle_type(inner)),
         Type::Thread(inner) => format!("Thread__{}", mangle_type(inner)),
         Type::Chan(inner) => format!("Chan__{}", mangle_type(inner)),
         Type::Fn { params, ret } => {
@@ -137,6 +138,7 @@ pub fn c_type_name(ty: &Type) -> String {
         | Type::Map(_, _)
         | Type::Pool(_)
         | Type::Handle(_)
+        | Type::Mutex(_)
         | Type::Thread(_)
         | Type::Chan(_)
         | Type::Fn { .. }
@@ -301,6 +303,7 @@ fn monomorphize_roots(
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -359,6 +362,7 @@ fn validate_map_keys_in_type_inner(
         | Type::Box(inner)
         | Type::Pool(inner)
         | Type::Handle(inner)
+        | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => validate_map_keys_in_type_inner(inner, env, span, visiting),
         Type::Fn { params, ret } => {
@@ -611,6 +615,17 @@ fn validate_mono_program(
                 ));
             }
         }
+        if let Type::Mutex(inner) = ty {
+            if env.contains_thread(inner) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Mutex` cannot hold values of type `{}` containing `Thread`",
+                        inner.display()
+                    ),
+                    Span::default(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -625,6 +640,7 @@ fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {
         | Type::Array(inner, _)
         | Type::Box(inner)
         | Type::Handle(inner)
+        | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => {
             collect_type(inner, env, seen)
@@ -1251,6 +1267,37 @@ fn collect_from_expr(
                                 );
                             }
                         }
+                        BuiltinFn::MutexNew
+                        | BuiltinFn::MutexWith
+                        | BuiltinFn::MutexTryWith
+                        | BuiltinFn::MutexGet
+                        | BuiltinFn::MutexGetClone
+                        | BuiltinFn::MutexSet
+                        | BuiltinFn::MutexReplace
+                            if !type_args.is_empty() =>
+                        {
+                            let mty = Type::Mutex(Box::new(type_args[0].clone()));
+                            collect_type(&mty, env, seen);
+                            if matches!(kind, BuiltinFn::MutexWith | BuiltinFn::MutexTryWith)
+                                && type_args.len() >= 2
+                            {
+                                let fn_ty = Type::Fn {
+                                    params: vec![(ParamMode::Mut, type_args[0].clone())],
+                                    ret: Box::new(type_args[1].clone()),
+                                };
+                                collect_type(&fn_ty, env, seen);
+                                if matches!(kind, BuiltinFn::MutexTryWith) {
+                                    collect_type(
+                                        &Type::Adt {
+                                            name: "Option".into(),
+                                            args: vec![type_args[1].clone()],
+                                        },
+                                        env,
+                                        seen,
+                                    );
+                                }
+                            }
+                        }
                         BuiltinFn::OsArgs => {
                             collect_type(&Type::Vec(Box::new(Type::String)), env, seen);
                         }
@@ -1625,7 +1672,7 @@ fn topo_visit(
     }
     state.insert(ty.clone(), 1);
     match ty {
-        Type::Vec(_) | Type::Map(_, _) | Type::Pool(_) | Type::Handle(_) | Type::Thread(_) | Type::Chan(_) => {}
+        Type::Vec(_) | Type::Map(_, _) | Type::Pool(_) | Type::Handle(_) | Type::Mutex(_) | Type::Thread(_) | Type::Chan(_) => {}
         Type::Fn { params, ret } => {
             for (_, pty) in params {
                 if all.contains(pty) {
@@ -1645,6 +1692,7 @@ fn topo_visit(
                     | Type::Map(_, _)
                     | Type::Pool(_)
                     | Type::Handle(_)
+                    | Type::Mutex(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
                     | Type::Adt { .. }
@@ -1662,6 +1710,7 @@ fn topo_visit(
                     | Type::Map(_, _)
                     | Type::Pool(_)
                     | Type::Handle(_)
+                    | Type::Mutex(_)
                     | Type::Thread(_)
                     | Type::Chan(_)
                     | Type::Adt { .. }
@@ -1689,6 +1738,7 @@ fn topo_visit(
                                 | Type::Map(_, _)
                                 | Type::Pool(_)
                                 | Type::Handle(_)
+                                | Type::Mutex(_)
                                 | Type::Thread(_)
                                 | Type::Chan(_)
                                 | Type::Adt { .. }

@@ -125,7 +125,7 @@ impl<'a> Codegen<'a> {
         for ty in &self.prog.value_types {
             let cname = c_type_name(ty);
             writeln!(self.out, "typedef struct {} {};", cname, cname).unwrap();
-            if let Type::Chan(_) = ty {
+            if let Type::Chan(_) | Type::Mutex(_) = ty {
                 writeln!(self.out, "typedef struct {}_Inner {}_Inner;", cname, cname).unwrap();
             }
             if let Type::Thread(_) = ty {
@@ -145,6 +145,7 @@ impl<'a> Codegen<'a> {
         for ty in &self.prog.value_types {
             match ty {
                 Type::Chan(inner) => self.emit_chan_inner_def(inner, &c_type_name(ty)),
+                Type::Mutex(inner) => self.emit_mutex_inner_def(inner, &c_type_name(ty)),
                 Type::Thread(inner) => self.emit_thread_state_def(inner, &c_type_name(ty)),
                 _ => {}
             }
@@ -202,6 +203,9 @@ impl<'a> Codegen<'a> {
             }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_decls(inner, &cname);
+            }
+            if let Type::Mutex(inner) = ty {
+                self.emit_mutex_decls(inner, &cname);
             }
             if let Type::Thread(inner) = ty {
                 self.emit_thread_decls(inner, &cname);
@@ -270,6 +274,9 @@ impl<'a> Codegen<'a> {
             }
             if let Type::Chan(inner) = ty {
                 self.emit_chan_impls(inner);
+            }
+            if let Type::Mutex(inner) = ty {
+                self.emit_mutex_impls(inner);
             }
             if let Type::Thread(inner) = ty {
                 self.emit_thread_impls(inner);
@@ -396,7 +403,7 @@ impl<'a> Codegen<'a> {
                 )
                 .unwrap();
             }
-            Type::Chan(_) => {
+            Type::Chan(_) | Type::Mutex(_) => {
                 writeln!(self.out, "struct {} {{ {}_Inner* inner; }};", cname, cname).unwrap();
             }
             Type::Thread(_) => {
@@ -502,6 +509,16 @@ impl<'a> Codegen<'a> {
         .unwrap();
     }
 
+    fn emit_mutex_inner_def(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "struct {}_Inner {{\n    pthread_mutex_t mu;\n    {} value;\n    size_t refcount;\n}};",
+            cname, c_inner
+        )
+        .unwrap();
+    }
+
     fn emit_thread_state_def(&mut self, inner: &Type, cname: &str) {
         let c_inner = c_type_name(inner);
         writeln!(
@@ -561,6 +578,42 @@ impl<'a> Codegen<'a> {
     fn emit_thread_decls(&mut self, inner: &Type, cname: &str) {
         let c_inner = c_type_name(inner);
         writeln!(self.out, "static inline {} {}_join({} t);", c_inner, cname, cname).unwrap();
+    }
+
+    fn emit_mutex_decls(&mut self, inner: &Type, cname: &str) {
+        let c_inner = c_type_name(inner);
+        writeln!(
+            self.out,
+            "static inline {} {}_new({} val);",
+            cname, cname, c_inner
+        )
+        .unwrap();
+        if self.prog.env.is_copy(inner) {
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* m);",
+                c_inner, cname, cname
+            )
+            .unwrap();
+        }
+        writeln!(
+            self.out,
+            "static inline {} {}_get_clone(const {}* m);",
+            c_inner, cname, cname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set(const {}* m, {} val);",
+            cname, cname, c_inner
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_replace(const {}* m, {} val);",
+            c_inner, cname, cname, c_inner
+        )
+        .unwrap();
     }
 
     fn emit_chan_impls(&mut self, inner: &Type) {
@@ -625,6 +678,70 @@ impl<'a> Codegen<'a> {
             self.out,
             "static inline {} {}_join({} t) {{\n    {}_State* st = t.state;\n    if (!st) el_panic(\"thread already joined\");\n    pthread_join(st->handle, NULL);\n    {} res = st->result;\n    free(st);\n    return res;\n}}",
             c_inner, tname, tname, tname, c_inner
+        )
+        .unwrap();
+    }
+
+    fn emit_mutex_impls(&mut self, inner: &Type) {
+        let mty = Type::Mutex(Box::new(inner.clone()));
+        let cname = c_type_name(&mty);
+        let c_inner = c_type_name(inner);
+        let inner_copy = self.prog.env.is_copy(inner);
+
+        writeln!(
+            self.out,
+            "static inline {} {}_new({} val) {{\n    {}_Inner* inner = ({}_Inner*)malloc(sizeof({}_Inner));\n    if (!inner) el_panic(\"out of memory\");\n    pthread_mutex_init(&inner->mu, NULL);\n    inner->value = val;\n    inner->refcount = 1;\n    return ({}){{ inner }};\n}}",
+            cname, cname, c_inner, cname, cname, cname, cname
+        )
+        .unwrap();
+
+        if inner_copy {
+            writeln!(
+                self.out,
+                "static inline {} {}_get(const {}* m) {{\n    {}_Inner* inner = m->inner;\n    pthread_mutex_lock(&inner->mu);\n    {} out = inner->value;\n    pthread_mutex_unlock(&inner->mu);\n    return out;\n}}",
+                c_inner, cname, cname, cname, c_inner
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "static inline {} {}_get_clone(const {}* m) {{\n    {}_Inner* inner = m->inner;\n    pthread_mutex_lock(&inner->mu);\n    {} out = {};\n    pthread_mutex_unlock(&inner->mu);\n    return out;\n}}",
+            c_inner,
+            cname,
+            cname,
+            cname,
+            c_inner,
+            self.c_clone_expr(inner, "&inner->value")
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_set(const {}* m, {} val) {{\n    {}_Inner* inner = m->inner;",
+            cname, cname, c_inner, cname
+        )
+        .unwrap();
+        if !inner_copy {
+            writeln!(
+                self.out,
+                "    pthread_mutex_lock(&inner->mu);\n    {} old = inner->value;\n    inner->value = val;\n    pthread_mutex_unlock(&inner->mu);\n    {};\n    return el_nil();\n}}",
+                c_inner,
+                self.c_drop_stmt(inner, "&old")
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "    pthread_mutex_lock(&inner->mu);\n    inner->value = val;\n    pthread_mutex_unlock(&inner->mu);\n    return el_nil();\n}}"
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "static inline {} {}_replace(const {}* m, {} val) {{\n    {}_Inner* inner = m->inner;\n    pthread_mutex_lock(&inner->mu);\n    {} old = inner->value;\n    inner->value = val;\n    pthread_mutex_unlock(&inner->mu);\n    return old;\n}}",
+            c_inner, cname, cname, c_inner, cname, c_inner
         )
         .unwrap();
     }
@@ -932,6 +1049,36 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "        free(inner->buf);\n        pthread_cond_destroy(&inner->not_empty);\n        pthread_cond_destroy(&inner->not_full);\n        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}"
+                )
+                .unwrap();
+
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{\n    {}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({}){{ inner }};\n}}",
+                    cname, cname, cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::Mutex(inner) => {
+                let inner_copy = self.prog.env.is_copy(inner);
+                writeln!(self.out, "static inline void {}_drop({}* p) {{", cname, cname).unwrap();
+                writeln!(
+                    self.out,
+                    "    if (!p || !p->inner) return;\n    {}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{",
+                    cname
+                )
+                .unwrap();
+                if !inner_copy {
+                    writeln!(
+                        self.out,
+                        "        {};",
+                        self.c_drop_stmt(inner, "&inner->value")
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}"
                 )
                 .unwrap();
 
@@ -2396,6 +2543,15 @@ impl<'a> Codegen<'a> {
                 .unwrap();
                 self.emit_debug_wrapper(&cname);
             }
+            Type::Mutex(_) => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Mutex>\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
             Type::Thread(_) => {
                 writeln!(
                     self.out,
@@ -2609,6 +2765,7 @@ impl<'a> Codegen<'a> {
             | Type::Box(_)
             | Type::Map(_, _)
             | Type::Pool(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Adt { .. } => {
@@ -2641,6 +2798,7 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -2674,6 +2832,7 @@ impl<'a> Codegen<'a> {
             | Type::Map(_, _)
             | Type::Pool(_)
             | Type::Handle(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
@@ -2710,6 +2869,7 @@ impl<'a> Codegen<'a> {
             | Type::Box(_)
             | Type::Map(_, _)
             | Type::Pool(_)
+            | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Adt { .. } => {
@@ -5076,6 +5236,107 @@ impl<'a> Codegen<'a> {
                     "{}_clear({})",
                     c_type_name(&Type::Pool(Box::new(type_args[0].clone()))),
                     c_args[0]
+                ),
+                BuiltinFn::MutexNew => format!(
+                    "{}_new({})",
+                    c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::MutexWith => {
+                    let mname = c_type_name(&Type::Mutex(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Mut, type_args[0].clone())],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    let rname = c_type_name(&type_args[1]);
+                    let mp = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", mname, mp, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "pthread_mutex_lock(&{}->inner->mu);", mp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "{} {} = {}.call({}.env, &{}->inner->value);",
+                        rname, res, fp, fp, mp
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "pthread_mutex_unlock(&{}->inner->mu);", mp).unwrap();
+                    res
+                }
+                BuiltinFn::MutexTryWith => {
+                    let mname = c_type_name(&Type::Mutex(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Mut, type_args[0].clone())],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    let rname = c_type_name(&type_args[1]);
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[1].clone()],
+                    });
+                    let mp = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", mname, mp, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_name, res).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if (pthread_mutex_trylock(&{}->inner->mu) == 0) {{", mp).unwrap();
+                    let inner_res = self.fresh_tmp();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} {} = {}.call({}.env, &{}->inner->value);",
+                        rname, inner_res, fp, fp, mp
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "pthread_mutex_unlock(&{}->inner->mu);", mp).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        res, opt_name, inner_res
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", res, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    res
+                }
+                BuiltinFn::MutexGet => format!(
+                    "{}_get({})",
+                    c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::MutexGetClone => format!(
+                    "{}_get_clone({})",
+                    c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::MutexSet => format!(
+                    "{}_set({}, {})",
+                    c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::MutexReplace => format!(
+                    "{}_replace({}, {})",
+                    c_type_name(&Type::Mutex(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
                 ),
                 BuiltinFn::ThreadJoin => format!(
                     "{}_join({})",

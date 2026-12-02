@@ -104,6 +104,7 @@ impl Unifier {
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             Type::Pool(inner) => Type::Pool(Box::new(self.resolve(inner))),
             Type::Handle(inner) => Type::Handle(Box::new(self.resolve(inner))),
+            Type::Mutex(inner) => Type::Mutex(Box::new(self.resolve(inner))),
             Type::Thread(inner) => Type::Thread(Box::new(self.resolve(inner))),
             Type::Chan(inner) => Type::Chan(Box::new(self.resolve(inner))),
             Type::Fn { params, ret } => Type::Fn {
@@ -131,6 +132,7 @@ impl Unifier {
             | Type::Box(inner)
             | Type::Pool(inner)
             | Type::Handle(inner)
+            | Type::Mutex(inner)
             | Type::Thread(inner)
             | Type::Chan(inner) => {
                 self.occurs(var_id, &inner)
@@ -239,6 +241,7 @@ impl Unifier {
             (Type::Box(i1), Type::Box(i2)) => self.unify(&i1, &i2, span),
             (Type::Pool(i1), Type::Pool(i2)) => self.unify(&i1, &i2, span),
             (Type::Handle(i1), Type::Handle(i2)) => self.unify(&i1, &i2, span),
+            (Type::Mutex(i1), Type::Mutex(i2)) => self.unify(&i1, &i2, span),
             (Type::Thread(i1), Type::Thread(i2)) => self.unify(&i1, &i2, span),
             (Type::Chan(i1), Type::Chan(i2)) => self.unify(&i1, &i2, span),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => {
@@ -528,6 +531,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         eq_checks: Vec::new(),
         clone_checks: Vec::new(),
         chan_elem_checks: Vec::new(),
+        mutex_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
         no_view_checks: Vec::new(),
         int_lit_checks: Vec::new(),
@@ -771,6 +775,12 @@ fn resolve_type_expr(
             reject_view_in_container(&inner, "Handle", te.args[0].span)?;
             Ok(Type::Handle(Box::new(inner)))
         }
+        "Mutex" => {
+            expect_arity(te, 1)?;
+            let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
+            reject_view_in_container(&inner, "Mutex", te.args[0].span)?;
+            Ok(Type::Mutex(Box::new(inner)))
+        }
         "Thread" => {
             expect_arity(te, 1)?;
             let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?;
@@ -850,6 +860,7 @@ fn expect_arity(te: &TypeExpr, expected: usize) -> Result<(), Diagnostic> {
 
 fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let a = || Type::Param("a".into());
+    let b = || Type::Param("b".into());
     let k = || Type::Param("k".into());
     let v = || Type::Param("v".into());
     let vec_a = || Type::Vec(Box::new(a()));
@@ -861,6 +872,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let pool_a = || Type::Pool(Box::new(a()));
     let handle_a = || Type::Handle(Box::new(a()));
     let vec_handle_a = || Type::Vec(Box::new(handle_a()));
+    let mutex_a = || Type::Mutex(Box::new(a()));
     let map_kv = || Type::Map(Box::new(k()), Box::new(v()));
     let opt = |t: Type| Type::Adt {
         name: "Option".into(),
@@ -1503,6 +1515,81 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     );
 
     add(
+        "mutex.new",
+        vec!["a"],
+        vec![(ParamMode::Owned, a())],
+        mutex_a(),
+        BuiltinFn::MutexNew,
+        None,
+    );
+    add(
+        "mutex.with",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Ref, mutex_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Mut, a())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        b(),
+        BuiltinFn::MutexWith,
+        None,
+    );
+    add(
+        "mutex.try_with",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Ref, mutex_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Mut, a())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        opt(b()),
+        BuiltinFn::MutexTryWith,
+        None,
+    );
+    add(
+        "mutex.get",
+        vec!["a"],
+        vec![(ParamMode::Ref, mutex_a())],
+        a(),
+        BuiltinFn::MutexGet,
+        Some(0),
+    );
+    add(
+        "mutex.get_clone",
+        vec!["a"],
+        vec![(ParamMode::Ref, mutex_a())],
+        a(),
+        BuiltinFn::MutexGetClone,
+        None,
+    );
+    add(
+        "mutex.set",
+        vec!["a"],
+        vec![(ParamMode::Ref, mutex_a()), (ParamMode::Owned, a())],
+        Type::Nil,
+        BuiltinFn::MutexSet,
+        None,
+    );
+    add(
+        "mutex.replace",
+        vec!["a"],
+        vec![(ParamMode::Ref, mutex_a()), (ParamMode::Owned, a())],
+        a(),
+        BuiltinFn::MutexReplace,
+        None,
+    );
+
+    add(
         "thread.join",
         vec!["a"],
         vec![(ParamMode::Owned, thread_a())],
@@ -1638,6 +1725,7 @@ struct Checker<'a> {
     eq_checks: Vec<(Type, Span)>,
     clone_checks: Vec<(Type, Span)>,
     chan_elem_checks: Vec<(Type, Span)>,
+    mutex_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
     no_view_checks: Vec<(Type, Span, &'static str)>,
     int_lit_checks: Vec<(Type, i128, Span)>,
@@ -1812,6 +1900,7 @@ impl<'a> Checker<'a> {
         self.eq_checks.clear();
         self.clone_checks.clear();
         self.chan_elem_checks.clear();
+        self.mutex_elem_checks.clear();
         self.scope_escape_checks.clear();
         self.no_view_checks.clear();
         self.int_lit_checks.clear();
@@ -1980,6 +2069,19 @@ impl<'a> Checker<'a> {
                 return Err(Diagnostic::new(
                     format!(
                         "`Chan` cannot hold values of type `{}` containing `Thread`",
+                        resolved.display()
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.mutex_elem_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if self.env.contains_thread(&resolved) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Mutex` cannot hold values of type `{}` containing `Thread`",
                         resolved.display()
                     ),
                     span,
@@ -3510,6 +3612,8 @@ impl<'a> Checker<'a> {
                 let label = match sig.builtin {
                     Some(BuiltinFn::MapGet) => "map.get",
                     Some(BuiltinFn::SliceGet) => "slice.get",
+                    Some(BuiltinFn::PoolGet) => "pool.get",
+                    Some(BuiltinFn::MutexGet) => "mutex.get",
                     _ => "vec.get",
                 };
                 self.copy_checks.push((ty.clone(), span, label));
@@ -3569,6 +3673,22 @@ impl<'a> Checker<'a> {
         ) {
             if let Some(ety) = inst_vars.first() {
                 self.chan_elem_checks.push((ety.clone(), span));
+            }
+        }
+        if matches!(
+            sig.builtin,
+            Some(
+                BuiltinFn::MutexNew
+                    | BuiltinFn::MutexWith
+                    | BuiltinFn::MutexTryWith
+                    | BuiltinFn::MutexGet
+                    | BuiltinFn::MutexGetClone
+                    | BuiltinFn::MutexSet
+                    | BuiltinFn::MutexReplace
+            )
+        ) {
+            if let Some(ety) = inst_vars.first() {
+                self.mutex_elem_checks.push((ety.clone(), span));
             }
         }
     }
@@ -5627,6 +5747,7 @@ fn contains_unresolved_var(ty: &Type) -> bool {
         | Type::Box(inner)
         | Type::Pool(inner)
         | Type::Handle(inner)
+        | Type::Mutex(inner)
         | Type::Thread(inner)
         | Type::Chan(inner) => contains_unresolved_var(inner),
         Type::Map(k, v) => contains_unresolved_var(k) || contains_unresolved_var(v),
@@ -5655,6 +5776,18 @@ fn check_no_chan_of_thread_inner(
                 return Err(Diagnostic::new(
                     format!(
                         "`Chan` cannot hold values of type `{}` containing `Thread`",
+                        inner.display()
+                    ),
+                    span,
+                ));
+            }
+            check_no_chan_of_thread_inner(inner, env, span, visiting)
+        }
+        Type::Mutex(inner) => {
+            if env.contains_thread(inner) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`Mutex` cannot hold values of type `{}` containing `Thread`",
                         inner.display()
                     ),
                     span,
