@@ -160,9 +160,28 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntSuffix {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatSuffix {
+    F32,
+    F64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +191,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     NotEq,
     Lt,
@@ -197,8 +221,8 @@ pub enum InterpPart {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
-    Int(i64),
-    Float(f64),
+    Int(u64, Option<IntSuffix>),
+    Float(f64, Option<FloatSuffix>),
     Bool(bool),
     Nil,
     String(String),
@@ -291,7 +315,7 @@ pub struct Pattern {
 pub enum PatternKind {
     Wildcard,
     Var(String),
-    Int(i64),
+    Int(i128, Option<IntSuffix>),
     Bool(bool),
     Nil,
     Constructor {

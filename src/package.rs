@@ -758,8 +758,8 @@ impl<'a> Rewriter<'a> {
 
     fn rewrite_expr(&mut self, expr: &Expr) -> Result<Expr, String> {
         let kind = match &expr.kind {
-            ExprKind::Int(v) => ExprKind::Int(*v),
-            ExprKind::Float(v) => ExprKind::Float(*v),
+            ExprKind::Int(v, suffix) => ExprKind::Int(*v, *suffix),
+            ExprKind::Float(v, suffix) => ExprKind::Float(*v, *suffix),
             ExprKind::Bool(v) => ExprKind::Bool(*v),
             ExprKind::Nil => ExprKind::Nil,
             ExprKind::String(s) => ExprKind::String(s.clone()),
@@ -1010,7 +1010,7 @@ impl<'a> Rewriter<'a> {
                 self.add_local(name);
                 PatternKind::Var(name.clone())
             }
-            PatternKind::Int(v) => PatternKind::Int(*v),
+            PatternKind::Int(v, suffix) => PatternKind::Int(*v, *suffix),
             PatternKind::Bool(v) => PatternKind::Bool(*v),
             PatternKind::Nil => PatternKind::Nil,
             PatternKind::Constructor {

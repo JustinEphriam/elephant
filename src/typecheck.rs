@@ -23,6 +23,8 @@ struct BindingInfo {
 struct Unifier {
     next_var: u32,
     bindings: HashMap<u32, Type>,
+    int_vars: HashSet<u32>,
+    float_vars: HashSet<u32>,
 }
 
 impl Unifier {
@@ -30,6 +32,8 @@ impl Unifier {
         Self {
             next_var: 0,
             bindings: HashMap::new(),
+            int_vars: HashSet::new(),
+            float_vars: HashSet::new(),
         }
     }
 
@@ -37,6 +41,49 @@ impl Unifier {
         let id = self.next_var;
         self.next_var += 1;
         Type::Var(id)
+    }
+
+    fn fresh_int_var(&mut self) -> Type {
+        let id = self.next_var;
+        self.next_var += 1;
+        self.int_vars.insert(id);
+        Type::Var(id)
+    }
+
+    fn fresh_float_var(&mut self) -> Type {
+        let id = self.next_var;
+        self.next_var += 1;
+        self.float_vars.insert(id);
+        Type::Var(id)
+    }
+
+    fn is_int_var(&mut self, ty: &Type) -> bool {
+        match self.resolve(ty) {
+            Type::Var(id) => self.int_vars.contains(&id),
+            _ => false,
+        }
+    }
+
+    fn is_float_var(&mut self, ty: &Type) -> bool {
+        match self.resolve(ty) {
+            Type::Var(id) => self.float_vars.contains(&id),
+            _ => false,
+        }
+    }
+
+    fn default_numeric_vars(&mut self) {
+        let int_ids: Vec<u32> = self.int_vars.iter().copied().collect();
+        for id in int_ids {
+            if let Type::Var(rid) = self.resolve(&Type::Var(id)) {
+                self.bindings.insert(rid, Type::Int);
+            }
+        }
+        let float_ids: Vec<u32> = self.float_vars.iter().copied().collect();
+        for id in float_ids {
+            if let Type::Var(rid) = self.resolve(&Type::Var(id)) {
+                self.bindings.insert(rid, Type::Float);
+            }
+        }
     }
 
     fn resolve(&mut self, ty: &Type) -> Type {
@@ -100,10 +147,44 @@ impl Unifier {
         match (ra, rb) {
             (Type::Never, _) | (_, Type::Never) => Ok(()),
             (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
+            (Type::Var(x), Type::Var(y)) => {
+                if self.int_vars.contains(&x) && self.float_vars.contains(&y) {
+                    return Err(Diagnostic::new(
+                        "type mismatch: expected `Int`, found `Float`",
+                        span,
+                    ));
+                }
+                if self.float_vars.contains(&x) && self.int_vars.contains(&y) {
+                    return Err(Diagnostic::new(
+                        "type mismatch: expected `Float`, found `Int`",
+                        span,
+                    ));
+                }
+                if self.int_vars.contains(&x) {
+                    self.int_vars.insert(y);
+                }
+                if self.float_vars.contains(&x) {
+                    self.float_vars.insert(y);
+                }
+                self.bindings.insert(x, Type::Var(y));
+                Ok(())
+            }
             (Type::Var(x), other) => {
                 if self.occurs(x, &other) {
                     return Err(Diagnostic::new(
                         format!("infinite type detected unifying ?t{} with {}", x, other.display()),
+                        span,
+                    ));
+                }
+                if self.int_vars.contains(&x) && !other.is_int() {
+                    return Err(Diagnostic::new(
+                        format!("type mismatch: expected `Int`, found `{}`", other.display()),
+                        span,
+                    ));
+                }
+                if self.float_vars.contains(&x) && !other.is_float() {
+                    return Err(Diagnostic::new(
+                        format!("type mismatch: expected `Float`, found `{}`", other.display()),
                         span,
                     ));
                 }
@@ -117,11 +198,31 @@ impl Unifier {
                         span,
                     ));
                 }
+                if self.int_vars.contains(&y) && !other.is_int() {
+                    return Err(Diagnostic::new(
+                        format!("type mismatch: expected `{}`, found `Int`", other.display()),
+                        span,
+                    ));
+                }
+                if self.float_vars.contains(&y) && !other.is_float() {
+                    return Err(Diagnostic::new(
+                        format!("type mismatch: expected `{}`, found `Float`", other.display()),
+                        span,
+                    ));
+                }
                 self.bindings.insert(y, other);
                 Ok(())
             }
             (Type::Int, Type::Int)
+            | (Type::I8, Type::I8)
+            | (Type::I16, Type::I16)
+            | (Type::I32, Type::I32)
+            | (Type::U8, Type::U8)
+            | (Type::U16, Type::U16)
+            | (Type::U32, Type::U32)
+            | (Type::U64, Type::U64)
             | (Type::Float, Type::Float)
+            | (Type::F32, Type::F32)
             | (Type::Bool, Type::Bool)
             | (Type::Nil, Type::Nil)
             | (Type::String, Type::String)
@@ -180,7 +281,18 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
             || matches!(
                 td.name.as_str(),
                 "Int"
+                    | "I8"
+                    | "I16"
+                    | "I32"
+                    | "I64"
+                    | "U8"
+                    | "Byte"
+                    | "U16"
+                    | "U32"
+                    | "U64"
                     | "Float"
+                    | "F32"
+                    | "F64"
                     | "Bool"
                     | "Nil"
                     | "String"
@@ -243,7 +355,18 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
             || matches!(
                 c.name.as_str(),
                 "Int"
+                    | "I8"
+                    | "I16"
+                    | "I32"
+                    | "I64"
+                    | "U8"
+                    | "Byte"
+                    | "U16"
+                    | "U32"
+                    | "U64"
                     | "Float"
+                    | "F32"
+                    | "F64"
                     | "Bool"
                     | "Nil"
                     | "String"
@@ -401,6 +524,11 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         chan_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
         no_view_checks: Vec::new(),
+        int_lit_checks: Vec::new(),
+        int_op_checks: Vec::new(),
+        num_op_checks: Vec::new(),
+        neg_checks: Vec::new(),
+        num_cast_checks: Vec::new(),
         loop_depth: 0,
         in_defer: false,
         thread_scope_depth: None,
@@ -468,7 +596,7 @@ fn resolve_array_len(
                     *span,
                 ));
             };
-            let ConstVal::Int(n) = val else {
+            let ConstVal::Int(n, _) = val else {
                 return Err(Diagnostic::new(
                     format!("array length constant `{}` must have type `Int`", name),
                     *span,
@@ -559,8 +687,16 @@ fn resolve_type_expr(
     }
 
     match te.name.as_str() {
-        "Int" => expect_arity(te, 0).map(|_| Type::Int),
-        "Float" => expect_arity(te, 0).map(|_| Type::Float),
+        "Int" | "I64" => expect_arity(te, 0).map(|_| Type::Int),
+        "I8" => expect_arity(te, 0).map(|_| Type::I8),
+        "I16" => expect_arity(te, 0).map(|_| Type::I16),
+        "I32" => expect_arity(te, 0).map(|_| Type::I32),
+        "U8" | "Byte" => expect_arity(te, 0).map(|_| Type::U8),
+        "U16" => expect_arity(te, 0).map(|_| Type::U16),
+        "U32" => expect_arity(te, 0).map(|_| Type::U32),
+        "U64" => expect_arity(te, 0).map(|_| Type::U64),
+        "Float" | "F64" => expect_arity(te, 0).map(|_| Type::Float),
+        "F32" => expect_arity(te, 0).map(|_| Type::F32),
         "Bool" => expect_arity(te, 0).map(|_| Type::Bool),
         "Nil" => expect_arity(te, 0).map(|_| Type::Nil),
         "String" => expect_arity(te, 0).map(|_| Type::String),
@@ -1447,6 +1583,11 @@ struct Checker<'a> {
     chan_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
     no_view_checks: Vec<(Type, Span, &'static str)>,
+    int_lit_checks: Vec<(Type, i128, Span)>,
+    int_op_checks: Vec<(Type, Span, &'static str)>,
+    num_op_checks: Vec<(Type, Span, &'static str)>,
+    neg_checks: Vec<(Type, Span)>,
+    num_cast_checks: Vec<(Type, Span)>,
     loop_depth: usize,
     in_defer: bool,
     thread_scope_depth: Option<usize>,
@@ -1607,6 +1748,11 @@ impl<'a> Checker<'a> {
         self.chan_elem_checks.clear();
         self.scope_escape_checks.clear();
         self.no_view_checks.clear();
+        self.int_lit_checks.clear();
+        self.int_op_checks.clear();
+        self.num_op_checks.clear();
+        self.neg_checks.clear();
+        self.num_cast_checks.clear();
         self.loop_depth = 0;
         self.thread_scope_depth = None;
         self.spawn_frames.clear();
@@ -1645,6 +1791,55 @@ impl<'a> Checker<'a> {
 
         let mut body = self.check_block(&f.body, Some(&sig.ret_type))?;
         self.pop_scope();
+
+        self.unifier.default_numeric_vars();
+
+        for (ty, val, span) in self.int_lit_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if resolved != Type::Never {
+                check_int_range(&resolved, val, span)?;
+            }
+        }
+
+        for (ty, span, op) in self.int_op_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if !resolved.is_int() && resolved != Type::Never {
+                return Err(Diagnostic::new(
+                    format!("`{}` requires an integer type, found `{}`", op, resolved.display()),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span, op) in self.num_op_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if !resolved.is_numeric() && resolved != Type::Never {
+                return Err(Diagnostic::new(
+                    format!("`{}` requires a numeric type, found `{}`", op, resolved.display()),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.neg_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if !resolved.is_signed_int() && !resolved.is_float() && resolved != Type::Never {
+                return Err(Diagnostic::new(
+                    format!("cannot negate value of type `{}`", resolved.display()),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.num_cast_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if !resolved.is_numeric() && resolved != Type::Never {
+                return Err(Diagnostic::new(
+                    format!("numeric conversion requires a numeric argument, found `{}`", resolved.display()),
+                    span,
+                ));
+            }
+        }
 
         for (ty, span, fn_name) in self.copy_checks.clone() {
             let resolved = self.unifier.resolve(&ty);
@@ -2009,16 +2204,36 @@ impl<'a> Checker<'a> {
 
     fn check_expr(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
         match &expr.kind {
-            ExprKind::Int(v) => Ok(TypedExpr {
-                kind: TypedExprKind::Int(*v),
-                ty: Type::Int,
-                span: expr.span,
-            }),
-            ExprKind::Float(v) => Ok(TypedExpr {
-                kind: TypedExprKind::Float(*v),
-                ty: Type::Float,
-                span: expr.span,
-            }),
+            ExprKind::Int(v, suffix) => {
+                let ty = match suffix {
+                    Some(s) => {
+                        let t = Type::from_int_suffix(*s);
+                        check_int_range(&t, *v as i128, expr.span)?;
+                        t
+                    }
+                    None => {
+                        let t = self.unifier.fresh_int_var();
+                        self.int_lit_checks.push((t.clone(), *v as i128, expr.span));
+                        t
+                    }
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Int(*v as i128),
+                    ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Float(v, suffix) => {
+                let ty = match suffix {
+                    Some(s) => Type::from_float_suffix(*s),
+                    None => self.unifier.fresh_float_var(),
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Float(*v),
+                    ty,
+                    span: expr.span,
+                })
+            }
             ExprKind::Bool(v) => Ok(TypedExpr {
                 kind: TypedExprKind::Bool(*v),
                 ty: Type::Bool,
@@ -2059,6 +2274,35 @@ impl<'a> Checker<'a> {
                 expr.span,
             )),
             ExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Neg {
+                    if let ExprKind::Int(v, suffix) = &inner.kind {
+                        let neg_val = -(*v as i128);
+                        let ty = match suffix {
+                            Some(s) => {
+                                let t = Type::from_int_suffix(*s);
+                                if !t.is_signed_int() {
+                                    return Err(Diagnostic::new(
+                                        format!("cannot negate unsigned integer type `{}`", t.display()),
+                                        expr.span,
+                                    ));
+                                }
+                                check_int_range(&t, neg_val, expr.span)?;
+                                t
+                            }
+                            None => {
+                                let t = self.unifier.fresh_int_var();
+                                self.int_lit_checks.push((t.clone(), neg_val, expr.span));
+                                self.neg_checks.push((t.clone(), expr.span));
+                                t
+                            }
+                        };
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Int(neg_val),
+                            ty,
+                            span: expr.span,
+                        });
+                    }
+                }
                 let inner_t = self.check_expr(inner)?;
                 match op {
                     UnaryOp::Not => {
@@ -2074,19 +2318,58 @@ impl<'a> Checker<'a> {
                     }
                     UnaryOp::Neg => {
                         let r = self.unifier.resolve(&inner_t.ty);
-                        match r {
-                            Type::Int | Type::Float | Type::Never => Ok(TypedExpr {
+                        if r.is_signed_int() || r.is_float() || r == Type::Never {
+                            Ok(TypedExpr {
                                 kind: TypedExprKind::Unary {
                                     op: *op,
                                     expr: Box::new(inner_t),
                                 },
                                 ty: r,
                                 span: expr.span,
-                            }),
-                            _ => Err(Diagnostic::new(
+                            })
+                        } else if matches!(r, Type::Var(_)) {
+                            self.neg_checks.push((r.clone(), expr.span));
+                            Ok(TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: *op,
+                                    expr: Box::new(inner_t),
+                                },
+                                ty: r,
+                                span: expr.span,
+                            })
+                        } else {
+                            Err(Diagnostic::new(
                                 format!("cannot negate value of type `{}`", r.display()),
                                 expr.span,
-                            )),
+                            ))
+                        }
+                    }
+                    UnaryOp::BitNot => {
+                        let r = self.unifier.resolve(&inner_t.ty);
+                        if r.is_int() || r == Type::Never {
+                            Ok(TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: *op,
+                                    expr: Box::new(inner_t),
+                                },
+                                ty: r,
+                                span: expr.span,
+                            })
+                        } else if matches!(r, Type::Var(_)) {
+                            self.int_op_checks.push((r.clone(), expr.span, "~"));
+                            Ok(TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: *op,
+                                    expr: Box::new(inner_t),
+                                },
+                                ty: r,
+                                span: expr.span,
+                            })
+                        } else {
+                            Err(Diagnostic::new(
+                                format!("bitwise `~` requires an integer type, found `{}`", r.display()),
+                                expr.span,
+                            ))
                         }
                     }
                 }
@@ -2531,7 +2814,11 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 match r {
-                    Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never => {
+                    _ if r.is_numeric()
+                        || matches!(r, Type::Bool | Type::StrView | Type::Never)
+                        || self.unifier.is_int_var(&r)
+                        || self.unifier.is_float_var(&r) =>
+                    {
                         Ok(TypedExpr {
                             kind: TypedExprKind::Binary {
                                 op,
@@ -2569,11 +2856,15 @@ impl<'a> Checker<'a> {
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
-                if !matches!(r, Type::Int | Type::Float | Type::Never) {
-                    return Err(Diagnostic::new(
-                        format!("comparison operator requires `Int` or `Float`, found `{}`", r.display()),
-                        span,
-                    ));
+                if !r.is_numeric() && r != Type::Never {
+                    if matches!(r, Type::Var(_)) {
+                        self.num_op_checks.push((r, span, "comparison operator"));
+                    } else {
+                        return Err(Diagnostic::new(
+                            format!("comparison operator requires a numeric type, found `{}`", r.display()),
+                            span,
+                        ));
+                    }
                 }
                 Ok(TypedExpr {
                     kind: TypedExprKind::Binary {
@@ -2587,20 +2878,18 @@ impl<'a> Checker<'a> {
                     span,
                 })
             }
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
-                if op == BinaryOp::Mod && !matches!(r, Type::Int | Type::Never) {
-                    return Err(Diagnostic::new(
-                        format!("`%` requires `Int`, found `{}`", r.display()),
-                        span,
-                    ));
-                }
-                if !matches!(r, Type::Int | Type::Float | Type::Never) {
-                    return Err(Diagnostic::new(
-                        format!("arithmetic operator requires `Int` or `Float`, found `{}`", r.display()),
-                        span,
-                    ));
+                if !r.is_numeric() && r != Type::Never {
+                    if matches!(r, Type::Var(_)) {
+                        self.num_op_checks.push((r.clone(), span, "arithmetic operator"));
+                    } else {
+                        return Err(Diagnostic::new(
+                            format!("arithmetic operator requires a numeric type, found `{}`", r.display()),
+                            span,
+                        ));
+                    }
                 }
                 Ok(TypedExpr {
                     kind: TypedExprKind::Binary {
@@ -2611,6 +2900,75 @@ impl<'a> Checker<'a> {
                         rhs_borrow: None,
                     },
                     ty: r,
+                    span,
+                })
+            }
+            BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
+                let r = self.unifier.resolve(&lhs_t.ty);
+                let op_label = match op {
+                    BinaryOp::Mod => "%",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
+                    _ => unreachable!(),
+                };
+                if !r.is_int() && r != Type::Never {
+                    if matches!(r, Type::Var(_)) {
+                        self.int_op_checks.push((r.clone(), span, op_label));
+                    } else {
+                        return Err(Diagnostic::new(
+                            format!("`{}` requires an integer type, found `{}`", op_label, r.display()),
+                            span,
+                        ));
+                    }
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: None,
+                        rhs_borrow: None,
+                    },
+                    ty: r,
+                    span,
+                })
+            }
+            BinaryOp::Shl | BinaryOp::Shr => {
+                let l = self.unifier.resolve(&lhs_t.ty);
+                let r = self.unifier.resolve(&rhs_t.ty);
+                let op_label = if op == BinaryOp::Shl { "<<" } else { ">>" };
+                if !l.is_int() && l != Type::Never {
+                    if matches!(l, Type::Var(_)) {
+                        self.int_op_checks.push((l.clone(), lhs_t.span, op_label));
+                    } else {
+                        return Err(Diagnostic::new(
+                            format!("`{}` requires an integer type, found `{}`", op_label, l.display()),
+                            lhs_t.span,
+                        ));
+                    }
+                }
+                if !r.is_int() && r != Type::Never {
+                    if matches!(r, Type::Var(_)) {
+                        self.int_op_checks.push((r.clone(), rhs_t.span, op_label));
+                    } else {
+                        return Err(Diagnostic::new(
+                            format!("`{}` shift amount must be an integer type, found `{}`", op_label, r.display()),
+                            rhs_t.span,
+                        ));
+                    }
+                }
+                let res_ty = if r == Type::Never { Type::Never } else { l };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs_t),
+                        rhs: Box::new(rhs_t),
+                        lhs_borrow: None,
+                        rhs_borrow: None,
+                    },
+                    ty: res_ty,
                     span,
                 })
             }
@@ -2643,6 +3001,46 @@ impl<'a> Checker<'a> {
         let fn_name = self.resolve_callee_name(callee)?;
         if fn_name == "arr.as_slice" || fn_name == "arr.slice" {
             return self.check_arr_slice_call(&fn_name, args, span);
+        }
+        if let Some(target_ty) = numeric_cast_target(&fn_name) {
+            if args.len() != 1 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "function `{}` expects 1 argument, found {}",
+                        fn_name,
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+            let src_var = self.unifier.fresh_var();
+            let arg = self.check_call_arg(&args[0], ParamMode::Owned, &src_var)?;
+            let resolved_src = self.unifier.resolve(&src_var);
+            if !resolved_src.is_numeric() && resolved_src != Type::Never {
+                if matches!(resolved_src, Type::Var(_)) {
+                    self.num_cast_checks.push((resolved_src, args[0].span));
+                } else {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "`{}` expects a numeric argument, found `{}`",
+                            fn_name,
+                            resolved_src.display()
+                        ),
+                        args[0].span,
+                    ));
+                }
+            }
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: Callee::Builtin {
+                        kind: BuiltinFn::NumCast,
+                        type_args: vec![target_ty.clone()],
+                    },
+                    args: vec![arg],
+                },
+                ty: target_ty,
+                span,
+            });
         }
         let sig = self
             .fns
@@ -3768,11 +4166,24 @@ impl<'a> Checker<'a> {
                     span: pat.span,
                 })
             }
-            PatternKind::Int(v) => {
-                self.unifier.unify(&Type::Int, &resolved_exp, pat.span)?;
+            PatternKind::Int(v, suffix) => {
+                let pat_ty = match suffix {
+                    Some(s) => {
+                        let t = Type::from_int_suffix(*s);
+                        check_int_range(&t, *v, pat.span)?;
+                        self.unifier.unify(&t, &resolved_exp, pat.span)?;
+                        t
+                    }
+                    None => {
+                        let t = self.unifier.fresh_int_var();
+                        self.unifier.unify(&t, &resolved_exp, pat.span)?;
+                        self.int_lit_checks.push((t.clone(), *v, pat.span));
+                        t
+                    }
+                };
                 Ok(TypedPattern {
                     kind: TypedPatternKind::Int(*v),
-                    ty: Type::Int,
+                    ty: pat_ty,
                     span: pat.span,
                 })
             }
@@ -4445,7 +4856,7 @@ fn collect_pattern_bound_names(pat: &Pattern, out: &mut HashSet<String>) {
                 collect_pattern_bound_names(&a.pattern, out);
             }
         }
-        PatternKind::Wildcard | PatternKind::Int(_) | PatternKind::Bool(_) | PatternKind::Nil => {}
+        PatternKind::Wildcard | PatternKind::Int(..) | PatternKind::Bool(_) | PatternKind::Nil => {}
     }
 }
 
@@ -4544,8 +4955,8 @@ fn collect_mutated_vars_in_expr(
             collect_mutated_vars_in_block(body, &inner_shadowed, out);
         }
         ExprKind::Return(Some(v)) => collect_mutated_vars_in_expr(v, shadowed, out),
-        ExprKind::Int(_)
-        | ExprKind::Float(_)
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
         | ExprKind::Bool(_)
         | ExprKind::Nil
         | ExprKind::String(_)
@@ -4643,10 +5054,44 @@ fn classify_auto_borrow(expr: &TypedExpr) -> ArgPassMode {
     }
 }
 
+fn check_int_range(ty: &Type, val: i128, span: Span) -> Result<(), Diagnostic> {
+    if let Some((min, max)) = ty.int_range() {
+        if val < min || val > max {
+            return Err(Diagnostic::new(
+                format!(
+                    "integer literal `{}` out of range for `{}` ({}..={})",
+                    val,
+                    ty.display(),
+                    min,
+                    max
+                ),
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn numeric_cast_target(name: &str) -> Option<Type> {
+    match name {
+        "i8" => Some(Type::I8),
+        "i16" => Some(Type::I16),
+        "i32" => Some(Type::I32),
+        "i64" | "int" => Some(Type::Int),
+        "u8" | "byte" => Some(Type::U8),
+        "u16" => Some(Type::U16),
+        "u32" => Some(Type::U32),
+        "u64" => Some(Type::U64),
+        "f32" => Some(Type::F32),
+        "f64" | "float" => Some(Type::Float),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ConstVal {
-    Int(i64),
-    Float(f64),
+    Int(i128, Option<Type>),
+    Float(f64, Option<Type>),
     Bool(bool),
     Nil,
     String(String),
@@ -4655,8 +5100,10 @@ enum ConstVal {
 impl ConstVal {
     fn ty(&self) -> Type {
         match self {
-            ConstVal::Int(_) => Type::Int,
-            ConstVal::Float(_) => Type::Float,
+            ConstVal::Int(_, Some(t)) => t.clone(),
+            ConstVal::Int(_, None) => Type::Int,
+            ConstVal::Float(_, Some(t)) => t.clone(),
+            ConstVal::Float(_, None) => Type::Float,
             ConstVal::Bool(_) => Type::Bool,
             ConstVal::Nil => Type::Nil,
             ConstVal::String(_) => Type::String,
@@ -4666,8 +5113,8 @@ impl ConstVal {
 
 fn const_val_to_typed_expr(val: &ConstVal, span: Span) -> TypedExpr {
     let kind = match val {
-        ConstVal::Int(v) => TypedExprKind::Int(*v),
-        ConstVal::Float(v) => TypedExprKind::Float(*v),
+        ConstVal::Int(v, _) => TypedExprKind::Int(*v),
+        ConstVal::Float(v, _) => TypedExprKind::Float(*v),
         ConstVal::Bool(v) => TypedExprKind::Bool(*v),
         ConstVal::Nil => TypedExprKind::Nil,
         ConstVal::String(s) => TypedExprKind::String(s.clone()),
@@ -4699,10 +5146,9 @@ fn eval_const_by_name(
             cd.span,
         ));
     }
-    let val = eval_const_expr(&cd.value, defs, env, visiting, resolved)?;
+    let mut val = eval_const_expr(&cd.value, defs, env, visiting, resolved)?;
     visiting.remove(name);
-    let ty = val.ty();
-    if let Some(te) = &cd.ty {
+    let ty = if let Some(te) = &cd.ty {
         let ann = resolve_type_expr(te, env, resolved, &HashSet::new())?;
         if ann.contains_view() {
             return Err(Diagnostic::new(
@@ -4713,15 +5159,113 @@ fn eval_const_by_name(
                 te.span,
             ));
         }
-        if ann != ty {
-            return Err(Diagnostic::new(
-                format!("type mismatch in const `{}`: expected `{}`, found `{}`", name, ann.display(), ty.display()),
-                cd.span,
-            ));
+        match &mut val {
+            ConstVal::Int(n, ty_opt @ None) if ann.is_int() => {
+                check_int_range(&ann, *n, cd.span)?;
+                *ty_opt = Some(ann.clone());
+                ann
+            }
+            ConstVal::Float(_, ty_opt @ None) if ann.is_float() => {
+                *ty_opt = Some(ann.clone());
+                ann
+            }
+            _ => {
+                let actual = val.ty();
+                if ann != actual {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "type mismatch in const `{}`: expected `{}`, found `{}`",
+                            name,
+                            ann.display(),
+                            actual.display()
+                        ),
+                        cd.span,
+                    ));
+                }
+                if let ConstVal::Int(n, _) = &val {
+                    check_int_range(&ann, *n, cd.span)?;
+                }
+                ann
+            }
         }
-    }
+    } else {
+        if let ConstVal::Int(n, None) = val {
+            check_int_range(&Type::Int, n, cd.span)?;
+            val = ConstVal::Int(n, Some(Type::Int));
+        } else if let ConstVal::Float(f, None) = val {
+            val = ConstVal::Float(f, Some(Type::Float));
+        }
+        val.ty()
+    };
     resolved.insert(name.to_string(), (ty.clone(), val.clone()));
     Ok((ty, val))
+}
+
+fn merge_const_num_types(
+    ta: Option<Type>,
+    tb: Option<Type>,
+    span: Span,
+) -> Result<Option<Type>, Diagnostic> {
+    match (ta, tb) {
+        (None, None) => Ok(None),
+        (Some(t), None) | (None, Some(t)) => Ok(Some(t)),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(a), Some(b)) => Err(Diagnostic::new(
+            format!(
+                "type mismatch in const expression: `{}` vs `{}`",
+                a.display(),
+                b.display()
+            ),
+            span,
+        )),
+    }
+}
+
+fn mask_const_int(val: i128, ty: &Type) -> i128 {
+    match ty {
+        Type::I8 => (val as i8) as i128,
+        Type::I16 => (val as i16) as i128,
+        Type::I32 => (val as i32) as i128,
+        Type::Int => (val as i64) as i128,
+        Type::U8 => (val as u8) as i128,
+        Type::U16 => (val as u16) as i128,
+        Type::U32 => (val as u32) as i128,
+        Type::U64 => (val as u64) as i128,
+        _ => val,
+    }
+}
+
+fn cast_const_val(val: ConstVal, target: &Type, span: Span) -> Result<ConstVal, Diagnostic> {
+    let as_i128 = match val {
+        ConstVal::Int(n, _) => Some(n),
+        ConstVal::Float(f, _) => {
+            if target.is_float() {
+                let fv = if *target == Type::F32 {
+                    (f as f32) as f64
+                } else {
+                    f
+                };
+                return Ok(ConstVal::Float(fv, Some(target.clone())));
+            }
+            Some(f as i128)
+        }
+        other => {
+            return Err(Diagnostic::new(
+                format!("cannot cast `{}` in const expression", other.ty().display()),
+                span,
+            ));
+        }
+    };
+    let n = as_i128.unwrap();
+    if target.is_float() {
+        let fv = if *target == Type::F32 {
+            (n as f32) as f64
+        } else {
+            n as f64
+        };
+        return Ok(ConstVal::Float(fv, Some(target.clone())));
+    }
+    Ok(ConstVal::Int(mask_const_int(n, target), Some(target.clone())))
 }
 
 fn eval_const_expr(
@@ -4732,8 +5276,16 @@ fn eval_const_expr(
     resolved: &mut HashMap<String, (Type, ConstVal)>,
 ) -> Result<ConstVal, Diagnostic> {
     match &expr.kind {
-        ExprKind::Int(v) => Ok(ConstVal::Int(*v)),
-        ExprKind::Float(v) => Ok(ConstVal::Float(*v)),
+        ExprKind::Int(v, suffix) => {
+            let ty_opt = suffix.map(Type::from_int_suffix);
+            if let Some(ref ty) = ty_opt {
+                check_int_range(ty, *v as i128, expr.span)?;
+            }
+            Ok(ConstVal::Int(*v as i128, ty_opt))
+        }
+        ExprKind::Float(v, suffix) => {
+            Ok(ConstVal::Float(*v, suffix.map(Type::from_float_suffix)))
+        }
         ExprKind::Bool(v) => Ok(ConstVal::Bool(*v)),
         ExprKind::Nil => Ok(ConstVal::Nil),
         ExprKind::String(s) => Ok(ConstVal::String(s.clone())),
@@ -4757,14 +5309,65 @@ fn eval_const_expr(
                 ))
             }
         }
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Var(fn_name) = &callee.kind {
+                if let Some(target_ty) = numeric_cast_target(fn_name) {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            format!("function `{}` expects 1 argument, found {}", fn_name, args.len()),
+                            expr.span,
+                        ));
+                    }
+                    let inner = eval_const_expr(&args[0], defs, env, visiting, resolved)?;
+                    return cast_const_val(inner, &target_ty, expr.span);
+                }
+            }
+            Err(Diagnostic::new(
+                "expression is not a compile-time constant",
+                expr.span,
+            ))
+        }
         ExprKind::Unary { op, expr: inner } => {
+            if *op == UnaryOp::Neg {
+                if let ExprKind::Int(v, suffix) = &inner.kind {
+                    let neg = -(*v as i128);
+                    let ty_opt = suffix.map(Type::from_int_suffix);
+                    if let Some(ref ty) = ty_opt {
+                        if !ty.is_signed_int() {
+                            return Err(Diagnostic::new(
+                                format!("cannot negate unsigned integer `{}` in const expression", ty.display()),
+                                expr.span,
+                            ));
+                        }
+                        check_int_range(ty, neg, expr.span)?;
+                    }
+                    return Ok(ConstVal::Int(neg, ty_opt));
+                }
+            }
             let v = eval_const_expr(inner, defs, env, visiting, resolved)?;
             match (op, v) {
-                (UnaryOp::Neg, ConstVal::Int(n)) => n
-                    .checked_neg()
-                    .map(ConstVal::Int)
-                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
-                (UnaryOp::Neg, ConstVal::Float(f)) => Ok(ConstVal::Float(-f)),
+                (UnaryOp::Neg, ConstVal::Int(n, ty_opt)) => {
+                    if let Some(ref ty) = ty_opt {
+                        if !ty.is_signed_int() {
+                            return Err(Diagnostic::new(
+                                format!("cannot negate unsigned integer `{}` in const expression", ty.display()),
+                                expr.span,
+                            ));
+                        }
+                    }
+                    let neg = n
+                        .checked_neg()
+                        .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))?;
+                    if let Some(ref ty) = ty_opt {
+                        check_int_range(ty, neg, expr.span)?;
+                    }
+                    Ok(ConstVal::Int(neg, ty_opt))
+                }
+                (UnaryOp::Neg, ConstVal::Float(f, ty_opt)) => Ok(ConstVal::Float(-f, ty_opt)),
+                (UnaryOp::BitNot, ConstVal::Int(n, ty_opt)) => {
+                    let t = ty_opt.clone().unwrap_or(Type::Int);
+                    Ok(ConstVal::Int(mask_const_int(!n, &t), ty_opt))
+                }
                 (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
                 (_, other) => Err(Diagnostic::new(
                     format!("invalid unary operand `{}` in const expression", other.ty().display()),
@@ -4776,55 +5379,130 @@ fn eval_const_expr(
             let lv = eval_const_expr(lhs, defs, env, visiting, resolved)?;
             let rv = eval_const_expr(rhs, defs, env, visiting, resolved)?;
             match (op, lv, rv) {
-                (BinaryOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a
-                    .checked_add(b)
-                    .map(ConstVal::Int)
-                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
-                (BinaryOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a
-                    .checked_sub(b)
-                    .map(ConstVal::Int)
-                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
-                (BinaryOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a
-                    .checked_mul(b)
-                    .map(ConstVal::Int)
-                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span)),
-                (BinaryOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => {
-                    if b == 0 {
-                        Err(Diagnostic::new("division by zero in const expression", expr.span))
-                    } else {
-                        a.checked_div(b)
-                            .map(ConstVal::Int)
-                            .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))
+                (BinaryOp::Shl | BinaryOp::Shr, ConstVal::Int(a, ta), ConstVal::Int(b, _)) => {
+                    let check_ty = ta.clone().unwrap_or(Type::Int);
+                    let width = check_ty.int_bit_width().unwrap_or(64) as i128;
+                    if b < 0 || b >= width {
+                        return Err(Diagnostic::new(
+                            format!("shift amount `{}` out of range for `{}`", b, check_ty.display()),
+                            expr.span,
+                        ));
                     }
-                }
-                (BinaryOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) => {
-                    if b == 0 {
-                        Err(Diagnostic::new("modulo by zero in const expression", expr.span))
+                    let res = if *op == BinaryOp::Shl {
+                        a.checked_shl(b as u32)
                     } else {
-                        a.checked_rem(b)
-                            .map(ConstVal::Int)
-                            .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))
+                        a.checked_shr(b as u32)
                     }
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))?;
+                    let final_val = if let Some(ref ty) = ta {
+                        mask_const_int(res, ty)
+                    } else {
+                        res
+                    };
+                    Ok(ConstVal::Int(final_val, ta))
                 }
-                (BinaryOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a + b)),
-                (BinaryOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a - b)),
-                (BinaryOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a * b)),
-                (BinaryOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Float(a / b)),
+                (
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor,
+                    ConstVal::Int(a, ta),
+                    ConstVal::Int(b, tb),
+                ) => {
+                    let ty_opt = merge_const_num_types(ta, tb, expr.span)?;
+                    let val = match op {
+                        BinaryOp::Add => a.checked_add(b),
+                        BinaryOp::Sub => a.checked_sub(b),
+                        BinaryOp::Mul => a.checked_mul(b),
+                        BinaryOp::Div => {
+                            if b == 0 {
+                                return Err(Diagnostic::new("division by zero in const expression", expr.span));
+                            }
+                            a.checked_div(b)
+                        }
+                        BinaryOp::Mod => {
+                            if b == 0 {
+                                return Err(Diagnostic::new("modulo by zero in const expression", expr.span));
+                            }
+                            a.checked_rem(b)
+                        }
+                        BinaryOp::BitAnd => Some(a & b),
+                        BinaryOp::BitOr => Some(a | b),
+                        BinaryOp::BitXor => Some(a ^ b),
+                        _ => unreachable!(),
+                    }
+                    .ok_or_else(|| Diagnostic::new("integer overflow in const expression", expr.span))?;
+                    if let Some(ref ty) = ty_opt {
+                        check_int_range(ty, val, expr.span)?;
+                    }
+                    Ok(ConstVal::Int(val, ty_opt))
+                }
+                (
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+                    ConstVal::Float(a, ta),
+                    ConstVal::Float(b, tb),
+                ) => {
+                    let ty_opt = merge_const_num_types(ta, tb, expr.span)?;
+                    let v = match op {
+                        BinaryOp::Add => a + b,
+                        BinaryOp::Sub => a - b,
+                        BinaryOp::Mul => a * b,
+                        BinaryOp::Div => a / b,
+                        _ => unreachable!(),
+                    };
+                    Ok(ConstVal::Float(v, ty_opt))
+                }
                 (BinaryOp::Concat, ConstVal::String(a), ConstVal::String(b)) => {
                     Ok(ConstVal::String(format!("{}{}", a, b)))
                 }
-                (BinaryOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a == b)),
-                (BinaryOp::NotEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a != b)),
-                (BinaryOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
-                (BinaryOp::LtEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a <= b)),
-                (BinaryOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a > b)),
-                (BinaryOp::GtEq, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a >= b)),
-                (BinaryOp::Eq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a == b)),
-                (BinaryOp::NotEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a != b)),
-                (BinaryOp::Lt, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a < b)),
-                (BinaryOp::LtEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a <= b)),
-                (BinaryOp::Gt, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a > b)),
-                (BinaryOp::GtEq, ConstVal::Float(a), ConstVal::Float(b)) => Ok(ConstVal::Bool(a >= b)),
+                (
+                    BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq,
+                    ConstVal::Int(a, ta),
+                    ConstVal::Int(b, tb),
+                ) => {
+                    let _ = merge_const_num_types(ta, tb, expr.span)?;
+                    let res = match op {
+                        BinaryOp::Eq => a == b,
+                        BinaryOp::NotEq => a != b,
+                        BinaryOp::Lt => a < b,
+                        BinaryOp::LtEq => a <= b,
+                        BinaryOp::Gt => a > b,
+                        BinaryOp::GtEq => a >= b,
+                        _ => unreachable!(),
+                    };
+                    Ok(ConstVal::Bool(res))
+                }
+                (
+                    BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq,
+                    ConstVal::Float(a, ta),
+                    ConstVal::Float(b, tb),
+                ) => {
+                    let _ = merge_const_num_types(ta, tb, expr.span)?;
+                    let res = match op {
+                        BinaryOp::Eq => a == b,
+                        BinaryOp::NotEq => a != b,
+                        BinaryOp::Lt => a < b,
+                        BinaryOp::LtEq => a <= b,
+                        BinaryOp::Gt => a > b,
+                        BinaryOp::GtEq => a >= b,
+                        _ => unreachable!(),
+                    };
+                    Ok(ConstVal::Bool(res))
+                }
                 (BinaryOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a == b)),
                 (BinaryOp::NotEq, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a != b)),
                 (BinaryOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a && b)),

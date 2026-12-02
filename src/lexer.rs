@@ -1,3 +1,4 @@
+use crate::ast::{FloatSuffix, IntSuffix};
 use crate::span::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,8 +27,8 @@ pub enum TokenKind {
 
     Ident(String),
     UpperIdent(String),
-    IntLit(i64),
-    FloatLit(f64),
+    IntLit(u64, Option<IntSuffix>),
+    FloatLit(f64, Option<FloatSuffix>),
     StringLit(String),
     StringInterp(Vec<StringPart>),
 
@@ -61,12 +62,22 @@ pub enum TokenKind {
     Bang,
     Question,
     Amp,
+    Bar,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
     Eq,
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
     PercentEq,
+    AmpEq,
+    BarEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
 
     Eof,
 }
@@ -255,32 +266,116 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         }
 
         if b.is_ascii_digit() {
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let is_float =
-                i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit();
+            let (radix, digit_start) = if b == b'0' && i + 1 < len {
+                match bytes[i + 1] {
+                    b'x' | b'X' => {
+                        i += 2;
+                        while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        (16u32, start + 2)
+                    }
+                    b'b' | b'B' => {
+                        i += 2;
+                        while i < len && (bytes[i] == b'0' || bytes[i] == b'1' || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        (2u32, start + 2)
+                    }
+                    b'o' | b'O' => {
+                        i += 2;
+                        while i < len && ((b'0'..=b'7').contains(&bytes[i]) || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        (8u32, start + 2)
+                    }
+                    _ => {
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        (10u32, start)
+                    }
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                (10u32, start)
+            };
+
+            let is_float = radix == 10
+                && i + 1 < len
+                && bytes[i] == b'.'
+                && bytes[i + 1].is_ascii_digit();
             if is_float {
                 i += 1;
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let raw = source[start..i].replace('_', "");
+                let suffix = if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    let suf_start = i;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    match &source[suf_start..i] {
+                        "f32" => Some(FloatSuffix::F32),
+                        "f64" => Some(FloatSuffix::F64),
+                        other => {
+                            return Err(Diagnostic::new(
+                                format!("invalid float literal suffix `{}`", other),
+                                Span::new(suf_start, i),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let val: f64 = raw.parse().map_err(|_| {
                     Diagnostic::new("invalid float literal", Span::new(start, i))
                 })?;
                 tokens.push(Token {
-                    kind: TokenKind::FloatLit(val),
+                    kind: TokenKind::FloatLit(val, suffix),
                     span: Span::new(start, i),
                     newline_before,
                 });
             } else {
-                let raw = source[start..i].replace('_', "");
-                let val: i64 = raw.parse().map_err(|_| {
-                    Diagnostic::new("invalid integer literal", Span::new(start, i))
+                let raw = source[digit_start..i].replace('_', "");
+                if raw.is_empty() {
+                    return Err(Diagnostic::new(
+                        "invalid integer literal",
+                        Span::new(start, i),
+                    ));
+                }
+                let suffix = if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    let suf_start = i;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    match &source[suf_start..i] {
+                        "i8" => Some(IntSuffix::I8),
+                        "i16" => Some(IntSuffix::I16),
+                        "i32" => Some(IntSuffix::I32),
+                        "i64" => Some(IntSuffix::I64),
+                        "u8" => Some(IntSuffix::U8),
+                        "u16" => Some(IntSuffix::U16),
+                        "u32" => Some(IntSuffix::U32),
+                        "u64" => Some(IntSuffix::U64),
+                        other => {
+                            return Err(Diagnostic::new(
+                                format!("invalid integer literal suffix `{}`", other),
+                                Span::new(suf_start, i),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let val = u64::from_str_radix(&raw, radix).map_err(|_| {
+                    Diagnostic::new("integer literal out of range", Span::new(start, i))
                 })?;
                 tokens.push(Token {
-                    kind: TokenKind::IntLit(val),
+                    kind: TokenKind::IntLit(val, suffix),
                     span: Span::new(start, i),
                     newline_before,
                 });
@@ -330,6 +425,27 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
+        let three = if i + 2 < len {
+            Some(&bytes[i..i + 3])
+        } else {
+            None
+        };
+        let three_kind = match three {
+            Some(b"<<=") => Some(TokenKind::ShlEq),
+            Some(b">>=") => Some(TokenKind::ShrEq),
+            _ => None,
+        };
+        if let Some(kind) = three_kind {
+            i += 3;
+            tokens.push(Token {
+                kind,
+                span: Span::new(start, i),
+                newline_before,
+            });
+            newline_before = false;
+            continue;
+        }
+
         let two = if i + 1 < len {
             Some(&bytes[i..i + 2])
         } else {
@@ -351,6 +467,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             Some(b"*=") => Some(TokenKind::StarEq),
             Some(b"/=") => Some(TokenKind::SlashEq),
             Some(b"%=") => Some(TokenKind::PercentEq),
+            Some(b"&=") => Some(TokenKind::AmpEq),
+            Some(b"|=") => Some(TokenKind::BarEq),
+            Some(b"^=") => Some(TokenKind::CaretEq),
+            Some(b"<<") => Some(TokenKind::Shl),
+            Some(b">>") => Some(TokenKind::Shr),
             _ => None,
         };
         if let Some(kind) = two_kind {
@@ -385,6 +506,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b'!' => TokenKind::Bang,
             b'?' => TokenKind::Question,
             b'&' => TokenKind::Amp,
+            b'|' => TokenKind::Bar,
+            b'^' => TokenKind::Caret,
+            b'~' => TokenKind::Tilde,
             b'=' => TokenKind::Eq,
             other => {
                 return Err(Diagnostic::new(

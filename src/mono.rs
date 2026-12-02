@@ -54,7 +54,15 @@ pub struct MonoProgram {
 pub fn mangle_type(ty: &Type) -> String {
     match ty {
         Type::Int => "Int".into(),
+        Type::I8 => "I8".into(),
+        Type::I16 => "I16".into(),
+        Type::I32 => "I32".into(),
+        Type::U8 => "U8".into(),
+        Type::U16 => "U16".into(),
+        Type::U32 => "U32".into(),
+        Type::U64 => "U64".into(),
         Type::Float => "Float".into(),
+        Type::F32 => "F32".into(),
         Type::Bool => "Bool".into(),
         Type::Nil => "Nil".into(),
         Type::Never => "Never".into(),
@@ -98,7 +106,15 @@ pub fn mangle_type(ty: &Type) -> String {
 pub fn c_type_name(ty: &Type) -> String {
     match ty {
         Type::Int => "int64_t".into(),
+        Type::I8 => "int8_t".into(),
+        Type::I16 => "int16_t".into(),
+        Type::I32 => "int32_t".into(),
+        Type::U8 => "uint8_t".into(),
+        Type::U16 => "uint16_t".into(),
+        Type::U32 => "uint32_t".into(),
+        Type::U64 => "uint64_t".into(),
         Type::Float => "double".into(),
+        Type::F32 => "float".into(),
         Type::Bool => "bool".into(),
         Type::Nil | Type::Never => "ElNil".into(),
         Type::String => "ElString".into(),

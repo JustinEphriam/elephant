@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinaryOp, ParamMode, UnaryOp};
+use crate::ast::{BinaryOp, FloatSuffix, IntSuffix, ParamMode, UnaryOp};
 use crate::span::{Diagnostic, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -9,7 +9,15 @@ pub struct VarId(pub u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
     Float,
+    F32,
     Bool,
     Nil,
     Never,
@@ -36,7 +44,15 @@ impl Type {
     pub fn display(&self) -> String {
         match self {
             Type::Int => "Int".into(),
+            Type::I8 => "I8".into(),
+            Type::I16 => "I16".into(),
+            Type::I32 => "I32".into(),
+            Type::U8 => "U8".into(),
+            Type::U16 => "U16".into(),
+            Type::U32 => "U32".into(),
+            Type::U64 => "U64".into(),
             Type::Float => "Float".into(),
+            Type::F32 => "F32".into(),
             Type::Bool => "Bool".into(),
             Type::Nil => "Nil".into(),
             Type::Never => "Never".into(),
@@ -74,6 +90,70 @@ impl Type {
         }
     }
 
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::Int)
+    }
+
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64)
+    }
+
+    pub fn is_int(&self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::F32 | Type::Float)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
+    }
+
+    pub fn int_range(&self) -> Option<(i128, i128)> {
+        match self {
+            Type::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+            Type::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+            Type::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+            Type::Int => Some((i64::MIN as i128, i64::MAX as i128)),
+            Type::U8 => Some((0, u8::MAX as i128)),
+            Type::U16 => Some((0, u16::MAX as i128)),
+            Type::U32 => Some((0, u32::MAX as i128)),
+            Type::U64 => Some((0, u64::MAX as i128)),
+            _ => None,
+        }
+    }
+
+    pub fn int_bit_width(&self) -> Option<u32> {
+        match self {
+            Type::I8 | Type::U8 => Some(8),
+            Type::I16 | Type::U16 => Some(16),
+            Type::I32 | Type::U32 => Some(32),
+            Type::Int | Type::U64 => Some(64),
+            _ => None,
+        }
+    }
+
+    pub fn from_int_suffix(suffix: IntSuffix) -> Type {
+        match suffix {
+            IntSuffix::I8 => Type::I8,
+            IntSuffix::I16 => Type::I16,
+            IntSuffix::I32 => Type::I32,
+            IntSuffix::I64 => Type::Int,
+            IntSuffix::U8 => Type::U8,
+            IntSuffix::U16 => Type::U16,
+            IntSuffix::U32 => Type::U32,
+            IntSuffix::U64 => Type::U64,
+        }
+    }
+
+    pub fn from_float_suffix(suffix: FloatSuffix) -> Type {
+        match suffix {
+            FloatSuffix::F32 => Type::F32,
+            FloatSuffix::F64 => Type::Float,
+        }
+    }
+
     pub fn is_view(&self) -> bool {
         matches!(self, Type::StrView | Type::Slice(_))
     }
@@ -101,7 +181,15 @@ impl Type {
             Type::Map(k, v) => k.contains_second_class() || v.contains_second_class(),
             Type::Adt { args, .. } => args.iter().any(|a| a.contains_second_class()),
             Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Nil
             | Type::Never
@@ -115,7 +203,15 @@ impl Type {
     pub fn substitute(&self, map: &HashMap<String, Type>) -> Type {
         match self {
             Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Nil
             | Type::Never
@@ -282,8 +378,19 @@ impl TypeEnv {
         visiting: &mut HashSet<Type>,
     ) -> bool {
         match ty {
-            Type::Int | Type::Bool | Type::Nil | Type::Never | Type::String => true,
-            Type::Float | Type::StrView => !require_hash,
+            Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Bool
+            | Type::Nil
+            | Type::Never
+            | Type::String => true,
+            Type::Float | Type::F32 | Type::StrView => !require_hash,
             Type::Param(_) => allow_params,
             Type::Var(_) => allow_vars,
             Type::Thread(_) | Type::Chan(_) | Type::WaitGroup | Type::Fn { .. } => false,
@@ -434,7 +541,15 @@ impl TypeEnv {
     fn is_copy_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Nil
             | Type::Never
@@ -639,6 +754,7 @@ pub enum BuiltinFn {
     Debug,
     Echo,
     Display,
+    NumCast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,7 +948,7 @@ pub enum TryKind {
 
 #[derive(Debug, Clone)]
 pub enum TypedExprKind {
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Nil,
@@ -941,7 +1057,7 @@ pub enum TypedPatternKind {
         name: String,
         mode: ParamMode,
     },
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Nil,
     Constructor {

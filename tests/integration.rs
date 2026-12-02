@@ -3844,3 +3844,217 @@ pub fn main() -> Nil {
         "not hashable",
     );
 }
+
+#[test]
+fn sized_numerics_and_bitwise_asan() {
+    let src = r#"
+const MASK_LOW: U8 = 0x0F
+const SHIFT_BYTE = 1u8 << 4
+const NEG_MIN_I8: I8 = -128
+const MASK_HIGH: U8 = ~MASK_LOW
+
+type Packet {
+  Packet(kind: U8, flags: U16, seq: U32, tag: I8, delta: I32, ratio: F32)
+}
+
+fn pack_sum(bytes: &[U8; 4]) -> U32 {
+  (u32(bytes[0]) << 24u8) | (u32(bytes[1]) << 16) | (u32(bytes[2]) << 8) | u32(bytes[3])
+}
+
+pub fn main() -> Nil {
+  let a: I8 = -128
+  let b: I8 = 127
+  let c: I16 = -32768i16
+  let d: I32 = -2147483648
+  let e: I64 = 42
+  let f: U8 = 0xFF
+  let g: Byte = 0b1010_0101
+  let h: U16 = 0o777u16
+  let k: U32 = 0xDEAD_BEEFu32
+  let m: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+  let r32: F32 = 1.5f32
+  let r64: F64 = 2.25
+
+  io.println("bounds={a},{b},{c},{d},{e}")
+  io.println("unsigned={f},{g},{h},{k},{m}")
+  io.println("consts={MASK_LOW},{SHIFT_BYTE},{NEG_MIN_I8},{MASK_HIGH}")
+  io.println("floats={r32},{r64}")
+
+  let mut flags: U8 = 0b0011_0101
+  let check_zero = flags & 0x08 == 0
+  flags |= 0x08
+  flags &= 0x3F
+  flags ^= 0x03
+  flags <<= 1u8
+  flags >>= 1
+  io.println("bits={check_zero},{flags},{~0u8}")
+
+  let signed_shift: I8 = -4i8 << 2
+  let signed_rshift: I8 = -16i8 >> 2
+  io.println("sshift={signed_shift},{signed_rshift}")
+
+  let mut table: [U8; 4] = [0; 4]
+  table[0] = 0x12
+  table[1] = 0x34
+  table[2] = 0x56
+  table[3] = 0x78
+  let packed = pack_sum(&table)
+  io.println("packed={packed}")
+
+  let mut buf: Vec(Byte) = vec.new()
+  vec.push(mut buf, 10)
+  vec.push(mut buf, 20)
+  let b0 = buf[0]
+  let b1 = buf[1]
+  io.println("vbuf={b0 + b1}")
+
+  let via_pipe = 300 |> u8
+  let back_i32 = i32(via_pipe) + d / 1000000000
+  let as_f32 = f32(7) / 2.0f32
+  let as_f64 = float(as_f32)
+  io.println("casts={via_pipe},{back_i32},{as_f32},{as_f64}")
+
+  let kind_name = case MASK_LOW {
+    0x0F -> "low"
+    16 -> "sixteen"
+    _ -> "other"
+  }
+  let neg_name = case a {
+    -128 -> "min"
+    _ -> "not_min"
+  }
+  io.println("case={kind_name},{neg_name}")
+
+  let p1 = Packet(kind: 1, flags: 0x100, seq: packed, tag: -5, delta: 99, ratio: 0.5)
+  let p2 = Packet(kind: 1, flags: 0x100, seq: packed, tag: -5, delta: 99, ratio: 0.5)
+  io.println("pkt={p1 == p2},{debug(&p1)}")
+
+  let mut mu8: Map(U8, String) = map.new()
+  map.set(mut mu8, 1, "one")
+  map.set(mut mu8, 255, "max")
+  let mut mu64: Map(U64, Int) = map.new()
+  map.set(mut mu64, 0xFFFF_FFFF_FFFF_FFFF, 999)
+  io.println("maps={mu8[&1u8]},{mu8[&255u8]},{mu64[&0xFFFF_FFFF_FFFF_FFFFu64]}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "sized_bitwise.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "sized_bitwise.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "bounds=-128,127,-32768,-2147483648,42\n",
+            "unsigned=255,165,511,3735928559,18446744073709551615\n",
+            "consts=15,16,-128,240\n",
+            "floats=1.5,2.25\n",
+            "bits=True,62,255\n",
+            "sshift=-16,-4\n",
+            "packed=305419896\n",
+            "vbuf=30\n",
+            "casts=44,42,3.5,3.5\n",
+            "case=low,min\n",
+            "pkt=True,Packet(kind: 1, flags: 256, seq: 305419896, tag: -5, delta: 99, ratio: 0.5)\n",
+            "maps=one,max,999\n",
+        )
+    );
+}
+
+#[test]
+fn negative_sized_numerics_and_bitwise() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _x: U8 = 256
+}
+"#,
+        "out of range",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _x: U8 = -1
+}
+"#,
+        "out of range",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _x: I8 = 128
+}
+"#,
+        "out of range",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let x: U8 = 10
+  let _y = -x
+}
+"#,
+        "cannot negate",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a: U8 = 1
+  let b: I32 = 2
+  let _c = a + b
+}
+"#,
+        "type mismatch",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = 1.5 & 2.5
+}
+"#,
+        "integer type",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = True | False
+}
+"#,
+        "integer type",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(F32, Int) = map.new()
+  map.set(mut m, 1.0f32, 1)
+}
+"#,
+        "not hashable",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = u8("hi")
+}
+"#,
+        "numeric argument",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let x: U8 = 1
+  case x {
+    300 -> Nil
+    _ -> Nil
+  }
+}
+"#,
+        "out of range",
+    );
+}

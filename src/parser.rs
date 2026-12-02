@@ -299,9 +299,15 @@ impl Parser {
     fn parse_array_len(&mut self) -> Result<ArrayLen, Diagnostic> {
         let tok = self.peek().clone();
         match tok.kind {
-            TokenKind::IntLit(n) => {
+            TokenKind::IntLit(n, suffix) => {
                 self.advance();
-                if n < 1 {
+                if suffix.is_some() {
+                    return Err(Diagnostic::new(
+                        "fixed-size array length cannot have a type suffix",
+                        tok.span,
+                    ));
+                }
+                if n < 1 || n > usize::MAX as u64 {
                     return Err(Diagnostic::new(
                         "fixed-size array length must be at least 1",
                         tok.span,
@@ -541,6 +547,11 @@ impl Parser {
             TokenKind::StarEq => BinaryOp::Mul,
             TokenKind::SlashEq => BinaryOp::Div,
             TokenKind::PercentEq => BinaryOp::Mod,
+            TokenKind::AmpEq => BinaryOp::BitAnd,
+            TokenKind::BarEq => BinaryOp::BitOr,
+            TokenKind::CaretEq => BinaryOp::BitXor,
+            TokenKind::ShlEq => BinaryOp::Shl,
+            TokenKind::ShrEq => BinaryOp::Shr,
             _ => return None,
         };
         self.advance();
@@ -612,16 +623,26 @@ impl Parser {
             TokenKind::AndAnd => Some((5, 6)),
             TokenKind::EqEq | TokenKind::NotEq => Some((7, 8)),
             TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => Some((9, 10)),
-            TokenKind::Concat => Some((11, 12)),
-            TokenKind::Plus => Some((13, 14)),
+            TokenKind::Bar => Some((11, 12)),
+            TokenKind::Caret => Some((13, 14)),
+            TokenKind::Amp => {
+                if tok.newline_before {
+                    None
+                } else {
+                    Some((15, 16))
+                }
+            }
+            TokenKind::Shl | TokenKind::Shr => Some((17, 18)),
+            TokenKind::Concat => Some((19, 20)),
+            TokenKind::Plus => Some((21, 22)),
             TokenKind::Minus => {
                 if tok.newline_before {
                     None
                 } else {
-                    Some((13, 14))
+                    Some((21, 22))
                 }
             }
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some((15, 16)),
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some((23, 24)),
             _ => None,
         }
     }
@@ -693,6 +714,11 @@ impl Parser {
                 TokenKind::LtEq => BinaryOp::LtEq,
                 TokenKind::Gt => BinaryOp::Gt,
                 TokenKind::GtEq => BinaryOp::GtEq,
+                TokenKind::Bar => BinaryOp::BitOr,
+                TokenKind::Caret => BinaryOp::BitXor,
+                TokenKind::Amp => BinaryOp::BitAnd,
+                TokenKind::Shl => BinaryOp::Shl,
+                TokenKind::Shr => BinaryOp::Shr,
                 TokenKind::Concat => BinaryOp::Concat,
                 TokenKind::Plus => BinaryOp::Add,
                 TokenKind::Minus => BinaryOp::Sub,
@@ -721,7 +747,7 @@ impl Parser {
         let mut expr = match tok.kind {
             TokenKind::Minus => {
                 self.advance();
-                let inner = self.parse_expr(17)?;
+                let inner = self.parse_expr(25)?;
                 let span = tok.span.merge(inner.span);
                 Expr {
                     kind: ExprKind::Unary {
@@ -733,7 +759,7 @@ impl Parser {
             }
             TokenKind::Bang => {
                 self.advance();
-                let inner = self.parse_expr(17)?;
+                let inner = self.parse_expr(25)?;
                 let span = tok.span.merge(inner.span);
                 Expr {
                     kind: ExprKind::Unary {
@@ -743,9 +769,21 @@ impl Parser {
                     span,
                 }
             }
+            TokenKind::Tilde => {
+                self.advance();
+                let inner = self.parse_expr(25)?;
+                let span = tok.span.merge(inner.span);
+                Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::BitNot,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                }
+            }
             TokenKind::Amp => {
                 self.advance();
-                let inner = self.parse_expr(17)?;
+                let inner = self.parse_expr(25)?;
                 let span = tok.span.merge(inner.span);
                 Expr {
                     kind: ExprKind::Borrow {
@@ -757,7 +795,7 @@ impl Parser {
             }
             TokenKind::Mut => {
                 self.advance();
-                let inner = self.parse_expr(17)?;
+                let inner = self.parse_expr(25)?;
                 let span = tok.span.merge(inner.span);
                 Expr {
                     kind: ExprKind::Borrow {
@@ -928,17 +966,17 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
         let tok = self.peek().clone();
         match tok.kind {
-            TokenKind::IntLit(v) => {
+            TokenKind::IntLit(v, suffix) => {
                 self.advance();
                 Ok(Expr {
-                    kind: ExprKind::Int(v),
+                    kind: ExprKind::Int(v, suffix),
                     span: tok.span,
                 })
             }
-            TokenKind::FloatLit(v) => {
+            TokenKind::FloatLit(v, suffix) => {
                 self.advance();
                 Ok(Expr {
-                    kind: ExprKind::Float(v),
+                    kind: ExprKind::Float(v, suffix),
                     span: tok.span,
                 })
             }
@@ -1268,20 +1306,29 @@ impl Parser {
                     })
                 }
             }
-            TokenKind::IntLit(v) => {
+            TokenKind::IntLit(v, suffix) => {
                 self.advance();
                 Ok(Pattern {
-                    kind: PatternKind::Int(v),
+                    kind: PatternKind::Int(v as i128, suffix),
                     span: tok.span,
                 })
             }
             TokenKind::Minus => {
                 self.advance();
                 let next = self.peek().clone();
-                if let TokenKind::IntLit(v) = next.kind {
+                if let TokenKind::IntLit(v, suffix) = next.kind {
                     self.advance();
+                    if matches!(
+                        suffix,
+                        Some(IntSuffix::U8 | IntSuffix::U16 | IntSuffix::U32 | IntSuffix::U64)
+                    ) {
+                        return Err(Diagnostic::new(
+                            "cannot negate unsigned integer literal in pattern",
+                            tok.span.merge(next.span),
+                        ));
+                    }
                     Ok(Pattern {
-                        kind: PatternKind::Int(-v),
+                        kind: PatternKind::Int(-(v as i128), suffix),
                         span: tok.span.merge(next.span),
                     })
                 } else {

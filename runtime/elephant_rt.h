@@ -205,6 +205,27 @@ static inline ElString el_int_to_string(int64_t n) {
     return el_string_from_cstr(buf);
 }
 
+static inline ElString el_u64_to_string(uint64_t n) {
+    char buf[32];
+    int written = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
+    if (written < 0) el_panic("snprintf failed");
+    return el_string_from_cstr(buf);
+}
+
+static inline uint64_t el_check_shift_s(int64_t s, uint64_t width) {
+    if (s < 0 || (uint64_t)s >= width) {
+        el_panic("shift count out of range");
+    }
+    return (uint64_t)s;
+}
+
+static inline uint64_t el_check_shift_u(uint64_t s, uint64_t width) {
+    if (s >= width) {
+        el_panic("shift count out of range");
+    }
+    return s;
+}
+
 static inline ElString el_float_to_string(double f) {
     char buf[64];
     int written = snprintf(buf, sizeof(buf), "%g", f);
@@ -631,11 +652,22 @@ static inline void el_debug_append_int(ElString* out, int64_t n) {
     el_string_push_cstr(out, buf);
 }
 
+static inline void el_debug_append_u64(ElString* out, uint64_t n) {
+    char buf[32];
+    int written = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
+    if (written < 0) el_panic("snprintf failed");
+    el_string_push_cstr(out, buf);
+}
+
 static inline void el_debug_append_float(ElString* out, double f) {
     char buf[64];
     int written = snprintf(buf, sizeof(buf), "%g", f);
     if (written < 0) el_panic("snprintf failed");
     el_string_push_cstr(out, buf);
+}
+
+static inline void el_debug_append_f32(ElString* out, float f) {
+    el_debug_append_float(out, (double)f);
 }
 
 static inline void el_debug_append_bool(ElString* out, bool b) {
@@ -668,8 +700,16 @@ static inline ElString el_debug_int(const int64_t* p) {
     return el_int_to_string(*p);
 }
 
+static inline ElString el_debug_u64(const uint64_t* p) {
+    return el_u64_to_string(*p);
+}
+
 static inline ElString el_debug_float(const double* p) {
     return el_float_to_string(*p);
+}
+
+static inline ElString el_debug_f32(const float* p) {
+    return el_float_to_string((double)(*p));
 }
 
 static inline ElString el_debug_bool(const bool* p) {

@@ -1316,6 +1316,13 @@ impl<'a> Codegen<'a> {
     fn c_hash_expr(&self, ty: &Type, ptr: &str) -> String {
         match ty {
             Type::Int => format!("el_int_hash(*({}))", ptr),
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64 => format!("el_u64_hash((uint64_t)(*({})))", ptr),
             Type::Bool => format!("el_bool_hash(*({}))", ptr),
             Type::Nil | Type::Never => "0x9e3779b97f4a7c15ULL".into(),
             Type::String => format!("el_string_hash({})", ptr),
@@ -1328,7 +1335,17 @@ impl<'a> Codegen<'a> {
 
     fn c_eq_expr(&self, ty: &Type, a_ptr: &str, b_ptr: &str) -> String {
         match ty {
-            Type::Int | Type::Float | Type::Bool => format!("(*({}) == *({}))", a_ptr, b_ptr),
+            Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Float
+            | Type::F32
+            | Type::Bool => format!("(*({}) == *({}))", a_ptr, b_ptr),
             Type::Nil | Type::Never => "true".into(),
             Type::String => format!("el_string_eq({}, {})", a_ptr, b_ptr),
             Type::StrView => format!("el_str_view_eq(*({}), *({}))", a_ptr, b_ptr),
@@ -2105,7 +2122,15 @@ impl<'a> Codegen<'a> {
     fn c_drop_stmt(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
             Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Nil
             | Type::Never
@@ -2130,7 +2155,14 @@ impl<'a> Codegen<'a> {
     fn c_debug_into_stmt(&self, ty: &Type, out_ptr: &str, val_ptr: &str) -> String {
         match ty {
             Type::Int => format!("el_debug_append_int({}, *({}))", out_ptr, val_ptr),
+            Type::I8 | Type::I16 | Type::I32 => {
+                format!("el_debug_append_int({}, (int64_t)(*({})))", out_ptr, val_ptr)
+            }
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+                format!("el_debug_append_u64({}, (uint64_t)(*({})))", out_ptr, val_ptr)
+            }
             Type::Float => format!("el_debug_append_float({}, *({}))", out_ptr, val_ptr),
+            Type::F32 => format!("el_debug_append_f32({}, *({}))", out_ptr, val_ptr),
             Type::Bool => format!("el_debug_append_bool({}, *({}))", out_ptr, val_ptr),
             Type::Nil | Type::Never => format!("el_debug_append_nil({})", out_ptr),
             Type::String => format!("el_debug_append_string({}, {})", out_ptr, val_ptr),
@@ -2154,7 +2186,14 @@ impl<'a> Codegen<'a> {
     fn c_debug_expr(&self, ty: &Type, val_ptr: &str) -> String {
         match ty {
             Type::Int => format!("el_debug_int({})", val_ptr),
+            Type::I8 | Type::I16 | Type::I32 => {
+                format!("el_int_to_string((int64_t)(*({})))", val_ptr)
+            }
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+                format!("el_u64_to_string((uint64_t)(*({})))", val_ptr)
+            }
             Type::Float => format!("el_debug_float({})", val_ptr),
+            Type::F32 => format!("el_debug_f32({})", val_ptr),
             Type::Bool => format!("el_debug_bool({})", val_ptr),
             Type::Nil | Type::Never => format!("el_debug_nil({})", val_ptr),
             Type::String => format!("el_debug_string({})", val_ptr),
@@ -2178,7 +2217,15 @@ impl<'a> Codegen<'a> {
     fn c_clone_expr(&self, ty: &Type, ptr_expr: &str) -> String {
         match ty {
             Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Nil
             | Type::Never
@@ -2965,6 +3012,31 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_int_literal(v: i128, ty: &Type) -> String {
+        match ty {
+            Type::I8 => format!("((int8_t)({}))", v),
+            Type::I16 => format!("((int16_t)({}))", v),
+            Type::I32 => {
+                if v == i32::MIN as i128 {
+                    "((int32_t)(-2147483647 - 1))".into()
+                } else {
+                    format!("((int32_t)({}))", v)
+                }
+            }
+            Type::U8 => format!("((uint8_t){}U)", v),
+            Type::U16 => format!("((uint16_t){}U)", v),
+            Type::U32 => format!("((uint32_t){}UL)", v),
+            Type::U64 => format!("((uint64_t){}ULL)", v),
+            Type::Int | _ => {
+                if v == i64::MIN as i128 {
+                    "(-9223372036854775807LL - 1)".into()
+                } else {
+                    format!("((int64_t){}LL)", v)
+                }
+            }
+        }
+    }
+
     fn emit_expr(
         &mut self,
         expr: &CheckedExpr,
@@ -2974,14 +3046,14 @@ impl<'a> Codegen<'a> {
         depth: usize,
     ) -> String {
         match &expr.kind {
-            CheckedExprKind::Int(v) => {
-                if *v == i64::MIN {
-                    "(-9223372036854775807LL - 1)".into()
+            CheckedExprKind::Int(v) => Self::emit_int_literal(*v, &expr.ty),
+            CheckedExprKind::Float(v) => {
+                if expr.ty == Type::F32 {
+                    format!("((float){:?})", v)
                 } else {
-                    format!("((int64_t){}LL)", v)
+                    format!("((double){:?})", v)
                 }
             }
-            CheckedExprKind::Float(v) => format!("((double){:?})", v),
             CheckedExprKind::Bool(v) => if *v { "true" } else { "false" }.into(),
             CheckedExprKind::Nil => "el_nil()".into(),
             CheckedExprKind::String(s) => {
@@ -3012,8 +3084,9 @@ impl<'a> Codegen<'a> {
                     return "el_nil()".into();
                 }
                 match op {
-                    UnaryOp::Neg => format!("(-({}))", iv),
+                    UnaryOp::Neg => format!("(({})(-({})))", c_type_name(&expr.ty), iv),
                     UnaryOp::Not => format!("(!({}))", iv),
+                    UnaryOp::BitNot => format!("(({})(~({})))", c_type_name(&expr.ty), iv),
                 }
             }
             CheckedExprKind::Try {
@@ -3107,10 +3180,8 @@ impl<'a> Codegen<'a> {
                     || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
                         && (lhs_borrow.is_some()
                             || rhs_borrow.is_some()
-                            || !matches!(
-                                lhs.ty,
-                                Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never
-                            )))
+                            || (!lhs.ty.is_numeric()
+                                && !matches!(lhs.ty, Type::Bool | Type::StrView | Type::Never))))
                 {
                     let temp_mark = self.active_temps.len();
                     let mut post_drops = Vec::new();
@@ -3162,21 +3233,66 @@ impl<'a> Codegen<'a> {
                         return format!("(!el_str_view_eq({}, {}))", lv, rv);
                     }
                 }
+                if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+                    let width = expr.ty.int_bit_width().unwrap_or(64);
+                    let shift_check = if rhs.ty.is_unsigned_int() {
+                        format!("el_check_shift_u((uint64_t)({}), {}ULL)", rv, width)
+                    } else {
+                        format!("el_check_shift_s((int64_t)({}), {}ULL)", rv, width)
+                    };
+                    if *op == BinaryOp::Shl {
+                        let u_cast = match expr.ty {
+                            Type::Int | Type::U64 => "uint64_t",
+                            _ => "uint32_t",
+                        };
+                        return format!(
+                            "(({})((({})({})) << ({})))",
+                            c_type_name(&expr.ty),
+                            u_cast,
+                            lv,
+                            shift_check
+                        );
+                    } else {
+                        return format!(
+                            "(({})(({}) >> ({})))",
+                            c_type_name(&expr.ty),
+                            lv,
+                            shift_check
+                        );
+                    }
+                }
                 let cop = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
                     BinaryOp::Eq => "==",
                     BinaryOp::NotEq => "!=",
                     BinaryOp::Lt => "<",
                     BinaryOp::LtEq => "<=",
                     BinaryOp::Gt => ">",
                     BinaryOp::GtEq => ">=",
-                    BinaryOp::And | BinaryOp::Or | BinaryOp::Concat => unreachable!(),
+                    BinaryOp::Shl | BinaryOp::Shr | BinaryOp::And | BinaryOp::Or | BinaryOp::Concat => {
+                        unreachable!()
+                    }
                 };
-                format!("(({}) {} ({}))", lv, cop, rv)
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) {
+                    format!("(({}) {} ({}))", lv, cop, rv)
+                } else {
+                    format!("(({})(({}) {} ({})))", c_type_name(&expr.ty), lv, cop, rv)
+                }
             }
             CheckedExprKind::Call { callee, args } => {
                 self.emit_call(callee, args, &expr.ty, drop_flags, ret_sink, buf, depth)
@@ -4399,6 +4515,9 @@ impl<'a> Codegen<'a> {
                     writeln!(buf, "*{} = {};", p0, c_args[1]).unwrap();
                     old
                 }
+                BuiltinFn::NumCast => {
+                    format!("(({})({}))", c_type_name(&type_args[0]), c_args[0])
+                }
             },
         };
 
@@ -4541,11 +4660,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     val_expr.to_string()
                 };
-                if *v == i64::MIN {
-                    format!("({} == (-9223372036854775807LL - 1))", lhs)
-                } else {
-                    format!("({} == (int64_t){}LL)", lhs, v)
-                }
+                format!("({} == {})", lhs, Self::emit_int_literal(*v, &pat.ty))
             }
             CheckedPatternKind::Bool(v) => {
                 let lhs = if is_ptr {

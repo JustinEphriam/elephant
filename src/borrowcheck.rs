@@ -160,7 +160,7 @@ pub struct CheckedExpr {
 
 #[derive(Debug, Clone)]
 pub enum CheckedExprKind {
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Nil,
@@ -292,7 +292,7 @@ pub enum CheckedPatternKind {
         name: String,
         mode: ParamMode,
     },
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Nil,
     Constructor {

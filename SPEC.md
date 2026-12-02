@@ -18,12 +18,14 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
+  - Bitwise: `&`, `|`, `^`, `~`, `<<`, `>>` (evaluated above comparisons so `flags & mask == 0` parses as `(flags & mask) == 0`; `<<` and `>>` panic on out-of-range or negative shift counts)
   - String concatenation: `<>`
   - Range: `..`
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Logical: `&&`, `||`, `!`
-  - Borrows / Assignment: `&`, `mut`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
+  - Borrows / Assignment: `&`, `mut`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
+  - Numeric literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Unsuffixed literals infer from context and default to `Int` / `Float`.
   - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->`
 - **Newline Rules (No Semicolons)**:
@@ -39,8 +41,11 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 ### 2.1 Primitive Types
 | Type | C11 Representation | Semantics |
 |---|---|---|
-| `Int` | `int64_t` | `Copy` |
-| `Float` | `double` | `Copy` |
+| `Int` / `I64` | `int64_t` | `Copy` |
+| `I8`, `I16`, `I32` | `int8_t`, `int16_t`, `int32_t` | `Copy` |
+| `U8` / `Byte`, `U16`, `U32`, `U64` | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t` | `Copy` |
+| `Float` / `F64` | `double` | `Copy` |
+| `F32` | `float` | `Copy` |
 | `Bool` | `bool` (`True` / `False`) | `Copy` |
 | `Nil` | `ElNil` (`Nil`) | `Copy` |
 
@@ -48,7 +53,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
 - `Vec(a)`: growable owned dynamic array of `a`.
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
-- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`, `Bool`, `Nil`, `String`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, or `Map` composed of hashable types; excludes `Float`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
+- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
 - `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
 - `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
 - `WaitGroup`: mutex-guarded reference-counted atomic task counter (`clone(&wg)` shares the counter across threads; `wg.add`, `wg.done`, `wg.wait`).
@@ -299,6 +304,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.with_capacity(cap: Int) -> String`
   - `str.eq_slices(a: &String, a_start: Int, b: &String, b_start: Int, len: Int) -> Bool`
 - **Conversions & I/O (`int`, `float`, `bool`, `io`)**:
+  - Explicit numeric conversions: `i8(x)`, `i16(x)`, `i32(x)`, `i64(x)`, `int(x)`, `u8(x)`, `byte(x)`, `u16(x)`, `u32(x)`, `u64(x)`, `f32(x)`, `f64(x)`, `float(x)` (accept any numeric type, including via `|>`)
   - `int.to_string(n: Int) -> String`
   - `int.to_float(n: Int) -> Float`
   - `float.to_string(f: Float) -> String`
