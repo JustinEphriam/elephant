@@ -396,6 +396,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         current_ret_type: Type::Nil,
         copy_checks: Vec::new(),
         map_key_checks: Vec::new(),
+        eq_checks: Vec::new(),
         clone_checks: Vec::new(),
         chan_elem_checks: Vec::new(),
         scope_escape_checks: Vec::new(),
@@ -606,10 +607,10 @@ fn resolve_type_expr(
             let val = resolve_type_expr(&te.args[1], env, consts, allowed_params)?;
             reject_view_in_container(&key, "Map", te.args[0].span)?;
             reject_view_in_container(&val, "Map", te.args[1].span)?;
-            if !matches!(key, Type::String | Type::Int | Type::Param(_)) {
+            if !env.is_hashable_type_allowing_params(&key) {
                 return Err(Diagnostic::new(
                     format!(
-                        "`Map` key type must be `String` or `Int`, found `{}`",
+                        "`Map` key type `{}` is not hashable",
                         key.display()
                     ),
                     te.args[0].span,
@@ -1441,6 +1442,7 @@ struct Checker<'a> {
     current_ret_type: Type,
     copy_checks: Vec<(Type, Span, &'static str)>,
     map_key_checks: Vec<(Type, Span)>,
+    eq_checks: Vec<(Type, Span)>,
     clone_checks: Vec<(Type, Span)>,
     chan_elem_checks: Vec<(Type, Span)>,
     scope_escape_checks: Vec<(Type, Span, &'static str)>,
@@ -1600,6 +1602,7 @@ impl<'a> Checker<'a> {
         self.scopes.clear();
         self.copy_checks.clear();
         self.map_key_checks.clear();
+        self.eq_checks.clear();
         self.clone_checks.clear();
         self.chan_elem_checks.clear();
         self.scope_escape_checks.clear();
@@ -1665,18 +1668,34 @@ impl<'a> Checker<'a> {
 
         for (kty, span) in self.map_key_checks.clone() {
             let resolved = self.unifier.resolve(&kty);
-            if matches!(resolved, Type::Var(_)) {
+            if contains_unresolved_var(&resolved) {
                 return Err(Diagnostic::new(
                     "cannot infer `Map` key type here; add a type annotation",
                     span,
                 ));
             }
-            if !matches!(resolved, Type::String | Type::Int | Type::Param(_)) {
+            if !self.env.is_hashable_type_allowing_params(&resolved) {
                 return Err(Diagnostic::new(
                     format!(
-                        "`Map` key type must be `String` or `Int`, found `{}`",
+                        "`Map` key type `{}` is not hashable",
                         resolved.display()
                     ),
+                    span,
+                ));
+            }
+        }
+
+        for (ty, span) in self.eq_checks.clone() {
+            let resolved = self.unifier.resolve(&ty);
+            if contains_unresolved_var(&resolved) {
+                return Err(Diagnostic::new(
+                    "cannot infer type for `==` / `!=` here; add a type annotation",
+                    span,
+                ));
+            }
+            if !self.env.is_eq_type_allowing_params(&resolved) {
+                return Err(Diagnostic::new(
+                    format!("`==` / `!=` is not supported for type `{}`", resolved.display()),
                     span,
                 ));
             }
@@ -2512,18 +2531,21 @@ impl<'a> Checker<'a> {
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 match r {
-                    Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never => Ok(TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op,
-                            lhs: Box::new(lhs_t),
-                            rhs: Box::new(rhs_t),
-                            lhs_borrow: None,
-                            rhs_borrow: None,
-                        },
-                        ty: Type::Bool,
-                        span,
-                    }),
-                    Type::String => {
+                    Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never => {
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op,
+                                lhs: Box::new(lhs_t),
+                                rhs: Box::new(rhs_t),
+                                lhs_borrow: None,
+                                rhs_borrow: None,
+                            },
+                            ty: Type::Bool,
+                            span,
+                        })
+                    }
+                    _ if self.env.is_eq_type_pending(&r) => {
+                        self.eq_checks.push((r, span));
                         let lhs_mode = classify_auto_borrow(&lhs_t);
                         let rhs_mode = classify_auto_borrow(&rhs_t);
                         Ok(TypedExpr {
@@ -2539,7 +2561,7 @@ impl<'a> Checker<'a> {
                         })
                     }
                     _ => Err(Diagnostic::new(
-                        format!("`==` / `!=` is not supported for type `{}` in v0.1", r.display()),
+                        format!("`==` / `!=` is not supported for type `{}`", r.display()),
                         span,
                     )),
                 }
@@ -4809,6 +4831,8 @@ fn eval_const_expr(
                 (BinaryOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a || b)),
                 (BinaryOp::Eq, ConstVal::String(a), ConstVal::String(b)) => Ok(ConstVal::Bool(a == b)),
                 (BinaryOp::NotEq, ConstVal::String(a), ConstVal::String(b)) => Ok(ConstVal::Bool(a != b)),
+                (BinaryOp::Eq, ConstVal::Nil, ConstVal::Nil) => Ok(ConstVal::Bool(true)),
+                (BinaryOp::NotEq, ConstVal::Nil, ConstVal::Nil) => Ok(ConstVal::Bool(false)),
                 (_, l, r) => Err(Diagnostic::new(
                     format!(
                         "invalid binary operands `{}` and `{}` in const expression",

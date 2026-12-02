@@ -48,7 +48,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
 - `Vec(a)`: growable owned dynamic array of `a`.
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
-- `Map(k, v)`: owned open-addressed hash map with `String` or `Int` keys.
+- `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`, `Bool`, `Nil`, `String`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, or `Map` composed of hashable types; excludes `Float`, `StrView`, `Slice`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
 - `Thread(a)`: single-owner OS thread handle yielding an owned `a` upon join (cannot be cloned; unjoined handles automatically `pthread_join` and drop their result on scope exit).
 - `Chan(a)`: bounded or unbounded multi-producer multi-consumer typed channel (`clone(&ch)` shares the underlying queue safely via mutex-guarded reference counting). Cannot hold `Thread` values.
 - `WaitGroup`: mutex-guarded reference-counted atomic task counter (`clone(&wg)` shares the counter across threads; `wg.add`, `wg.done`, `wg.wait`).
@@ -89,6 +89,8 @@ pub type Tree(a) {
 ### 2.5 `Copy` vs `Move`
 - **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply.
 - **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+
+- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), and user-defined structs/ADTs (including recursive `Box`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. Concurrency handles (`Thread`, `Chan`, `WaitGroup`) and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
@@ -268,7 +270,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `slice.get(s: Slice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `slice.get_clone(s: Slice(a), idx: Int) -> Option(a)` *(works for any `a`)*
   - `slice.to_vec(s: Slice(a)) -> Vec(a)` *(clones elements into a new owned `Vec(a)`)*
-- **Maps (`map`)**: *(key type `k` must be `String` or `Int`)*
+- **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types)*
   - `map.new() -> Map(k, v)`
   - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`
   - `map.has(m: &Map(k, v), key: &k) -> Bool`

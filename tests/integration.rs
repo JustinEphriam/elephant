@@ -72,6 +72,21 @@ fn assert_compile_error(source: &str, needle: &str) {
     }
 }
 
+fn assert_compile_to_c_error(source: &str, needle: &str) {
+    let res = elephant::compile_to_c(source, "test.elph");
+    match res {
+        Ok(_) => panic!("expected compile error containing {:?}, but compile_to_c succeeded", needle),
+        Err(err) => {
+            assert!(
+                err.to_lowercase().contains(&needle.to_lowercase()),
+                "expected error containing {:?}, got:\n{}",
+                needle,
+                err
+            );
+        }
+    }
+}
+
 #[test]
 fn example_hello() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello.elph");
@@ -851,11 +866,11 @@ fn negative_map_invalid_key_type() {
     assert_compile_error(
         r#"
 pub fn main() -> Nil {
-  let mut m: Map(Bool, Int) = map.new()
-  map.set(mut m, True, 1)
+  let mut m: Map(Float, Int) = map.new()
+  map.set(mut m, 1.5, 1)
 }
 "#,
-        "String` or `Int",
+        "not hashable",
     );
 }
 
@@ -3562,5 +3577,270 @@ pub fn main() -> Nil {
 }
 "#,
         "`break`",
+    );
+}
+
+#[test]
+fn structural_eq_and_map_hashing_asan() {
+    let src = r#"
+type Point {
+  Point(x: Int, y: Int)
+}
+
+type User {
+  User(name: String, tags: Vec(String))
+}
+
+type Tree(a) {
+  Leaf
+  Node(val: a, left: Box(Tree(a)), right: Box(Tree(a)))
+}
+
+type Color {
+  Red
+  Green
+  Blue
+}
+
+fn make_user(n: &String) -> User {
+  let mut tags = vec.new()
+  vec.push(mut tags, clone(n))
+  vec.push(mut tags, "ok")
+  User(name: clone(n), tags:)
+}
+
+fn same(a: &a, b: &a) -> Bool {
+  a == b
+}
+
+pub fn main() -> Nil {
+  let p1 = Point(1, 2)
+  let p2 = Point(1, 2)
+  let p3 = Point(2, 1)
+  io.println("pt_eq={p1 == p2} pt_ne={p1 != p3}")
+
+  let u1 = make_user("ada")
+  let u2 = make_user("ada")
+  let u3 = make_user("bob")
+  io.println("usr_eq={u1 == u2} usr_ne={u1 != u3} still={u1.name}")
+  io.println("tmp_eq={make_user("ada") == u1} tmp_ne={make_user("bob") != u1}")
+
+  let t1 = Node(
+    1,
+    box.new(Node(2, box.new(Leaf), box.new(Leaf))),
+    box.new(Leaf),
+  )
+  let t2 = Node(
+    1,
+    box.new(Node(2, box.new(Leaf), box.new(Leaf))),
+    box.new(Leaf),
+  )
+  let t3 = Node(1, box.new(Leaf), box.new(Leaf))
+  io.println("tree={t1 == t2},{t1 != t3}")
+
+  let a1 = [1, 2, 3]
+  let a2 = [1, 2, 3]
+  let a3 = [1, 2, 4]
+  io.println("arr={a1 == a2},{a1 != a3}")
+  io.println("slice={arr.as_slice(&a1) == arr.slice(&a2, 0, 3)},{arr.slice(&a1, 0, 2) == arr.slice(&a3, 0, 2)}")
+
+  let opt1: Option(Int) = Some(42)
+  let opt2: Option(Int) = Some(42)
+  let opt3: Option(Int) = None
+  io.println("opt={opt1 == opt2},{opt1 != opt3},{Nil == Nil}")
+  io.println("gen={same(&u1, &u2)},{same(&t1, &t3)}")
+
+  let mut m1 = map.new()
+  map.set(mut m1, "a", 1)
+  map.set(mut m1, "b", 2)
+  let mut m2 = map.new()
+  map.set(mut m2, "b", 2)
+  map.set(mut m2, "a", 1)
+  io.println("map_eq={m1 == m2}")
+
+  let mut pm = map.new()
+  map.set(mut pm, Point(10, 20), "ten_twenty")
+  map.set(mut pm, Point(30, 40), "thirty_forty")
+  io.println("pm={pm[&Point(10, 20)]},{map.has(&pm, &Point(99, 0))}")
+
+  let mut um: Map(User, Int) = map.new()
+  for i in 0..24 {
+    let k = make_user("k_{i}")
+    map.set(mut um, k, i)
+  }
+  map.set(mut um, make_user("k_5"), 555)
+  let removed = map.remove(mut um, &make_user("k_0"))
+  let ks = map.keys(&um)
+  io.println("um_len={map.len(&um)},k5={um[&make_user("k_5")]},rem={removed == Some(0)},keys={vec.len(&ks)}")
+
+  let mut cm = map.new()
+  map.set(mut cm, Red, "r")
+  map.set(mut cm, Blue, "b")
+  io.println("cm={cm[&Red]},{map.has(&cm, &Green)}")
+
+  let mut am = map.new()
+  map.set(mut am, [1, 2], 100)
+  io.println("am={am[&[1, 2]]}")
+
+  let mut vm = map.new()
+  let mut vk = vec.new()
+  vec.push(mut vk, 7)
+  vec.push(mut vk, 8)
+  map.set(mut vm, clone(&vk), "seven_eight")
+  io.println("vm={vm[&vk]}")
+
+  let mut bm = map.new()
+  map.set(mut bm, True, "yes")
+  map.set(mut bm, False, "no")
+  io.println("bm={bm[&True]},{bm[&False]}")
+
+  let mut mm = map.new()
+  map.set(mut mm, clone(&m1), "found_map")
+  io.println("mm={mm[&m2]}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "eq_hash.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "eq_hash.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "pt_eq=True pt_ne=True\n",
+            "usr_eq=True usr_ne=True still=ada\n",
+            "tmp_eq=True tmp_ne=True\n",
+            "tree=True,True\n",
+            "arr=True,True\n",
+            "slice=True,True\n",
+            "opt=True,True,True\n",
+            "gen=True,False\n",
+            "map_eq=True\n",
+            "pm=ten_twenty,False\n",
+            "um_len=23,k5=555,rem=True,keys=23\n",
+            "cm=r,False\n",
+            "am=100\n",
+            "vm=seven_eight\n",
+            "bm=yes,no\n",
+            "mm=found_map\n",
+        )
+    );
+}
+
+#[test]
+fn negative_eq_non_comparable_types() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let c1: Chan(Int) = chan.new(1)
+  let c2: Chan(Int) = chan.new(1)
+  let _ = c1 == c2
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let w1 = wg.new()
+  let w2 = wg.new()
+  let _ = w1 == w2
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let t1 = spawn { 1 }
+  let t2 = spawn { 1 }
+  let _ = t1 == t2
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+
+    assert_compile_error(
+        r#"
+type Holder {
+  Holder(ch: Chan(Int))
+}
+
+pub fn main() -> Nil {
+  let h1 = Holder(chan.new(1))
+  let h2 = Holder(chan.new(1))
+  let _ = h1 == h2
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+
+    assert_compile_error(
+        r#"
+fn cmp_fns(a: fn() -> Nil, b: fn() -> Nil) -> Bool {
+  a == b
+}
+
+pub fn main() -> Nil {
+  let _ = cmp_fns(fn() { Nil }, fn() { Nil })
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+
+    assert_compile_to_c_error(
+        r#"
+fn same(a: &a, b: &a) -> Bool {
+  a == b
+}
+
+pub fn main() -> Nil {
+  let c1: Chan(Int) = chan.new(1)
+  let c2: Chan(Int) = chan.new(1)
+  let _ = same(&c1, &c2)
+}
+"#,
+        "`==` / `!=` is not supported",
+    );
+}
+
+#[test]
+fn negative_map_non_hashable_types() {
+    assert_compile_error(
+        r#"
+type FPoint {
+  FPoint(x: Float, y: Float)
+}
+
+pub fn main() -> Nil {
+  let mut m: Map(FPoint, Int) = map.new()
+  map.set(mut m, FPoint(1.0, 2.0), 1)
+}
+"#,
+        "not hashable",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(Chan(Int), Int) = map.new()
+  map.set(mut m, chan.new(1), 1)
+}
+"#,
+        "not hashable",
+    );
+
+    assert_compile_to_c_error(
+        r#"
+fn make_map(k: k, v: Int) -> Map(k, Int) {
+  let mut m = map.new()
+  map.set(mut m, k, v)
+  m
+}
+
+pub fn main() -> Nil {
+  let _ = make_map(1.5, 1)
+}
+"#,
+        "not hashable",
     );
 }

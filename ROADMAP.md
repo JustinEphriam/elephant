@@ -24,7 +24,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - `mem.swap(mut a, mut b)` and `mem.replace(mut place, new_val) -> old_val` to swap/extract owned Move values out of `mut` bindings or struct fields without cloning.
 - [x] **Second-class (non-escaping) closures**
   - Inline anonymous functions (`fn(a, b) { ... }`) permitted as function-call arguments only (e.g., `vec.sort_by(mut v, fn(a, b) { ... })`), able to borrow `&` / `mut` outer locals with zero heap allocation and zero lifetimes.
-- [ ] **Compiler-derived structural `==` / `!=` and `Map` hashing**
+- [x] **Compiler-derived structural `==` / `!=` and `Map` hashing**
   - Automatic monomorphized structural equality (`==`, `!=`) and `Map` key hashing for user-defined structs, ADTs, and arrays (no Rust-style traits, `impl` blocks, or `#[derive]`; custom ordering continues to use second-class closures like `vec.sort_by`).
 - [x] **Nested irrefutable single-variant patterns in exhaustiveness checks**
   - Treat `Some(DirEntry(name, is_dir))` as covering `Some(_)` when the inner constructor has a single variant, eliminating two-level `case` unwrapping.

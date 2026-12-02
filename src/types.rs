@@ -243,6 +243,104 @@ impl TypeEnv {
         self.is_copy_inner(ty, &mut visiting)
     }
 
+    pub fn is_eq_type(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, false, false, false, &mut visiting)
+    }
+
+    pub fn is_eq_type_allowing_params(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, false, true, false, &mut visiting)
+    }
+
+    pub fn is_eq_type_pending(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, false, true, true, &mut visiting)
+    }
+
+    pub fn is_hashable_type(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, true, false, false, &mut visiting)
+    }
+
+    pub fn is_hashable_type_allowing_params(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, true, true, false, &mut visiting)
+    }
+
+    pub fn is_hashable_type_pending(&self, ty: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        self.supports_structural_inner(ty, true, true, true, &mut visiting)
+    }
+
+    fn supports_structural_inner(
+        &self,
+        ty: &Type,
+        require_hash: bool,
+        allow_params: bool,
+        allow_vars: bool,
+        visiting: &mut HashSet<Type>,
+    ) -> bool {
+        match ty {
+            Type::Int | Type::Bool | Type::Nil | Type::Never | Type::String => true,
+            Type::Float | Type::StrView => !require_hash,
+            Type::Param(_) => allow_params,
+            Type::Var(_) => allow_vars,
+            Type::Thread(_) | Type::Chan(_) | Type::WaitGroup | Type::Fn { .. } => false,
+            Type::Slice(inner) => {
+                !require_hash
+                    && self.supports_structural_inner(
+                        inner,
+                        require_hash,
+                        allow_params,
+                        allow_vars,
+                        visiting,
+                    )
+            }
+            Type::Vec(inner) | Type::Array(inner, _) | Type::Box(inner) => self
+                .supports_structural_inner(inner, require_hash, allow_params, allow_vars, visiting),
+            Type::Map(k, v) => {
+                self.supports_structural_inner(k, require_hash, allow_params, allow_vars, visiting)
+                    && self.supports_structural_inner(
+                        v,
+                        require_hash,
+                        allow_params,
+                        allow_vars,
+                        visiting,
+                    )
+            }
+            Type::Adt { name, args } => {
+                if !visiting.insert(ty.clone()) {
+                    return true;
+                }
+                let res = if let Some(sig) = self.types.get(name) {
+                    let sub: HashMap<String, Type> = sig
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    sig.variants.iter().all(|v| {
+                        v.fields.iter().all(|f| {
+                            let cf = f.substitute(&sub);
+                            self.supports_structural_inner(
+                                &cf,
+                                require_hash,
+                                allow_params,
+                                allow_vars,
+                                visiting,
+                            )
+                        })
+                    })
+                } else {
+                    false
+                };
+                visiting.remove(ty);
+                res
+            }
+        }
+    }
+
     pub fn contains_thread(&self, ty: &Type) -> bool {
         let mut visiting = HashSet::new();
         self.contains_thread_inner(ty, &mut visiting)

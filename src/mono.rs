@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::ast::ParamMode;
+use crate::ast::{BinaryOp, ParamMode};
 use crate::borrowcheck::*;
 use crate::span::{Diagnostic, Span};
 use crate::types::*;
@@ -238,6 +238,8 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
     spawns.sort_by_key(|s| s.id);
     closures.sort_by_key(|c| c.id);
 
+    validate_mono_program(&mono_fns, &spawns, &closures, &seen_types, &module.env)?;
+
     let value_types = topo_sort_value_types(&raw_value_types, &module.env);
 
     Ok(MonoProgram {
@@ -248,6 +250,271 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
         spawns,
         closures,
     })
+}
+
+fn validate_map_keys_in_type(ty: &Type, env: &TypeEnv, span: Span) -> Result<(), Diagnostic> {
+    let mut visiting = HashSet::new();
+    validate_map_keys_in_type_inner(ty, env, span, &mut visiting)
+}
+
+fn validate_map_keys_in_type_inner(
+    ty: &Type,
+    env: &TypeEnv,
+    span: Span,
+    visiting: &mut HashSet<Type>,
+) -> Result<(), Diagnostic> {
+    match ty {
+        Type::Map(k, v) => {
+            if !env.is_hashable_type(k) {
+                return Err(Diagnostic::new(
+                    format!("`Map` key type `{}` is not hashable", k.display()),
+                    span,
+                ));
+            }
+            validate_map_keys_in_type_inner(k, env, span, visiting)?;
+            validate_map_keys_in_type_inner(v, env, span, visiting)
+        }
+        Type::Vec(inner)
+        | Type::Slice(inner)
+        | Type::Array(inner, _)
+        | Type::Box(inner)
+        | Type::Thread(inner)
+        | Type::Chan(inner) => validate_map_keys_in_type_inner(inner, env, span, visiting),
+        Type::Fn { params, ret } => {
+            for (_, pt) in params {
+                validate_map_keys_in_type_inner(pt, env, span, visiting)?;
+            }
+            validate_map_keys_in_type_inner(ret, env, span, visiting)
+        }
+        Type::Adt { name, args } => {
+            for a in args {
+                validate_map_keys_in_type_inner(a, env, span, visiting)?;
+            }
+            if !visiting.insert(ty.clone()) {
+                return Ok(());
+            }
+            if let Some(sig) = env.types.get(name) {
+                let sub: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                for v in &sig.variants {
+                    for f in &v.fields {
+                        let cf = f.substitute(&sub);
+                        validate_map_keys_in_type_inner(&cf, env, span, visiting)?;
+                    }
+                }
+            }
+            visiting.remove(ty);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_mono_drops(drops: &[DropTarget], env: &TypeEnv) -> Result<(), Diagnostic> {
+    for d in drops {
+        if let DropKind::Defer { expr, .. } = &d.kind {
+            validate_mono_expr(expr, env)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_mono_block(block: &CheckedBlock, env: &TypeEnv) -> Result<(), Diagnostic> {
+    for s in &block.stmts {
+        match s {
+            CheckedStmt::Let { ty, value, span, .. } => {
+                validate_map_keys_in_type(ty, env, *span)?;
+                validate_mono_expr(value, env)?;
+            }
+            CheckedStmt::Assign { steps, value, span, .. } => {
+                for step in steps {
+                    if let CheckedPlaceStep::Index {
+                        index,
+                        container_ty,
+                        elem_ty,
+                        ..
+                    } = step
+                    {
+                        validate_map_keys_in_type(container_ty, env, *span)?;
+                        validate_map_keys_in_type(elem_ty, env, *span)?;
+                        validate_mono_expr(index, env)?;
+                    }
+                }
+                validate_mono_expr(value, env)?;
+            }
+            CheckedStmt::While { cond, body, .. } => {
+                validate_mono_expr(cond, env)?;
+                validate_mono_block(body, env)?;
+            }
+            CheckedStmt::ForRange { start, end, body, .. } => {
+                validate_mono_expr(start, env)?;
+                validate_mono_expr(end, env)?;
+                validate_mono_block(body, env)?;
+            }
+            CheckedStmt::ForVec { iter, body, .. } => {
+                validate_mono_expr(iter, env)?;
+                validate_mono_block(body, env)?;
+            }
+            CheckedStmt::Expr { expr, .. } => validate_mono_expr(expr, env)?,
+        }
+    }
+    if let Some(t) = &block.tail {
+        validate_mono_expr(t, env)?;
+    }
+    validate_mono_drops(&block.end_drops, env)
+}
+
+fn validate_mono_expr(expr: &CheckedExpr, env: &TypeEnv) -> Result<(), Diagnostic> {
+    validate_map_keys_in_type(&expr.ty, env, expr.span)?;
+    match &expr.kind {
+        CheckedExprKind::Unary { expr: inner, .. } => validate_mono_expr(inner, env),
+        CheckedExprKind::Try {
+            expr: inner,
+            ret_type,
+            early_drops,
+            ..
+        } => {
+            validate_map_keys_in_type(ret_type, env, expr.span)?;
+            validate_mono_expr(inner, env)?;
+            validate_mono_drops(early_drops, env)
+        }
+        CheckedExprKind::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && !env.is_eq_type(&lhs.ty) {
+                return Err(Diagnostic::new(
+                    format!("`==` / `!=` is not supported for type `{}`", lhs.ty.display()),
+                    expr.span,
+                ));
+            }
+            validate_mono_expr(lhs, env)?;
+            validate_mono_expr(rhs, env)
+        }
+        CheckedExprKind::Call { callee, args } => {
+            if let Callee::Builtin {
+                kind:
+                    BuiltinFn::MapNew
+                    | BuiltinFn::MapSet
+                    | BuiltinFn::MapHas
+                    | BuiltinFn::MapGet
+                    | BuiltinFn::MapGetClone
+                    | BuiltinFn::MapRemove
+                    | BuiltinFn::MapLen
+                    | BuiltinFn::MapKeys,
+                type_args,
+            } = callee
+            {
+                if let Some(k) = type_args.first() {
+                    if !env.is_hashable_type(k) {
+                        return Err(Diagnostic::new(
+                            format!("`Map` key type `{}` is not hashable", k.display()),
+                            expr.span,
+                        ));
+                    }
+                }
+            }
+            for a in args {
+                validate_mono_expr(&a.expr, env)?;
+            }
+            Ok(())
+        }
+        CheckedExprKind::ArrayLit { elems, .. } => {
+            for e in elems {
+                validate_mono_expr(e, env)?;
+            }
+            Ok(())
+        }
+        CheckedExprKind::ArrayRepeat { value, .. } | CheckedExprKind::FieldAccess { target: value, .. } => {
+            validate_mono_expr(value, env)
+        }
+        CheckedExprKind::Index { target, index, .. } => {
+            validate_mono_expr(target, env)?;
+            validate_mono_expr(index, env)
+        }
+        CheckedExprKind::Constructor { args, .. } => {
+            for a in args {
+                validate_mono_expr(a, env)?;
+            }
+            Ok(())
+        }
+        CheckedExprKind::Case {
+            scrutinee, arms, ..
+        } => {
+            validate_mono_expr(scrutinee, env)?;
+            for arm in arms {
+                validate_mono_expr(&arm.body, env)?;
+                validate_mono_drops(&arm.end_drops, env)?;
+            }
+            Ok(())
+        }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            validate_mono_expr(cond, env)?;
+            validate_mono_block(then_branch, env)?;
+            if let Some(eb) = else_branch {
+                validate_mono_expr(eb, env)?;
+            }
+            Ok(())
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
+            validate_mono_block(b, env)
+        }
+        CheckedExprKind::Return { value, drops } => {
+            if let Some(v) = value {
+                validate_mono_expr(v, env)?;
+            }
+            validate_mono_drops(drops, env)
+        }
+        CheckedExprKind::Break { drops } | CheckedExprKind::Continue { drops } => {
+            validate_mono_drops(drops, env)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_mono_program(
+    fns: &[MonoFn],
+    spawns: &[MonoSpawn],
+    closures: &[MonoClosure],
+    seen_types: &HashSet<Type>,
+    env: &TypeEnv,
+) -> Result<(), Diagnostic> {
+    for f in fns {
+        for p in &f.params {
+            validate_map_keys_in_type(&p.ty, env, p.span)?;
+        }
+        validate_map_keys_in_type(&f.ret_type, env, f.span)?;
+        validate_mono_block(&f.body, env)?;
+        validate_mono_drops(&f.param_end_drops, env)?;
+    }
+    for sp in spawns {
+        validate_mono_block(&sp.body, env)?;
+        validate_mono_drops(&sp.capture_end_drops, env)?;
+    }
+    for cl in closures {
+        for p in &cl.params {
+            validate_map_keys_in_type(&p.ty, env, p.span)?;
+        }
+        validate_map_keys_in_type(&cl.ret_type, env, cl.body.span)?;
+        validate_mono_block(&cl.body, env)?;
+        validate_mono_drops(&cl.param_end_drops, env)?;
+    }
+    for ty in seen_types {
+        if let Type::Map(k, _) = ty {
+            if !env.is_hashable_type(k) {
+                return Err(Diagnostic::new(
+                    format!("`Map` key type `{}` is not hashable", k.display()),
+                    Span::default(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_type(ty: &Type, env: &TypeEnv, seen: &mut HashSet<Type>) {

@@ -158,11 +158,24 @@ static inline uint64_t el_string_hash(const ElString* s) {
     return h;
 }
 
-static inline uint64_t el_int_hash(int64_t x) {
-    uint64_t z = (uint64_t)x + 0x9e3779b97f4a7c15ULL;
+static inline uint64_t el_u64_hash(uint64_t x) {
+    uint64_t z = x + 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
+}
+
+static inline uint64_t el_int_hash(int64_t x) {
+    return el_u64_hash((uint64_t)x);
+}
+
+static inline uint64_t el_bool_hash(bool b) {
+    return el_u64_hash(b ? 1ULL : 0ULL);
+}
+
+static inline uint64_t el_hash_combine(uint64_t seed, uint64_t val) {
+    uint64_t x = val + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+    return seed ^ x;
 }
 
 static inline ElNil el_io_println(const ElString* s) {

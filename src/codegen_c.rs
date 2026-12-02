@@ -161,6 +161,22 @@ impl<'a> Codegen<'a> {
             let cname = c_type_name(ty);
             writeln!(self.out, "static inline void {}_drop({}* p);", cname, cname).unwrap();
             writeln!(self.out, "static inline {} {}_clone(const {}* p);", cname, cname, cname).unwrap();
+            if self.prog.env.is_eq_type(ty) {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b);",
+                    cname, cname, cname
+                )
+                .unwrap();
+            }
+            if self.prog.env.is_hashable_type(ty) {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p);",
+                    cname, cname
+                )
+                .unwrap();
+            }
             writeln!(
                 self.out,
                 "static inline void {}_debug_into(ElString* out, const {}* p);",
@@ -191,8 +207,25 @@ impl<'a> Codegen<'a> {
         for inner in &self.prog.box_types {
             let bname = format!("El_Box__{}", mangle_type(inner));
             let iname = c_type_name(inner);
+            let box_ty = Type::Box(Box::new(inner.clone()));
             writeln!(self.out, "static inline void {}_drop({}* p);", bname, bname).unwrap();
             writeln!(self.out, "static inline {} {}_clone(const {}* p);", bname, bname, bname).unwrap();
+            if self.prog.env.is_eq_type(&box_ty) {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b);",
+                    bname, bname, bname
+                )
+                .unwrap();
+            }
+            if self.prog.env.is_hashable_type(&box_ty) {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p);",
+                    bname, bname
+                )
+                .unwrap();
+            }
             writeln!(
                 self.out,
                 "static inline void {}_debug_into(ElString* out, const {}* p);",
@@ -238,6 +271,23 @@ impl<'a> Codegen<'a> {
         }
         for inner in &self.prog.box_types {
             self.emit_box_impls(inner);
+        }
+        for ty in &self.prog.value_types {
+            if self.prog.env.is_eq_type(ty) {
+                self.emit_type_eq(ty);
+            }
+            if self.prog.env.is_hashable_type(ty) {
+                self.emit_type_hash(ty);
+            }
+        }
+        for inner in &self.prog.box_types {
+            let box_ty = Type::Box(Box::new(inner.clone()));
+            if self.prog.env.is_eq_type(&box_ty) {
+                self.emit_box_eq(inner);
+            }
+            if self.prog.env.is_hashable_type(&box_ty) {
+                self.emit_box_hash(inner);
+            }
         }
         for ty in &self.prog.value_types {
             self.emit_type_debug(ty);
@@ -1263,19 +1313,32 @@ impl<'a> Codegen<'a> {
         .unwrap();
     }
 
-    fn key_hash_expr(k: &Type, ptr: &str) -> String {
-        match k {
-            Type::String => format!("el_string_hash({})", ptr),
+    fn c_hash_expr(&self, ty: &Type, ptr: &str) -> String {
+        match ty {
             Type::Int => format!("el_int_hash(*({}))", ptr),
-            _ => unreachable!("Map key must be String or Int"),
+            Type::Bool => format!("el_bool_hash(*({}))", ptr),
+            Type::Nil | Type::Never => "0x9e3779b97f4a7c15ULL".into(),
+            Type::String => format!("el_string_hash({})", ptr),
+            Type::Vec(_) | Type::Array(_, _) | Type::Box(_) | Type::Map(_, _) | Type::Adt { .. } => {
+                format!("{}_hash({})", c_type_name(ty), ptr)
+            }
+            _ => unreachable!("unhashable type in codegen: {}", ty.display()),
         }
     }
 
-    fn key_eq_expr(k: &Type, a_ptr: &str, b_ptr: &str) -> String {
-        match k {
+    fn c_eq_expr(&self, ty: &Type, a_ptr: &str, b_ptr: &str) -> String {
+        match ty {
+            Type::Int | Type::Float | Type::Bool => format!("(*({}) == *({}))", a_ptr, b_ptr),
+            Type::Nil | Type::Never => "true".into(),
             Type::String => format!("el_string_eq({}, {})", a_ptr, b_ptr),
-            Type::Int => format!("(*({}) == *({}))", a_ptr, b_ptr),
-            _ => unreachable!("Map key must be String or Int"),
+            Type::StrView => format!("el_str_view_eq(*({}), *({}))", a_ptr, b_ptr),
+            Type::Vec(_)
+            | Type::Slice(_)
+            | Type::Array(_, _)
+            | Type::Box(_)
+            | Type::Map(_, _)
+            | Type::Adt { .. } => format!("{}_eq({}, {})", c_type_name(ty), a_ptr, b_ptr),
+            _ => unreachable!("unsupported eq type in codegen: {}", ty.display()),
         }
     }
 
@@ -1305,6 +1368,12 @@ impl<'a> Codegen<'a> {
             self.out,
             "static inline int64_t {}_len(const {}* m);",
             mname, mname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline const {}* {}_try_get_ptr(const {}* m, const {}* key);",
+            cv, mname, mname, ck
         )
         .unwrap();
         writeln!(
@@ -1377,7 +1446,7 @@ impl<'a> Codegen<'a> {
             cv,
             cv,
             cv,
-            Self::key_hash_expr(k, "&m->keys[i]")
+            self.c_hash_expr(k, "&m->keys[i]")
         )
         .unwrap();
 
@@ -1396,8 +1465,8 @@ impl<'a> Codegen<'a> {
         writeln!(
             self.out,
             "    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    size_t first_tomb = (size_t)-1;\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) {{",
-            Self::key_hash_expr(k, "&key"),
-            Self::key_eq_expr(k, "&m->keys[idx]", "&key")
+            self.c_hash_expr(k, "&key"),
+            self.c_eq_expr(k, "&m->keys[idx]", "&key")
         )
         .unwrap();
         if !key_copy {
@@ -1423,8 +1492,8 @@ impl<'a> Codegen<'a> {
             mname,
             mname,
             ck,
-            Self::key_hash_expr(k, "key"),
-            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+            self.c_hash_expr(k, "key"),
+            self.c_eq_expr(k, "&m->keys[idx]", "key")
         )
         .unwrap();
 
@@ -1437,13 +1506,25 @@ impl<'a> Codegen<'a> {
 
         writeln!(
             self.out,
+            "static inline const {}* {}_try_get_ptr(const {}* m, const {}* key) {{\n    if (m->len == 0) return NULL;\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return &m->vals[idx];\n        idx = (idx + 1) & mask;\n    }}\n    return NULL;\n}}",
+            cv,
+            mname,
+            mname,
+            ck,
+            self.c_hash_expr(k, "key"),
+            self.c_eq_expr(k, "&m->keys[idx]", "key")
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
             "static inline {}* {}_ptr_mut({}* m, const {}* key) {{\n    if (m->len == 0) el_panic(\"map key not found\");\n    size_t mask = m->cap - 1;\n    size_t idx = (size_t)({} & mask);\n    while (m->states[idx] != 0) {{\n        if (m->states[idx] == 1 && {}) return &m->vals[idx];\n        idx = (idx + 1) & mask;\n    }}\n    el_panic(\"map key not found\");\n    return NULL;\n}}",
             cv,
             mname,
             mname,
             ck,
-            Self::key_hash_expr(k, "key"),
-            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+            self.c_hash_expr(k, "key"),
+            self.c_eq_expr(k, "&m->keys[idx]", "key")
         )
         .unwrap();
 
@@ -1454,8 +1535,8 @@ impl<'a> Codegen<'a> {
             mname,
             mname,
             ck,
-            Self::key_hash_expr(k, "key"),
-            Self::key_eq_expr(k, "&m->keys[idx]", "key")
+            self.c_hash_expr(k, "key"),
+            self.c_eq_expr(k, "&m->keys[idx]", "key")
         )
         .unwrap();
 
@@ -1469,8 +1550,8 @@ impl<'a> Codegen<'a> {
                 mname,
                 ck,
                 opt_name,
-                Self::key_hash_expr(k, "key"),
-                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                self.c_hash_expr(k, "key"),
+                self.c_eq_expr(k, "&m->keys[idx]", "key"),
                 opt_name,
                 opt_name
             )
@@ -1483,8 +1564,8 @@ impl<'a> Codegen<'a> {
                 mname,
                 ck,
                 opt_name,
-                Self::key_hash_expr(k, "key"),
-                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                self.c_hash_expr(k, "key"),
+                self.c_eq_expr(k, "&m->keys[idx]", "key"),
                 opt_name,
                 self.c_clone_expr(v, "&m->vals[idx]"),
                 opt_name
@@ -1498,8 +1579,8 @@ impl<'a> Codegen<'a> {
                 mname,
                 ck,
                 opt_name,
-                Self::key_hash_expr(k, "key"),
-                Self::key_eq_expr(k, "&m->keys[idx]", "key"),
+                self.c_hash_expr(k, "key"),
+                self.c_eq_expr(k, "&m->keys[idx]", "key"),
                 cv
             )
             .unwrap();
@@ -1533,6 +1614,224 @@ impl<'a> Codegen<'a> {
                 self.c_clone_expr(k, "&m->keys[i]")
             )
             .unwrap();
+        }
+    }
+
+    fn emit_box_eq(&mut self, inner: &Type) {
+        let bname = format!("El_Box__{}", mangle_type(inner));
+        writeln!(
+            self.out,
+            "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (*a == *b) return true;\n    if (!*a || !*b) return false;\n    return {};\n}}",
+            bname,
+            bname,
+            bname,
+            self.c_eq_expr(inner, "*a", "*b")
+        )
+        .unwrap();
+    }
+
+    fn emit_box_hash(&mut self, inner: &Type) {
+        let bname = format!("El_Box__{}", mangle_type(inner));
+        writeln!(
+            self.out,
+            "static inline uint64_t {}_hash(const {}* p) {{\n    if (!p || !*p) return 0x9e3779b97f4a7c15ULL;\n    return el_u64_hash({});\n}}",
+            bname,
+            bname,
+            self.c_hash_expr(inner, "*p")
+        )
+        .unwrap();
+    }
+
+    fn emit_type_eq(&mut self, ty: &Type) {
+        let cname = c_type_name(ty);
+        match ty {
+            Type::Vec(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->len; i++) {{\n        if (!({})) return false;\n    }}\n    return true;\n}}",
+                    cname,
+                    cname,
+                    cname,
+                    self.c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+                )
+                .unwrap();
+            }
+            Type::Slice(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) {{\n        if (!({})) return false;\n    }}\n    return true;\n}}",
+                    cname,
+                    cname,
+                    cname,
+                    self.c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+                )
+                .unwrap();
+            }
+            Type::Array(inner, len) => {
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;\n    for (size_t i = 0; i < {}; i++) {{\n        if (!({})) return false;\n    }}\n    return true;\n}}",
+                    cname,
+                    cname,
+                    cname,
+                    len,
+                    self.c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+                )
+                .unwrap();
+            }
+            Type::Map(_k, v) => {
+                let cv = c_type_name(v);
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->cap; i++) {{\n        if (a->states[i] == 1) {{\n            const {}* bv = {}_try_get_ptr(b, &a->keys[i]);\n            if (!bv || !({})) return false;\n        }}\n    }}\n    return true;\n}}",
+                    cname,
+                    cname,
+                    cname,
+                    cv,
+                    cname,
+                    self.c_eq_expr(v, "&a->vals[i]", "bv")
+                )
+                .unwrap();
+            }
+            Type::Adt { name, args } => {
+                let sig = self.prog.env.types.get(name).unwrap().clone();
+                let sub: std::collections::HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                writeln!(
+                    self.out,
+                    "static inline bool {}_eq(const {}* a, const {}* b) {{\n    if (a == b) return true;",
+                    cname, cname, cname
+                )
+                .unwrap();
+                if sig.variants.len() == 1 {
+                    for (fi, f) in sig.variants[0].fields.iter().enumerate() {
+                        let cf = f.substitute(&sub);
+                        let ap = format!("&a->f{}", fi);
+                        let bp = format!("&b->f{}", fi);
+                        writeln!(
+                            self.out,
+                            "    if (!({})) return false;",
+                            self.c_eq_expr(&cf, &ap, &bp)
+                        )
+                        .unwrap();
+                    }
+                    writeln!(self.out, "    return true;\n}}").unwrap();
+                } else {
+                    writeln!(self.out, "    if (a->tag != b->tag) return false;").unwrap();
+                    writeln!(self.out, "    switch (a->tag) {{").unwrap();
+                    for (vi, v) in sig.variants.iter().enumerate() {
+                        writeln!(self.out, "        case {}: {{", vi).unwrap();
+                        for (fi, f) in v.fields.iter().enumerate() {
+                            let cf = f.substitute(&sub);
+                            let ap = format!("&a->data.v{}.f{}", vi, fi);
+                            let bp = format!("&b->data.v{}.f{}", vi, fi);
+                            writeln!(
+                                self.out,
+                                "            if (!({})) return false;",
+                                self.c_eq_expr(&cf, &ap, &bp)
+                            )
+                            .unwrap();
+                        }
+                        writeln!(self.out, "            return true;\n        }}").unwrap();
+                    }
+                    writeln!(self.out, "        default: return false;\n    }}\n}}").unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_type_hash(&mut self, ty: &Type) {
+        let cname = c_type_name(ty);
+        match ty {
+            Type::Vec(inner) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->len; i++) {{\n        h = el_hash_combine(h, {});\n    }}\n    return h;\n}}",
+                    cname,
+                    cname,
+                    self.c_hash_expr(inner, "&p->data[i]")
+                )
+                .unwrap();
+            }
+            Type::Array(inner, len) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash((uint64_t){});\n    for (size_t i = 0; i < {}; i++) {{\n        h = el_hash_combine(h, {});\n    }}\n    return h;\n}}",
+                    cname,
+                    cname,
+                    len,
+                    len,
+                    self.c_hash_expr(inner, "&p->data[i]")
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            uint64_t kh = {};\n            uint64_t vh = {};\n            h += el_u64_hash(el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}",
+                    cname,
+                    cname,
+                    self.c_hash_expr(k, "&p->keys[i]"),
+                    self.c_hash_expr(v, "&p->vals[i]")
+                )
+                .unwrap();
+            }
+            Type::Adt { name, args } => {
+                let sig = self.prog.env.types.get(name).unwrap().clone();
+                let sub: std::collections::HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                writeln!(
+                    self.out,
+                    "static inline uint64_t {}_hash(const {}* p) {{\n    (void)p;",
+                    cname, cname
+                )
+                .unwrap();
+                if sig.variants.len() == 1 {
+                    writeln!(self.out, "    uint64_t h = 0x517cc1b727220a95ULL;").unwrap();
+                    for (fi, f) in sig.variants[0].fields.iter().enumerate() {
+                        let cf = f.substitute(&sub);
+                        let fp = format!("&p->f{}", fi);
+                        writeln!(
+                            self.out,
+                            "    h = el_hash_combine(h, {});",
+                            self.c_hash_expr(&cf, &fp)
+                        )
+                        .unwrap();
+                    }
+                    writeln!(self.out, "    return h;\n}}").unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "    uint64_t h = el_u64_hash((uint64_t)p->tag);\n    switch (p->tag) {{"
+                    )
+                    .unwrap();
+                    for (vi, v) in sig.variants.iter().enumerate() {
+                        writeln!(self.out, "        case {}: {{", vi).unwrap();
+                        for (fi, f) in v.fields.iter().enumerate() {
+                            let cf = f.substitute(&sub);
+                            let fp = format!("&p->data.v{}.f{}", vi, fi);
+                            writeln!(
+                                self.out,
+                                "            h = el_hash_combine(h, {});",
+                                self.c_hash_expr(&cf, &fp)
+                            )
+                            .unwrap();
+                        }
+                        writeln!(self.out, "            break;\n        }}").unwrap();
+                    }
+                    writeln!(self.out, "        default: break;\n    }}\n    return h;\n}}").unwrap();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2804,7 +3103,15 @@ impl<'a> Codegen<'a> {
                     return res;
                 }
 
-                if *op == BinaryOp::Concat || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && lhs.ty == Type::String) {
+                if *op == BinaryOp::Concat
+                    || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                        && (lhs_borrow.is_some()
+                            || rhs_borrow.is_some()
+                            || !matches!(
+                                lhs.ty,
+                                Type::Int | Type::Float | Type::Bool | Type::StrView | Type::Never
+                            )))
+                {
                     let temp_mark = self.active_temps.len();
                     let mut post_drops = Vec::new();
                     let lptr = self.emit_borrowed_operand(lhs, *lhs_borrow, *lhs_drop_temp, drop_flags, ret_sink, buf, depth, &mut post_drops);
@@ -2826,8 +3133,8 @@ impl<'a> Codegen<'a> {
                     Self::indent(buf, depth);
                     match op {
                         BinaryOp::Concat => writeln!(buf, "ElString {} = el_string_concat({}, {});", res, lptr, rptr).unwrap(),
-                        BinaryOp::Eq => writeln!(buf, "bool {} = el_string_eq({}, {});", res, lptr, rptr).unwrap(),
-                        BinaryOp::NotEq => writeln!(buf, "bool {} = !el_string_eq({}, {});", res, lptr, rptr).unwrap(),
+                        BinaryOp::Eq => writeln!(buf, "bool {} = {};", res, self.c_eq_expr(&lhs.ty, &lptr, &rptr)).unwrap(),
+                        BinaryOp::NotEq => writeln!(buf, "bool {} = !({});", res, self.c_eq_expr(&lhs.ty, &lptr, &rptr)).unwrap(),
                         _ => unreachable!(),
                     }
                     for (tname, tty) in post_drops {
