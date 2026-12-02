@@ -19,9 +19,17 @@ pub struct DropTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckedTest {
+    pub name: String,
+    pub is_root: bool,
+    pub func: CheckedFn,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedModule {
     pub env: TypeEnv,
     pub functions: Vec<CheckedFn>,
+    pub tests: Vec<CheckedTest>,
 }
 
 #[derive(Debug, Clone)]
@@ -356,24 +364,37 @@ enum ScopeEntry {
 pub fn borrowcheck_module(module: &TypedModule) -> Result<CheckedModule, Diagnostic> {
     let mut functions = Vec::with_capacity(module.functions.len());
     for f in &module.functions {
-        let mut bc = BorrowChecker {
-            env: &module.env,
-            vars: HashMap::new(),
-            scopes: Vec::new(),
-            drop_flag_vars: HashSet::new(),
-            loop_outer_cutoff: None,
-            defer_outer_cutoff: None,
-            loop_scope_depths: Vec::new(),
-            view_sources: HashMap::new(),
-            current_depth: 0,
-            next_synth_id: 100_000,
-        };
-        functions.push(bc.check_fn(f)?);
+        functions.push(borrowcheck_fn(&module.env, f)?);
+    }
+    let mut tests = Vec::with_capacity(module.tests.len());
+    for t in &module.tests {
+        tests.push(CheckedTest {
+            name: t.name.clone(),
+            is_root: t.is_root,
+            func: borrowcheck_fn(&module.env, &t.func)?,
+        });
     }
     Ok(CheckedModule {
         env: module.env.clone(),
         functions,
+        tests,
     })
+}
+
+fn borrowcheck_fn(env: &TypeEnv, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
+    let mut bc = BorrowChecker {
+        env,
+        vars: HashMap::new(),
+        scopes: Vec::new(),
+        drop_flag_vars: HashSet::new(),
+        loop_outer_cutoff: None,
+        defer_outer_cutoff: None,
+        loop_scope_depths: Vec::new(),
+        view_sources: HashMap::new(),
+        current_depth: 0,
+        next_synth_id: 100_000,
+    };
+    bc.check_fn(f)
 }
 
 struct BorrowChecker<'a> {

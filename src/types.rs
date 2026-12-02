@@ -848,9 +848,17 @@ pub struct TypedFn {
 }
 
 #[derive(Debug, Clone)]
+pub struct TypedTest {
+    pub name: String,
+    pub is_root: bool,
+    pub func: TypedFn,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypedModule {
     pub env: TypeEnv,
     pub functions: Vec<TypedFn>,
+    pub tests: Vec<TypedTest>,
 }
 
 #[derive(Debug, Clone)]

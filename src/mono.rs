@@ -42,6 +42,12 @@ pub struct MonoClosure {
 }
 
 #[derive(Debug, Clone)]
+pub struct MonoTest {
+    pub name: String,
+    pub c_name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct MonoProgram {
     pub env: TypeEnv,
     pub value_types: Vec<Type>,
@@ -49,6 +55,8 @@ pub struct MonoProgram {
     pub functions: Vec<MonoFn>,
     pub spawns: Vec<MonoSpawn>,
     pub closures: Vec<MonoClosure>,
+    pub tests: Vec<MonoTest>,
+    pub test_mode: bool,
 }
 
 pub fn mangle_type(ty: &Type) -> String {
@@ -146,23 +154,63 @@ pub fn mangle_fn_name(name: &str, type_args: &[Type]) -> String {
 }
 
 pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
-    let fn_map: HashMap<String, &CheckedFn> = module
+    let main_fn = module
         .functions
         .iter()
-        .map(|f| (f.name.clone(), f))
-        .collect();
-
-    let main_fn = fn_map.get("main").ok_or_else(|| {
-        Diagnostic::new(
-            "program has no `main` function; add `pub fn main() -> Nil { ... }`",
-            crate::span::Span::default(),
-        )
-    })?;
+        .find(|f| f.name == "main")
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "program has no `main` function; add `pub fn main() -> Nil { ... }`",
+                crate::span::Span::default(),
+            )
+        })?;
     if !main_fn.params.is_empty() {
         return Err(Diagnostic::new(
             "`main` function must take 0 parameters",
             main_fn.span,
         ));
+    }
+    monomorphize_roots(module, &[], &[("main".into(), vec![])], Vec::new(), false)
+}
+
+pub fn monomorphize_tests(
+    module: &CheckedModule,
+    include_imports: bool,
+) -> Result<MonoProgram, Diagnostic> {
+    let selected: Vec<&CheckedTest> = module
+        .tests
+        .iter()
+        .filter(|t| t.is_root || include_imports)
+        .collect();
+    let extra_fns: Vec<&CheckedFn> = selected.iter().map(|t| &t.func).collect();
+    let roots: Vec<(String, Vec<Type>)> = selected
+        .iter()
+        .map(|t| (t.func.name.clone(), Vec::new()))
+        .collect();
+    let tests: Vec<MonoTest> = selected
+        .iter()
+        .map(|t| MonoTest {
+            name: t.name.clone(),
+            c_name: mangle_fn_name(&t.func.name, &[]),
+        })
+        .collect();
+    monomorphize_roots(module, &extra_fns, &roots, tests, true)
+}
+
+fn monomorphize_roots(
+    module: &CheckedModule,
+    extra_fns: &[&CheckedFn],
+    roots: &[(String, Vec<Type>)],
+    tests: Vec<MonoTest>,
+    test_mode: bool,
+) -> Result<MonoProgram, Diagnostic> {
+    let mut fn_map: HashMap<String, &CheckedFn> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f))
+        .collect();
+    for f in extra_fns {
+        fn_map.insert(f.name.clone(), f);
     }
 
     let mut visited_fns: HashSet<(String, Vec<Type>)> = HashSet::new();
@@ -174,12 +222,19 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
     let mut next_closure_id: u32 = 0;
     let mut seen_types: HashSet<Type> = HashSet::new();
 
-    visited_fns.insert(("main".into(), vec![]));
-    queue.push_back(("main".into(), vec![]));
+    for (fname, type_args) in roots {
+        let key = (fname.clone(), type_args.clone());
+        if visited_fns.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
 
     while let Some((fname, type_args)) = queue.pop_front() {
         let f = fn_map.get(&fname).ok_or_else(|| {
-            Diagnostic::new(format!("missing function `{}`", fname), main_fn.span)
+            Diagnostic::new(
+                format!("missing function `{}`", fname),
+                crate::span::Span::default(),
+            )
         })?;
         let sub: HashMap<String, Type> = f
             .type_params
@@ -265,6 +320,8 @@ pub fn monomorphize(module: &CheckedModule) -> Result<MonoProgram, Diagnostic> {
         functions: mono_fns,
         spawns,
         closures,
+        tests,
+        test_mode,
     })
 }
 

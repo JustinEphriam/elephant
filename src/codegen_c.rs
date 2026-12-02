@@ -307,8 +307,29 @@ impl<'a> Codegen<'a> {
             self.emit_fn(f);
         }
 
+        if self.prog.test_mode {
+            self.emit_test_main();
+        } else {
+            self.out.push_str(
+                "int main(int argc, char** argv) {\n    el_argc = argc;\n    el_argv = argv;\n    el_fn_main();\n    return 0;\n}\n",
+            );
+        }
+    }
+
+    fn emit_test_main(&mut self) {
+        if self.prog.tests.is_empty() {
+            self.out.push_str(
+                "int main(int argc, char** argv) {\n    el_argc = argc;\n    el_argv = argv;\n    const char* filter = NULL;\n    for (int i = 1; i + 1 < argc; i++) {\n        if (strcmp(argv[i], \"--filter\") == 0) {\n            filter = argv[i + 1];\n            i++;\n        }\n    }\n    (void)filter;\n    printf(\"running 0 tests\\n\\nTest result: 0 passed, 0 failed\\n\");\n    return 0;\n}\n",
+            );
+            return;
+        }
+        self.out.push_str("typedef struct {\n    const char* name;\n    ElNil (*run)(void);\n} ElTestEntry;\n\n");
+        self.out.push_str("int main(int argc, char** argv) {\n    el_argc = argc;\n    el_argv = argv;\n    const char* filter = NULL;\n    for (int i = 1; i + 1 < argc; i++) {\n        if (strcmp(argv[i], \"--filter\") == 0) {\n            filter = argv[i + 1];\n            i++;\n        }\n    }\n    ElTestEntry tests[] = {\n");
+        for t in &self.prog.tests {
+            writeln!(self.out, "        {{ {}, {} }},", c_string_literal(&t.name), t.c_name).unwrap();
+        }
         self.out.push_str(
-            "int main(int argc, char** argv) {\n    el_argc = argc;\n    el_argv = argv;\n    el_fn_main();\n    return 0;\n}\n",
+            "    };\n    size_t total = sizeof(tests) / sizeof(tests[0]);\n    size_t matched = 0;\n    for (size_t i = 0; i < total; i++) {\n        if (!filter || strstr(tests[i].name, filter) != NULL) matched++;\n    }\n    size_t filtered = total - matched;\n    printf(\"running %zu test%s\\n\", matched, matched == 1 ? \"\" : \"s\");\n    size_t passed = 0;\n    size_t failed = 0;\n    for (size_t i = 0; i < total; i++) {\n        if (filter && strstr(tests[i].name, filter) == NULL) continue;\n        fflush(stdout);\n        fflush(stderr);\n        pid_t pid = fork();\n        if (pid < 0) {\n            fprintf(stderr, \"failed to fork for test %s: %s\\n\", tests[i].name, strerror(errno));\n            failed++;\n            continue;\n        }\n        if (pid == 0) {\n            (void)tests[i].run();\n            exit(0);\n        }\n        int status = 0;\n        if (waitpid(pid, &status, 0) < 0) {\n            printf(\"  FAIL  %s (waitpid error)\\n\", tests[i].name);\n            failed++;\n        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {\n            printf(\"  PASS  %s\\n\", tests[i].name);\n            passed++;\n        } else if (WIFEXITED(status)) {\n            printf(\"  FAIL  %s (exit %d)\\n\", tests[i].name, WEXITSTATUS(status));\n            failed++;\n        } else if (WIFSIGNALED(status)) {\n            printf(\"  FAIL  %s (signal %d)\\n\", tests[i].name, WTERMSIG(status));\n            failed++;\n        } else {\n            printf(\"  FAIL  %s\\n\", tests[i].name);\n            failed++;\n        }\n    }\n    if (filtered > 0) {\n        printf(\"\\nTest result: %zu passed, %zu failed, %zu filtered\\n\", passed, failed, filtered);\n    } else {\n        printf(\"\\nTest result: %zu passed, %zu failed\\n\", passed, failed);\n    }\n    return failed == 0 ? 0 : 1;\n}\n",
         );
     }
 

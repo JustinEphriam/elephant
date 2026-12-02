@@ -10,22 +10,34 @@ fn print_usage() {
     eprintln!("  elephant check <file.elph | dir>");
     eprintln!("  elephant build <file.elph | dir> [-o <out>] [--emit-c]");
     eprintln!("  elephant run <file.elph | dir> [-- <args>...]");
+    eprintln!("  elephant test [file.elph | dir] [--asan] [--all] [--filter <pattern>]");
 }
 
-fn compile_c_to_binary(c_source: &str, c_path: &Path, bin_path: &Path) -> Result<(), String> {
+fn compile_c_to_binary(
+    c_source: &str,
+    c_path: &Path,
+    bin_path: &Path,
+    asan: bool,
+) -> Result<(), String> {
     fs::write(c_path, c_source)
         .map_err(|e| format!("failed to write C file {}: {}", c_path.display(), e))?;
 
     let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let status = Command::new(&cc)
-        .arg("-std=c11")
-        .arg("-O2")
+    let mut cmd = Command::new(&cc);
+    cmd.arg("-std=c11")
+        .arg(if asan { "-O1" } else { "-O2" })
         .arg("-g")
         .arg("-Wall")
         .arg("-Wextra")
+        .arg("-Werror")
         .arg("-Wno-unused-parameter")
         .arg("-Wno-unused-variable")
-        .arg("-pthread")
+        .arg("-pthread");
+    if asan {
+        cmd.arg("-fsanitize=address")
+            .arg("-fno-omit-frame-pointer");
+    }
+    let status = cmd
         .arg(c_path)
         .arg("-o")
         .arg(bin_path)
@@ -38,14 +50,95 @@ fn compile_c_to_binary(c_source: &str, c_path: &Path, bin_path: &Path) -> Result
     Ok(())
 }
 
+fn run_test_cmd(args: &[String]) {
+    let mut input_path: Option<PathBuf> = None;
+    let mut asan = false;
+    let mut include_imports = false;
+    let mut filter: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--asan" => asan = true,
+            "--all" => include_imports = true,
+            "--filter" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: expected pattern after `--filter`");
+                    process::exit(1);
+                }
+                filter = Some(args[i].clone());
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown flag `{}`", other);
+                process::exit(1);
+            }
+            other => {
+                if input_path.is_some() {
+                    eprintln!("error: unexpected extra path argument `{}`", other);
+                    process::exit(1);
+                }
+                input_path = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let target = input_path.unwrap_or_else(|| PathBuf::from("."));
+    let c_source = match elephant::compile_path_tests_to_c(&target, include_imports) {
+        Ok(c) => c,
+        Err(err) => {
+            eprint!("{}", err);
+            process::exit(1);
+        }
+    };
+    let pid = process::id();
+    let tmp_dir = env::temp_dir().join(format!("elephant_test_runner_{}", pid));
+    if let Err(e) = fs::create_dir_all(&tmp_dir) {
+        eprintln!("error: failed to create temp dir: {}", e);
+        process::exit(1);
+    }
+    let tmp_c = tmp_dir.join("tests.c");
+    let tmp_bin = tmp_dir.join("test_runner");
+    if let Err(e) = compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, asan) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        eprintln!("error: {}", e);
+        process::exit(1);
+    }
+    let mut run_cmd = Command::new(&tmp_bin);
+    if let Some(pat) = &filter {
+        run_cmd.arg("--filter").arg(pat);
+    }
+    let status = run_cmd.status();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match status {
+        Ok(st) => process::exit(st.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("error: failed to execute test binary: {}", e);
+            process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
+    if args.len() < 2 {
         print_usage();
         process::exit(1);
     }
 
     let cmd = args[1].as_str();
+    if cmd == "test" {
+        run_test_cmd(&args);
+        return;
+    }
+    if args.len() < 3 {
+        print_usage();
+        process::exit(1);
+    }
+
     let input_path = PathBuf::from(&args[2]);
     let display_name = input_path.to_string_lossy().to_string();
 
@@ -108,7 +201,7 @@ fn main() {
             }
 
             let tmp_c = env::temp_dir().join(format!("elephant_{}_{}.c", stem, process::id()));
-            if let Err(e) = compile_c_to_binary(&c_source, &tmp_c, &bin_path) {
+            if let Err(e) = compile_c_to_binary(&c_source, &tmp_c, &bin_path, false) {
                 let _ = fs::remove_file(&tmp_c);
                 eprintln!("error: {}", e);
                 process::exit(1);
@@ -140,7 +233,7 @@ fn main() {
             }
             let tmp_c = tmp_dir.join("main.c");
             let tmp_bin = tmp_dir.join("prog");
-            if let Err(e) = compile_c_to_binary(&c_source, &tmp_c, &tmp_bin) {
+            if let Err(e) = compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, false) {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 eprintln!("error: {}", e);
                 process::exit(1);

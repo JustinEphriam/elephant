@@ -5,7 +5,7 @@ endif
 syn case match
 
 syn keyword elephantStorage      pub mut
-syn keyword elephantKeyword      fn type const let return import spawn defer
+syn keyword elephantKeyword      fn type const let return import spawn defer test
 syn keyword elephantConditional  case if else
 syn keyword elephantRepeat       while for in break continue
 syn keyword elephantBoolean      True False

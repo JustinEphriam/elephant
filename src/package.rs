@@ -333,9 +333,16 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
     let mut all_consts = Vec::new();
     let mut all_types = Vec::new();
     let mut all_functions = Vec::new();
+    let mut all_tests = Vec::new();
 
     for pkg_idx in 0..loader.packages.len() {
         let pkg_dir = loader.packages[pkg_idx].dir.clone();
+        let is_root = pkg_idx == 0;
+        let pkg_prefix = if is_root {
+            None
+        } else {
+            pkg_dir.file_name().and_then(|s| s.to_str())
+        };
         let file_count = loader.packages[pkg_idx].files.len();
         for f_idx in 0..file_count {
             let module = loader.packages[pkg_idx].files[f_idx].module.clone();
@@ -391,6 +398,9 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
             for f in &module.functions {
                 all_functions.push(fn_rewriter.rewrite_fn_def(f)?);
             }
+            for t in &module.tests {
+                all_tests.push(fn_rewriter.rewrite_test_def(t, is_root, pkg_prefix)?);
+            }
         }
     }
 
@@ -400,6 +410,7 @@ pub fn load_package_from_path(path: &Path) -> Result<LoadedPackageProgram, Strin
             consts: all_consts,
             types: all_types,
             functions: all_functions,
+            tests: all_tests,
         },
         units: loader.units,
     })
@@ -647,6 +658,26 @@ impl<'a> Rewriter<'a> {
             ret_type,
             body,
             span: f.span,
+        })
+    }
+
+    fn rewrite_test_def(
+        &mut self,
+        t: &TestDef,
+        is_root: bool,
+        pkg_prefix: Option<&str>,
+    ) -> Result<TestDef, String> {
+        self.locals.clear();
+        let body = self.rewrite_block(&t.body)?;
+        let name = match pkg_prefix {
+            Some(p) => format!("{}::{}", p, t.name),
+            None => t.name.clone(),
+        };
+        Ok(TestDef {
+            name,
+            is_root,
+            body,
+            span: t.span,
         })
     }
 
@@ -1167,6 +1198,10 @@ fn shift_module_spans(m: &mut Module, off: usize) {
             shift_type_expr_spans(rt, off);
         }
         shift_block_spans(&mut f.body, off);
+    }
+    for t in &mut m.tests {
+        shift_span(&mut t.span, off);
+        shift_block_spans(&mut t.body, off);
     }
 }
 

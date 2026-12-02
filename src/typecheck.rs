@@ -542,9 +542,37 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         typed_fns.push(typed);
     }
 
+    let mut typed_tests = Vec::with_capacity(module.tests.len());
+    for (idx, t) in module.tests.iter().enumerate() {
+        let syn_fn = FnDef {
+            is_pub: false,
+            name: format!("__el_test_{}", idx),
+            params: Vec::new(),
+            ret_type: None,
+            body: t.body.clone(),
+            span: t.span,
+        };
+        let typed = checker.check_fn_with_sig(
+            &syn_fn,
+            FnSig {
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret_type: Type::Nil,
+                builtin: None,
+                require_copy_param: None,
+            },
+        )?;
+        typed_tests.push(TypedTest {
+            name: t.name.clone(),
+            is_root: t.is_root,
+            func: typed,
+        });
+    }
+
     Ok(TypedModule {
         env,
         functions: typed_fns,
+        tests: typed_tests,
     })
 }
 
@@ -1657,6 +1685,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_function(&mut self, f: &FnDef) -> Result<TypedFn, Diagnostic> {
+        let sig = self.fns.get(&f.name).unwrap().clone();
+        self.check_fn_with_sig(f, sig)
+    }
+
+    fn check_fn_with_sig(&mut self, f: &FnDef, sig: FnSig) -> Result<TypedFn, Diagnostic> {
         self.unifier = Unifier::new();
         self.scopes.clear();
         self.copy_checks.clear();
@@ -1676,7 +1709,6 @@ impl<'a> Checker<'a> {
         self.spawn_frames.clear();
         self.closure_frames.clear();
 
-        let sig = self.fns.get(&f.name).unwrap().clone();
         self.current_ret_type = sig.ret_type.clone();
         self.push_scope();
 

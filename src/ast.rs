@@ -17,11 +17,20 @@ pub struct ConstDef {
 }
 
 #[derive(Debug, Clone)]
+pub struct TestDef {
+    pub name: String,
+    pub is_root: bool,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Module {
     pub imports: Vec<ImportDef>,
     pub consts: Vec<ConstDef>,
     pub types: Vec<TypeDef>,
     pub functions: Vec<FnDef>,
+    pub tests: Vec<TestDef>,
 }
 
 #[derive(Debug, Clone)]

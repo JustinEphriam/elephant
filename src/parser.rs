@@ -94,6 +94,7 @@ impl Parser {
         let mut consts = Vec::new();
         let mut types = Vec::new();
         let mut functions = Vec::new();
+        let mut tests = Vec::new();
 
         while !self.check(&TokenKind::Eof) {
             let start = self.peek().span;
@@ -107,10 +108,19 @@ impl Parser {
                 TokenKind::Type => types.push(self.parse_type_def(is_pub, start)?),
                 TokenKind::Const => consts.push(self.parse_const_def(is_pub, start)?),
                 TokenKind::Fn => functions.push(self.parse_fn_def(is_pub, start)?),
+                TokenKind::Ident(s) if s == "test" => {
+                    if is_pub {
+                        return Err(Diagnostic::new(
+                            "test declarations cannot be `pub`",
+                            start,
+                        ));
+                    }
+                    tests.push(self.parse_test_def(start)?);
+                }
                 other => {
                     return Err(Diagnostic::new(
                         format!(
-                            "expected `import`, `const`, `type`, or `fn` declaration, found {:?}",
+                            "expected `import`, `const`, `type`, `fn`, or `test` declaration, found {:?}",
                             other
                         ),
                         self.peek().span,
@@ -124,6 +134,41 @@ impl Parser {
             consts,
             types,
             functions,
+            tests,
+        })
+    }
+
+    fn parse_test_def(&mut self, start: Span) -> Result<TestDef, Diagnostic> {
+        self.advance();
+        let tok = self.peek().clone();
+        let name = match tok.kind {
+            TokenKind::StringLit(n) => {
+                self.advance();
+                if n.is_empty() {
+                    return Err(Diagnostic::new("test name cannot be empty", tok.span));
+                }
+                n
+            }
+            TokenKind::StringInterp(_) => {
+                return Err(Diagnostic::new(
+                    "test name must be a plain string literal, not an interpolated string",
+                    tok.span,
+                ));
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    format!("expected string literal for test name, found {:?}", tok.kind),
+                    tok.span,
+                ));
+            }
+        };
+        let body = self.parse_block()?;
+        let end = body.span.end;
+        Ok(TestDef {
+            name,
+            is_root: true,
+            body,
+            span: Span::new(start.start, end),
         })
     }
 

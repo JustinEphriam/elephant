@@ -77,7 +77,7 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - **Alternative exploration: Sea of Nodes IR** (unified control/data dependency graph for peepholes and GVN)—worth exploring if deliberately building a Cliff Click / *Simple*-style graph compiler, trading away IR simplicity and adding scheduling/memory-edge complexity.
 - [ ] **`elephant fmt` formatter**
   - Canonical formatting for `.elph` files (pairs naturally with zero-comment AGENTS rules and Neovim save hooks).
-- [ ] **Built-in `test` blocks (`elephant test [--asan]`)**
-  - First-class `test "name" { ... }` blocks runnable directly across packages with optional AddressSanitizer leak/race verification.
+- [x] **Built-in `test` blocks (`elephant test [--asan]`)**
+  - First-class `test "name" { ... }` blocks with `assert`/`assert_eq`/`assert_ne` runnable directly across packages (`--all`, `--filter`, and `--asan` leak/race verification).
 - [ ] **LSP server (`elephant lsp`)**
   - Diagnostics, go-to-definition, and hover types wired directly into Neovim's `vim.lsp` config.

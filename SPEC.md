@@ -389,3 +389,14 @@ Elephant uses Odin's directory-as-package model:
 - **CLI modes**:
   - `elephant run file.elph` compiles a single standalone file.
   - `elephant run ./dir` compiles all `.elph` files in `./dir/` as the root package and resolves imported package directories.
+  - `elephant test [file.elph | dir] [--asan] [--all] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
+
+---
+
+## 9. Built-in `test` Blocks
+
+Top-level `test "name" { ... }` blocks declare unit tests inside any `.elph` file (including standalone library files without `main` or test files inside a package directory):
+- A `test` block takes a non-empty plain string literal name, cannot be marked `pub`, and its body must evaluate to `Nil`.
+- Test blocks inside the same package share full access to package-private functions, constants, and types, and are always typechecked and borrowchecked by `elephant check`.
+- Tests are omitted from normal `elephant build` / `elephant run` binaries and run only via `elephant test`.
+- Each test runs in its own forked child process so a failing `assert` / `assert_eq` / `assert_ne` reports its failure without aborting remaining tests.

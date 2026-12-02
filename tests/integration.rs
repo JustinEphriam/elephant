@@ -5260,3 +5260,234 @@ fn negative_assertions_type_errors() {
         "mut",
     );
 }
+
+#[test]
+fn builtin_test_blocks_single_file_asan() {
+    let pass_src = r#"
+fn helper(x: Int) -> Int {
+  x * 2 + 1
+}
+
+test "arithmetic and assertions" {
+  assert(helper(5) == 11)
+  assert_eq(helper(5), 11)
+  assert_ne(helper(5), 10)
+}
+
+test "raii defer and spawn inside test" {
+  let mut log = ""
+  {
+    defer str.push(mut log, "B")
+    defer str.push(mut log, "A")
+    str.push(mut log, "work:")
+  }
+  assert_eq(log, "work:AB")
+
+  let t = spawn {
+    let mut xs = vec.new()
+    vec.push(mut xs, "hello")
+    vec.push(mut xs, "world")
+    str.len(&xs[0]) + str.len(&xs[1])
+  }
+  assert_eq(thread.join(t), 10)
+}
+"#;
+    let c_pass = elephant::compile_tests_to_c(pass_src, "unit_pass.elph").unwrap();
+    let out_pass = run_c_with_optional_asan(&c_pass, "unit_pass.elph");
+    assert!(out_pass.contains("running 2 tests\n"), "got:\n{}", out_pass);
+    assert!(out_pass.contains("  PASS  arithmetic and assertions\n"), "got:\n{}", out_pass);
+    assert!(out_pass.contains("  PASS  raii defer and spawn inside test\n"), "got:\n{}", out_pass);
+    assert!(out_pass.contains("Test result: 2 passed, 0 failed\n"), "got:\n{}", out_pass);
+
+    let mixed_src = r#"
+test "fails first" {
+  assert_eq(1 + 1, 3)
+}
+
+test "still runs and passes" {
+  assert_eq("ok", "ok")
+}
+"#;
+    let c_mixed = elephant::compile_tests_to_c(mixed_src, "unit_mixed.elph").unwrap();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_test_mixed_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("tests.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, &c_mixed).unwrap();
+    let cc_status = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-O1")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-variable")
+        .arg("-pthread")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(cc_status.success());
+
+    let res_all = Command::new(&bin_path).output().unwrap();
+    let stdout_all = String::from_utf8_lossy(&res_all.stdout).to_string();
+    let stderr_all = String::from_utf8_lossy(&res_all.stderr).to_string();
+    assert!(!res_all.status.success());
+    assert!(stdout_all.contains("  FAIL  fails first"), "stdout:\n{}", stdout_all);
+    assert!(stdout_all.contains("  PASS  still runs and passes"), "stdout:\n{}", stdout_all);
+    assert!(stdout_all.contains("Test result: 1 passed, 1 failed"), "stdout:\n{}", stdout_all);
+    assert!(stderr_all.contains("left != right"), "stderr:\n{}", stderr_all);
+
+    let res_filtered = Command::new(&bin_path)
+        .arg("--filter")
+        .arg("still runs")
+        .output()
+        .unwrap();
+    let stdout_filtered = String::from_utf8_lossy(&res_filtered.stdout).to_string();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert!(res_filtered.status.success(), "stdout:\n{}", stdout_filtered);
+    assert!(stdout_filtered.contains("running 1 test\n"), "stdout:\n{}", stdout_filtered);
+    assert!(stdout_filtered.contains("  PASS  still runs and passes\n"), "stdout:\n{}", stdout_filtered);
+    assert!(stdout_filtered.contains("Test result: 1 passed, 0 failed, 1 filtered\n"), "stdout:\n{}", stdout_filtered);
+}
+
+#[test]
+fn builtin_test_blocks_cli_package_and_imports() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = env::temp_dir().join(format!("elephant_cli_pkg_{}_{}", std::process::id(), id));
+    let util_dir = root.join("util");
+    fs::create_dir_all(&util_dir).unwrap();
+
+    fs::write(
+        util_dir.join("util.elph"),
+        r#"
+pub fn triple(n: Int) -> Int {
+  n * 3
+}
+
+test "util internal test" {
+  assert_eq(triple(4), 12)
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("math.elph"),
+        r#"
+import "util"
+
+fn secret_square(n: Int) -> Int {
+  n * n
+}
+
+pub fn main() -> Nil {
+  io.println("main_only={util.triple(2)}")
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("math_test.elph"),
+        r#"
+import "util"
+
+test "package private access" {
+  assert_eq(secret_square(5), 25)
+  assert_eq(util.triple(3), 9)
+}
+
+test "second root test" {
+  let s = "abc"
+  assert_eq(str.len(&s), 3)
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_elephant");
+
+    let out_root = Command::new(bin).arg("test").arg(&root).output().unwrap();
+    let s_root = String::from_utf8_lossy(&out_root.stdout).to_string();
+    assert!(out_root.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out_root.stderr));
+    assert!(s_root.contains("running 2 tests\n"), "stdout:\n{}", s_root);
+    assert!(s_root.contains("  PASS  package private access\n"), "stdout:\n{}", s_root);
+    assert!(s_root.contains("  PASS  second root test\n"), "stdout:\n{}", s_root);
+    assert!(!s_root.contains("util internal test"), "stdout:\n{}", s_root);
+    assert!(s_root.contains("Test result: 2 passed, 0 failed\n"), "stdout:\n{}", s_root);
+
+    let out_asan = Command::new(bin)
+        .arg("test")
+        .arg("--asan")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let s_asan = String::from_utf8_lossy(&out_asan.stdout).to_string();
+    assert!(out_asan.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out_asan.stderr));
+    assert!(s_asan.contains("Test result: 2 passed, 0 failed\n"), "stdout:\n{}", s_asan);
+
+    let out_all = Command::new(bin)
+        .arg("test")
+        .arg("--all")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let s_all = String::from_utf8_lossy(&out_all.stdout).to_string();
+    assert!(out_all.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out_all.stderr));
+    assert!(s_all.contains("running 3 tests\n"), "stdout:\n{}", s_all);
+    assert!(s_all.contains("  PASS  util::util internal test\n"), "stdout:\n{}", s_all);
+    assert!(s_all.contains("Test result: 3 passed, 0 failed\n"), "stdout:\n{}", s_all);
+
+    let out_filt = Command::new(bin)
+        .arg("test")
+        .arg(&root)
+        .arg("--filter")
+        .arg("second")
+        .output()
+        .unwrap();
+    let s_filt = String::from_utf8_lossy(&out_filt.stdout).to_string();
+    assert!(out_filt.status.success());
+    assert!(s_filt.contains("running 1 test\n"), "stdout:\n{}", s_filt);
+    assert!(s_filt.contains("Test result: 1 passed, 0 failed, 1 filtered\n"), "stdout:\n{}", s_filt);
+
+    let out_check = Command::new(bin).arg("check").arg(&root).output().unwrap();
+    assert!(out_check.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out_check.stderr));
+
+    let out_run = Command::new(bin).arg("run").arg(&root).output().unwrap();
+    assert!(out_run.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out_run.stderr));
+    assert_eq!(String::from_utf8_lossy(&out_run.stdout), "main_only=6\n");
+
+    let empty_file = root.join("empty_tests.elph");
+    fs::write(&empty_file, "pub fn helper() -> Int { 1 }\n").unwrap();
+    let out_empty = Command::new(bin).arg("test").arg(&empty_file).output().unwrap();
+    assert!(out_empty.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_empty.stdout),
+        "running 0 tests\n\nTest result: 0 passed, 0 failed\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn negative_test_blocks_errors() {
+    assert_compile_error(
+        "pub test \"bad\" {\n  assert(True)\n}\n",
+        "cannot be `pub`",
+    );
+    assert_compile_error(
+        "test \"\" {\n  assert(True)\n}\n",
+        "cannot be empty",
+    );
+    assert_compile_error(
+        "test \"bad_ret\" {\n  42\n}\n",
+        "expected `Nil`, found `Int`",
+    );
+    assert_compile_error(
+        "fn take(s: String) -> Nil {\n  io.println(&s)\n}\ntest \"use_after_move\" {\n  let s = \"hi\"\n  take(s)\n  io.println(&s)\n}\n",
+        "use of moved value",
+    );
+}
