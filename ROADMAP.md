@@ -30,8 +30,8 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
   - Treat `Some(DirEntry(name, is_dir))` as covering `Some(_)` when the inner constructor has a single variant, eliminating two-level `case` unwrapping.
 - [x] **Sized numeric types & bitwise operators**
   - Keep `Int` (`int64_t`) and `Float` (`double`) as everyday defaults, and add `I8`, `I16`, `I32`, `I64`, `U8` (`Byte`), `U16`, `U32`, `U64`, `F32`, and `F64` (plus explicit numeric conversions and bitwise `&`, `|`, `^`, `<<`, `>>`) for struct packing, cache-dense lookup tables, binary buffers (`Vec(U8)`), and C interop.
-- [ ] **Revisit bitwise operator syntax (abbreviations / English words)**
-  - Explore replacing or complementing symbolic bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`) with readable words/abbreviations (e.g., `band`/`bor`/`bxor`/`bnot`/`shl`/`shr` or `bit.*` functions) to eliminate visual/syntactic overloading with `&` borrows and `|` or-patterns/pipes (`|>`).
+- [ ] **Revisit bitwise syntax with `bit.*` (`bit.and`, `bit.or`, `bit.xor`, `bit.not`, `bit.shl`, `bit.shr`)**
+  - Add pipe-friendly `bit.*` functions (`x |> bit.and(0xFF) |> bit.shl(8)`) and evaluate replacing symbolic bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`) to eliminate overloading with `&` borrows and `|` or-patterns/pipes (`|>`).
 - [x] **Top-level compile-time `const` declarations**
   - `pub const KEYWORD_COUNT = 51` so named constants work without zero-arg wrapper functions or mutable globals.
 - [x] **Named record construction & partial field patterns**
