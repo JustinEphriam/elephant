@@ -540,38 +540,15 @@ impl Parser {
                 }
                 _ => {
                     let expr = self.parse_expr(0)?;
-                    if self.eat(&TokenKind::Eq) {
-                        let target = expr_to_assign_target(expr)?;
-                        let value = self.parse_expr(0)?;
-                        let span = target.span.merge(value.span);
-                        stmts.push(Stmt::Assign {
-                            target,
-                            value,
-                            span,
-                        });
-                    } else if let Some(op) = self.eat_compound_assign_op() {
-                        let lhs_expr = expr.clone();
-                        let target = expr_to_assign_target(expr)?;
-                        let rhs = self.parse_expr(0)?;
-                        let value_span = lhs_expr.span.merge(rhs.span);
-                        let span = target.span.merge(rhs.span);
-                        let value = Expr {
-                            kind: ExprKind::Binary {
-                                op,
-                                lhs: Box::new(lhs_expr),
-                                rhs: Box::new(rhs),
-                            },
-                            span: value_span,
-                        };
-                        stmts.push(Stmt::Assign {
-                            target,
-                            value,
-                            span,
-                        });
-                    } else if self.check(&TokenKind::RBrace) {
-                        tail = Some(Box::new(expr));
-                    } else {
-                        stmts.push(Stmt::Expr(expr));
+                    match self.try_finish_assign(expr)? {
+                        Ok(stmt) => stmts.push(stmt),
+                        Err(expr) => {
+                            if self.check(&TokenKind::RBrace) {
+                                tail = Some(Box::new(expr));
+                            } else {
+                                stmts.push(Stmt::Expr(expr));
+                            }
+                        }
                     }
                 }
             }
@@ -583,6 +560,40 @@ impl Parser {
             tail,
             span: lbrace.merge(rbrace),
         })
+    }
+
+    fn try_finish_assign(&mut self, expr: Expr) -> Result<Result<Stmt, Expr>, Diagnostic> {
+        if self.eat(&TokenKind::Eq) {
+            let target = expr_to_assign_target(expr)?;
+            let value = self.parse_expr(0)?;
+            let span = target.span.merge(value.span);
+            return Ok(Ok(Stmt::Assign {
+                target,
+                value,
+                span,
+            }));
+        }
+        if let Some(op) = self.eat_compound_assign_op() {
+            let lhs_expr = expr.clone();
+            let target = expr_to_assign_target(expr)?;
+            let rhs = self.parse_expr(0)?;
+            let value_span = lhs_expr.span.merge(rhs.span);
+            let span = target.span.merge(rhs.span);
+            let value = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs_expr),
+                    rhs: Box::new(rhs),
+                },
+                span: value_span,
+            };
+            return Ok(Ok(Stmt::Assign {
+                target,
+                value,
+                span,
+            }));
+        }
+        Ok(Err(expr))
     }
 
     fn eat_compound_assign_op(&mut self) -> Option<BinaryOp> {
@@ -1322,6 +1333,23 @@ impl Parser {
             let astart = pattern.span;
             self.expect(&TokenKind::Arrow, "`->`")?;
             let body = self.parse_expr(0)?;
+            let body = match self.try_finish_assign(body)? {
+                Ok(stmt) => {
+                    let sspan = match &stmt {
+                        Stmt::Assign { span, .. } => *span,
+                        _ => unreachable!(),
+                    };
+                    Expr {
+                        kind: ExprKind::Block(Block {
+                            stmts: vec![stmt],
+                            tail: None,
+                            span: sspan,
+                        }),
+                        span: sspan,
+                    }
+                }
+                Err(expr) => expr,
+            };
             let aspan = astart.merge(body.span);
             arms.push(CaseArm {
                 pattern,

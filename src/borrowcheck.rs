@@ -390,11 +390,19 @@ fn borrowcheck_fn(env: &TypeEnv, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
         loop_outer_cutoff: None,
         defer_outer_cutoff: None,
         loop_scope_depths: Vec::new(),
+        loop_frames: Vec::new(),
         view_sources: HashMap::new(),
         current_depth: 0,
         next_synth_id: 100_000,
     };
     bc.check_fn(f)
+}
+
+struct LoopFrame {
+    outer: HashSet<VarId>,
+    allow_moves: bool,
+    moved: Vec<(VarId, Span)>,
+    break_moved: Vec<(VarId, Span)>,
 }
 
 struct BorrowChecker<'a> {
@@ -405,6 +413,7 @@ struct BorrowChecker<'a> {
     loop_outer_cutoff: Option<HashSet<VarId>>,
     defer_outer_cutoff: Option<HashSet<VarId>>,
     loop_scope_depths: Vec<usize>,
+    loop_frames: Vec<LoopFrame>,
     view_sources: HashMap<VarId, Vec<(VarId, Vec<usize>, String)>>,
     current_depth: usize,
     next_synth_id: u32,
@@ -415,6 +424,83 @@ impl<'a> BorrowChecker<'a> {
         let id = VarId(self.next_synth_id);
         self.next_synth_id += 1;
         id
+    }
+
+    fn push_loop_frame(&mut self, outer: HashSet<VarId>, allow_moves: bool) {
+        self.loop_frames.push(LoopFrame {
+            outer,
+            allow_moves,
+            moved: Vec::new(),
+            break_moved: Vec::new(),
+        });
+    }
+
+    fn reassignment_error(&self, id: VarId, moved_at: Span, span: Span, what: &str) -> Diagnostic {
+        let name = self.vars[&id].name.clone();
+        Diagnostic::new(
+            format!(
+                "`{}` is moved inside a loop but not reassigned before {}; assign a new value to `{}` on every path or borrow it instead",
+                name, what, name
+            ),
+            span,
+        )
+        .with_note("value moved here", moved_at)
+    }
+
+    fn finish_loop_frame(&mut self, body_diverges: bool, span: Span) -> Result<(), Diagnostic> {
+        let frame = self.loop_frames.pop().unwrap();
+        if !body_diverges {
+            for (id, moved_at) in &frame.moved {
+                if !matches!(self.vars[id].state, OwnershipState::Owned) {
+                    return Err(self.reassignment_error(*id, *moved_at, span, "the end of the loop body"));
+                }
+            }
+        }
+        for (id, _) in &frame.moved {
+            if let Some(vs) = self.vars.get_mut(id) {
+                vs.state = OwnershipState::Owned;
+            }
+        }
+        for (id, moved_at) in &frame.break_moved {
+            if let Some(vs) = self.vars.get_mut(id) {
+                vs.state = OwnershipState::MaybeMoved(*moved_at);
+            }
+            self.drop_flag_vars.insert(*id);
+        }
+        Ok(())
+    }
+
+    fn note_loop_break(&mut self) {
+        let Some(frame) = self.loop_frames.last() else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (id, moved_at) in &frame.moved {
+            if matches!(
+                self.vars[id].state,
+                OwnershipState::Moved(_) | OwnershipState::MaybeMoved(_)
+            ) {
+                found.push((*id, *moved_at));
+            }
+        }
+        let frame = self.loop_frames.last_mut().unwrap();
+        for f in found {
+            if !frame.break_moved.iter().any(|(i, _)| *i == f.0) {
+                frame.break_moved.push(f);
+            }
+        }
+    }
+
+    fn verify_loop_continue(&self, span: Span) -> Result<(), Diagnostic> {
+        let Some(frame) = self.loop_frames.last() else {
+            return Ok(());
+        };
+        for (id, moved_at) in &frame.moved {
+            if !matches!(self.vars[id].state, OwnershipState::Owned) {
+                return Err(self.reassignment_error(*id, *moved_at, span, "`continue`"));
+            }
+        }
+        Ok(())
     }
 
     fn push_scope(&mut self) {
@@ -607,7 +693,7 @@ impl<'a> BorrowChecker<'a> {
                         Vec::new()
                     }
                 }
-                BuiltinFn::StrView | BuiltinFn::SliceSub => {
+                BuiltinFn::StrView | BuiltinFn::StrTrim | BuiltinFn::SliceSub => {
                     if let Some(a0) = args.first() {
                         if a0.view_coercion != ViewCoercion::None {
                             if let Some((id, name, _, path)) = extract_typed_place(&a0.expr) {
@@ -937,12 +1023,26 @@ impl<'a> BorrowChecker<'a> {
             TypedStmt::While { cond, body, span } => {
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.push_loop_frame(outer_ids.clone(), false);
                 self.loop_outer_cutoff = Some(outer_ids);
 
-                let cond_c = self.check_expr_move(cond)?;
+                let cond_res = self.check_expr_move(cond);
+                if cond_res.is_err() {
+                    self.loop_frames.pop();
+                    self.loop_outer_cutoff = prev_cutoff.clone();
+                }
+                let cond_c = cond_res?;
+                self.loop_frames.last_mut().unwrap().allow_moves = true;
                 self.loop_scope_depths.push(self.scopes.len());
                 let body_res = self.check_block(body);
                 self.loop_scope_depths.pop();
+                let body_res = match body_res {
+                    Ok(b) => self.finish_loop_frame(block_diverges(&b), *span).map(|_| b),
+                    Err(e) => {
+                        self.loop_frames.pop();
+                        Err(e)
+                    }
+                };
 
                 self.loop_outer_cutoff = prev_cutoff;
                 let body_c = body_res?;
@@ -965,6 +1065,7 @@ impl<'a> BorrowChecker<'a> {
                 let end_c = self.check_expr_move(end)?;
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.push_loop_frame(outer_ids.clone(), true);
                 self.loop_outer_cutoff = Some(outer_ids);
 
                 self.loop_scope_depths.push(self.scopes.len());
@@ -978,6 +1079,13 @@ impl<'a> BorrowChecker<'a> {
                     ParamMode::Owned,
                 );
                 let body_res = self.check_block(body);
+                let body_res = match body_res {
+                    Ok(b) => self.finish_loop_frame(block_diverges(&b), *span).map(|_| b),
+                    Err(e) => {
+                        self.loop_frames.pop();
+                        Err(e)
+                    }
+                };
                 self.current_depth -= 1;
                 let _ = self.pop_scope_drops();
                 self.loop_scope_depths.pop();
@@ -1063,6 +1171,7 @@ impl<'a> BorrowChecker<'a> {
 
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
+                self.push_loop_frame(outer_ids.clone(), true);
                 self.loop_outer_cutoff = Some(outer_ids);
 
                 self.loop_scope_depths.push(self.scopes.len());
@@ -1076,6 +1185,13 @@ impl<'a> BorrowChecker<'a> {
                     *var_mode,
                 );
                 let body_res = self.check_block(body);
+                let body_res = match body_res {
+                    Ok(b) => self.finish_loop_frame(block_diverges(&b), *span).map(|_| b),
+                    Err(e) => {
+                        self.loop_frames.pop();
+                        Err(e)
+                    }
+                };
                 self.current_depth -= 1;
                 let item_end_drops = self.pop_scope_drops();
                 self.loop_scope_depths.pop();
@@ -1205,11 +1321,11 @@ impl<'a> BorrowChecker<'a> {
                 span,
             ));
         }
-        if let Some(outer) = &self.loop_outer_cutoff {
-            if outer.contains(&id) {
+        for frame in &self.loop_frames {
+            if frame.outer.contains(&id) && !frame.allow_moves {
                 return Err(Diagnostic::new(
                     format!(
-                        "cannot move outer variable `{}` inside a loop; borrow it with `&{}` or `mut {}` instead",
+                        "cannot move outer variable `{}` in a loop condition; borrow it with `&{}` or `mut {}` instead",
                         vs.name, vs.name, vs.name
                     ),
                     span,
@@ -1235,6 +1351,11 @@ impl<'a> BorrowChecker<'a> {
                 ),
                 span,
             ));
+        }
+        for frame in &mut self.loop_frames {
+            if frame.outer.contains(&id) && !frame.moved.iter().any(|(i, _)| *i == id) {
+                frame.moved.push((id, span));
+            }
         }
         self.vars.get_mut(&id).unwrap().state = OwnershipState::Moved(span);
         Ok(true)
@@ -1404,12 +1525,18 @@ impl<'a> BorrowChecker<'a> {
                 }
                 CheckedExprKind::ThreadScope { body: body_res? }
             }
-            TypedExprKind::Break => CheckedExprKind::Break {
-                drops: self.loop_live_drops(),
-            },
-            TypedExprKind::Continue => CheckedExprKind::Continue {
-                drops: self.loop_live_drops(),
-            },
+            TypedExprKind::Break => {
+                self.note_loop_break();
+                CheckedExprKind::Break {
+                    drops: self.loop_live_drops(),
+                }
+            }
+            TypedExprKind::Continue => {
+                self.verify_loop_continue(expr.span)?;
+                CheckedExprKind::Continue {
+                    drops: self.loop_live_drops(),
+                }
+            }
             TypedExprKind::Return(value) => {
                 let val_c = match value {
                     Some(v) => Some(Box::new(self.check_expr_move(v)?)),
@@ -1710,6 +1837,7 @@ impl<'a> BorrowChecker<'a> {
                 kind,
                 BuiltinFn::StrAsView
                     | BuiltinFn::StrView
+                    | BuiltinFn::StrTrim
                     | BuiltinFn::VecAsSlice
                     | BuiltinFn::VecSlice
                     | BuiltinFn::ArrAsSlice
@@ -1719,7 +1847,7 @@ impl<'a> BorrowChecker<'a> {
                     | BuiltinFn::SliceSub
             ) {
                 if let Some(arg0) = args.first() {
-                    let is_temp = if matches!(kind, BuiltinFn::StrView | BuiltinFn::SliceSub) {
+                    let is_temp = if matches!(kind, BuiltinFn::StrView | BuiltinFn::StrTrim | BuiltinFn::SliceSub) {
                         arg0.pass_mode == ArgPassMode::TempBorrow
                     } else {
                         extract_typed_place(&arg0.expr).is_none()
@@ -1928,6 +2056,7 @@ impl<'a> BorrowChecker<'a> {
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
+            loop_frames: Vec::new(),
             view_sources: HashMap::new(),
             current_depth: 0,
             next_synth_id: self.next_synth_id,
@@ -2021,6 +2150,7 @@ impl<'a> BorrowChecker<'a> {
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
             loop_scope_depths: Vec::new(),
+            loop_frames: Vec::new(),
             view_sources: HashMap::new(),
             current_depth: 0,
             next_synth_id: self.next_synth_id,

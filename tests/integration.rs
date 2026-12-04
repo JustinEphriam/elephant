@@ -1845,7 +1845,7 @@ pub fn main() -> Nil {
   }
 }
 "#,
-        "cannot move outer variable `s` inside a loop",
+        "`s` is moved inside a loop but not reassigned",
     );
 }
 
@@ -3807,7 +3807,7 @@ pub fn main() -> Nil {
   let _ = same(&c1, &c2)
 }
 "#,
-        "`==` / `!=` is not supported",
+        "is not comparable with `==`; required by `same`",
     );
 }
 
@@ -6658,7 +6658,7 @@ pub fn main() -> Nil {
   }
 }
 "#,
-        "cannot move outer variable `s` inside a loop",
+        "`s` is moved inside a loop but not reassigned",
     );
     assert_compile_error(
         r#"
@@ -6688,5 +6688,389 @@ pub fn main() -> Nil {
 }
 "#,
         "cannot move owned value `s` out of a `&` borrow",
+    );
+}
+
+#[test]
+fn move_then_reassign_in_loops_asan() {
+    let src = r#"
+type Expr {
+  Num(Int)
+  Add(Box(Expr), Box(Expr))
+}
+
+fn eval(e: &Expr) -> Int {
+  case e {
+    Num(n) -> n
+    Add(a, b) -> eval(a) + eval(b)
+  }
+}
+
+fn wrap(s: String, n: Int) -> String {
+  "(" <> s <> int.to_string(n) <> ")"
+}
+
+fn fold_add(count: Int) -> Int {
+  let mut lhs = Num(0)
+  let mut i = 1
+  while i <= count {
+    lhs = Add(box.new(lhs), box.new(Num(i)))
+    i += 1
+  }
+  eval(&lhs)
+}
+
+fn skip_odd(count: Int) -> String {
+  let mut acc = "s"
+  for i in 0..<count {
+    if i % 2 == 1 {
+      continue
+    }
+    acc = wrap(acc, i)
+  }
+  acc
+}
+
+fn break_after_reassign(count: Int) -> String {
+  let mut acc = "b"
+  let mut i = 0
+  while True {
+    if i == count {
+      break
+    }
+    acc = wrap(acc, i)
+    i += 1
+  }
+  acc
+}
+
+fn break_after_move(count: Int) -> Int {
+  let acc = "m"
+  let mut i = 0
+  while True {
+    if i == count {
+      let moved = acc
+      return str.len(&moved)
+    }
+    i += 1
+  }
+  0
+}
+
+fn nested(count: Int) -> String {
+  let mut acc = "n"
+  for i in 0..<count {
+    for j in 0..<2 {
+      acc = wrap(acc, i + j)
+    }
+  }
+  acc
+}
+
+pub fn main() -> Nil {
+  io.println_int(fold_add(4))
+  io.println(skip_odd(5))
+  io.println(break_after_reassign(3))
+  io.println_int(break_after_move(2))
+  io.println(nested(2))
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "move_reassign_loops.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "move_reassign_loops.elph");
+    assert_eq!(out, "10\n(((s0)2)4)\n(((b0)1)2)\n1\n((((n0)1)1)2)\n");
+}
+
+#[test]
+fn negative_loop_move_not_reassigned_on_all_paths() {
+    assert_compile_error(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  for i in 0..<3 {
+    if i == 1 {
+      acc = wrap(acc)
+    } else {
+      acc = wrap(acc)
+    }
+    if i == 2 {
+      let t = acc
+      io.println(&t)
+    }
+  }
+}
+"#,
+        "`acc` is moved inside a loop but not reassigned",
+    );
+}
+
+#[test]
+fn negative_loop_move_before_continue() {
+    assert_compile_error(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  for i in 0..<3 {
+    let t = wrap(acc)
+    if i == 1 {
+      acc = t
+      continue
+    }
+    acc = t
+    continue
+  }
+  let mut acc2 = "b"
+  for i in 0..<3 {
+    let t = wrap(acc2)
+    if i == 1 {
+      continue
+    }
+    acc2 = t
+  }
+}
+"#,
+        "but not reassigned before `continue`",
+    );
+}
+
+#[test]
+fn negative_loop_use_after_break_move() {
+    assert_compile_error(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  let mut i = 0
+  while i < 3 {
+    let t = wrap(acc)
+    if i == 1 {
+      break
+    }
+    acc = t
+    i += 1
+  }
+  io.println(&acc)
+}
+"#,
+        "use of partially moved value `acc`",
+    );
+}
+
+#[test]
+fn bare_assignment_case_arms_and_discardable_bool_asan() {
+    let src = r#"
+fn push_all(ch: &Chan(Int), n: Int) -> Nil {
+  for i in 0..<n {
+    chan.send(ch, i)
+  }
+}
+
+fn send_last(ch: &Chan(Int)) -> Nil {
+  chan.send(ch, 99)
+}
+
+pub fn main() -> Nil {
+  let mut counts: Map(String, Int) = map.new()
+  map.set(mut counts, "a", 1)
+  let mut n = 0
+  let o: Option(Int) = Some(4)
+  case o {
+    Some(c) -> n = c + 1
+    None -> n += 100
+  }
+  case map.get(&counts, &"a") {
+    Some(c) -> counts[&"a"] = c + 1
+    None -> Nil
+  }
+  let ch: Chan(Int) = chan.unbounded()
+  push_all(&ch, 3)
+  send_last(&ch)
+  if n == 5 {
+    chan.send(&ch, 7)
+  }
+  chan.close(&ch)
+  let mut total = 0
+  while let Some(v) = chan.recv(&ch) {
+    total += v
+  }
+  io.println("{n} {counts[&"a"]} {total}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "bare_assign_bool.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "bare_assign_bool.elph");
+    assert_eq!(out, "5 2 109\n");
+}
+
+#[test]
+fn negative_bool_user_fn_tail_in_nil_fn_still_rejected() {
+    assert_compile_error(
+        r#"
+fn flag() -> Bool {
+  True
+}
+
+fn run() -> Nil {
+  flag()
+}
+
+pub fn main() -> Nil {
+  run()
+}
+"#,
+        "type mismatch",
+    );
+}
+
+#[test]
+fn negative_inferred_capability_map_key_in_generic() {
+    assert_compile_error(
+        r#"
+fn count_keys(k: a) -> Int {
+  let mut m: Map(a, Int) = map.new()
+  map.set(mut m, k, 1)
+  map.len(&m)
+}
+
+pub fn main() -> Nil {
+  io.println_int(count_keys(1.5))
+}
+"#,
+        "`Float` is not hashable; required by `count_keys` for type parameter `a`",
+    );
+}
+
+#[test]
+fn negative_inferred_capability_eq_through_wrapper() {
+    assert_compile_error(
+        r#"
+fn same(x: &a, y: &a) -> Bool {
+  x == y
+}
+
+fn wrapper(x: &b, y: &b) -> Bool {
+  same(x, y)
+}
+
+fn recurse(x: &c, y: &c, n: Int) -> Bool {
+  if n == 0 {
+    wrapper(x, y)
+  } else {
+    recurse(x, y, n - 1)
+  }
+}
+
+pub fn main() -> Nil {
+  let c1: Chan(Int) = chan.new(1)
+  let c2: Chan(Int) = chan.new(1)
+  io.println("{recurse(&c1, &c2, 2)}")
+}
+"#,
+        "`Chan(Int)` is not comparable with `==`; required by `recurse` for type parameter `c`",
+    );
+}
+
+#[test]
+fn inferred_capabilities_accept_valid_generic_calls_asan() {
+    let src = r#"
+fn count_keys(k: a) -> Int {
+  let mut m: Map(a, Int) = map.new()
+  map.set(mut m, k, 1)
+  map.len(&m)
+}
+
+fn same(x: &a, y: &a) -> Bool {
+  x == y
+}
+
+fn wrapper(x: &b, y: &b) -> Bool {
+  same(x, y)
+}
+
+fn dup(x: &a) -> a {
+  clone(x)
+}
+
+pub fn main() -> Nil {
+  let d = dup(&"hi")
+  let n = count_keys("k")
+  let t = wrapper(&3, &3)
+  let f = wrapper(&"a", &"b")
+  io.println("{n} {t} {f} {d}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "caps_ok.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "caps_ok.elph");
+    assert_eq!(out, "1 True False hi\n");
+}
+
+#[test]
+fn string_ordering_trim_split_lines_asan() {
+    let src = r#"
+fn longest_trimmed(s: StrView) -> Int {
+  str.len(str.trim(s))
+}
+
+pub fn main() -> Nil {
+  let a = "apple"
+  let b = "banana"
+  let t = "  hi there \n"
+  io.println("{a < b} {a >= b} {a <= a} {b > a} {str.cmp(&a, &b)} {str.cmp(&b, &a)} {str.cmp(&a, &a)}")
+  let ab = "ab"
+  let abc = str.cmp(&ab, "abc")
+  io.println("{ab < a} {abc}")
+  io.println("[{str.trim(&t)}] {longest_trimmed(&t)}")
+  let parts = str.split("a,b,,c", ",")
+  io.println("{vec.len(&parts)} {parts[1]} [{parts[2]}] {parts[3]}")
+  let multi = str.split("x--y--", "--")
+  io.println("{vec.len(&multi)} [{multi[2]}]")
+  let lines = str.lines("x\r\ny\n\nz\n")
+  io.println("{vec.len(&lines)} {lines[0]} {lines[1]} [{lines[2]}] {lines[3]}")
+  let empty = str.lines("")
+  io.println("{vec.len(&empty)}")
+  let mut v = vec.new()
+  vec.push(mut v, "pear")
+  vec.push(mut v, "fig")
+  vec.push(mut v, "apple")
+  vec.sort_by(mut v, fn(x, y) { str.cmp(x, y) })
+  io.println("{v}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "str_order_split.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "str_order_split.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "True False True True -1 1 0\n",
+            "True -1\n",
+            "[hi there] 8\n",
+            "4 b [] c\n",
+            "3 []\n",
+            "4 x y [] z\n",
+            "0\n",
+            "[\"apple\", \"fig\", \"pear\"]\n",
+        )
+    );
+}
+
+#[test]
+fn negative_string_ordering_requires_strings() {
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let s = "a"
+  let _ = s < 1
+}
+"#,
+        "type mismatch",
     );
 }

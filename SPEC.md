@@ -6,6 +6,22 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 
 ---
 
+## Mental Model
+
+Four rules explain the whole language. Every feature should follow from them.
+
+1. **One owner, automatic drop.** Every value has exactly one owner. When the owner goes out of scope, the value is dropped. `Copy` types (numbers, `Bool`, `Handle`, `Arena*` handles, and ADTs made only of `Copy` fields) are duplicated instead of moved. Everything else moves. There is no GC and no reference counting except in the explicitly shared `Chan` and `WaitGroup`.
+2. **Borrows are second-class.** `&x`, `mut x`, `StrView`, `Slice(a)` and inline closures may be passed down into calls. They can never be stored in a struct, container or `const`, and never returned. This is what removes lifetime annotations. The compiler only has to check a call and its callees, never an unbounded future.
+3. **Long-lived links are owned data or `Copy` handles.** Anything that must outlive a call or form a graph uses `Box` (tree edges), `Pool`/`Handle` (graphs, parent links, entity systems), or `Arena`/`ArenaRef` (bulk-lifetime data). Handles are generation-checked, so a stale handle is detected rather than dangling.
+4. **Everything else is compile-time.** Generics are monomorphized. `==`, `Map` hashing and `debug` are derived structurally. Constants, `case` exhaustiveness and ownership are all checked before any C is emitted. Nothing in the language needs a runtime type system, so generated C stays plain and fast.
+
+Consequences to keep in mind:
+
+- Explicit modes (`&`, `mut`) document intent at every call and definition. Mechanical facts, such as which types support `==` or hashing, are derived and not annotated.
+- Reading a Move field by value is rejected because there are no partial moves. Borrow it, clone it, or destructure the whole value.
+- Every container offers a pair of accessors: one for `Copy` elements (`get`) and one for any element (`get_clone`).
+- If a design needs a reference stored inside a struct, use an index, a `Handle`, or an `Arena` handle instead. Do not add lifetimes.
+
 ## 1. Lexical Structure
 
 - **File extension**: `.elph`
@@ -23,6 +39,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
   - Range: `..<` (exclusive), `..=` (inclusive)
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
+    (`<`, `<=`, `>`, `>=` also order `String` and `StrView` operands, in any mix, lexicographically by bytes)
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
   - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`.
@@ -97,6 +114,8 @@ pub type Tree(a) {
 ### 2.5 `Copy` vs `Move`
 - **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, `ArenaMark`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` are always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and do not trigger recursive ADT size cycle errors (`Option(Handle(Node))` and `ArenaRef(Expr)` are valid inside recursive types).
 - **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `Arena`, `Mutex(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
+
+- **Inferred capabilities for generics**: generic functions carry no `where` clauses. The compiler records which capabilities each type parameter needs (`==` comparable, `Map`-key hashable, `clone`-able) from the body (`==`, `Map` keys, `clone`), propagates them through calls to other generic functions (including recursion), and checks them at every call site that instantiates the parameter with a concrete type. A violation is reported at the call (`` `Float` is not hashable; required by `count_keys` for type parameter `a` because of `Map` key ``) with a note pointing at the requirement.
 
 - **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
 
@@ -181,11 +200,13 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 ### 5.1 `if` / `else` Expressions
 - `if cond { ... } else { ... }` and `else if` chains evaluate to the common type of their branches.
 - `if cond { ... }` without `else` requires the body to have type `Nil` (or `Never`) and evaluates to `Nil`.
+- Where a block must have type `Nil` (function bodies returning `Nil`, loop bodies, `if` without `else`, closures expecting `Nil`), a trailing call to a `Bool`-returning built-in (`chan.send`, `pool.set`, `arena.set`, `map.has`, ...) is evaluated and its result discarded without `let _ =`. User-defined `Bool` functions are not discarded this way.
 
 ### 5.2 `case` Expressions
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
+- Assignment statements (`x = e`, `v[i] = e`, `x += e`) may be used directly as an arm body (`Some(c) -> counts[&w] = c + 1`); the arm evaluates to `Nil`.
 - Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`), range patterns (`'a'..='z' ->`, `0..<10 ->`), and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
@@ -223,7 +244,7 @@ for owned in items {
 - `for i in start..<end`: half-open integer range (`start <= i < end`). `for i in start..=end`: inclusive integer range (`start <= i <= end`). `continue` advances to the next integer safely (including up to `Int::MAX`).
 - `for item in &vec` / `for item in &pool`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing the container against mutation, moves, or `mut` borrows for the loop body (`for item in &pool` visits all currently occupied slots).
 - `for item in vec`: consuming iteration moving elements out one by one; any unvisited elements are automatically dropped on `break` or early `return`.
-- Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops, but **cannot be moved** out across loop iterations.
+- Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops. They may also be moved inside the loop body if they are definitely reassigned on every path before the end of the body and before every `continue` (`lhs = Bin(op, box.new(lhs), box.new(rhs))`); otherwise the move is rejected. A `break` taken while the variable is moved leaves it partially moved after the loop (dropped via drop flag, unusable until reassigned). Outer variables cannot be moved in a `while` condition.
 - Loop-local Move variables are dropped at the end of every iteration.
 - `break` and `continue` are diverging expressions (`Never`) that exit or advance the innermost loop, automatically dropping all live loop-local Move variables before jumping. They can appear directly as `case` arm bodies (`None -> break`, `None -> continue`).
 
@@ -359,6 +380,10 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
   - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
   - `str.to_lower(s: StrView) -> String`
+  - `str.cmp(a: StrView, b: StrView) -> Int` *(lexicographic byte order: `-1`, `0` or `1`; usable in `vec.sort_by`)*
+  - `str.trim(s: StrView) -> StrView` *(zero-copy view without leading and trailing ASCII whitespace)*
+  - `str.split(s: StrView, sep: StrView) -> Vec(String)` *(keeps empty parts; an empty `sep` returns the whole string as one part)*
+  - `str.lines(s: StrView) -> Vec(String)` *(splits on `\n`, strips a trailing `\r`, no final empty line; `""` yields no lines)*
   - `str.with_capacity(cap: Int) -> String`
   - `str.as_view(s: &String) -> StrView`
   - `str.view(s: StrView, start: Int, end: Int) -> StrView`

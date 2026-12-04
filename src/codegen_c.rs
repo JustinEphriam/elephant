@@ -3338,6 +3338,16 @@ impl<'a> Codegen<'a> {
         if self.has_vec(&Type::String) {
             writeln!(
                 self.out,
+                "static inline El_Vec__String el_rt_str_split(ElStrView s, ElStrView sep) {{\n    El_Vec__String out = El_Vec__String_new();\n    if (sep.len == 0) {{\n        El_Vec__String_push(&out, el_str_view_to_string(s));\n        return out;\n    }}\n    int64_t start = 0;\n    int64_t i = 0;\n    while (i + sep.len <= s.len) {{\n        if (memcmp(s.data + i, sep.data, (size_t)sep.len) == 0) {{\n            ElStrView part = {{ i > start ? s.data + start : NULL, i - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            i += sep.len;\n            start = i;\n        }} else {{\n            i++;\n        }}\n    }}\n    ElStrView last = {{ s.len > start ? s.data + start : NULL, s.len - start }};\n    El_Vec__String_push(&out, el_str_view_to_string(last));\n    return out;\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Vec__String el_rt_str_lines(ElStrView s) {{\n    El_Vec__String out = El_Vec__String_new();\n    int64_t start = 0;\n    for (int64_t i = 0; i < s.len; i++) {{\n        if (s.data[i] == '\\n') {{\n            int64_t end = i;\n            if (end > start && s.data[end - 1] == '\\r') end--;\n            ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            start = i + 1;\n        }}\n    }}\n    if (start < s.len) {{\n        int64_t end = s.len;\n        if (end > start && s.data[end - 1] == '\\r') end--;\n        ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n        El_Vec__String_push(&out, el_str_view_to_string(part));\n    }}\n    return out;\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
                 "static inline El_Vec__String el_rt_os_args(void) {{\n    El_Vec__String out = El_Vec__String_new();\n    for (int i = 0; i < el_argc; i++) {{\n        El_Vec__String_push(&out, el_string_from_cstr(el_argv[i]));\n    }}\n    return out;\n}}"
             )
             .unwrap();
@@ -4547,6 +4557,10 @@ impl<'a> Codegen<'a> {
                 if *op == BinaryOp::Concat
                     || (matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
                         && (lhs.ty == Type::StrView || rhs.ty == Type::StrView))
+                    || (matches!(
+                        op,
+                        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+                    ) && matches!(lhs.ty, Type::String | Type::StrView))
                 {
                     let temp_mark = self.active_temps.len();
                     let mut post_drops = Vec::new();
@@ -4584,6 +4598,10 @@ impl<'a> Codegen<'a> {
                         BinaryOp::Concat => writeln!(buf, "ElString {} = el_str_view_concat({}, {});", res, lv, rv).unwrap(),
                         BinaryOp::Eq => writeln!(buf, "bool {} = el_str_view_eq({}, {});", res, lv, rv).unwrap(),
                         BinaryOp::NotEq => writeln!(buf, "bool {} = (!el_str_view_eq({}, {}));", res, lv, rv).unwrap(),
+                        BinaryOp::Lt => writeln!(buf, "bool {} = (el_str_view_cmp({}, {}) < 0);", res, lv, rv).unwrap(),
+                        BinaryOp::LtEq => writeln!(buf, "bool {} = (el_str_view_cmp({}, {}) <= 0);", res, lv, rv).unwrap(),
+                        BinaryOp::Gt => writeln!(buf, "bool {} = (el_str_view_cmp({}, {}) > 0);", res, lv, rv).unwrap(),
+                        BinaryOp::GtEq => writeln!(buf, "bool {} = (el_str_view_cmp({}, {}) >= 0);", res, lv, rv).unwrap(),
                         _ => unreachable!(),
                     }
                     for (tname, tty) in post_drops {
@@ -5834,6 +5852,10 @@ impl<'a> Codegen<'a> {
                     "el_rt_str_find_sub({}, {}, {})",
                     c_args[0], c_args[1], c_args[2]
                 ),
+                BuiltinFn::StrCmp => format!("el_str_view_cmp({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrTrim => format!("el_str_view_trim({})", c_args[0]),
+                BuiltinFn::StrSplit => format!("el_rt_str_split({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrLines => format!("el_rt_str_lines({})", c_args[0]),
                 BuiltinFn::StrToLower => format!("el_str_view_to_lower({})", c_args[0]),
                 BuiltinFn::StrWithCapacity => format!("el_string_with_capacity({})", c_args[0]),
                 BuiltinFn::StrAsView => format!("el_str_as_view({})", c_args[0]),

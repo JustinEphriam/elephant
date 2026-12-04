@@ -1499,6 +1499,9 @@ fn collect_from_expr(
                                 }
                             }
                         }
+                        BuiltinFn::StrSplit | BuiltinFn::StrLines => {
+                            collect_type(&Type::Vec(Box::new(Type::String)), env, seen);
+                        }
                         BuiltinFn::OsArgs => {
                             collect_type(&Type::Vec(Box::new(Type::String)), env, seen);
                         }

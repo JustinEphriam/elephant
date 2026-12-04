@@ -833,6 +833,29 @@ static inline bool el_str_view_eq(ElStrView a, ElStrView b) {
     return memcmp(a.data, b.data, (size_t)a.len) == 0;
 }
 
+static inline int64_t el_str_view_cmp(ElStrView a, ElStrView b) {
+    int64_t n = a.len < b.len ? a.len : b.len;
+    if (n > 0) {
+        int c = memcmp(a.data, b.data, (size_t)n);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    if (a.len == b.len) return 0;
+    return a.len < b.len ? -1 : 1;
+}
+
+static inline bool el_is_space_byte(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static inline ElStrView el_str_view_trim(ElStrView v) {
+    int64_t start = 0;
+    int64_t end = v.len;
+    while (start < end && el_is_space_byte(v.data[start])) start++;
+    while (end > start && el_is_space_byte(v.data[end - 1])) end--;
+    ElStrView out = { end > start ? v.data + start : NULL, end - start };
+    return out;
+}
+
 static inline bool el_str_view_starts_with(ElStrView v, ElStrView p) {
     if (v.len < p.len) return false;
     if (p.len == 0) return true;
@@ -896,7 +919,7 @@ static inline ElString el_str_view_to_lower(ElStrView v) {
 }
 
 static inline ElString el_str_view_to_string(ElStrView v) {
-    size_t len = (size_t)v.len;
+    size_t len = v.len > 0 ? (size_t)v.len : 0;
     char* buf = (char*)malloc(len + 1);
     if (!buf) el_panic("out of memory");
     if (v.data && len > 0) memcpy(buf, v.data, len);

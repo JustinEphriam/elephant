@@ -13,6 +13,39 @@ struct FnSig {
     require_copy_param: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Cap {
+    Eq,
+    Hash,
+    Clone,
+}
+
+impl Cap {
+    fn adjective(self) -> &'static str {
+        match self {
+            Cap::Eq => "comparable with `==`",
+            Cap::Hash => "hashable",
+            Cap::Clone => "cloneable",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapReq {
+    cap: Cap,
+    span: Span,
+    reason: String,
+    via: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CallEdge {
+    caller: String,
+    callee: String,
+    inst: Vec<Type>,
+    span: Span,
+}
+
 #[derive(Debug, Clone)]
 struct BindingInfo {
     id: VarId,
@@ -549,6 +582,10 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         map_key_checks: Vec::new(),
         eq_checks: Vec::new(),
         clone_checks: Vec::new(),
+        current_fn: String::new(),
+        cap_reqs: HashMap::new(),
+        pending_calls: Vec::new(),
+        call_edges: Vec::new(),
         chan_elem_checks: Vec::new(),
         mutex_elem_checks: Vec::new(),
         arena_elem_checks: Vec::new(),
@@ -600,11 +637,50 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         });
     }
 
+    checker.check_capabilities()?;
+
     Ok(TypedModule {
         env,
         functions: typed_fns,
         tests: typed_tests,
     })
+}
+
+fn collect_params(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Param(p) => {
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        Type::Vec(inner)
+        | Type::Slice(inner)
+        | Type::Array(inner, _)
+        | Type::Box(inner)
+        | Type::Pool(inner)
+        | Type::Handle(inner)
+        | Type::ArenaRef(inner)
+        | Type::ArenaSlice(inner)
+        | Type::Mutex(inner)
+        | Type::Thread(inner)
+        | Type::Chan(inner) => collect_params(inner, out),
+        Type::Map(k, v) => {
+            collect_params(k, out);
+            collect_params(v, out);
+        }
+        Type::Fn { params, ret } => {
+            for (_, t) in params {
+                collect_params(t, out);
+            }
+            collect_params(ret, out);
+        }
+        Type::Adt { args, .. } => {
+            for a in args {
+                collect_params(a, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_type_params(te: &TypeExpr, out: &mut Vec<String>, seen: &mut HashSet<String>) {
@@ -1262,6 +1338,38 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Owned, Type::StrView)],
         Type::String,
         BuiltinFn::StrToLower,
+        None,
+    );
+    add(
+        "str.cmp",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Int,
+        BuiltinFn::StrCmp,
+        None,
+    );
+    add(
+        "str.trim",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::StrView,
+        BuiltinFn::StrTrim,
+        None,
+    );
+    add(
+        "str.split",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Vec(Box::new(Type::String)),
+        BuiltinFn::StrSplit,
+        None,
+    );
+    add(
+        "str.lines",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::Vec(Box::new(Type::String)),
+        BuiltinFn::StrLines,
         None,
     );
     add(
@@ -2191,6 +2299,10 @@ struct Checker<'a> {
     map_key_checks: Vec<(Type, Span)>,
     eq_checks: Vec<(Type, Span)>,
     clone_checks: Vec<(Type, Span)>,
+    current_fn: String,
+    cap_reqs: HashMap<(String, String), Vec<CapReq>>,
+    pending_calls: Vec<(String, Vec<Type>, Span)>,
+    call_edges: Vec<CallEdge>,
     chan_elem_checks: Vec<(Type, Span)>,
     mutex_elem_checks: Vec<(Type, Span)>,
     arena_elem_checks: Vec<(Type, Span)>,
@@ -2363,6 +2475,115 @@ impl<'a> Checker<'a> {
         Some(cur_info)
     }
 
+    fn note_cap_reqs(&mut self, ty: &Type, cap: Cap, span: Span, reason: &str) {
+        let mut params = Vec::new();
+        collect_params(ty, &mut params);
+        for p in params {
+            let reqs = self
+                .cap_reqs
+                .entry((self.current_fn.clone(), p))
+                .or_default();
+            if !reqs.iter().any(|r| r.cap == cap) {
+                reqs.push(CapReq {
+                    cap,
+                    span,
+                    reason: reason.to_string(),
+                    via: None,
+                });
+            }
+        }
+    }
+
+    fn cap_holds(&self, ty: &Type, cap: Cap) -> bool {
+        match cap {
+            Cap::Eq => self.env.is_eq_type_allowing_params(ty),
+            Cap::Hash => self.env.is_hashable_type_allowing_params(ty),
+            Cap::Clone => !self.env.contains_thread(ty) && !self.env.contains_arena(ty),
+        }
+    }
+
+    fn check_capabilities(&mut self) -> Result<(), Diagnostic> {
+        let edges = self.call_edges.clone();
+        loop {
+            let mut changed = false;
+            for edge in &edges {
+                let Some(sig) = self.fns.get(&edge.callee) else {
+                    continue;
+                };
+                let type_params = sig.type_params.clone();
+                for (idx, pname) in type_params.iter().enumerate() {
+                    let Some(reqs) = self
+                        .cap_reqs
+                        .get(&(edge.callee.clone(), pname.clone()))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let Some(inst) = edge.inst.get(idx) else {
+                        continue;
+                    };
+                    let mut inst_params = Vec::new();
+                    collect_params(inst, &mut inst_params);
+                    for req in &reqs {
+                        for p in &inst_params {
+                            let entry = self
+                                .cap_reqs
+                                .entry((edge.caller.clone(), p.clone()))
+                                .or_default();
+                            if !entry.iter().any(|r| r.cap == req.cap) {
+                                entry.push(CapReq {
+                                    cap: req.cap,
+                                    span: edge.span,
+                                    reason: req.reason.clone(),
+                                    via: Some(edge.callee.clone()),
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for edge in &edges {
+            let Some(sig) = self.fns.get(&edge.callee) else {
+                continue;
+            };
+            for (idx, pname) in sig.type_params.iter().enumerate() {
+                let Some(reqs) = self.cap_reqs.get(&(edge.callee.clone(), pname.clone())) else {
+                    continue;
+                };
+                let Some(inst) = edge.inst.get(idx) else {
+                    continue;
+                };
+                for req in reqs {
+                    if !self.cap_holds(inst, req.cap) {
+                        let via = match &req.via {
+                            Some(v) => format!(" (via `{}`)", v),
+                            None => String::new(),
+                        };
+                        return Err(Diagnostic::new(
+                            format!(
+                                "`{}` is not {}; required by `{}` for type parameter `{}` because of {}{}",
+                                inst.display(),
+                                req.cap.adjective(),
+                                edge.callee,
+                                pname,
+                                req.reason,
+                                via
+                            ),
+                            edge.span,
+                        )
+                        .with_note("capability required here", req.span));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_function(&mut self, f: &FnDef) -> Result<TypedFn, Diagnostic> {
         let sig = self.fns.get(&f.name).unwrap().clone();
         self.check_fn_with_sig(f, sig)
@@ -2375,6 +2596,8 @@ impl<'a> Checker<'a> {
         self.map_key_checks.clear();
         self.eq_checks.clear();
         self.clone_checks.clear();
+        self.pending_calls.clear();
+        self.current_fn = f.name.clone();
         self.chan_elem_checks.clear();
         self.mutex_elem_checks.clear();
         self.arena_elem_checks.clear();
@@ -2510,6 +2733,7 @@ impl<'a> Checker<'a> {
                     span,
                 ));
             }
+            self.note_cap_reqs(&resolved, Cap::Hash, span, "`Map` key");
         }
 
         for (ty, span) in self.eq_checks.clone() {
@@ -2526,6 +2750,7 @@ impl<'a> Checker<'a> {
                     span,
                 ));
             }
+            self.note_cap_reqs(&resolved, Cap::Eq, span, "`==` / `!=`");
         }
 
         for (ty, span) in self.clone_checks.clone() {
@@ -2548,6 +2773,17 @@ impl<'a> Checker<'a> {
                     span,
                 ));
             }
+            self.note_cap_reqs(&resolved, Cap::Clone, span, "`clone`");
+        }
+
+        for (callee, inst, span) in std::mem::take(&mut self.pending_calls) {
+            let inst: Vec<Type> = inst.iter().map(|t| self.unifier.resolve(t)).collect();
+            self.call_edges.push(CallEdge {
+                caller: f.name.clone(),
+                callee,
+                inst,
+                span,
+            });
         }
 
         for (ty, span) in self.chan_elem_checks.clone() {
@@ -2750,6 +2986,28 @@ impl<'a> Checker<'a> {
 
         let (typed_tail, ty) = if let Some(tail_expr) = tail {
             let te = self.check_expr(tail_expr)?;
+            let discard_bool = expected.is_some_and(|exp| {
+                matches!(self.unifier.resolve(exp), Type::Nil)
+                    && matches!(self.unifier.resolve(&te.ty), Type::Bool)
+                    && matches!(
+                        &te.kind,
+                        TypedExprKind::Call {
+                            callee: Callee::Builtin { .. },
+                            ..
+                        }
+                    )
+            });
+            if discard_bool {
+                typed_stmts.push(TypedStmt::Expr(te));
+                let ty = if stmts_diverge { Type::Never } else { Type::Nil };
+                self.pop_scope();
+                return Ok(TypedBlock {
+                    stmts: typed_stmts,
+                    tail: None,
+                    ty,
+                    span: block_span,
+                });
+            }
             if let Some(exp) = expected {
                 self.unifier.unify(exp, &te.ty, te.span)?;
             }
@@ -3740,6 +3998,24 @@ impl<'a> Checker<'a> {
                 }
             }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let lt = self.unifier.resolve(&lhs_t.ty);
+                let rt = self.unifier.resolve(&rhs_t.ty);
+                let is_str = |t: &Type| matches!(t, Type::String | Type::StrView);
+                if is_str(&lt) && is_str(&rt) {
+                    let (lhs_out, lhs_borrow) = self.check_concat_operand(lhs_t)?;
+                    let (rhs_out, rhs_borrow) = self.check_concat_operand(rhs_t)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op,
+                            lhs: Box::new(lhs_out),
+                            rhs: Box::new(rhs_out),
+                            lhs_borrow,
+                            rhs_borrow,
+                        },
+                        ty: Type::Bool,
+                        span,
+                    });
+                }
                 self.unifier.unify(&lhs_t.ty, &rhs_t.ty, span)?;
                 let r = self.unifier.resolve(&lhs_t.ty);
                 if !r.is_numeric() && r != Type::Never {
@@ -4054,6 +4330,10 @@ impl<'a> Checker<'a> {
         }
 
         self.record_call_checks(&sig, &inst_vars, span);
+        if sig.builtin.is_none() && !inst_vars.is_empty() {
+            self.pending_calls
+                .push((fn_name.clone(), inst_vars.clone(), span));
+        }
 
         let ret_ty = sig.ret_type.substitute(&sub);
         let callee_t = match sig.builtin {
