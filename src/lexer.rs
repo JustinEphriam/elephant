@@ -168,57 +168,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         let open_pos = i;
                         i += 1;
                         let expr_start = i;
-                        let mut depth = 1usize;
-                        let mut in_str = false;
-                        let mut in_char = false;
-                        while i < len && depth > 0 {
-                            let b_inner = bytes[i];
-                            if in_str {
-                                if b_inner == b'\\' && i + 1 < len {
-                                    i += 2;
-                                    continue;
-                                }
-                                if b_inner == b'"' {
-                                    in_str = false;
-                                }
-                                i += 1;
-                            } else if in_char {
-                                if b_inner == b'\\' && i + 1 < len {
-                                    i += 2;
-                                    continue;
-                                }
-                                if b_inner == b'\'' {
-                                    in_char = false;
-                                }
-                                i += 1;
-                            } else if b_inner == b'"' {
-                                in_str = true;
-                                i += 1;
-                            } else if b_inner == b'\'' {
-                                in_char = true;
-                                i += 1;
-                            } else if b_inner == b'{' {
-                                depth += 1;
-                                i += 1;
-                            } else if b_inner == b'}' {
-                                depth -= 1;
-                                if depth > 0 {
-                                    i += 1;
-                                }
-                            } else {
-                                if b_inner == b'\n' {
-                                    newline_before = true;
-                                }
-                                i += 1;
-                            }
-                        }
-                        if depth > 0 {
-                            return Err(Diagnostic::new(
-                                "unterminated interpolation `{...}` in string literal",
-                                Span::new(open_pos, i),
-                            ));
-                        }
-                        let raw = &source[expr_start..i];
+                        let raw = scan_interp_expr(source, &mut i, open_pos, &mut newline_before)?;
                         i += 1;
                         if raw.trim().is_empty() {
                             return Err(Diagnostic::new(
@@ -227,7 +177,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                             ));
                         }
                         parts.push(StringPart::Expr {
-                            src: raw.to_string(),
+                            src: raw,
                             offset: expr_start,
                         });
                     }
@@ -631,4 +581,188 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         newline_before,
     });
     Ok(tokens)
+}
+
+fn scan_interp_expr(
+    source: &str,
+    i: &mut usize,
+    open_pos: usize,
+    newline_before: &mut bool,
+) -> Result<String, Diagnostic> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut depth = 1usize;
+    let mut out = String::new();
+    while *i < len && depth > 0 {
+        let b = bytes[*i];
+        if b == b'"' {
+            scan_nested_string(source, i, *i, &mut out, newline_before)?;
+        } else if b == b'\\' && *i + 1 < len && bytes[*i + 1] == b'"' {
+            scan_escaped_nested_string(source, i, *i, &mut out, newline_before)?;
+        } else if b == b'\'' {
+            out.push('\'');
+            *i += 1;
+            while *i < len {
+                if bytes[*i] == b'\\' && *i + 1 < len {
+                    let esc_ch = source[*i + 1..].chars().next().unwrap();
+                    out.push('\\');
+                    out.push(esc_ch);
+                    *i += 1 + esc_ch.len_utf8();
+                    continue;
+                }
+                let ch = source[*i..].chars().next().unwrap();
+                out.push(ch);
+                *i += ch.len_utf8();
+                if ch == '\n' {
+                    *newline_before = true;
+                    break;
+                }
+                if ch == '\'' {
+                    break;
+                }
+            }
+        } else if b == b'{' {
+            depth += 1;
+            out.push('{');
+            *i += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth > 0 {
+                out.push('}');
+                *i += 1;
+            }
+        } else {
+            let ch = source[*i..].chars().next().unwrap();
+            if ch == '\n' {
+                *newline_before = true;
+            }
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    if depth > 0 {
+        return Err(Diagnostic::new(
+            "unterminated interpolation `{...}` in string literal",
+            Span::new(open_pos, *i),
+        ));
+    }
+    Ok(out)
+}
+
+fn scan_nested_string(
+    source: &str,
+    i: &mut usize,
+    str_start: usize,
+    out: &mut String,
+    newline_before: &mut bool,
+) -> Result<(), Diagnostic> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    out.push('"');
+    *i += 1;
+    while *i < len {
+        let ch = source[*i..].chars().next().unwrap();
+        if ch == '"' {
+            out.push('"');
+            *i += 1;
+            return Ok(());
+        } else if ch == '\\' {
+            *i += 1;
+            if *i >= len {
+                return Err(Diagnostic::new(
+                    "unterminated escape sequence in string literal",
+                    Span::new(str_start, *i),
+                ));
+            }
+            let esc = source[*i..].chars().next().unwrap();
+            out.push('\\');
+            out.push(esc);
+            *i += esc.len_utf8();
+        } else if ch == '{' {
+            if *i + 1 < len && bytes[*i + 1] == b'{' {
+                out.push_str("{{");
+                *i += 2;
+            } else {
+                out.push('{');
+                let open = *i;
+                *i += 1;
+                let inner = scan_interp_expr(source, i, open, newline_before)?;
+                out.push_str(&inner);
+                out.push('}');
+                *i += 1;
+            }
+        } else if ch == '}' && *i + 1 < len && bytes[*i + 1] == b'}' {
+            out.push_str("}}");
+            *i += 2;
+        } else {
+            if ch == '\n' {
+                *newline_before = true;
+            }
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    Ok(())
+}
+
+fn scan_escaped_nested_string(
+    source: &str,
+    i: &mut usize,
+    str_start: usize,
+    out: &mut String,
+    newline_before: &mut bool,
+) -> Result<(), Diagnostic> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    out.push('"');
+    *i += 2;
+    while *i < len {
+        let ch = source[*i..].chars().next().unwrap();
+        if ch == '"' {
+            return Err(Diagnostic::new(
+                "unterminated string literal in interpolation",
+                Span::new(str_start, *i),
+            ));
+        } else if ch == '\\' {
+            if *i + 1 >= len {
+                return Err(Diagnostic::new(
+                    "unterminated string literal in interpolation",
+                    Span::new(str_start, *i + 1),
+                ));
+            }
+            if bytes[*i + 1] == b'"' {
+                out.push('"');
+                *i += 2;
+                return Ok(());
+            }
+            let esc = source[*i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(esc);
+            *i += 1 + esc.len_utf8();
+        } else if ch == '{' {
+            if *i + 1 < len && bytes[*i + 1] == b'{' {
+                out.push_str("{{");
+                *i += 2;
+            } else {
+                out.push('{');
+                let open = *i;
+                *i += 1;
+                let inner = scan_interp_expr(source, i, open, newline_before)?;
+                out.push_str(&inner);
+                out.push('}');
+                *i += 1;
+            }
+        } else if ch == '}' && *i + 1 < len && bytes[*i + 1] == b'}' {
+            out.push_str("}}");
+            *i += 2;
+        } else {
+            if ch == '\n' {
+                *newline_before = true;
+            }
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    let _ = str_start;
+    Ok(())
 }

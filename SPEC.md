@@ -26,7 +26,7 @@ Consequences to keep in mind:
 
 - **File extension**: `.elph`
 - **Comments**: Line comments begin with `//` and extend to the end of the line.
-- **Strings & Interpolation**: String literals support escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` as well as `{{`/`}}` for literal braces. Unescaped `{expr}` interpolates values without moving variables (`"files={n}"` prints `String` directly and formats other types structurally).
+- **Strings & Interpolation**: String literals support escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` as well as `{{`/`}}` for literal braces. Unescaped `{expr}` interpolates values without moving variables (`"files={n}"` prints `String` directly and formats other types structurally). Interpolation expressions `{...}` may contain nested string literals (`"{f("x")}"` or `"{f(\"x\")}"`) and nested interpolations.
 - **Identifiers**:
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
@@ -190,7 +190,7 @@ Within a single call expression:
 ### 4.3 Second-Class Closures
 Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(a: &Int) -> Int { ... }`) are permitted strictly as function-call arguments where a `fn(...) -> ...` parameter type is expected:
 - Reusable closures (e.g., `vec.sort_by` or user-defined higher-order functions) capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
-- At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`) additionally permit moving owned outer Move variables directly into the closure body (with drop-flag cleanup if the closure is not invoked, e.g., contended `mutex.try_with`).
+- At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`, `option.map`, `option.and_then`, `option.or_else`, `option.unwrap_or_else`, `option.ok_or_else`, `result.map`, `result.map_err`, `result.and_then`, `result.unwrap_or_else`, `map.update`) additionally permit moving owned outer Move variables directly into the closure body (with automatic `drop_uncalled` cleanup when a closure is not invoked, e.g., contended `mutex.try_with`, `option.map` on `None`, or `map.update` on a missing key).
 - Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed or moved outer variable with another argument in the same call.
 
 ---
@@ -200,7 +200,7 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 ### 5.1 `if` / `else` Expressions
 - `if cond { ... } else { ... }` and `else if` chains evaluate to the common type of their branches.
 - `if cond { ... }` without `else` requires the body to have type `Nil` (or `Never`) and evaluates to `Nil`.
-- Where a block must have type `Nil` (function bodies returning `Nil`, loop bodies, `if` without `else`, closures expecting `Nil`), a trailing call to a `Bool`-returning built-in (`chan.send`, `pool.set`, `arena.set`, `map.has`, ...) is evaluated and its result discarded without `let _ =`. User-defined `Bool` functions are not discarded this way.
+- Where a block must have type `Nil` (function bodies returning `Nil`, loop bodies, `if` without `else`, closures expecting `Nil`), a trailing call to a `Bool`-returning built-in (`chan.send`, `pool.set`, `arena.set`, `map.has`, ...) is evaluated and its result discarded without `let _ =`. Likewise, in `if`/`else` and `case` expressions where at least one branch/arm evaluates to `Nil` and the other branches/arms evaluate to `Nil`, diverge, or end in a discardable `Bool` built-in call, those `Bool` built-in results are discarded to `Nil`. User-defined `Bool` functions are not discarded this way.
 
 ### 5.2 `case` Expressions
 - Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
@@ -292,13 +292,21 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
   - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
   - `vec.sort_by(v: mut Vec(a), cmp: fn(&a, &a) -> Int) -> Nil` *(in-place sort; negative `< 0` orders first)*
+  - `vec.each(xs: Slice(a), f: fn(&a) -> Nil) -> Nil` *(accepts `&Vec(a)` / `&[T; N]` coercions)*
+  - `vec.map(xs: Slice(a), f: fn(&a) -> b) -> Vec(b)`
+  - `vec.filter(xs: Slice(a), pred: fn(&a) -> Bool) -> Vec(a)` *(requires `a` to be `Clone`)*
+  - `vec.fold(xs: Slice(a), init: b, f: fn(b, &a) -> b) -> b`
+  - `vec.any(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
+  - `vec.all(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
+  - `vec.find(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(a)` *(requires `a` to be `Clone`; short-circuits)*
+  - `vec.find_index(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(Int)` *(short-circuits)*
 - **Arrays (`arr`)**:
   - `arr.as_slice(a: &[T; N]) -> Slice(T)`
   - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`
 - **Second-class Views (`StrView`, `Slice(a)`)**:
   - Contiguous read-only fat-pointer views (`data + len`) that cannot be returned from functions, stored inside structs/enums/containers/`const`, declared `let mut`, passed by `&`/`mut`, captured in `spawn`, instantiated as generic type arguments, constructed from temporary rvalues, or returned out of blocks outliving a local source variable.
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
-  - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement.
+  - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, an immutable string-literal binding (`let s = "lit"`), a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement. `let v: StrView = "lit"` is also supported directly. Computed `String` bindings (`let s = a <> b`), `let mut` bindings, owned `String` function parameters, and struct fields still require `&`.
   - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`.
   - `slice.len(s: Slice(a)) -> Int`
   - `slice.is_empty(s: Slice(a)) -> Bool`
@@ -318,6 +326,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `map.len(m: &Map(k, v)) -> Int`
   - `map.is_empty(m: &Map(k, v)) -> Bool`
   - `map.keys(m: &Map(k, v)) -> Vec(k)`
+  - `map.update(m: mut Map(k, v), key: k, default: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `default` if absent, otherwise updates existing value via `f` without double hashing)*
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
   - `pool.with_capacity(cap: Int) -> Pool(a)`
@@ -379,11 +388,15 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.count_byte(s: StrView, b: Int) -> Int`
   - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
   - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
+  - `str.rfind_byte(s: StrView, b: Int) -> Option(Int)`
+  - `str.rfind_sub(s: StrView, needle: StrView) -> Option(Int)`
   - `str.to_lower(s: StrView) -> String`
   - `str.cmp(a: StrView, b: StrView) -> Int` *(lexicographic byte order: `-1`, `0` or `1`; usable in `vec.sort_by`)*
   - `str.trim(s: StrView) -> StrView` *(zero-copy view without leading and trailing ASCII whitespace)*
   - `str.split(s: StrView, sep: StrView) -> Vec(String)` *(keeps empty parts; an empty `sep` returns the whole string as one part)*
   - `str.lines(s: StrView) -> Vec(String)` *(splits on `\n`, strips a trailing `\r`, no final empty line; `""` yields no lines)*
+  - `str.each_split(s: StrView, sep: StrView, f: fn(StrView) -> Nil) -> Nil` *(zero-allocation iteration over split parts as `StrView`)*
+  - `str.each_line(s: StrView, f: fn(StrView) -> Nil) -> Nil` *(zero-allocation iteration over lines as `StrView`)*
   - `str.with_capacity(cap: Int) -> String`
   - `str.as_view(s: &String) -> StrView`
   - `str.view(s: StrView, start: Int, end: Int) -> StrView`
@@ -429,11 +442,21 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `option.is_none(opt: &Option(a)) -> Bool`
   - `option.take(opt: mut Option(a)) -> Option(a)` *(replaces `*opt` with `None` and returns the previous value)*
   - `option.unwrap_or(opt: Option(a), default: a) -> a` *(drops `default` if `opt` is `Some`)*
+  - `option.map(opt: Option(a), f: fn(a) -> b) -> Option(b)`
+  - `option.and_then(opt: Option(a), f: fn(a) -> Option(b)) -> Option(b)`
+  - `option.or_else(opt: Option(a), f: fn() -> Option(a)) -> Option(a)`
+  - `option.unwrap_or_else(opt: Option(a), f: fn() -> a) -> a`
+  - `option.ok_or(opt: Option(a), err: e) -> Result(a, e)` *(drops unused `err` if `opt` is `Some`)*
+  - `option.ok_or_else(opt: Option(a), f: fn() -> e) -> Result(a, e)`
   - `result.is_ok(res: &Result(ok, err)) -> Bool`
   - `result.is_err(res: &Result(ok, err)) -> Bool`
   - `result.unwrap_or(res: Result(ok, err), default: ok) -> ok` *(drops unused `default` or `Err` payload)*
   - `result.ok(res: Result(ok, err)) -> Option(ok)` *(drops `Err` payload if `Err`)*
   - `result.err(res: Result(ok, err)) -> Option(err)` *(drops `Ok` payload if `Ok`)*
+  - `result.map(res: Result(ok, err), f: fn(ok) -> b) -> Result(b, err)`
+  - `result.map_err(res: Result(ok, err), f: fn(err) -> e2) -> Result(ok, e2)`
+  - `result.and_then(res: Result(ok, err), f: fn(ok) -> Result(b, err)) -> Result(b, err)`
+  - `result.unwrap_or_else(res: Result(ok, err), f: fn(err) -> ok) -> ok`
 - **Concurrency (`spawn`, `thread`, `chan`, `mutex`, `wg`)**:
   - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
   - `thread.scope { ... }`: structured concurrency block freezing outer variables against mutation/moves while allowing `spawn` inside it to borrow outer variables by shared `&T` reference without cloning; `Thread` handles cannot escape a `thread.scope`.
@@ -500,3 +523,28 @@ Top-level `test "name" { ... }` blocks declare unit tests inside any `.elph` fil
 - Test blocks inside the same package share full access to package-private functions, constants, and types, and are always typechecked and borrowchecked by `elephant check`.
 - Tests are omitted from normal `elephant build` / `elephant run` binaries and run only via `elephant test`.
 - Each test runs in its own forked child process so a failing `assert` / `assert_eq` / `assert_ne` reports its failure without aborting remaining tests.
+
+---
+
+## 10. Patterns: Keeping References Out of Structs
+
+Because Elephant forbids storing `&T`, `mut T`, `StrView`, or `Slice(a)` inside structs, containers, or return values, there are no lifetime annotations (`'a`). Use these five idiomatic patterns instead:
+
+1. **Owning struct + per-call `mut` / `&` borrow** *(parsers, VMs, state machines)*:
+   - Store the owned `String` or `Vec` in the struct and pass `mut p` / `&p` to helper functions (`Parser(src: String, pos: Int)` in `examples/calc.elph`, `Vm(stack: Vec(Int), pc: Int, steps: Int)` in `examples/stack_vm.elph`).
+   - Inside left-associative loops, move and reassign directly (`lhs = Bin(op, box.new(lhs), box.new(rhs))`) without dummy `mem.replace` placeholders.
+
+2. **Cursor / index struct + borrowed data passed per call** *(lexers, scanners, large shared buffers)*:
+   - Keep only `Copy` offsets or indices in the struct (`Cursor(pos: Int, line: Int)`) and pass the input view on each call (`next_token(src: StrView, cur: mut Cursor) -> Token`).
+   - Works with zero allocation even for large borrowed buffers (`examples/ckw/scanner.elph`).
+
+3. **Internal iteration over second-class closures** *(transformations, searches, splitting)*:
+   - Instead of returning a borrowing iterator struct, pass a non-escaping closure into `&v |> vec.filter(...) |> vec.map(...)`, `vec.fold`, `vec.each`, `vec.any`, `vec.all`, `vec.find`, `vec.find_index`, `str.each_split`, or `str.each_line`.
+   - Closures borrow outer locals directly (`&` or `mut`) and compile to plain monomorphized C loops with zero heap allocation.
+
+4. **`Copy` handles paired with an owner** *(graphs, parent-linked trees, ASTs, interned strings)*:
+   - Store `Handle(a)` (with `Pool(a)`) or `ArenaRef(a)` / `ArenaSlice(a)` / `ArenaStr` (with `Arena`) inside structs (`PathBatch(arena: Arena, paths: ArenaSlice(ArenaStr))` in `examples/ckw/walker.elph`, `Node` with `Handle(Node)` in `examples/graph.elph`).
+   - Handles are `Copy`, generation-checked at runtime, and never dangle.
+
+5. **Owned consuming iteration** *(pipelines, work queues)*:
+   - Use `for item in items` to move owned elements out of a `Vec(a)` one by one, or `option.map` / `result.and_then` to transform owned `Option` / `Result` pipelines without intermediate cloning.

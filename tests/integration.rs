@@ -4888,7 +4888,7 @@ pub fn main() -> Nil {
     assert_compile_error(
         r#"
 pub fn main() -> Nil {
-  let s = "abc"
+  let s = "a" <> "b"
   let _ = str.len(s)
 }
 "#,
@@ -7072,5 +7072,529 @@ pub fn main() -> Nil {
 }
 "#,
         "type mismatch",
+    );
+}
+
+#[test]
+fn interp_nested_and_escaped_strings_asan() {
+    let src = r#"
+fn wrap_tag(s: StrView) -> String {
+  "[" <> s <> "]"
+}
+
+fn pair_str(a: StrView, b: StrView) -> String {
+  a <> ":" <> b
+}
+
+pub fn main() -> Nil {
+  let a = "hello"
+  io.println("{wrap_tag("x")} {wrap_tag(\"y\")}")
+  io.println("{pair_str("k={wrap_tag("inner")}", \"v={wrap_tag(\"esc\")}\")}")
+  io.println("{str.cmp(a, "world")}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "interp_nested_strings.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "interp_nested_strings.elph");
+    assert_eq!(out, "[x] [y]\nk=[inner]:v=[esc]\n-1\n");
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = "{str.len(\"unterminated)}"
+}
+"#,
+        "unterminated string literal in interpolation",
+    );
+}
+
+#[test]
+fn str_rfind_byte_and_sub_and_ckw_walker_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  let p = "/a/b/c/file.cpp"
+  io.println("{str.rfind_byte(p, '/')} {str.rfind_byte(p, '.')} {str.rfind_byte(p, 'z')}")
+  io.println("{str.rfind_byte("", 'a')}")
+  let s = "ababa"
+  io.println("{str.rfind_sub(s, "aba")} {str.rfind_sub(s, "ba")} {str.rfind_sub(s, "xyz")}")
+  io.println("{str.rfind_sub("hi", "")} {str.rfind_sub("", "a")}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "str_rfind.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "str_rfind.elph");
+    assert_eq!(
+        out,
+        "Some(6) Some(11) None\nNone\nSome(2) Some(3) None\nSome(2) None\n"
+    );
+}
+
+#[test]
+fn discardable_bool_in_case_arms_and_if_else_asan() {
+    let src = r#"
+fn send_maybe(ch: &Chan(Int), opt: Option(Int)) -> Nil {
+  case opt {
+    Some(v) -> chan.send(ch, v)
+    None -> Nil
+  }
+}
+
+fn send_pair(ch: &Chan(Int), flag: Bool) -> Nil {
+  if flag {
+    chan.send(ch, 10)
+  } else {
+    chan.send(ch, 20)
+  }
+}
+
+fn send_mixed(ch: &Chan(Int), flag: Bool) -> Nil {
+  let _ = if flag {
+    Nil
+  } else {
+    chan.send(ch, 30)
+  }
+}
+
+pub fn main() -> Nil {
+  let ch: Chan(Int) = chan.unbounded()
+  send_maybe(&ch, Some(5))
+  send_maybe(&ch, None)
+  send_pair(&ch, True)
+  send_pair(&ch, False)
+  send_mixed(&ch, False)
+  let kept = if True { chan.send(&ch, 40) } else { False }
+  chan.close(&ch)
+  let mut sum = 0
+  while let Some(v) = chan.recv(&ch) {
+    sum += v
+  }
+  io.println("{sum} {kept}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "discard_bool_arms.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "discard_bool_arms.elph");
+    assert_eq!(out, "105 True\n");
+
+    assert_compile_error(
+        r#"
+fn user_flag() -> Bool {
+  True
+}
+
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  case o {
+    Some(_) -> user_flag()
+    None -> Nil
+  }
+}
+"#,
+        "type mismatch",
+    );
+
+    assert_compile_error(
+        r#"
+fn user_flag() -> Bool {
+  True
+}
+
+pub fn main() -> Nil {
+  if True {
+    user_flag()
+  } else {
+    Nil
+  }
+}
+"#,
+        "type mismatch",
+    );
+}
+
+#[test]
+fn loop_move_diagnostic_names_unreassigned_path() {
+    let err_if = elephant::check_source(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  for i in 0..<3 {
+    let tmp = wrap(acc)
+    if i == 1 {
+      acc = tmp
+    }
+  }
+}
+"#,
+        "loop_if.elph",
+    )
+    .unwrap_err();
+    assert!(err_if.contains("value moved here"), "got:\n{}", err_if);
+    assert!(
+        err_if.contains("missing `else` branch (when condition is `False`) does not reassign `acc`"),
+        "got:\n{}",
+        err_if
+    );
+
+    let err_else = elephant::check_source(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  for i in 0..<3 {
+    let tmp = wrap(acc)
+    if i == 1 {
+      acc = tmp
+    } else {
+      let _ = tmp
+    }
+  }
+}
+"#,
+        "loop_else.elph",
+    )
+    .unwrap_err();
+    assert!(err_else.contains("value moved here"), "got:\n{}", err_else);
+    assert!(
+        err_else.contains("`else` branch does not reassign `acc`"),
+        "got:\n{}",
+        err_else
+    );
+
+    let err_case = elephant::check_source(
+        r#"
+fn wrap(s: String) -> String {
+  s <> "x"
+}
+
+pub fn main() -> Nil {
+  let mut acc = "a"
+  for i in 0..<3 {
+    let tmp = wrap(acc)
+    case i == 1 {
+      True -> acc = tmp
+      False -> {
+        let _ = tmp
+      }
+    }
+  }
+}
+"#,
+        "loop_case.elph",
+    )
+    .unwrap_err();
+    assert!(err_case.contains("value moved here"), "got:\n{}", err_case);
+    assert!(
+        err_case.contains("this `case` arm does not reassign `acc`"),
+        "got:\n{}",
+        err_case
+    );
+}
+
+#[test]
+fn string_literal_bindings_as_views_asan() {
+    let src = r#"
+type Named {
+  Named(label: String)
+}
+
+fn id_str(s: String) -> String {
+  s
+}
+
+pub fn main() -> Nil {
+  let a = "apple"
+  let b = "banana"
+  let v: StrView = "view_lit"
+  io.println("{str.cmp(a, b)} {str.len(a)} {str.trim("  ok  ")} {v}")
+  let mut list = vec.new()
+  vec.push(mut list, a)
+  let rec = Named(label: id_str(b))
+  io.println("{list[0]} {rec.label}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "str_lit_view.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "str_lit_view.elph");
+    assert_eq!(out, "-1 5 ok view_lit\napple banana\n");
+
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let a = "apple"
+  take(a)
+  let _ = str.len(a)
+}
+"#,
+        "use of moved value `a`",
+    );
+
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil {
+  io.println(&s)
+}
+
+pub fn main() -> Nil {
+  let a = "  apple  "
+  let t = str.trim(a)
+  take(a)
+  io.println(t)
+}
+"#,
+        "cannot move `a` while it is borrowed by a view",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "abc"
+  let _ = str.len(s)
+}
+"#,
+        "without `&`",
+    );
+}
+
+#[test]
+fn vec_and_str_combinators_asan() {
+    let src = r#"
+type Item {
+  Item(name: String, score: Int)
+}
+
+pub fn main() -> Nil {
+  let nums = vec.new() |> vec.with(1) |> vec.with(2) |> vec.with(3) |> vec.with(4)
+  let arr = [10, 20, 30]
+  let mut seen = 0
+  vec.each(&nums, fn(x) { seen += x })
+  let doubled = &nums |> vec.filter(fn(x) { x % 2 == 0 }) |> vec.map(fn(x) { x * 10 })
+  let sum = &doubled |> vec.fold(100, fn(acc, x) { acc + x })
+  let arr_sum = &arr |> vec.fold(0, fn(acc, x) { acc + x })
+
+  let mut calls = 0
+  let has_big = vec.any(&nums, fn(x) {
+    calls += 1
+    x == 2
+  })
+  let all_pos = vec.all(&nums, fn(x) {
+    calls += 1
+    x > 0
+  })
+  let all_even = vec.all(&nums, fn(x) { x % 2 == 0 })
+  let found_num = vec.find(&nums, fn(x) { x > 2 })
+  let found_idx = vec.find_index(&nums, fn(x) { x == 3 })
+  let missing_idx = vec.find_index(&nums, fn(x) { x == 99 })
+
+  let mut items = vec.new()
+  vec.push(mut items, Item(name: "alpha", score: 5))
+  vec.push(mut items, Item(name: "beta", score: 15))
+  vec.push(mut items, Item(name: "gamma", score: 25))
+  let labels = &items
+    |> vec.filter(fn(it) { it.score >= 15 })
+    |> vec.map(fn(it) { "{it.name}:{it.score}" })
+  let hit_item = vec.find(&items, fn(it) { it.name == "beta" })
+  let joined = &items |> vec.fold("", fn(acc, it) {
+    if str.is_empty(&acc) { clone(&it.name) } else { acc <> "," <> it.name }
+  })
+
+  let mut split_out = ""
+  str.each_split("a::b::::c", "::", fn(part) {
+    str.push(mut split_out, "[")
+    str.push(mut split_out, part)
+    str.push(mut split_out, "]")
+  })
+  let mut line_out = ""
+  str.each_line("one\r\ntwo\n\nthree\n", fn(line) {
+    str.push(mut line_out, "<")
+    str.push(mut line_out, line)
+    str.push(mut line_out, ">")
+  })
+
+  io.println("{seen} {doubled} {sum} {arr_sum}")
+  io.println("{has_big} {all_pos} {all_even} {calls} {found_num} {found_idx} {missing_idx}")
+  io.println("{labels} {hit_item} {joined}")
+  io.println("{split_out} | {line_out}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "combinators.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "combinators.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "10 [20, 40] 160 60\n",
+            "True True False 6 Some(3) Some(2) None\n",
+            "[\"beta:15\", \"gamma:25\"] Some(Item(name: \"beta\", score: 15)) alpha,beta,gamma\n",
+            "[a][b][][c] | <one><two><><three>\n",
+        )
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new() |> vec.with(1) |> vec.with(2)
+  vec.each(&v, fn(x) {
+    vec.push(mut v, x + 1)
+  })
+}
+"#,
+        "cannot borrow `v` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v = vec.new()
+  let h = spawn { 1 }
+  vec.push(mut v, h)
+  let _ = vec.filter(&v, fn(_) { True })
+}
+"#,
+        "cannot `clone`",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "a,b"
+  str.each_split(&s, ",", fn(p) {
+    str.push(mut s, p)
+  })
+}
+"#,
+        "cannot borrow `s` as `mut`",
+    );
+}
+
+#[test]
+fn option_result_combinators_and_map_update_asan() {
+    let src = r#"
+fn non_empty(s: String) -> Option(String) {
+  if str.is_empty(&s) { None } else { Some(s) }
+}
+
+fn parse_pos(s: String) -> Result(Int, String) {
+  let n = int.parse(&s)?
+  if n > 0 { Ok(n) } else { Err("non-positive:" <> s) }
+}
+
+pub fn main() -> Nil {
+  let cap_some = "cap_" <> "used"
+  let cap_none = "cap_" <> "dropped"
+  let o1: Option(String) = Some("hi_" <> "1")
+  let o2: Option(String) = None
+  let r_o1 = option.map(o1, fn(s) { s <> ":" <> cap_some })
+  let r_o2 = option.map(o2, fn(s) { s <> ":" <> cap_none })
+
+  let at1 = option.and_then(Some("ok_" <> "v"), fn(s) { non_empty(s) })
+  let at_drop = "unused_" <> "at"
+  let at2 = option.and_then(None, fn(s: String) {
+    let _ = at_drop
+    non_empty(s)
+  })
+
+  let oe_drop = "unused_" <> "oe"
+  let oe1 = option.or_else(Some("kept_" <> "1"), fn() { Some(oe_drop) })
+  let oe_used = "fb_" <> "2"
+  let oe2 = option.or_else(None, fn() { Some(oe_used) })
+
+  let uo_drop = "unused_" <> "uo"
+  let uo1 = option.unwrap_or_else(Some("val_" <> "1"), fn() { uo_drop })
+  let uo_used = "def_" <> "2"
+  let uo2 = option.unwrap_or_else(None, fn() { uo_used })
+
+  let ok1 = option.ok_or(Some("ok_" <> "a"), "unused_" <> "err")
+  let ok2: Result(String, String) = option.ok_or(None, "real_" <> "err")
+
+  let ok3_drop = "unused_" <> "lazy_err"
+  let ok3 = option.ok_or_else(Some("ok_" <> "b"), fn() { ok3_drop })
+  let ok4_used = "lazy_" <> "err"
+  let ok4: Result(String, String) = option.ok_or_else(None, fn() { ok4_used })
+
+  let rm_drop = "unused_" <> "rm"
+  let rm_in: Result(String, String) = Ok("r_" <> "1")
+  let rm1 = result.map(rm_in, fn(s) { s <> "!" })
+  let rm2: Result(String, String) = result.map(Err("bad_" <> "1"), fn(s: String) { s <> rm_drop })
+
+  let rme_drop = "unused_" <> "rme"
+  let rme1: Result(String, String) = result.map_err(Ok("ok_" <> "r"), fn(e: String) { e <> rme_drop })
+  let rme_used = "wrapped_" <> "err"
+  let rme2: Result(String, String) = result.map_err(Err("e1"), fn(e) { rme_used <> ":" <> e })
+
+  let ra_drop = "unused_" <> "ra"
+  let ra1 = result.and_then(Ok("42"), fn(s) { parse_pos(s) })
+  let ra2 = result.and_then(Err("init_" <> "err"), fn(s) {
+    let _ = ra_drop
+    parse_pos(s)
+  })
+
+  let ru_drop = "unused_" <> "ru"
+  let ru1 = result.unwrap_or_else(Ok("good_" <> "ok"), fn(e: String) { e <> ru_drop })
+  let ru_used = "recovered_" <> "ok"
+  let ru2 = result.unwrap_or_else(Err("fail"), fn(e) { ru_used <> ":" <> e })
+
+  let mut counts: Map(String, Int) = map.new()
+  let upd_miss = "unused_" <> "m"
+  map.update(mut counts, "apple_" <> "k", 1, fn(c) {
+    let _ = upd_miss
+    c + 1
+  })
+  map.update(mut counts, "apple_" <> "k", 99, fn(c) { c + 4 })
+
+  let mut buckets: Map(String, String) = map.new()
+  let b_miss = "unused_" <> "b"
+  map.update(mut buckets, "k1", "init_" <> "val", fn(old) { old <> b_miss })
+  let b_hit = "added_" <> "val"
+  map.update(mut buckets, "k1", "unused_" <> "def", fn(old) { old <> "+" <> b_hit })
+
+  io.println("{r_o1} {r_o2} {at1} {at2}")
+  io.println("{oe1} {oe2} {uo1} {uo2}")
+  io.println("{ok1} {ok2} {ok3} {ok4}")
+  io.println("{rm1} {rm2} {rme1} {rme2}")
+  io.println("{ra1} {ra2} {ru1} {ru2}")
+  io.println("{counts[&"apple_k"]} {buckets[&"k1"]}")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "opt_res_map_update.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "opt_res_map_update.elph");
+    assert_eq!(
+        out,
+        concat!(
+            "Some(\"hi_1:cap_used\") None Some(\"ok_v\") None\n",
+            "Some(\"kept_1\") Some(\"fb_2\") val_1 def_2\n",
+            "Ok(\"ok_a\") Err(\"real_err\") Ok(\"ok_b\") Err(\"lazy_err\")\n",
+            "Ok(\"r_1!\") Err(\"bad_1\") Ok(\"ok_r\") Err(\"wrapped_err:e1\")\n",
+            "Ok(42) Err(\"init_err\") good_ok recovered_ok:fail\n",
+            "5 init_val+added_val\n",
+        )
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(Float, Int) = map.new()
+  map.update(mut m, 1.5, 1, fn(v) { v + 1 })
+}
+"#,
+        "not hashable",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(String, Int) = map.new()
+  map.update(mut m, "k", 1, fn(v) {
+    let _ = map.len(&m)
+    v + 1
+  })
+}
+"#,
+        "cannot borrow `m` as `mut`",
     );
 }

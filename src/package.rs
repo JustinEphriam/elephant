@@ -22,36 +22,31 @@ pub struct LoadedPackageProgram {
 
 pub fn format_package_diagnostic(units: &[SourceUnit], diag: &Diagnostic) -> String {
     let mut shifted = diag.clone();
+    shifted.notes.clear();
     let unit = find_unit(units, diag.span.start);
     shifted.span = Span::new(
         diag.span.start.saturating_sub(unit.base_offset),
         diag.span.end.saturating_sub(unit.base_offset),
     );
-    if let Some((msg, nspan)) = &diag.note {
+    let mut extra_notes = Vec::new();
+    for (msg, nspan) in &diag.notes {
         let nunit = find_unit(units, nspan.start);
+        let local_span = Span::new(
+            nspan.start.saturating_sub(nunit.base_offset),
+            nspan.end.saturating_sub(nunit.base_offset),
+        );
         if nunit.base_offset == unit.base_offset {
-            shifted.note = Some((
-                msg.clone(),
-                Span::new(
-                    nspan.start.saturating_sub(nunit.base_offset),
-                    nspan.end.saturating_sub(nunit.base_offset),
-                ),
-            ));
+            shifted.notes.push((msg.clone(), local_span));
         } else {
-            let main_msg = format_diagnostic(&unit.source, &unit.filename, &Diagnostic {
-                message: shifted.message,
-                span: shifted.span,
-                note: None,
-            });
-            let note_diag = Diagnostic::new(msg.clone(), Span::new(
-                nspan.start.saturating_sub(nunit.base_offset),
-                nspan.end.saturating_sub(nunit.base_offset),
-            ));
-            let note_str = format_diagnostic(&nunit.source, &nunit.filename, &note_diag);
-            return format!("{}{}", main_msg, note_str);
+            extra_notes.push((nunit, msg.clone(), local_span));
         }
     }
-    format_diagnostic(&unit.source, &unit.filename, &shifted)
+    let mut out = format_diagnostic(&unit.source, &unit.filename, &shifted);
+    for (nunit, msg, local_span) in extra_notes {
+        let note_diag = Diagnostic::new(msg, local_span);
+        out.push_str(&format_diagnostic(&nunit.source, &nunit.filename, &note_diag));
+    }
+    out
 }
 
 fn find_unit(units: &[SourceUnit], offset: usize) -> &SourceUnit {

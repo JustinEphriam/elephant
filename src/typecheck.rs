@@ -602,6 +602,7 @@ pub fn typecheck_module(module: &Module) -> Result<TypedModule, Diagnostic> {
         spawn_frames: Vec::new(),
         closure_frames: Vec::new(),
         allow_once_closure_move: false,
+        str_lit_vars: HashSet::new(),
     };
 
     let mut typed_fns = Vec::new();
@@ -1152,6 +1153,143 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
+        "vec.each",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Nil),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::VecEach,
+        None,
+    );
+    add(
+        "vec.map",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        Type::Vec(Box::new(b())),
+        BuiltinFn::VecMap,
+        None,
+    );
+    add(
+        "vec.filter",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Bool),
+                },
+            ),
+        ],
+        vec_a(),
+        BuiltinFn::VecFilter,
+        None,
+    );
+    add(
+        "vec.fold",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (ParamMode::Owned, b()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, b()), (ParamMode::Ref, a())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        b(),
+        BuiltinFn::VecFold,
+        None,
+    );
+    add(
+        "vec.any",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Bool),
+                },
+            ),
+        ],
+        Type::Bool,
+        BuiltinFn::VecAny,
+        None,
+    );
+    add(
+        "vec.all",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Bool),
+                },
+            ),
+        ],
+        Type::Bool,
+        BuiltinFn::VecAll,
+        None,
+    );
+    add(
+        "vec.find",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Bool),
+                },
+            ),
+        ],
+        opt(a()),
+        BuiltinFn::VecFind,
+        None,
+    );
+    add(
+        "vec.find_index",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, slice_a()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, a())],
+                    ret: Box::new(Type::Bool),
+                },
+            ),
+        ],
+        opt(Type::Int),
+        BuiltinFn::VecFindIndex,
+        None,
+    );
+    add(
         "vec.as_slice",
         vec!["a"],
         vec![(ParamMode::Ref, vec_a())],
@@ -1333,6 +1471,25 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
+        "str.rfind_byte",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
+        opt(Type::Int),
+        BuiltinFn::StrRfindByte,
+        None,
+    );
+    add(
+        "str.rfind_sub",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
+        ],
+        opt(Type::Int),
+        BuiltinFn::StrRfindSub,
+        None,
+    );
+    add(
         "str.to_lower",
         vec![],
         vec![(ParamMode::Owned, Type::StrView)],
@@ -1370,6 +1527,41 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Owned, Type::StrView)],
         Type::Vec(Box::new(Type::String)),
         BuiltinFn::StrLines,
+        None,
+    );
+    add(
+        "str.each_split",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, Type::StrView)],
+                    ret: Box::new(Type::Nil),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::StrEachSplit,
+        None,
+    );
+    add(
+        "str.each_line",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, Type::StrView)],
+                    ret: Box::new(Type::Nil),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::StrEachLine,
         None,
     );
     add(
@@ -1562,6 +1754,8 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
 
     let ok_p = || Type::Param("ok".into());
     let err_p = || Type::Param("err".into());
+    let e_p = || Type::Param("e".into());
+    let e2_p = || Type::Param("e2".into());
     add(
         "option.is_some",
         vec!["a"],
@@ -1592,6 +1786,99 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Owned, opt(a())), (ParamMode::Owned, a())],
         a(),
         BuiltinFn::OptionUnwrapOr,
+        None,
+    );
+    add(
+        "option.map",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Owned, opt(a())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, a())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        opt(b()),
+        BuiltinFn::OptionMap,
+        None,
+    );
+    add(
+        "option.and_then",
+        vec!["a", "b"],
+        vec![
+            (ParamMode::Owned, opt(a())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, a())],
+                    ret: Box::new(opt(b())),
+                },
+            ),
+        ],
+        opt(b()),
+        BuiltinFn::OptionAndThen,
+        None,
+    );
+    add(
+        "option.or_else",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, opt(a())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![],
+                    ret: Box::new(opt(a())),
+                },
+            ),
+        ],
+        opt(a()),
+        BuiltinFn::OptionOrElse,
+        None,
+    );
+    add(
+        "option.unwrap_or_else",
+        vec!["a"],
+        vec![
+            (ParamMode::Owned, opt(a())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![],
+                    ret: Box::new(a()),
+                },
+            ),
+        ],
+        a(),
+        BuiltinFn::OptionUnwrapOrElse,
+        None,
+    );
+    add(
+        "option.ok_or",
+        vec!["a", "e"],
+        vec![(ParamMode::Owned, opt(a())), (ParamMode::Owned, e_p())],
+        res(a(), e_p()),
+        BuiltinFn::OptionOkOr,
+        None,
+    );
+    add(
+        "option.ok_or_else",
+        vec!["a", "e"],
+        vec![
+            (ParamMode::Owned, opt(a())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![],
+                    ret: Box::new(e_p()),
+                },
+            ),
+        ],
+        res(a(), e_p()),
+        BuiltinFn::OptionOkOrElse,
         None,
     );
     add(
@@ -1632,6 +1919,74 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Owned, res(ok_p(), err_p()))],
         opt(err_p()),
         BuiltinFn::ResultErr,
+        None,
+    );
+    add(
+        "result.map",
+        vec!["ok", "err", "b"],
+        vec![
+            (ParamMode::Owned, res(ok_p(), err_p())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, ok_p())],
+                    ret: Box::new(b()),
+                },
+            ),
+        ],
+        res(b(), err_p()),
+        BuiltinFn::ResultMap,
+        None,
+    );
+    add(
+        "result.map_err",
+        vec!["ok", "err", "e2"],
+        vec![
+            (ParamMode::Owned, res(ok_p(), err_p())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, err_p())],
+                    ret: Box::new(e2_p()),
+                },
+            ),
+        ],
+        res(ok_p(), e2_p()),
+        BuiltinFn::ResultMapErr,
+        None,
+    );
+    add(
+        "result.and_then",
+        vec!["ok", "err", "b"],
+        vec![
+            (ParamMode::Owned, res(ok_p(), err_p())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, ok_p())],
+                    ret: Box::new(res(b(), err_p())),
+                },
+            ),
+        ],
+        res(b(), err_p()),
+        BuiltinFn::ResultAndThen,
+        None,
+    );
+    add(
+        "result.unwrap_or_else",
+        vec!["ok", "err"],
+        vec![
+            (ParamMode::Owned, res(ok_p(), err_p())),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, err_p())],
+                    ret: Box::new(ok_p()),
+                },
+            ),
+        ],
+        ok_p(),
+        BuiltinFn::ResultUnwrapOrElse,
         None,
     );
 
@@ -1718,6 +2073,25 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Ref, map_kv())],
         vec_k(),
         BuiltinFn::MapKeys,
+        None,
+    );
+    add(
+        "map.update",
+        vec!["k", "v"],
+        vec![
+            (ParamMode::Mut, map_kv()),
+            (ParamMode::Owned, k()),
+            (ParamMode::Owned, v()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Owned, v())],
+                    ret: Box::new(v()),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::MapUpdate,
         None,
     );
 
@@ -2319,6 +2693,7 @@ struct Checker<'a> {
     spawn_frames: Vec<SpawnFrame>,
     closure_frames: Vec<ClosureFrame>,
     allow_once_closure_move: bool,
+    str_lit_vars: HashSet<VarId>,
 }
 
 impl<'a> Checker<'a> {
@@ -2411,6 +2786,9 @@ impl<'a> Checker<'a> {
                     ty: cur_info.ty.clone(),
                     mode: inner_mode,
                 };
+                if self.str_lit_vars.contains(&cur_info.id) {
+                    self.str_lit_vars.insert(inner_id);
+                }
                 self.spawn_frames[si].captures.push(cap);
                 self.spawn_frames[si]
                     .captured_map
@@ -2463,6 +2841,9 @@ impl<'a> Checker<'a> {
                     ty: cur_info.ty.clone(),
                     mode: inner_mode,
                 };
+                if self.str_lit_vars.contains(&cur_info.id) {
+                    self.str_lit_vars.insert(inner_id);
+                }
                 self.closure_frames[ci].captures.push(cap);
                 self.closure_frames[ci]
                     .captured_map
@@ -2613,6 +2994,7 @@ impl<'a> Checker<'a> {
         self.spawn_frames.clear();
         self.closure_frames.clear();
         self.allow_once_closure_move = false;
+        self.str_lit_vars.clear();
 
         self.current_ret_type = sig.ret_type.clone();
         self.push_scope();
@@ -2986,24 +3368,32 @@ impl<'a> Checker<'a> {
 
         let (typed_tail, ty) = if let Some(tail_expr) = tail {
             let te = self.check_expr(tail_expr)?;
-            let discard_bool = expected.is_some_and(|exp| {
-                matches!(self.unifier.resolve(exp), Type::Nil)
-                    && matches!(self.unifier.resolve(&te.ty), Type::Bool)
-                    && matches!(
-                        &te.kind,
-                        TypedExprKind::Call {
-                            callee: Callee::Builtin { .. },
-                            ..
-                        }
-                    )
-            });
-            if discard_bool {
-                typed_stmts.push(TypedStmt::Expr(te));
+            let is_nil_exp =
+                expected.is_some_and(|exp| matches!(self.unifier.resolve(exp), Type::Nil));
+            if is_nil_exp && self.is_discardable_bool_expr(&te) {
+                if matches!(
+                    &te.kind,
+                    TypedExprKind::Call {
+                        callee: Callee::Builtin { .. },
+                        ..
+                    }
+                ) {
+                    typed_stmts.push(TypedStmt::Expr(te));
+                    let ty = if stmts_diverge { Type::Never } else { Type::Nil };
+                    self.pop_scope();
+                    return Ok(TypedBlock {
+                        stmts: typed_stmts,
+                        tail: None,
+                        ty,
+                        span: block_span,
+                    });
+                }
+                let coerced = self.coerce_discardable_bool_to_nil(te);
                 let ty = if stmts_diverge { Type::Never } else { Type::Nil };
                 self.pop_scope();
                 return Ok(TypedBlock {
                     stmts: typed_stmts,
-                    tail: None,
+                    tail: Some(Box::new(coerced)),
                     ty,
                     span: block_span,
                 });
@@ -3043,11 +3433,21 @@ impl<'a> Checker<'a> {
                 value,
                 span,
             } => {
+                let is_plain_str_lit = matches!(value.kind, ExprKind::String(_));
                 let mut val = self.check_expr(value)?;
                 self.reject_raw_borrow_expr(&val)?;
                 if let Some(te) = ty {
                     let mut allowed = HashSet::new();
                     let ann = resolve_type_expr_in_fn(te, self.env, self.consts, &mut allowed)?;
+                    if ann == Type::StrView {
+                        if let TypedExprKind::String(s) = val.kind {
+                            val = TypedExpr {
+                                kind: TypedExprKind::StrViewLit(s),
+                                ty: Type::StrView,
+                                span: val.span,
+                            };
+                        }
+                    }
                     self.unifier.unify(&ann, &val.ty, *span)?;
                 }
                 val.ty = self.unifier.resolve(&val.ty);
@@ -3068,6 +3468,9 @@ impl<'a> Checker<'a> {
                 }
                 check_no_chan_of_thread(&val.ty, self.env, *span)?;
                 let id = self.fresh_var_id();
+                if !*mutable && is_plain_str_lit && val.ty == Type::String {
+                    self.str_lit_vars.insert(id);
+                }
                 self.insert_binding(
                     name.clone(),
                     BindingInfo {
@@ -4316,7 +4719,21 @@ impl<'a> Checker<'a> {
 
         let is_once_closure_callee = matches!(
             sig.builtin,
-            Some(BuiltinFn::MutexWith | BuiltinFn::MutexTryWith | BuiltinFn::ArenaScope)
+            Some(
+                BuiltinFn::MutexWith
+                    | BuiltinFn::MutexTryWith
+                    | BuiltinFn::ArenaScope
+                    | BuiltinFn::OptionMap
+                    | BuiltinFn::OptionAndThen
+                    | BuiltinFn::OptionOrElse
+                    | BuiltinFn::OptionUnwrapOrElse
+                    | BuiltinFn::OptionOkOrElse
+                    | BuiltinFn::ResultMap
+                    | BuiltinFn::ResultMapErr
+                    | BuiltinFn::ResultAndThen
+                    | BuiltinFn::ResultUnwrapOrElse
+                    | BuiltinFn::MapUpdate
+            )
         );
         let mut typed_args = Vec::new();
         for (arg_expr, (param_mode, param_ty_raw)) in args.iter().zip(sig.params.iter()) {
@@ -4451,6 +4868,7 @@ impl<'a> Checker<'a> {
                     | BuiltinFn::MapLen
                     | BuiltinFn::MapIsEmpty
                     | BuiltinFn::MapKeys
+                    | BuiltinFn::MapUpdate
             )
         ) {
             if let Some(kty) = inst_vars.first() {
@@ -4463,6 +4881,8 @@ impl<'a> Checker<'a> {
                 BuiltinFn::Clone
                     | BuiltinFn::PoolGetClone
                     | BuiltinFn::VecGetClone
+                    | BuiltinFn::VecFilter
+                    | BuiltinFn::VecFind
                     | BuiltinFn::MutexGetClone
                     | BuiltinFn::SliceGetClone
                     | BuiltinFn::SliceToVec
@@ -4914,8 +5334,8 @@ impl<'a> Checker<'a> {
                             });
                         }
                     }
-                    if let Some((_, name, mode, path)) = extract_typed_place(&expr_t) {
-                        if mode == ParamMode::Owned {
+                    if let Some((id, name, mode, path)) = extract_typed_place(&expr_t) {
+                        if mode == ParamMode::Owned && !(path.is_empty() && self.str_lit_vars.contains(&id)) {
                             let hint = if path.is_empty() {
                                 format!(
                                     "cannot pass owned variable `{}` to `StrView` parameter without `&` (write `&{}`)",
@@ -5829,13 +6249,25 @@ impl<'a> Checker<'a> {
 
         if let Some(eb) = else_branch {
             let res_ty = self.unifier.fresh_var();
-            let then_t = self.check_block(then_branch, None)?;
+            let mut then_t = self.check_block(then_branch, None)?;
             if let Some(tail) = &then_t.tail {
                 self.reject_raw_borrow_expr(tail)?;
             }
-            self.unifier.unify(&res_ty, &then_t.ty, then_t.span)?;
-            let else_t = self.check_expr(eb)?;
+            let mut else_t = self.check_expr(eb)?;
             self.reject_raw_borrow_expr(&else_t)?;
+            let then_ty = self.unifier.resolve(&then_t.ty);
+            let else_ty = self.unifier.resolve(&else_t.ty);
+            if matches!(then_ty, Type::Nil) && self.is_discardable_bool_expr(&else_t) {
+                else_t = self.coerce_discardable_bool_to_nil(else_t);
+            } else if matches!(else_ty, Type::Nil)
+                && then_t
+                    .tail
+                    .as_deref()
+                    .is_some_and(|t| self.is_discardable_bool_expr(t))
+            {
+                then_t = self.coerce_discardable_bool_block_to_nil(then_t);
+            }
+            self.unifier.unify(&res_ty, &then_t.ty, then_t.span)?;
             self.unifier.unify(&res_ty, &else_t.ty, else_t.span)?;
             let final_ty = if typed_block_diverges(&then_t) && typed_expr_diverges(&else_t) {
                 Type::Never
@@ -5921,13 +6353,48 @@ impl<'a> Checker<'a> {
             let typed_pat = self.check_pattern(&arm.pattern, &scrut_t.ty, scrut_borrowed)?;
             let body_t = self.check_expr(&arm.body)?;
             self.reject_raw_borrow_expr(&body_t)?;
-            self.unifier.unify(&result_ty, &body_t.ty, body_t.span)?;
             self.pop_scope();
             typed_arms.push(TypedCaseArm {
                 pattern: typed_pat,
                 body: body_t,
                 span: arm.span,
             });
+        }
+
+        let mut any_nil = false;
+        let mut all_nil_or_discard = true;
+        for arm in &typed_arms {
+            if typed_expr_diverges(&arm.body) {
+                continue;
+            }
+            let rty = self.unifier.resolve(&arm.body.ty);
+            if matches!(rty, Type::Nil) {
+                any_nil = true;
+            } else if !self.is_discardable_bool_expr(&arm.body) {
+                all_nil_or_discard = false;
+                break;
+            }
+        }
+        if any_nil && all_nil_or_discard {
+            for arm in &mut typed_arms {
+                if !typed_expr_diverges(&arm.body)
+                    && matches!(self.unifier.resolve(&arm.body.ty), Type::Bool)
+                {
+                    let old_body = std::mem::replace(
+                        &mut arm.body,
+                        TypedExpr {
+                            kind: TypedExprKind::Nil,
+                            ty: Type::Nil,
+                            span: arm.span,
+                        },
+                    );
+                    arm.body = self.coerce_discardable_bool_to_nil(old_body);
+                }
+            }
+        }
+
+        for arm in &typed_arms {
+            self.unifier.unify(&result_ty, &arm.body.ty, arm.body.span)?;
         }
 
         self.check_exhaustiveness(&scrut_t.ty, &typed_arms, span)?;
@@ -7255,6 +7722,151 @@ fn typed_block_diverges(block: &TypedBlock) -> bool {
         .tail
         .as_ref()
         .is_some_and(|t| typed_expr_diverges(t))
+}
+
+impl<'a> Checker<'a> {
+    fn is_discardable_bool_expr(&mut self, expr: &TypedExpr) -> bool {
+        if !matches!(self.unifier.resolve(&expr.ty), Type::Bool) {
+            return false;
+        }
+        match &expr.kind {
+            TypedExprKind::Call {
+                callee: Callee::Builtin { .. },
+                ..
+            } => true,
+            TypedExprKind::Block(b) => b
+                .tail
+                .as_deref()
+                .is_some_and(|t| self.is_discardable_bool_expr(t)),
+            TypedExprKind::If {
+                then_branch,
+                else_branch: Some(eb),
+                ..
+            } => {
+                let then_ok = typed_block_diverges(then_branch)
+                    || matches!(self.unifier.resolve(&then_branch.ty), Type::Nil)
+                    || then_branch
+                        .tail
+                        .as_deref()
+                        .is_some_and(|t| self.is_discardable_bool_expr(t));
+                let else_ok = typed_expr_diverges(eb)
+                    || matches!(self.unifier.resolve(&eb.ty), Type::Nil)
+                    || self.is_discardable_bool_expr(eb);
+                then_ok && else_ok
+            }
+            TypedExprKind::Case { arms, .. } => arms.iter().all(|a| {
+                typed_expr_diverges(&a.body)
+                    || matches!(self.unifier.resolve(&a.body.ty), Type::Nil)
+                    || self.is_discardable_bool_expr(&a.body)
+            }),
+            _ => false,
+        }
+    }
+
+    fn coerce_discardable_bool_block_to_nil(&mut self, mut block: TypedBlock) -> TypedBlock {
+        if let Some(tail) = block.tail.take() {
+            if matches!(
+                &tail.kind,
+                TypedExprKind::Call {
+                    callee: Callee::Builtin { .. },
+                    ..
+                }
+            ) {
+                block.stmts.push(TypedStmt::Expr(*tail));
+            } else {
+                block.tail = Some(Box::new(self.coerce_discardable_bool_to_nil(*tail)));
+            }
+        }
+        block.ty = if typed_block_diverges(&block) {
+            Type::Never
+        } else {
+            Type::Nil
+        };
+        block
+    }
+
+    fn coerce_discardable_bool_to_nil(&mut self, expr: TypedExpr) -> TypedExpr {
+        let span = expr.span;
+        match expr.kind {
+            TypedExprKind::Call { .. } => TypedExpr {
+                kind: TypedExprKind::Block(TypedBlock {
+                    stmts: vec![TypedStmt::Expr(expr)],
+                    tail: None,
+                    ty: Type::Nil,
+                    span,
+                }),
+                ty: Type::Nil,
+                span,
+            },
+            TypedExprKind::Block(b) => {
+                let nb = self.coerce_discardable_bool_block_to_nil(b);
+                let ty = nb.ty.clone();
+                TypedExpr {
+                    kind: TypedExprKind::Block(nb),
+                    ty,
+                    span,
+                }
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let nt = if matches!(self.unifier.resolve(&then_branch.ty), Type::Bool) {
+                    self.coerce_discardable_bool_block_to_nil(then_branch)
+                } else {
+                    then_branch
+                };
+                let ne = else_branch.map(|eb| {
+                    if matches!(self.unifier.resolve(&eb.ty), Type::Bool) {
+                        Box::new(self.coerce_discardable_bool_to_nil(*eb))
+                    } else {
+                        eb
+                    }
+                });
+                TypedExpr {
+                    kind: TypedExprKind::If {
+                        cond,
+                        then_branch: nt,
+                        else_branch: ne,
+                    },
+                    ty: Type::Nil,
+                    span,
+                }
+            }
+            TypedExprKind::Case {
+                scrutinee,
+                scrutinee_borrowed,
+                scrutinee_var,
+                arms,
+            } => {
+                let narms = arms
+                    .into_iter()
+                    .map(|mut a| {
+                        if matches!(self.unifier.resolve(&a.body.ty), Type::Bool) {
+                            a.body = self.coerce_discardable_bool_to_nil(a.body);
+                        }
+                        a
+                    })
+                    .collect();
+                TypedExpr {
+                    kind: TypedExprKind::Case {
+                        scrutinee,
+                        scrutinee_borrowed,
+                        scrutinee_var,
+                        arms: narms,
+                    },
+                    ty: Type::Nil,
+                    span,
+                }
+            }
+            other => TypedExpr {
+                kind: other,
+                ty: expr.ty,
+                span,
+            },
+        }
+    }
 }
 
 fn remap_typed_pattern_vars(

@@ -904,6 +904,28 @@ static inline int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, in
     return -1;
 }
 
+static inline int64_t el_str_view_rfind_byte_raw(ElStrView v, int64_t byte) {
+    if (!v.data || v.len <= 0) return -1;
+    unsigned char target = (unsigned char)(byte & 0xFF);
+    for (int64_t i = v.len - 1; i >= 0; i--) {
+        if ((unsigned char)v.data[i] == target) return i;
+    }
+    return -1;
+}
+
+static inline int64_t el_str_view_rfind_sub_raw(ElStrView v, ElStrView needle) {
+    if (needle.len == 0) return v.len;
+    if (!v.data || !needle.data || needle.len > v.len) return -1;
+    unsigned char first = (unsigned char)needle.data[0];
+    for (int64_t i = v.len - needle.len; i >= 0; i--) {
+        if ((unsigned char)v.data[i] == first
+            && (needle.len == 1 || memcmp(v.data + i + 1, needle.data + 1, (size_t)(needle.len - 1)) == 0)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static inline ElString el_str_view_to_lower(ElStrView v) {
     size_t len = v.len > 0 ? (size_t)v.len : 0;
     char* buf = (char*)malloc(len + 1);

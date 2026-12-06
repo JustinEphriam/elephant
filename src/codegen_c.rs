@@ -3301,6 +3301,16 @@ impl<'a> Codegen<'a> {
                 "static inline El_Option__Int el_rt_str_find_sub(ElStrView v, ElStrView needle, int64_t from) {{\n    int64_t pos = el_str_view_find_sub_raw(v, needle, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
             )
             .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Option__Int el_rt_str_rfind_byte(ElStrView v, int64_t byte) {{\n    int64_t pos = el_str_view_rfind_byte_raw(v, byte);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Option__Int el_rt_str_rfind_sub(ElStrView v, ElStrView needle) {{\n    int64_t pos = el_str_view_rfind_sub_raw(v, needle);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}"
+            )
+            .unwrap();
         }
         if self.has_result(&Type::Int, &Type::String) {
             writeln!(
@@ -5500,6 +5510,27 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_drop_uncalled_closure(
+        &self,
+        arg: &CheckedCallArg,
+        fp_var: &str,
+        buf: &mut String,
+        depth: usize,
+    ) {
+        if let CheckedExprKind::Closure {
+            mono_id, captures, ..
+        } = &arg.expr.kind
+        {
+            if captures
+                .iter()
+                .any(|c| c.capture_mode == ClosureCaptureMode::Move)
+            {
+                Self::indent(buf, depth);
+                writeln!(buf, "el_clos_{}_drop_uncalled({}.env);", mono_id, fp_var).unwrap();
+            }
+        }
+    }
+
     fn emit_call(
         &mut self,
         callee: &Callee,
@@ -5738,6 +5769,266 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
                     c_args.join(", ")
                 ),
+                BuiltinFn::VecEach => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Nil),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}.call({}.env, &{}.data[{}]);", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
+                BuiltinFn::VecMap => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    let vname = c_type_name(&Type::Vec(Box::new(type_args[1].clone())));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {}_with_capacity({}.len);", vname, out, vname, sl).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{}_push(&{}, {}.call({}.env, &{}.data[{}]));",
+                        vname, out, fp, fp, sl, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::VecFilter => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Bool),
+                    });
+                    let vname = c_type_name(&Type::Vec(Box::new(type_args[0].clone())));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {}_new();", vname, out, vname).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}.call({}.env, &{}.data[{}])) {{", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "{}_push(&{}, {});",
+                        vname,
+                        out,
+                        self.c_clone_expr(&type_args[0], &format!("&{}.data[{}]", sl, idx))
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::VecFold => {
+                    let sl = self.fresh_tmp();
+                    let acc = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let bname = c_type_name(&type_args[1]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![
+                            (ParamMode::Owned, type_args[1].clone()),
+                            (ParamMode::Ref, type_args[0].clone()),
+                        ],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", bname, acc, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[2]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = {}.call({}.env, {}, &{}.data[{}]);",
+                        acc, fp, fp, acc, sl, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    acc
+                }
+                BuiltinFn::VecAny => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Bool),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool {} = false;", out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}.call({}.env, &{}.data[{}])) {{", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{} = true;", out).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::VecAll => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Bool),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool {} = true;", out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if (!{}.call({}.env, &{}.data[{}])) {{", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{} = false;", out).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::VecFind => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Bool),
+                    });
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = ({}){{ .tag = 1 }};", opt_name, out, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}.call({}.env, &{}.data[{}])) {{", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        out,
+                        opt_name,
+                        self.c_clone_expr(&type_args[0], &format!("&{}.data[{}]", sl, idx))
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::VecFindIndex => {
+                    let sl = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, type_args[0].clone())],
+                        ret: Box::new(Type::Bool),
+                    });
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![Type::Int],
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = ({}){{ .tag = 1 }};", opt_name, out, opt_name).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}.call({}.env, &{}.data[{}])) {{", fp, fp, sl, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        out, opt_name, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
                 BuiltinFn::VecAsSlice => {
                     let vp = self.fresh_tmp();
                     let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
@@ -5852,10 +6143,127 @@ impl<'a> Codegen<'a> {
                     "el_rt_str_find_sub({}, {}, {})",
                     c_args[0], c_args[1], c_args[2]
                 ),
+                BuiltinFn::StrRfindByte => format!(
+                    "el_rt_str_rfind_byte({}, {})",
+                    c_args[0], c_args[1]
+                ),
+                BuiltinFn::StrRfindSub => format!(
+                    "el_rt_str_rfind_sub({}, {})",
+                    c_args[0], c_args[1]
+                ),
                 BuiltinFn::StrCmp => format!("el_str_view_cmp({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::StrTrim => format!("el_str_view_trim({})", c_args[0]),
                 BuiltinFn::StrSplit => format!("el_rt_str_split({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::StrLines => format!("el_rt_str_lines({})", c_args[0]),
+                BuiltinFn::StrEachSplit => {
+                    let sv = self.fresh_tmp();
+                    let sepv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let pos = self.fresh_tmp();
+                    let hit = self.fresh_tmp();
+                    let part = self.fresh_tmp();
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, Type::StrView)],
+                        ret: Box::new(Type::Nil),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElStrView {} = {};", sv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElStrView {} = {};", sepv, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[2]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.len == 0) {{", sepv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}.call({}.env, {});", fp, fp, sv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "int64_t {} = 0;", pos).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "while (true) {{").unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "int64_t {} = el_str_view_find_sub_raw({}, {}, {});", hit, sv, sepv, pos).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "if ({} < 0) {{", hit).unwrap();
+                    Self::indent(buf, depth + 3);
+                    writeln!(
+                        buf,
+                        "ElStrView {} = {{ ({}.data && {} < {}.len) ? ({}.data + {}) : NULL, {}.len - {} }};",
+                        part, sv, pos, sv, sv, pos, sv, pos
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 3);
+                    writeln!(buf, "{}.call({}.env, {});", fp, fp, part).unwrap();
+                    Self::indent(buf, depth + 3);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "ElStrView {} = {{ ({}.data && {} > {}) ? ({}.data + {}) : NULL, {} - {} }};",
+                        part, sv, hit, pos, sv, pos, hit, pos
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{}.call({}.env, {});", fp, fp, part).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{} = {} + {}.len;", pos, hit, sepv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
+                BuiltinFn::StrEachLine => {
+                    let sv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let pos = self.fresh_tmp();
+                    let hit = self.fresh_tmp();
+                    let end = self.fresh_tmp();
+                    let tend = self.fresh_tmp();
+                    let line = self.fresh_tmp();
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, Type::StrView)],
+                        ret: Box::new(Type::Nil),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "ElStrView {} = {};", sv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "int64_t {} = 0;", pos).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "while ({} < {}.len) {{", pos, sv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "int64_t {} = el_str_view_find_byte_raw({}, '\\n', {});", hit, sv, pos).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "int64_t {} = {} >= 0 ? {} : {}.len;", end, hit, hit, sv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "int64_t {} = ({} > {} && {}.data[{} - 1] == '\\r') ? ({} - 1) : {};",
+                        tend, end, pos, sv, end, end, end
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "ElStrView {} = {{ {} > {} ? ({}.data + {}) : NULL, {} - {} }};",
+                        line, tend, pos, sv, pos, tend, pos
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}.call({}.env, {});", fp, fp, line).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({} < 0) break;", hit).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {} + 1;", pos, hit).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
                 BuiltinFn::StrToLower => format!("el_str_view_to_lower({})", c_args[0]),
                 BuiltinFn::StrWithCapacity => format!("el_string_with_capacity({})", c_args[0]),
                 BuiltinFn::StrAsView => format!("el_str_as_view({})", c_args[0]),
@@ -5943,6 +6351,247 @@ impl<'a> Codegen<'a> {
                     Self::indent(buf, depth);
                     writeln!(buf, "}}").unwrap();
                     res
+                }
+                BuiltinFn::OptionMap => {
+                    let ov = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let r = self.fresh_tmp();
+                    let opt_in = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let opt_out = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[1].clone()],
+                    });
+                    let bname = c_type_name(&type_args[1]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[0].clone())],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_in, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_out, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} {} = {}.call({}.env, {}.data.v0.f0);", bname, r, fp, fp, ov).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        out, opt_out, r
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", out, opt_out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::OptionAndThen => {
+                    let ov = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let opt_in = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let opt_out_ty = Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[1].clone()],
+                    };
+                    let opt_out = c_type_name(&opt_out_ty);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[0].clone())],
+                        ret: Box::new(opt_out_ty),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_in, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_out, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.call({}.env, {}.data.v0.f0);", out, fp, fp, ov).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({}){{ .tag = 1 }};", out, opt_out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::OptionOrElse => {
+                    let ov = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let opt_ty = Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    };
+                    let opt_name = c_type_name(&opt_ty);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![],
+                        ret: Box::new(opt_ty),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_name, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", opt_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {};", out, ov).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.call({}.env);", out, fp, fp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::OptionUnwrapOrElse => {
+                    let ov = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let tname = c_type_name(&type_args[0]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![],
+                        ret: Box::new(type_args[0].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_name, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", tname, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.data.v0.f0;", out, ov).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.call({}.env);", out, fp, fp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::OptionOkOr => {
+                    let ov = self.fresh_tmp();
+                    let ev = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let ename = c_type_name(&type_args[1]);
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_name, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", ename, ev, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", res_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    if !self.prog.env.is_copy(&type_args[1]) {
+                        let de = self.c_drop_stmt(&type_args[1], &format!("&{}", ev));
+                        if !de.is_empty() {
+                            Self::indent(buf, depth + 1);
+                            writeln!(buf, "{};", de).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {}.data.v0.f0 }} }} }};",
+                        out, res_name, ov
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {} }} }} }};",
+                        out, res_name, ev
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::OptionOkOrElse => {
+                    let ov = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let er = self.fresh_tmp();
+                    let opt_name = c_type_name(&Type::Adt {
+                        name: "Option".into(),
+                        args: vec![type_args[0].clone()],
+                    });
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let ename = c_type_name(&type_args[1]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![],
+                        ret: Box::new(type_args[1].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", opt_name, ov, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", res_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", ov).unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {}.data.v0.f0 }} }} }};",
+                        out, res_name, ov
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} {} = {}.call({}.env);", ename, er, fp, fp).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {} }} }} }};",
+                        out, res_name, er
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
                 }
                 BuiltinFn::ResultIsOk => format!("(({})->tag == 0)", c_args[0]),
                 BuiltinFn::ResultIsErr => format!("(({})->tag == 1)", c_args[0]),
@@ -6065,6 +6714,177 @@ impl<'a> Codegen<'a> {
                     writeln!(buf, "}}").unwrap();
                     out
                 }
+                BuiltinFn::ResultMap => {
+                    let rv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let r = self.fresh_tmp();
+                    let res_in = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let res_out = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[2].clone(), type_args[1].clone()],
+                    });
+                    let bname = c_type_name(&type_args[2]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[0].clone())],
+                        ret: Box::new(type_args[2].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_in, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", res_out, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} {} = {}.call({}.env, {}.data.v0.f0);", bname, r, fp, fp, rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {} }} }} }};",
+                        out, res_out, r
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {}.data.v1.f0 }} }} }};",
+                        out, res_out, rv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::ResultMapErr => {
+                    let rv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let er = self.fresh_tmp();
+                    let res_in = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let res_out = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[2].clone()],
+                    });
+                    let e2name = c_type_name(&type_args[2]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[1].clone())],
+                        ret: Box::new(type_args[2].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_in, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", res_out, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {}.data.v0.f0 }} }} }};",
+                        out, res_out, rv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} {} = {}.call({}.env, {}.data.v1.f0);", e2name, er, fp, fp, rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {} }} }} }};",
+                        out, res_out, er
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::ResultAndThen => {
+                    let rv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let res_in = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let res_out_ty = Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[2].clone(), type_args[1].clone()],
+                    };
+                    let res_out = c_type_name(&res_out_ty);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[0].clone())],
+                        ret: Box::new(res_out_ty),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_in, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", res_out, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.call({}.env, {}.data.v0.f0);", out, fp, fp, rv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "{} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {}.data.v1.f0 }} }} }};",
+                        out, res_out, rv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
+                BuiltinFn::ResultUnwrapOrElse => {
+                    let rv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let out = self.fresh_tmp();
+                    let res_name = c_type_name(&Type::Adt {
+                        name: "Result".into(),
+                        args: vec![type_args[0].clone(), type_args[1].clone()],
+                    });
+                    let ok_name = c_type_name(&type_args[0]);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, type_args[1].clone())],
+                        ret: Box::new(type_args[0].clone()),
+                    });
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", res_name, rv, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {};", ok_name, out).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.tag == 0) {{", rv).unwrap();
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.data.v0.f0;", out, rv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}} else {{").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = {}.call({}.env, {}.data.v1.f0);", out, fp, fp, rv).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    out
+                }
                 BuiltinFn::MapNew => format!(
                     "{}_new()",
                     c_type_name(&Type::Map(
@@ -6152,6 +6972,146 @@ impl<'a> Codegen<'a> {
                     )),
                     c_args.join(", ")
                 ),
+                BuiltinFn::MapUpdate => {
+                    let kty = &type_args[0];
+                    let vty = &type_args[1];
+                    let mname = c_type_name(&Type::Map(
+                        Box::new(kty.clone()),
+                        Box::new(vty.clone()),
+                    ));
+                    let ck = c_type_name(kty);
+                    let cv = c_type_name(vty);
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Owned, vty.clone())],
+                        ret: Box::new(vty.clone()),
+                    });
+                    let mp = self.fresh_tmp();
+                    let kv = self.fresh_tmp();
+                    let defv = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let ncap = self.fresh_tmp();
+                    let mask = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let first_tomb = self.fresh_tmp();
+                    let found = self.fresh_tmp();
+                    let oldv = self.fresh_tmp();
+                    let slot = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", mname, mp, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", ck, kv, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", cv, defv, c_args[2]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[3]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "if ({}->cap == 0 || ({}->filled + 1) * 4 >= {}->cap * 3) {{",
+                        mp, mp, mp
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "size_t {} = {}->cap == 0 ? 8 : (({}->len + 1) * 4 >= {}->cap * 3 ? {}->cap * 2 : {}->cap);",
+                        ncap, mp, mp, mp, mp, mp
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}_rehash({}, {});", mname, mp, ncap).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "size_t {} = {}->cap - 1;", mask, mp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "size_t {} = (size_t)({} & {});",
+                        idx,
+                        self.c_hash_expr(kty, &format!("&{}", kv)),
+                        mask
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "size_t {} = (size_t)-1;", first_tomb).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool {} = false;", found).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "while ({}->states[{}] != 0) {{", mp, idx).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "if ({}->states[{}] == 1 && {}) {{",
+                        mp,
+                        idx,
+                        self.c_eq_expr(kty, &format!("&{}->keys[{}]", mp, idx), &format!("&{}", kv))
+                    )
+                    .unwrap();
+                    if !self.prog.env.is_copy(kty) {
+                        let dk = self.c_drop_stmt(kty, &format!("&{}", kv));
+                        if !dk.is_empty() {
+                            Self::indent(buf, depth + 2);
+                            writeln!(buf, "{};", dk).unwrap();
+                        }
+                    }
+                    if !self.prog.env.is_copy(vty) {
+                        let dd = self.c_drop_stmt(vty, &format!("&{}", defv));
+                        if !dd.is_empty() {
+                            Self::indent(buf, depth + 2);
+                            writeln!(buf, "{};", dd).unwrap();
+                        }
+                    }
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{} {} = {}->vals[{}];", cv, oldv, mp, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "{}->vals[{}] = {}.call({}.env, {});",
+                        mp, idx, fp, fp, oldv
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "{} = true;", found).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(buf, "break;").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "if ({}->states[{}] == 2 && {} == (size_t)-1) {} = {};",
+                        mp, idx, first_tomb, first_tomb, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{} = ({} + 1) & {};", idx, idx, mask).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if (!{}) {{", found).unwrap();
+                    self.emit_drop_uncalled_closure(&args[3], &fp, buf, depth + 1);
+                    Self::indent(buf, depth + 1);
+                    writeln!(
+                        buf,
+                        "size_t {} = {} != (size_t)-1 ? {} : {};",
+                        slot, first_tomb, first_tomb, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}->states[{}] == 0) {}->filled++;", mp, slot, mp).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}->states[{}] = 1;", mp, slot).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}->keys[{}] = {};", mp, slot, kv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}->vals[{}] = {};", mp, slot, defv).unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}->len++;", mp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
                 BuiltinFn::PoolNew => format!(
                     "{}_new()",
                     c_type_name(&Type::Pool(Box::new(type_args[0].clone())))
@@ -6451,19 +7411,7 @@ impl<'a> Codegen<'a> {
                     .unwrap();
                     Self::indent(buf, depth);
                     writeln!(buf, "}} else {{").unwrap();
-                    if let CheckedExprKind::Closure {
-                        mono_id, captures, ..
-                    } = &args[1].expr.kind
-                    {
-                        if captures
-                            .iter()
-                            .any(|c| c.capture_mode == ClosureCaptureMode::Move)
-                        {
-                            Self::indent(buf, depth + 1);
-                            writeln!(buf, "el_clos_{}_drop_uncalled({}.env);", mono_id, fp)
-                                .unwrap();
-                        }
-                    }
+                    self.emit_drop_uncalled_closure(&args[1], &fp, buf, depth + 1);
                     Self::indent(buf, depth + 1);
                     writeln!(buf, "{} = ({}){{ .tag = 1 }};", res, opt_name).unwrap();
                     Self::indent(buf, depth);

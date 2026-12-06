@@ -518,7 +518,8 @@ fn validate_mono_expr(expr: &CheckedExpr, env: &TypeEnv) -> Result<(), Diagnosti
                     | BuiltinFn::MapGetClone
                     | BuiltinFn::MapRemove
                     | BuiltinFn::MapLen
-                    | BuiltinFn::MapKeys,
+                    | BuiltinFn::MapKeys
+                    | BuiltinFn::MapUpdate,
                 type_args,
             } = callee
             {
@@ -1118,6 +1119,117 @@ fn collect_from_expr(
                             collect_type(&sty, env, seen);
                         }
                     }
+                    if matches!(
+                        kind,
+                        BuiltinFn::VecEach
+                            | BuiltinFn::VecMap
+                            | BuiltinFn::VecFilter
+                            | BuiltinFn::VecFold
+                            | BuiltinFn::VecAny
+                            | BuiltinFn::VecAll
+                            | BuiltinFn::VecFind
+                            | BuiltinFn::VecFindIndex
+                    ) && !type_args.is_empty()
+                    {
+                        let a_ty = type_args[0].clone();
+                        collect_type(&Type::Slice(Box::new(a_ty.clone())), env, seen);
+                        match kind {
+                            BuiltinFn::VecEach => {
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(Type::Nil),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecMap if type_args.len() >= 2 => {
+                                let b_ty = type_args[1].clone();
+                                collect_type(&Type::Vec(Box::new(b_ty.clone())), env, seen);
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(b_ty),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecFilter => {
+                                collect_type(&Type::Vec(Box::new(a_ty.clone())), env, seen);
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(Type::Bool),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecFold if type_args.len() >= 2 => {
+                                let b_ty = type_args[1].clone();
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![
+                                            (ParamMode::Owned, b_ty.clone()),
+                                            (ParamMode::Ref, a_ty),
+                                        ],
+                                        ret: Box::new(b_ty),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecAny | BuiltinFn::VecAll => {
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(Type::Bool),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecFind => {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![a_ty.clone()],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(Type::Bool),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            BuiltinFn::VecFindIndex => {
+                                collect_type(
+                                    &Type::Adt {
+                                        name: "Option".into(),
+                                        args: vec![Type::Int],
+                                    },
+                                    env,
+                                    seen,
+                                );
+                                collect_type(
+                                    &Type::Fn {
+                                        params: vec![(ParamMode::Ref, a_ty)],
+                                        ret: Box::new(Type::Bool),
+                                    },
+                                    env,
+                                    seen,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     if matches!(kind, BuiltinFn::ArrAsSlice | BuiltinFn::ArrSlice)
                         && !type_args.is_empty()
                     {
@@ -1169,6 +1281,7 @@ fn collect_from_expr(
                             | BuiltinFn::MapLen
                             | BuiltinFn::MapIsEmpty
                             | BuiltinFn::MapKeys
+                            | BuiltinFn::MapUpdate
                     ) && type_args.len() >= 2
                     {
                         let mty = Type::Map(
@@ -1191,6 +1304,16 @@ fn collect_from_expr(
                         }
                         if matches!(kind, BuiltinFn::MapKeys) {
                             collect_type(&Type::Vec(Box::new(type_args[0].clone())), env, seen);
+                        }
+                        if matches!(kind, BuiltinFn::MapUpdate) {
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, type_args[1].clone())],
+                                    ret: Box::new(type_args[1].clone()),
+                                },
+                                env,
+                                seen,
+                            );
                         }
                     }
                     if matches!(
@@ -1318,7 +1441,21 @@ fn collect_from_expr(
                             };
                             collect_type(&fn_ty, env, seen);
                         }
-                        BuiltinFn::StrByteAt | BuiltinFn::StrFindByte | BuiltinFn::StrFindSub => {
+                        BuiltinFn::StrEachSplit | BuiltinFn::StrEachLine => {
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, Type::StrView)],
+                                    ret: Box::new(Type::Nil),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::StrByteAt
+                        | BuiltinFn::StrFindByte
+                        | BuiltinFn::StrFindSub
+                        | BuiltinFn::StrRfindByte
+                        | BuiltinFn::StrRfindSub => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Option".into(),
@@ -1359,6 +1496,79 @@ fn collect_from_expr(
                                 &Type::Adt {
                                     name: "Option".into(),
                                     args: vec![type_args[0].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionMap if type_args.len() >= 2 => {
+                            let a_ty = type_args[0].clone();
+                            let b_ty = type_args[1].clone();
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![a_ty.clone()] }, env, seen);
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![b_ty.clone()] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, a_ty)],
+                                    ret: Box::new(b_ty),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionAndThen if type_args.len() >= 2 => {
+                            let a_ty = type_args[0].clone();
+                            let b_ty = type_args[1].clone();
+                            let opt_b = Type::Adt { name: "Option".into(), args: vec![b_ty] };
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![a_ty.clone()] }, env, seen);
+                            collect_type(&opt_b, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, a_ty)],
+                                    ret: Box::new(opt_b),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionOrElse if !type_args.is_empty() => {
+                            let opt_a = Type::Adt { name: "Option".into(), args: vec![type_args[0].clone()] };
+                            collect_type(&opt_a, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![],
+                                    ret: Box::new(opt_a.clone()),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionUnwrapOrElse if !type_args.is_empty() => {
+                            let a_ty = type_args[0].clone();
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![a_ty.clone()] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![],
+                                    ret: Box::new(a_ty),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OptionOkOr if type_args.len() >= 2 => {
+                            let a_ty = type_args[0].clone();
+                            let e_ty = type_args[1].clone();
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![a_ty.clone()] }, env, seen);
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![a_ty, e_ty] }, env, seen);
+                        }
+                        BuiltinFn::OptionOkOrElse if type_args.len() >= 2 => {
+                            let a_ty = type_args[0].clone();
+                            let e_ty = type_args[1].clone();
+                            collect_type(&Type::Adt { name: "Option".into(), args: vec![a_ty.clone()] }, env, seen);
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![a_ty, e_ty.clone()] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![],
+                                    ret: Box::new(e_ty),
                                 },
                                 env,
                                 seen,
@@ -1409,6 +1619,65 @@ fn collect_from_expr(
                                 &Type::Adt {
                                     name: "Option".into(),
                                     args: vec![type_args[1].clone()],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultMap if type_args.len() >= 3 => {
+                            let ok_ty = type_args[0].clone();
+                            let err_ty = type_args[1].clone();
+                            let b_ty = type_args[2].clone();
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![ok_ty.clone(), err_ty.clone()] }, env, seen);
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![b_ty.clone(), err_ty] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, ok_ty)],
+                                    ret: Box::new(b_ty),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultMapErr if type_args.len() >= 3 => {
+                            let ok_ty = type_args[0].clone();
+                            let err_ty = type_args[1].clone();
+                            let e2_ty = type_args[2].clone();
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![ok_ty.clone(), err_ty.clone()] }, env, seen);
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![ok_ty, e2_ty.clone()] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, err_ty)],
+                                    ret: Box::new(e2_ty),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultAndThen if type_args.len() >= 3 => {
+                            let ok_ty = type_args[0].clone();
+                            let err_ty = type_args[1].clone();
+                            let b_ty = type_args[2].clone();
+                            let res_b = Type::Adt { name: "Result".into(), args: vec![b_ty, err_ty.clone()] };
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![ok_ty.clone(), err_ty] }, env, seen);
+                            collect_type(&res_b, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, ok_ty)],
+                                    ret: Box::new(res_b),
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::ResultUnwrapOrElse if type_args.len() >= 2 => {
+                            let ok_ty = type_args[0].clone();
+                            let err_ty = type_args[1].clone();
+                            collect_type(&Type::Adt { name: "Result".into(), args: vec![ok_ty.clone(), err_ty.clone()] }, env, seen);
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![(ParamMode::Owned, err_ty)],
+                                    ret: Box::new(ok_ty),
                                 },
                                 env,
                                 seen,

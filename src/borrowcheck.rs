@@ -338,6 +338,7 @@ struct VarState {
     mutable: bool,
     is_copy: bool,
     state: OwnershipState,
+    unreassigned_path: Option<(String, Span)>,
     frozen_depth: usize,
     for_frozen_depth: usize,
     scope_frozen_depth: usize,
@@ -436,15 +437,19 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn reassignment_error(&self, id: VarId, moved_at: Span, span: Span, what: &str) -> Diagnostic {
-        let name = self.vars[&id].name.clone();
-        Diagnostic::new(
+        let vs = &self.vars[&id];
+        let mut diag = Diagnostic::new(
             format!(
                 "`{}` is moved inside a loop but not reassigned before {}; assign a new value to `{}` on every path or borrow it instead",
-                name, what, name
+                vs.name, what, vs.name
             ),
             span,
         )
-        .with_note("value moved here", moved_at)
+        .with_note("value moved here", moved_at);
+        if let Some((path_msg, path_span)) = &vs.unreassigned_path {
+            diag = diag.with_note(path_msg.clone(), *path_span);
+        }
+        diag
     }
 
     fn finish_loop_frame(&mut self, body_diverges: bool, span: Span) -> Result<(), Diagnostic> {
@@ -459,11 +464,13 @@ impl<'a> BorrowChecker<'a> {
         for (id, _) in &frame.moved {
             if let Some(vs) = self.vars.get_mut(id) {
                 vs.state = OwnershipState::Owned;
+                vs.unreassigned_path = None;
             }
         }
         for (id, moved_at) in &frame.break_moved {
             if let Some(vs) = self.vars.get_mut(id) {
                 vs.state = OwnershipState::MaybeMoved(*moved_at);
+                vs.unreassigned_path = None;
             }
             self.drop_flag_vars.insert(*id);
         }
@@ -627,6 +634,7 @@ impl<'a> BorrowChecker<'a> {
                 mutable,
                 is_copy,
                 state,
+                unreassigned_path: None,
                 frozen_depth: 0,
                 for_frozen_depth: 0,
                 scope_frozen_depth: 0,
@@ -997,6 +1005,7 @@ impl<'a> BorrowChecker<'a> {
                             });
                         }
                         vs.state = OwnershipState::Owned;
+                        vs.unreassigned_path = None;
                     }
                 } else if !map_assign {
                     let final_ty = match checked_steps.last().unwrap() {
@@ -2226,7 +2235,8 @@ impl<'a> BorrowChecker<'a> {
         let base_vars = self.vars.clone();
 
         let mut arm_results = Vec::with_capacity(arms.len());
-        let mut post_states: Vec<Option<HashMap<VarId, VarState>>> = Vec::with_capacity(arms.len());
+        let mut post_states: Vec<(Option<HashMap<VarId, VarState>>, &str, Span)> =
+            Vec::with_capacity(arms.len());
 
         for arm in arms {
             self.vars = base_vars.clone();
@@ -2258,9 +2268,9 @@ impl<'a> BorrowChecker<'a> {
             };
 
             if diverged {
-                post_states.push(None);
+                post_states.push((None, "this `case` arm", arm.span));
             } else {
-                post_states.push(Some(self.vars.clone()));
+                post_states.push((Some(self.vars.clone()), "this `case` arm", arm.span));
             }
             arm_results.push(CheckedCaseArm {
                 pattern: cpat,
@@ -2304,7 +2314,7 @@ impl<'a> BorrowChecker<'a> {
             Some(self.vars.clone())
         };
 
-        let (else_c, post_else) = if let Some(eb) = else_branch {
+        let (else_c, post_else, else_label, else_span) = if let Some(eb) = else_branch {
             self.vars = base_vars.clone();
             let ec = self.check_expr_move(eb)?;
             let pe = if expr_diverges(&ec) {
@@ -2312,12 +2322,23 @@ impl<'a> BorrowChecker<'a> {
             } else {
                 Some(self.vars.clone())
             };
-            (Some(Box::new(ec)), pe)
+            (Some(Box::new(ec)), pe, "`else` branch", eb.span)
         } else {
-            (None, Some(base_vars.clone()))
+            (
+                None,
+                Some(base_vars.clone()),
+                "missing `else` branch (when condition is `False`)",
+                cond.span,
+            )
         };
 
-        self.merge_branch_states(base_vars, &[post_then, post_else]);
+        self.merge_branch_states(
+            base_vars,
+            &[
+                (post_then, "`if` branch", then_branch.span),
+                (post_else, else_label, else_span),
+            ],
+        );
 
         Ok(CheckedExprKind::If {
             cond: Box::new(cond_c),
@@ -2329,12 +2350,14 @@ impl<'a> BorrowChecker<'a> {
     fn merge_branch_states(
         &mut self,
         base_vars: HashMap<VarId, VarState>,
-        post_states: &[Option<HashMap<VarId, VarState>>],
+        post_states: &[(Option<HashMap<VarId, VarState>>, &str, Span)],
     ) {
         let tracked_outer_ids: Vec<VarId> = base_vars.keys().copied().collect();
         self.vars = base_vars;
-        let non_div: Vec<&HashMap<VarId, VarState>> =
-            post_states.iter().filter_map(|s| s.as_ref()).collect();
+        let non_div: Vec<(&HashMap<VarId, VarState>, &str, Span)> = post_states
+            .iter()
+            .filter_map(|(s, label, sp)| s.as_ref().map(|m| (m, *label, *sp)))
+            .collect();
 
         if non_div.is_empty() {
             return;
@@ -2343,8 +2366,9 @@ impl<'a> BorrowChecker<'a> {
             let mut any_owned = false;
             let mut any_moved_span: Option<Span> = None;
             let mut all_moved = true;
+            let mut first_unreassigned: Option<(String, Span)> = None;
 
-            for st_map in &non_div {
+            for (st_map, branch_label, branch_span) in &non_div {
                 if let Some(vs) = st_map.get(&id) {
                     match vs.state {
                         OwnershipState::Owned => {
@@ -2355,11 +2379,31 @@ impl<'a> BorrowChecker<'a> {
                             if any_moved_span.is_none() {
                                 any_moved_span = Some(sp);
                             }
+                            if first_unreassigned.is_none() {
+                                first_unreassigned = Some(
+                                    vs.unreassigned_path.clone().unwrap_or_else(|| {
+                                        (
+                                            format!("{} does not reassign `{}`", branch_label, vs.name),
+                                            *branch_span,
+                                        )
+                                    }),
+                                );
+                            }
                         }
                         OwnershipState::MaybeMoved(sp) => {
                             all_moved = false;
                             if any_moved_span.is_none() {
                                 any_moved_span = Some(sp);
+                            }
+                            if first_unreassigned.is_none() {
+                                first_unreassigned = Some(
+                                    vs.unreassigned_path.clone().unwrap_or_else(|| {
+                                        (
+                                            format!("{} does not reassign `{}`", branch_label, vs.name),
+                                            *branch_span,
+                                        )
+                                    }),
+                                );
                             }
                         }
                         OwnershipState::SharedBorrow | OwnershipState::MutBorrow => {
@@ -2373,15 +2417,20 @@ impl<'a> BorrowChecker<'a> {
                 if all_moved {
                     if let Some(sp) = any_moved_span {
                         vs.state = OwnershipState::Moved(sp);
+                        vs.unreassigned_path = first_unreassigned;
                     }
                 } else if any_owned && any_moved_span.is_some() {
                     vs.state = OwnershipState::MaybeMoved(any_moved_span.unwrap());
+                    vs.unreassigned_path = first_unreassigned;
                     self.drop_flag_vars.insert(id);
                 } else if let Some(sp) = any_moved_span {
                     if matches!(vs.state, OwnershipState::Owned | OwnershipState::MaybeMoved(_)) {
                         vs.state = OwnershipState::MaybeMoved(sp);
+                        vs.unreassigned_path = first_unreassigned;
                         self.drop_flag_vars.insert(id);
                     }
+                } else if matches!(vs.state, OwnershipState::Owned) {
+                    vs.unreassigned_path = None;
                 }
             }
         }

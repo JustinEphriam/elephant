@@ -6,20 +6,20 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 
 1. [x] **Inferred capability constraints for generics** — closes the `check` passes / `run` fails gap (details in section 1).
 2. [x] **String ordering and splitting** — `str.cmp`, `<`/`>` on strings, `str.split`, `str.lines`, `str.trim`; needed by the self-hosted lexer/parser.
-3. [ ] **Iterator-style combinators over closures** — `vec.each/map/filter/fold/any/all/find` (and `Option`/`Result` combinators); the main answer to "no references in structs" (details in section 1).
-4. [ ] **Pattern guide: keep references out of structs** — document cursor/handle structs, internal iteration, owned iterators, and `Handle`/`Arena` fields in SPEC (details in section 1).
-5. [ ] **`map.update` and string literal bindings as views** — removes double hashing and the `&text` papercut.
+3. [x] **Iterator-style combinators over closures** — `vec.each/map/filter/fold/any/all/find/find_index`, `str.each_split/each_line`, and `Option`/`Result` combinators; the main answer to "no references in structs" (details in section 1).
+4. [x] **Pattern guide: keep references out of structs** — document owning structs, cursor structs, internal iteration, owned iterators, and `Handle`/`Arena` fields in SPEC (details in section 1).
+5. [x] **`map.update` and string literal bindings as views** — removes double hashing and the `&text` papercut.
 6. [ ] **Better compiler diagnostics** — move/borrow note chains, fix suggestions, inferred types in "cannot infer" errors.
 7. [ ] **Escaping (owned) closures** — only if a concrete need appears; static dispatch via generics may suffice first.
 
-Follow-ups for next session (found while building the items above):
-- [ ] **String literals inside `{...}` interpolation** — `"{f(\"x\")}"` fails with "unterminated string literal"; the lexer should allow nested string literals in interpolation expressions.
-- [ ] **Reverse byte/substring search** — `str.rfind_byte` / `str.rfind_sub` (hand-written backward scans in `examples/ckw/walker.elph` `is_c_file`).
-- [ ] **Zero-allocation `split` / `lines` iteration** — closure-per-part form (for example `str.each_split`) once combinators land; current `str.split` / `str.lines` allocate a `Vec(String)`.
-- [ ] **Discardable `Bool` calls as `case` arm / `if`-`else` branch bodies** — current rule only applies where the block's expected type is `Nil`; arms and branches have no expected type.
-- [ ] **`&` required for `String` bindings passed to `StrView` params** — `str.cmp(a, b)` with `let a = "x"` errors "without `&`" (same as the "string literal bindings as views" item below).
-- [ ] **Simplify `examples/calc.elph`** — replace `mem.replace(mut lhs, Num(0))` in `parse_product` / `parse_sum` with the new move-then-reassign form, confirm identical output.
-- [ ] **Borrow-checker diagnostics for loop moves** — the new "moved inside a loop but not reassigned" errors should name the path that skips the reassignment (feeds the diagnostics item).
+Follow-ups from previous session (completed):
+- [x] **String literals inside `{...}` interpolation** — `"{f("x")}"` and `"{f(\"x\")}"` both lex and parse cleanly (with nested interpolations supported).
+- [x] **Reverse byte/substring search** — `str.rfind_byte` / `str.rfind_sub` (used in `examples/ckw/walker.elph` `is_c_file`).
+- [x] **Zero-allocation `split` / `lines` iteration** — `str.each_split` and `str.each_line` pass zero-copy `StrView` parts to a closure.
+- [x] **Discardable `Bool` calls as `case` arm / `if`-`else` branch bodies** — discardable `Bool` built-in results are coerced to `Nil` when paired with `Nil`/diverging arms/branches or inside `Nil`-expected blocks.
+- [x] **`&` required for `String` bindings passed to `StrView` params** — immutable string literal bindings (`let a = "x"`) coerce directly to `StrView` without `&`, and `let v: StrView = "x"` is supported.
+- [x] **Simplify `examples/calc.elph`** — replaced `mem.replace(mut lhs, Num(0))` in `parse_product` / `parse_sum` with move-then-reassign (`lhs = Bin(op, box.new(lhs), box.new(rhs))`).
+- [x] **Borrow-checker diagnostics for loop moves** — "moved inside a loop but not reassigned" errors now include a second note naming the `if` / `else` / `case` path that skips reassignment.
 
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
@@ -77,12 +77,12 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Move-type `Fn(a) -> b` owning a heap-allocated environment, dropped via RAII. Captures are by move (`Copy` values copied); capturing `&`/`mut` params, `StrView`, `Slice`, or other second-class values is a compile error. Calling takes `mut` access (optional consume-on-call `FnOnce`). Clonable only if all captures are clonable. Reuse `spawn` capture logic. Inline non-escaping closures stay unchanged and zero-alloc. Enables callbacks, stored comparators, and dictionary-passing without lifetimes.
 - [x] **Inferred capability constraints for generics (no `where` clauses)**
   - Generic bodies record the capabilities they need on type params (`Eq`, `Hash`, `Clone`, `Debug`) from `==`, `Map` keys, `clone`, etc., propagate them through generic calls (fixpoint for recursion), and check them at each call site in `record_call_checks`. Fixes `check` passing while `run` fails post-monomorphization (e.g. `Map` key `Float` inside a generic fn), and errors name the call site and reason (`Float is not hashable; required by keys, Map key at line 5`). Zero runtime cost; shown by hover/doc. Optional annotation only if a public API needs pinning.
-- [ ] **Keep references out of structs; ergonomic alternatives**
-  - Deliberately no lifetimes. Document and support the patterns instead: cursor/handle structs with data passed per call (`lexer.next(&src, mut cur)`), internal iteration (`vec.each`), owned consuming iterators, and `Arena*`/`Handle` fields.
-- [ ] **Iterator-style combinators over closures**
-  - `vec.map/filter/fold/any/all/find/each` and `|>`-friendly forms on `&Vec`/`Slice` using non-escaping closures; monomorphized and inlined so they compile to plain C loops (no allocation, no dynamic dispatch).
-- [ ] **`Option`/`Result` combinators**
-  - `option.map/unwrap_or/or_else/ok_or`, `result.map/map_err/unwrap_or`, `option.is_some` etc., monomorphized, complementing `?`.
+- [x] **Keep references out of structs; ergonomic alternatives**
+  - Deliberately no lifetimes. Documented in SPEC Section 10: owning structs + per-call borrows, cursor/handle structs (`lexer.next(&src, mut cur)`), internal iteration (`vec.each`), owned consuming iterators, and `Arena*`/`Handle` fields.
+- [x] **Iterator-style combinators over closures**
+  - `vec.each/map/filter/fold/any/all/find/find_index`, `str.each_split`, and `str.each_line` on `&Vec`/`Slice`/`StrView` using non-escaping closures; monomorphized and inlined as plain C loops (no allocation, no dynamic dispatch).
+- [x] **`Option`/`Result` combinators**
+  - `option.map/and_then/or_else/unwrap_or_else/ok_or/ok_or_else` and `result.map/map_err/and_then/unwrap_or_else`, monomorphized with one-shot move captures, complementing `?`.
 - [ ] **User-defined interfaces (only if needed)**
   - Static-dispatch `interface`/`impl` resolved at monomorphization; dynamic dispatch via records of escaping closures. Defer until inferred capabilities prove insufficient.
 - [ ] **Better compiler diagnostics**
@@ -103,10 +103,10 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Allow an unused trailing `Bool` result (`chan.send`, `map.has`-style status returns) without `let _ =`, while keeping `Result`/`Option` must-use. Consider a per-builtin must-use marker.
 - [x] **String ordering and splitting**
   - `str.cmp(a, b) -> Int`, `<`/`>` on `String`/`StrView` (lexicographic bytes) usable in `vec.sort_by`, plus `str.split`, `str.lines`, `str.trim` over `StrView` (second-class iteration without allocation where possible).
-- [ ] **`map.update` / entry-style API**
+- [x] **`map.update` / entry-style API**
   - Single-lookup read-modify-write (`map.update(mut m, key, default, fn(v) { v + 1 })`) to replace the `map.get` then `map.set` double hash.
-- [ ] **String literal bindings usable as views**
-  - Make `let text = "literal"` coerce to `StrView` at call sites without `&text` (or give literal bindings a view type), removing a recurring papercut.
+- [x] **String literal bindings usable as views**
+  - Immutable `let text = "literal"` bindings coerce to `StrView` at call sites without `&text`, and `let v: StrView = "literal"` is supported directly.
 - [ ] **Ergonomic `spawn` captures**
   - Shorten the `clone` boilerplate for `Chan`/`WaitGroup` captured by `spawn { ... }` (e.g. `spawn clone(ch, wg) { ... }` or implicit shared-handle cloning), and allow `spawn f(args)` as sugar for `spawn { f(args) }`.
 

@@ -23,7 +23,7 @@ impl Span {
 pub struct Diagnostic {
     pub message: String,
     pub span: Span,
-    pub note: Option<(String, Span)>,
+    pub notes: Vec<(String, Span)>,
 }
 
 impl Diagnostic {
@@ -31,12 +31,12 @@ impl Diagnostic {
         Self {
             message: message.into(),
             span,
-            note: None,
+            notes: Vec::new(),
         }
     }
 
     pub fn with_note(mut self, note: impl Into<String>, span: Span) -> Self {
-        self.note = Some((note.into(), span));
+        self.notes.push((note.into(), span));
         self
     }
 }
@@ -88,7 +88,7 @@ pub fn format_diagnostic(source: &str, filename: &str, diag: &Diagnostic) -> Str
     let carets = "^".repeat(caret_len);
     out.push_str(&format!("   {} | {}{}\n", pad, spaces, carets));
 
-    if let Some((note_msg, note_span)) = &diag.note {
+    for (note_msg, note_span) in &diag.notes {
         let (nline, ncol, nline_str) = line_col(source, note_span.start);
         let nline_num = nline.to_string();
         let npad = " ".repeat(nline_num.len());
