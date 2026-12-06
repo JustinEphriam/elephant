@@ -1,0 +1,287 @@
+import "../span"
+import "../ast"
+import "../types"
+import "../parser"
+
+fn eval_mod_consts(src: StrView) -> Result(Map(String, ConstEntry), span.Diagnostic) {
+  let mod_ast = parser.parse_source(src)?
+  let env = types.type_env_new()
+  let mut def_idx: Map(String, Int) = map.new()
+  let n = vec.len(&mod_ast.consts)
+  for i in 0..<n {
+    map.set(mut def_idx, clone(&mod_ast.consts[i].name), i)
+  }
+  let mut resolved: Map(String, ConstEntry) = map.new()
+  let mut visiting: Map(String, Nil) = map.new()
+  for c in &mod_ast.consts {
+    let _ = eval_const_by_name(&c.name, &mod_ast.consts, &def_idx, &env, mut visiting, mut resolved)?
+  }
+  Ok(resolved)
+}
+
+fn parse_first_fn_param_type(src: StrView) -> ast.TypeExpr {
+  case parser.parse_source(src) {
+    Ok(m) -> clone(&m.functions[0].params[0].ty)
+    Err(_) -> {
+      assert(False, "expected test fn to parse")
+      ast.TypeExpr(None, "Nil", vec.new(), None, None, span.span_default())
+    }
+  }
+}
+
+test "unifier chains occurs numeric vars and mismatch diagnostics" {
+  let mut u = unifier_new()
+  let v0 = unifier_fresh_var_with_origin(mut u, "let x", span.Span(0, 5))
+  let v1 = unifier_fresh_var(mut u)
+  let iv = unifier_fresh_int_var(mut u)
+  let fv = unifier_fresh_float_var(mut u)
+
+  assert(result.is_ok(&unifier_unify(mut u, &v0, &v1, span.Span(0, 1))))
+  assert(result.is_ok(&unifier_unify(mut u, &v1, &types.TyString, span.Span(0, 1))))
+  assert_eq(&unifier_resolve(mut u, &v0), &types.TyString)
+
+  assert(result.is_err(&unifier_unify(mut u, &iv, &fv, span.Span(0, 1))))
+  assert(result.is_err(&unifier_unify(mut u, &iv, &types.TyBool, span.Span(0, 1))))
+  assert(unifier_is_int_var(mut u, &iv))
+  assert(unifier_is_float_var(mut u, &fv))
+
+  let mut cycle_u = unifier_new()
+  let cv = unifier_fresh_var(mut cycle_u)
+  let vec_cv = types.TyVec(box.new(clone(&cv)))
+  case unifier_unify(mut cycle_u, &cv, &vec_cv, span.Span(1, 2)) {
+    Ok(_) -> assert(False, "expected infinite type error")
+    Err(d) -> assert(str.contains(&d.message, "infinite type"))
+  }
+
+  unifier_default_numeric_vars(mut u)
+  assert_eq(&unifier_resolve(mut u, &iv), &types.TyInt)
+  assert_eq(&unifier_resolve(mut u, &fv), &types.TyFloat)
+
+  assert(result.is_ok(&unifier_unify(mut u, &types.TyNever, &types.TyBool, span.Span(0, 1))))
+
+  let mut p_ref: Vec(types.FnParamType) = vec.new()
+  vec.push(mut p_ref, types.FnParamType(ast.ModeRef, types.TyInt))
+  let mut p_own: Vec(types.FnParamType) = vec.new()
+  vec.push(mut p_own, types.FnParamType(ast.ModeOwned, types.TyInt))
+  let fn1 = types.TyFn(p_ref, box.new(types.TyBool))
+  let fn2 = types.TyFn(p_own, box.new(types.TyBool))
+  assert(result.is_err(&unifier_unify(mut u, &fn1, &fn2, span.Span(0, 1))))
+
+  let arr4 = types.TyArray(box.new(types.TyU8), 4)
+  let arr5 = types.TyArray(box.new(types.TyU8), 5)
+  assert(result.is_err(&unifier_unify(mut u, &arr4, &arr5, span.Span(0, 1))))
+
+  let opt_u = unifier_fresh_var(mut u)
+  let mut args1: Vec(types.Type) = vec.new()
+  vec.push(mut args1, opt_u)
+  let mut args2: Vec(types.Type) = vec.new()
+  vec.push(mut args2, types.TyU16)
+  let o1 = types.TyAdt("Option", args1)
+  let o2 = types.TyAdt("Option", args2)
+  assert(result.is_ok(&unifier_unify(mut u, &o1, &o2, span.Span(0, 1))))
+  let resolved_o1 = unifier_resolve(mut u, &o1)
+  assert_eq(&types.type_display(&resolved_o1), &"Option(U16)")
+  assert_eq(first_unresolved_var(&types.TyMap(box.new(types.TyInt), box.new(types.TyVar(9)))), Some(9))
+  assert_eq(first_unresolved_var(&resolved_o1), None)
+
+  let d_num = type_mismatch_diag(&types.TyFloat, &types.TyInt, span.Span(0, 1))
+  assert(str.contains(&d_num.helps[0], "float(...)"))
+  let d_str = type_mismatch_diag(&types.TyString, &types.TyStrView, span.Span(0, 1))
+  assert(str.contains(&d_str.helps[0], "str.to_string"))
+  let d_opt = type_mismatch_diag(&o2, &types.TyU16, span.Span(0, 1))
+  assert(str.contains(&d_opt.helps[0], "Some(...)"))
+  let d_nil = type_mismatch_diag(&types.TyNil, &types.TyBool, span.Span(0, 1))
+  assert(str.contains(&d_nil.helps[0], "end the expression"))
+
+  assert(str.contains(&cap_help(&types.TyFloat, CapHash), "floating-point"))
+  assert(str.contains(&cap_help(&types.TyStrView, CapHash), "StrView"))
+  assert(is_reserved_type_name("Byte"))
+  assert(!is_reserved_type_name("MyType"))
+}
+
+test "const evaluation arithmetic bitwise casts and errors" {
+  let good_src = "const A = 10 + 5 * 2\nconst B: I8 = -128\nconst C: U8 = u8(257)\nconst D: I8 = i8(255)\nconst F: Float = float(42)\nconst G: Int = int(-3.9)\nconst S = \"hi \" <> \"world\"\nconst M = bit.or(bit.shl(1u8, 4), bit.and(0xFFu8, 0x0Fu8))\nconst N = bit.shr(-3, 1)\nconst I64_MIN: Int = -9223372036854775808\nconst U64_MAX: U64 = 18446744073709551615u64\n"
+  case eval_mod_consts(good_src) {
+    Err(d) -> assert(False, "unexpected error: {d.message}")
+    Ok(cs) -> {
+      case map.get_clone(&cs, &"A") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyInt)
+          assert_eq(v, ast.signed_pos(20u64))
+        }
+        _ -> assert(False, "expected A")
+      }
+      case map.get_clone(&cs, &"B") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyI8)
+          assert_eq(v, ast.signed_neg(128u64))
+        }
+        _ -> assert(False, "expected B")
+      }
+      case map.get_clone(&cs, &"C") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyU8)
+          assert_eq(v, ast.signed_pos(1u64))
+        }
+        _ -> assert(False, "expected C")
+      }
+      case map.get_clone(&cs, &"D") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyI8)
+          assert_eq(v, ast.signed_neg(1u64))
+        }
+        _ -> assert(False, "expected D")
+      }
+      case map.get_clone(&cs, &"F") {
+        Some(ConstEntry(ty, CvFloat(fv, _))) -> {
+          assert_eq(ty, types.TyFloat)
+          assert(fv > 41.9 && fv < 42.1)
+        }
+        _ -> assert(False, "expected F")
+      }
+      case map.get_clone(&cs, &"G") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyInt)
+          assert_eq(v, ast.signed_neg(3u64))
+        }
+        _ -> assert(False, "expected G")
+      }
+      case map.get_clone(&cs, &"S") {
+        Some(ConstEntry(ty, CvString(s))) -> {
+          assert_eq(ty, types.TyString)
+          assert_eq(&s, &"hi world")
+        }
+        _ -> assert(False, "expected S")
+      }
+      case map.get_clone(&cs, &"M") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyU8)
+          assert_eq(v, ast.signed_pos(31u64))
+        }
+        _ -> assert(False, "expected M")
+      }
+      case map.get_clone(&cs, &"N") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyInt)
+          assert_eq(v, ast.signed_neg(2u64))
+        }
+        _ -> assert(False, "expected N")
+      }
+      case map.get_clone(&cs, &"I64_MIN") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyInt)
+          assert_eq(v, ast.signed_neg(9223372036854775808u64))
+        }
+        _ -> assert(False, "expected I64_MIN")
+      }
+      case map.get_clone(&cs, &"U64_MAX") {
+        Some(ConstEntry(ty, CvInt(v, _))) -> {
+          assert_eq(ty, types.TyU64)
+          assert_eq(v, ast.signed_pos(18446744073709551615u64))
+        }
+        _ -> assert(False, "expected U64_MAX")
+      }
+    }
+  }
+
+  case eval_mod_consts("const A = B + 1\nconst B = A + 1\n") {
+    Ok(_) -> assert(False, "expected cyclic error")
+    Err(d) -> assert(str.contains(&d.message, "cyclic"))
+  }
+  case eval_mod_consts("const BAD: U8 = 256\n") {
+    Ok(_) -> assert(False, "expected range error")
+    Err(d) -> assert(str.contains(&d.message, "out of range"))
+  }
+  case eval_mod_consts("const Z = 10 / 0\n") {
+    Ok(_) -> assert(False, "expected div zero error")
+    Err(d) -> assert(str.contains(&d.message, "division by zero"))
+  }
+  case eval_mod_consts("const SH = bit.shl(1u8, 8)\n") {
+    Ok(_) -> assert(False, "expected shift range error")
+    Err(d) -> assert(str.contains(&d.message, "shift amount"))
+  }
+}
+
+test "type expression resolution and array lengths" {
+  let cs = case eval_mod_consts("const N = 4\nconst S = \"x\"\n") {
+    Ok(m) -> m
+    Err(_) -> map.new()
+  }
+  let env = types.type_env_new()
+  let mut allowed: Map(String, Nil) = map.new()
+  map.set(mut allowed, "t", Nil)
+
+  let te_arr = parse_first_fn_param_type("fn f(x: [Byte; N]) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_arr, &env, &cs, &allowed) {
+    Ok(ty) -> assert_eq(&types.type_display(&ty), &"[U8; 4]")
+    Err(d) -> assert(False, "unexpected error: {d.message}")
+  }
+
+  let te_fn = parse_first_fn_param_type("fn f(cb: fn(&String, mut t) -> Bool) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_fn, &env, &cs, &allowed) {
+    Ok(ty) -> assert_eq(&types.type_display(&ty), &"fn(&String, mut t) -> Bool")
+    Err(d) -> assert(False, "unexpected error: {d.message}")
+  }
+
+  let te_bad_map = parse_first_fn_param_type("fn f(m: Map(Float, Int)) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_bad_map, &env, &cs, &allowed) {
+    Ok(_) -> assert(False, "expected non-hashable Map key error")
+    Err(d) -> assert(str.contains(&d.message, "not hashable"))
+  }
+
+  let te_bad_vec = parse_first_fn_param_type("fn f(v: Vec(StrView)) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_bad_vec, &env, &cs, &allowed) {
+    Ok(_) -> assert(False, "expected view in Vec error")
+    Err(d) -> assert(str.contains(&d.message, "view type"))
+  }
+
+  assert(
+    result.is_err(
+      &resolve_array_len(&ast.ArrayLenInt(0), &cs, span.span_default()),
+    ),
+  )
+  assert(
+    result.is_err(
+      &resolve_array_len(&ast.ArrayLenConst(None, "S", span.span_default()), &cs, span.span_default()),
+    ),
+  )
+}
+
+test "builtin table count and signature spot checks" {
+  let mut fns: Map(String, FnSig) = map.new()
+  register_builtins(mut fns)
+  assert_eq(map.len(&fns), 249)
+
+  case map.get_clone(&fns, &"vec.get") {
+    Some(sig) -> {
+      assert_eq(sig.require_copy_param, Some(0))
+      assert_eq(vec.len(&sig.params), 2)
+      assert_eq(sig.params[0].mode, ast.ModeRef)
+    }
+    None -> assert(False, "missing vec.get")
+  }
+  case map.get_clone(&fns, &"map.get") {
+    Some(sig) -> {
+      assert_eq(sig.require_copy_param, Some(1))
+      assert_eq(vec.len(&sig.params), 2)
+    }
+    None -> assert(False, "missing map.get")
+  }
+  case map.get_clone(&fns, &"result.map_err") {
+    Some(sig) -> {
+      assert_eq(vec.len(&sig.type_params), 3)
+      assert_eq(vec.len(&sig.params), 2)
+    }
+    None -> assert(False, "missing result.map_err")
+  }
+  case map.get_clone(&fns, &"os.exec_capture") {
+    Some(sig) -> {
+      assert_eq(&types.type_display(&sig.ret_type), &"Result(CmdOutput, String)")
+    }
+    None -> assert(False, "missing os.exec_capture")
+  }
+  case map.get_clone(&fns, &"echo") {
+    Some(sig) -> assert_eq(sig.ret_type, types.TyNil)
+    None -> assert(False, "missing echo")
+  }
+}

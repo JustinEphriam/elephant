@@ -1,0 +1,723 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type FnSig {
+  FnSig(
+    type_params: Vec(String),
+    param_names: Vec(String),
+    params: Vec(types.FnParamType),
+    param_defaults: Vec(Option(ast.Expr)),
+    ret_type: types.Type,
+    builtin: Option(types.BuiltinFn),
+    require_copy_param: Option(Int),
+  )
+}
+
+pub type Cap {
+  CapEq
+  CapHash
+  CapClone
+}
+
+pub type CapHop {
+  CapHop(name: String, span: span.Span)
+}
+
+pub type CapReq {
+  CapReq(cap: Cap, span: span.Span, reason: String, via: Option(String), hops: Vec(CapHop))
+}
+
+pub type CallEdge {
+  CallEdge(caller: String, callee: String, inst: Vec(types.Type), span: span.Span)
+}
+
+pub type BindingInfo {
+  BindingInfo(id: types.VarId, ty: types.Type, mode: ast.ParamMode, mutable: Bool)
+}
+
+pub type VarOrigin {
+  VarOrigin(desc: String, span: span.Span)
+}
+
+pub type Unifier {
+  Unifier(
+    next_var: Int,
+    bindings: Map(Int, types.Type),
+    int_vars: Map(Int, Nil),
+    float_vars: Map(Int, Nil),
+    var_origins: Map(Int, VarOrigin),
+  )
+}
+
+pub fn cap_adjective(c: Cap) -> String {
+  case c {
+    CapEq -> "comparable with `==`"
+    CapHash -> "hashable"
+    CapClone -> "cloneable"
+  }
+}
+
+pub fn unifier_new() -> Unifier {
+  Unifier(0, map.new(), map.new(), map.new(), map.new())
+}
+
+pub fn unifier_fresh_var(u: mut Unifier) -> types.Type {
+  let id = u.next_var
+  u.next_var += 1
+  types.TyVar(id)
+}
+
+pub fn unifier_fresh_var_with_origin(u: mut Unifier, desc: StrView, sp: span.Span) -> types.Type {
+  let id = u.next_var
+  u.next_var += 1
+  map.set(mut u.var_origins, id, VarOrigin(str.to_string(desc), sp))
+  types.TyVar(id)
+}
+
+pub fn unifier_fresh_int_var(u: mut Unifier) -> types.Type {
+  let id = u.next_var
+  u.next_var += 1
+  map.set(mut u.int_vars, id, Nil)
+  types.TyVar(id)
+}
+
+pub fn unifier_fresh_float_var(u: mut Unifier) -> types.Type {
+  let id = u.next_var
+  u.next_var += 1
+  map.set(mut u.float_vars, id, Nil)
+  types.TyVar(id)
+}
+
+pub fn unifier_is_int_var(u: mut Unifier, ty: &types.Type) -> Bool {
+  case unifier_resolve(mut u, ty) {
+    types.TyVar(id) -> map.has(&u.int_vars, &id)
+    _ -> False
+  }
+}
+
+pub fn unifier_is_float_var(u: mut Unifier, ty: &types.Type) -> Bool {
+  case unifier_resolve(mut u, ty) {
+    types.TyVar(id) -> map.has(&u.float_vars, &id)
+    _ -> False
+  }
+}
+
+pub fn unifier_default_numeric_vars(u: mut Unifier) -> Nil {
+  let int_ids = map.keys(&u.int_vars)
+  for id in &int_ids {
+    case unifier_resolve(mut u, &types.TyVar(id)) {
+      types.TyVar(rid) -> map.set(mut u.bindings, rid, types.TyInt)
+      _ -> {}
+    }
+  }
+  let float_ids = map.keys(&u.float_vars)
+  for id in &float_ids {
+    case unifier_resolve(mut u, &types.TyVar(id)) {
+      types.TyVar(rid) -> map.set(mut u.bindings, rid, types.TyFloat)
+      _ -> {}
+    }
+  }
+}
+
+fn resolve_fn_params(u: mut Unifier, params: &Vec(types.FnParamType)) -> Vec(types.FnParamType) {
+  let mut out: Vec(types.FnParamType) = vec.with_capacity(vec.len(params))
+  for p in params {
+    vec.push(mut out, types.FnParamType(p.mode, unifier_resolve(mut u, &p.ty)))
+  }
+  out
+}
+
+pub fn unifier_resolve(u: mut Unifier, ty: &types.Type) -> types.Type {
+  case ty {
+    types.TyVar(id) -> {
+      case map.get_clone(&u.bindings, &id) {
+        Some(bound) -> {
+          let r = unifier_resolve(mut u, &bound)
+          map.set(mut u.bindings, id, clone(&r))
+          r
+        }
+        None -> types.TyVar(id)
+      }
+    }
+    types.TyVec(inner) -> types.TyVec(box.new(unifier_resolve(mut u, inner)))
+    types.TySlice(inner) -> types.TySlice(box.new(unifier_resolve(mut u, inner)))
+    types.TyArray(inner, len) -> types.TyArray(box.new(unifier_resolve(mut u, inner)), len)
+    types.TyBox(inner) -> types.TyBox(box.new(unifier_resolve(mut u, inner)))
+    types.TyMap(k, v) -> {
+      types.TyMap(
+        box.new(unifier_resolve(mut u, k)),
+        box.new(unifier_resolve(mut u, v)),
+      )
+    }
+    types.TyPool(inner) -> types.TyPool(box.new(unifier_resolve(mut u, inner)))
+    types.TyHandle(inner) -> types.TyHandle(box.new(unifier_resolve(mut u, inner)))
+    types.TyArenaRef(inner) -> types.TyArenaRef(box.new(unifier_resolve(mut u, inner)))
+    types.TyArenaSlice(inner) -> types.TyArenaSlice(box.new(unifier_resolve(mut u, inner)))
+    types.TyMutex(inner) -> types.TyMutex(box.new(unifier_resolve(mut u, inner)))
+    types.TyThread(inner) -> types.TyThread(box.new(unifier_resolve(mut u, inner)))
+    types.TyChan(inner) -> types.TyChan(box.new(unifier_resolve(mut u, inner)))
+    types.TyFn(params, ret) -> {
+      types.TyFn(resolve_fn_params(mut u, params), box.new(unifier_resolve(mut u, ret)))
+    }
+    types.TyOwnedFn(params, ret) -> {
+      types.TyOwnedFn(resolve_fn_params(mut u, params), box.new(unifier_resolve(mut u, ret)))
+    }
+    types.TyAdt(name, args) -> {
+      let mut out: Vec(types.Type) = vec.with_capacity(vec.len(args))
+      for a in args {
+        vec.push(mut out, unifier_resolve(mut u, a))
+      }
+      types.TyAdt(clone(name), out)
+    }
+    _ -> clone(ty)
+  }
+}
+
+pub fn unifier_occurs(u: mut Unifier, var_id: Int, ty: &types.Type) -> Bool {
+  let r = unifier_resolve(mut u, ty)
+  case &r {
+    types.TyVar(id) -> id == var_id
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> unifier_occurs(mut u, var_id, inner)
+    types.TyMap(k, v) -> {
+      unifier_occurs(mut u, var_id, k) || unifier_occurs(mut u, var_id, v)
+    }
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        if unifier_occurs(mut u, var_id, &p.ty) {
+          return True
+        }
+      }
+      unifier_occurs(mut u, var_id, ret)
+    }
+    types.TyAdt(_, args) -> {
+      for a in args {
+        if unifier_occurs(mut u, var_id, a) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+fn unify_var_left(
+  u: mut Unifier,
+  x: Int,
+  other: &types.Type,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  if unifier_occurs(mut u, x, other) {
+    let disp = types.type_display(other)
+    return Err(span.diag_new("infinite type detected unifying ?t{x} with {disp}", sp))
+  }
+  if map.has(&u.int_vars, &x) && !types.is_int(other) {
+    return Err(type_mismatch_diag(&types.TyInt, other, sp))
+  }
+  if map.has(&u.float_vars, &x) && !types.is_float(other) {
+    return Err(type_mismatch_diag(&types.TyFloat, other, sp))
+  }
+  map.set(mut u.bindings, x, clone(other))
+  Ok(Nil)
+}
+
+fn unify_var_right(
+  u: mut Unifier,
+  other: &types.Type,
+  y: Int,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  if unifier_occurs(mut u, y, other) {
+    let disp = types.type_display(other)
+    return Err(span.diag_new("infinite type detected unifying {disp} with ?t{y}", sp))
+  }
+  if map.has(&u.int_vars, &y) && !types.is_int(other) {
+    return Err(type_mismatch_diag(other, &types.TyInt, sp))
+  }
+  if map.has(&u.float_vars, &y) && !types.is_float(other) {
+    return Err(type_mismatch_diag(other, &types.TyFloat, sp))
+  }
+  map.set(mut u.bindings, y, clone(other))
+  Ok(Nil)
+}
+
+fn unify_fn_sig(
+  u: mut Unifier,
+  p1: &Vec(types.FnParamType),
+  r1: &types.Type,
+  p2: &Vec(types.FnParamType),
+  r2: &types.Type,
+  ra: &types.Type,
+  rb: &types.Type,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  let n = vec.len(p1)
+  if n != vec.len(p2) {
+    return Err(type_mismatch_diag(ra, rb, sp))
+  }
+  for i in 0..<n {
+    if p1[i].mode != p2[i].mode {
+      return Err(type_mismatch_diag(ra, rb, sp))
+    }
+  }
+  for i in 0..<n {
+    unifier_unify(mut u, &p1[i].ty, &p2[i].ty, sp)?
+  }
+  unifier_unify(mut u, r1, r2, sp)
+}
+
+pub fn unifier_unify(
+  u: mut Unifier,
+  a: &types.Type,
+  b: &types.Type,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  let ra = unifier_resolve(mut u, a)
+  let rb = unifier_resolve(mut u, b)
+  if ra == types.TyNever || rb == types.TyNever {
+    return Ok(Nil)
+  }
+  case &ra {
+    types.TyVar(x) -> {
+      case &rb {
+        types.TyVar(y) -> {
+          if x == y {
+            return Ok(Nil)
+          }
+          if map.has(&u.int_vars, &x) && map.has(&u.float_vars, &y) {
+            return Err(type_mismatch_diag(&types.TyInt, &types.TyFloat, sp))
+          }
+          if map.has(&u.float_vars, &x) && map.has(&u.int_vars, &y) {
+            return Err(type_mismatch_diag(&types.TyFloat, &types.TyInt, sp))
+          }
+          if map.has(&u.int_vars, &x) {
+            map.set(mut u.int_vars, y, Nil)
+          }
+          if map.has(&u.float_vars, &x) {
+            map.set(mut u.float_vars, y, Nil)
+          }
+          if !map.has(&u.var_origins, &y) {
+            case map.get_clone(&u.var_origins, &x) {
+              Some(origin) -> map.set(mut u.var_origins, y, origin)
+              None -> {}
+            }
+          }
+          map.set(mut u.bindings, x, types.TyVar(y))
+          return Ok(Nil)
+        }
+        _ -> return unify_var_left(mut u, x, &rb, sp)
+      }
+    }
+    _ -> {}
+  }
+  case &rb {
+    types.TyVar(y) -> return unify_var_right(mut u, &ra, y, sp)
+    _ -> {}
+  }
+  case &ra {
+    types.TyInt
+    | types.TyI8
+    | types.TyI16
+    | types.TyI32
+    | types.TyU8
+    | types.TyU16
+    | types.TyU32
+    | types.TyU64
+    | types.TyFloat
+    | types.TyF32
+    | types.TyBool
+    | types.TyNil
+    | types.TyString
+    | types.TyStrView
+    | types.TyArena
+    | types.TyArenaStr
+    | types.TyArenaMark
+    | types.TyWaitGroup
+    | types.TyParam(_) -> {
+      if ra == rb {
+        Ok(Nil)
+      } else {
+        Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyVec(i1) -> {
+      case &rb {
+        types.TyVec(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TySlice(i1) -> {
+      case &rb {
+        types.TySlice(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyArray(e1, n1) -> {
+      case &rb {
+        types.TyArray(e2, n2) -> {
+          if n1 == n2 {
+            unifier_unify(mut u, e1, e2, sp)
+          } else {
+            Err(type_mismatch_diag(&ra, &rb, sp))
+          }
+        }
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyBox(i1) -> {
+      case &rb {
+        types.TyBox(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyPool(i1) -> {
+      case &rb {
+        types.TyPool(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyHandle(i1) -> {
+      case &rb {
+        types.TyHandle(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyArenaRef(i1) -> {
+      case &rb {
+        types.TyArenaRef(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyArenaSlice(i1) -> {
+      case &rb {
+        types.TyArenaSlice(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyMutex(i1) -> {
+      case &rb {
+        types.TyMutex(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyThread(i1) -> {
+      case &rb {
+        types.TyThread(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyChan(i1) -> {
+      case &rb {
+        types.TyChan(i2) -> unifier_unify(mut u, i1, i2, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyMap(k1, v1) -> {
+      case &rb {
+        types.TyMap(k2, v2) -> {
+          unifier_unify(mut u, k1, k2, sp)?
+          unifier_unify(mut u, v1, v2, sp)
+        }
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyFn(p1, r1) -> {
+      case &rb {
+        types.TyFn(p2, r2) -> unify_fn_sig(mut u, p1, r1, p2, r2, &ra, &rb, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyOwnedFn(p1, r1) -> {
+      case &rb {
+        types.TyOwnedFn(p2, r2) -> unify_fn_sig(mut u, p1, r1, p2, r2, &ra, &rb, sp)
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyAdt(n1, a1) -> {
+      case &rb {
+        types.TyAdt(n2, a2) -> {
+          let len1 = vec.len(a1)
+          if !str.eq(n1, n2) || len1 != vec.len(a2) {
+            return Err(type_mismatch_diag(&ra, &rb, sp))
+          }
+          for i in 0..<len1 {
+            unifier_unify(mut u, &a1[i], &a2[i], sp)?
+          }
+          Ok(Nil)
+        }
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    _ -> Err(type_mismatch_diag(&ra, &rb, sp))
+  }
+}
+
+pub fn first_unresolved_var(ty: &types.Type) -> Option(Int) {
+  case ty {
+    types.TyVar(id) -> Some(id)
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> first_unresolved_var(inner)
+    types.TyMap(k, v) -> {
+      case first_unresolved_var(k) {
+        Some(id) -> Some(id)
+        None -> first_unresolved_var(v)
+      }
+    }
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        case first_unresolved_var(&p.ty) {
+          Some(id) -> return Some(id)
+          None -> {}
+        }
+      }
+      first_unresolved_var(ret)
+    }
+    types.TyAdt(_, args) -> {
+      for a in args {
+        case first_unresolved_var(a) {
+          Some(id) -> return Some(id)
+          None -> {}
+        }
+      }
+      None
+    }
+    _ -> None
+  }
+}
+
+pub fn ty_contains_float(ty: &types.Type) -> Bool {
+  case ty {
+    types.TyFloat | types.TyF32 -> True
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> ty_contains_float(inner)
+    types.TyMap(k, v) -> ty_contains_float(k) || ty_contains_float(v)
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        if ty_contains_float(&p.ty) {
+          return True
+        }
+      }
+      ty_contains_float(ret)
+    }
+    types.TyAdt(_, args) -> {
+      for a in args {
+        if ty_contains_float(a) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+pub fn ty_contains_str_view(ty: &types.Type) -> Bool {
+  case ty {
+    types.TyStrView -> True
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> ty_contains_str_view(inner)
+    types.TyMap(k, v) -> ty_contains_str_view(k) || ty_contains_str_view(v)
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        if ty_contains_str_view(&p.ty) {
+          return True
+        }
+      }
+      ty_contains_str_view(ret)
+    }
+    types.TyAdt(_, args) -> {
+      for a in args {
+        if ty_contains_str_view(a) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+pub fn numeric_cast_name(ty: &types.Type) -> Option(String) {
+  case ty {
+    types.TyInt -> Some("int")
+    types.TyI8 -> Some("i8")
+    types.TyI16 -> Some("i16")
+    types.TyI32 -> Some("i32")
+    types.TyU8 -> Some("u8")
+    types.TyU16 -> Some("u16")
+    types.TyU32 -> Some("u32")
+    types.TyU64 -> Some("u64")
+    types.TyFloat -> Some("float")
+    types.TyF32 -> Some("f32")
+    _ -> None
+  }
+}
+
+fn adt_first_arg_eq(ty: &types.Type, target_name: StrView, expected_arg_cnt: Int, inner: &types.Type) -> Bool {
+  case ty {
+    types.TyAdt(name, args) -> {
+      str.eq(name, target_name) && vec.len(args) == expected_arg_cnt && args[0] == inner
+    }
+    _ -> False
+  }
+}
+
+fn is_vec_slice_match(vec_ty: &types.Type, slice_ty: &types.Type) -> Bool {
+  case vec_ty {
+    types.TyVec(e1) -> {
+      case slice_ty {
+        types.TySlice(e2) -> e1 == e2
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+pub fn type_mismatch_diag(
+  expected: &types.Type,
+  found: &types.Type,
+  sp: span.Span,
+) -> span.Diagnostic {
+  let exp_s = types.type_display(expected)
+  let fnd_s = types.type_display(found)
+  let mut diag = span.diag_new("type mismatch: expected `{exp_s}`, found `{fnd_s}`", sp)
+  if types.is_numeric(expected) && types.is_numeric(found) {
+    case numeric_cast_name(expected) {
+      Some(cast) -> {
+        return span.diag_with_help(
+          diag,
+          "Elephant has no implicit numeric conversions; convert explicitly with `{cast}(...)`",
+        )
+      }
+      None -> {}
+    }
+  }
+  if expected == types.TyString && found == types.TyStrView {
+    diag = span.diag_with_help(
+      diag,
+      "convert the `StrView` to an owned `String` with `str.to_string(...)`",
+    )
+  } else if expected == types.TyStrView && found == types.TyString {
+    diag = span.diag_with_help(
+      diag,
+      "borrow the `String` as a `StrView` with `str.as_view(&...)`",
+    )
+  } else if is_vec_slice_match(expected, found) {
+    diag = span.diag_with_help(
+      diag,
+      "copy the `Slice` into an owned `Vec` with `slice.to_vec(...)`",
+    )
+  } else if is_vec_slice_match(found, expected) {
+    diag = span.diag_with_help(
+      diag,
+      "borrow the `Vec` as a `Slice` with `vec.as_slice(&...)`",
+    )
+  } else if expected == types.TyString && (types.is_numeric(found) || found == types.TyBool) {
+    diag = span.diag_with_help(
+      diag,
+      "format values as `String` using string interpolation `\"${{...}}\"` or `str.from_int(...)`",
+    )
+  } else if adt_first_arg_eq(expected, "Option", 1, found) {
+    diag = span.diag_with_help(diag, "wrap the value in `Some(...)`")
+  } else if adt_first_arg_eq(found, "Option", 1, expected) {
+    diag = span.diag_with_help(diag, "unwrap the `Option` using `case`, `let Some(...) else`, or `?`")
+  } else if adt_first_arg_eq(expected, "Result", 2, found) {
+    diag = span.diag_with_help(diag, "wrap the value in `Ok(...)`")
+  } else if adt_first_arg_eq(found, "Result", 2, expected) {
+    diag = span.diag_with_help(diag, "handle the `Result` using `case`, `let Ok(...) else`, or `?`")
+  } else if expected == types.TyNil && found != types.TyNil {
+    diag = span.diag_with_help(
+      diag,
+      "end the expression with `;` or assign it to `_` if `Nil` is expected",
+    )
+  }
+  diag
+}
+
+pub fn cap_help(ty: &types.Type, cap: Cap) -> String {
+  case cap {
+    CapHash -> {
+      if ty_contains_float(ty) {
+        "floating-point types are not hashable because `NaN != NaN`; use integer keys or format into a `String`"
+      } else if ty_contains_str_view(ty) {
+        "`StrView` is a borrowed view and cannot be a `Map` key; convert with `str.to_string(...)`"
+      } else {
+        "`Map` keys must be integers, `Bool`, `String`, or ADTs/records of hashable fields"
+      }
+    }
+    CapEq -> "`==` / `!=` supports primitives, `String`, `StrView`, `Vec`, `Option`, `Result`, and comparable ADTs"
+    CapClone -> "`Thread` and `Arena` values represent unique runtime resources and cannot be cloned"
+  }
+}
+
+pub fn is_reserved_type_name(name: StrView) -> Bool {
+  str.eq(name, "Int")
+    || str.eq(name, "I8")
+    || str.eq(name, "I16")
+    || str.eq(name, "I32")
+    || str.eq(name, "I64")
+    || str.eq(name, "U8")
+    || str.eq(name, "Byte")
+    || str.eq(name, "U16")
+    || str.eq(name, "U32")
+    || str.eq(name, "U64")
+    || str.eq(name, "Float")
+    || str.eq(name, "F32")
+    || str.eq(name, "F64")
+    || str.eq(name, "Bool")
+    || str.eq(name, "Nil")
+    || str.eq(name, "String")
+    || str.eq(name, "StrView")
+    || str.eq(name, "Vec")
+    || str.eq(name, "Slice")
+    || str.eq(name, "Box")
+    || str.eq(name, "Map")
+    || str.eq(name, "Thread")
+    || str.eq(name, "Chan")
+    || str.eq(name, "Arena")
+    || str.eq(name, "ArenaRef")
+    || str.eq(name, "ArenaSlice")
+    || str.eq(name, "ArenaStr")
+    || str.eq(name, "ArenaMark")
+    || str.eq(name, "WaitGroup")
+    || str.eq(name, "Fn")
+}

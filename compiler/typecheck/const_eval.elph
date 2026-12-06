@@ -1,0 +1,1233 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type ConstVal {
+  CvInt(val: ast.SignedInt, ty: Option(types.Type))
+  CvFloat(val: Float, ty: Option(types.Type))
+  CvBool(val: Bool)
+  CvNil
+  CvString(val: String)
+}
+
+pub type ConstEntry {
+  ConstEntry(ty: types.Type, val: ConstVal)
+}
+
+pub fn const_val_ty(v: &ConstVal) -> types.Type {
+  case v {
+    CvInt(_, ty_opt) -> {
+      case ty_opt {
+        Some(t) -> clone(t)
+        None -> types.TyInt
+      }
+    }
+    CvFloat(_, ty_opt) -> {
+      case ty_opt {
+        Some(t) -> clone(t)
+        None -> types.TyFloat
+      }
+    }
+    CvBool(_) -> types.TyBool
+    CvNil -> types.TyNil
+    CvString(_) -> types.TyString
+  }
+}
+
+pub fn const_val_to_typed_expr(v: &ConstVal, sp: span.Span) -> types.TypedExpr {
+  let kind = case v {
+    CvInt(n, _) -> types.TekInt(n)
+    CvFloat(f, _) -> types.TekFloat(f)
+    CvBool(b) -> types.TekBool(b)
+    CvNil -> types.TekNil
+    CvString(s) -> types.TekString(clone(s))
+  }
+  types.TypedExpr(kind, const_val_ty(v), sp)
+}
+
+fn signed_norm(neg: Bool, mag: U64) -> ast.SignedInt {
+  if mag == 0u64 {
+    ast.signed_pos(0u64)
+  } else {
+    ast.SignedInt(neg, mag)
+  }
+}
+
+fn signed_negate(a: ast.SignedInt) -> ast.SignedInt {
+  signed_norm(!a.neg, a.mag)
+}
+
+fn signed_add(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
+  let na = signed_norm(a.neg, a.mag)
+  let nb = signed_norm(b.neg, b.mag)
+  if na.neg == nb.neg {
+    if na.mag > 18446744073709551615u64 - nb.mag {
+      None
+    } else {
+      Some(signed_norm(na.neg, na.mag + nb.mag))
+    }
+  } else if na.mag >= nb.mag {
+    Some(signed_norm(na.neg, na.mag - nb.mag))
+  } else {
+    Some(signed_norm(nb.neg, nb.mag - na.mag))
+  }
+}
+
+fn signed_sub(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
+  signed_add(a, signed_negate(b))
+}
+
+fn signed_mul(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
+  let na = signed_norm(a.neg, a.mag)
+  let nb = signed_norm(b.neg, b.mag)
+  if na.mag == 0u64 || nb.mag == 0u64 {
+    return Some(ast.signed_pos(0u64))
+  }
+  if na.mag > 18446744073709551615u64 / nb.mag {
+    return None
+  }
+  Some(signed_norm(na.neg != nb.neg, na.mag * nb.mag))
+}
+
+fn signed_div(a: ast.SignedInt, b: ast.SignedInt) -> ast.SignedInt {
+  signed_norm(a.neg != b.neg, a.mag / b.mag)
+}
+
+fn signed_rem(a: ast.SignedInt, b: ast.SignedInt) -> ast.SignedInt {
+  signed_norm(a.neg, a.mag % b.mag)
+}
+
+fn signed_to_u64_bits(a: ast.SignedInt) -> U64 {
+  if !a.neg || a.mag == 0u64 {
+    a.mag
+  } else {
+    (18446744073709551615u64 - a.mag) + 1u64
+  }
+}
+
+fn signed_from_bits(sign: Bool, bits: U64) -> Option(ast.SignedInt) {
+  if !sign {
+    Some(ast.signed_pos(bits))
+  } else if bits == 0u64 {
+    None
+  } else {
+    Some(ast.signed_neg((18446744073709551615u64 - bits) + 1u64))
+  }
+}
+
+pub fn mask_const_int(val: ast.SignedInt, ty: &types.Type) -> ast.SignedInt {
+  let bits = signed_to_u64_bits(val)
+  case ty {
+    types.TyU8 -> ast.signed_pos(bit.and(bits, 0xFFu64))
+    types.TyU16 -> ast.signed_pos(bit.and(bits, 0xFFFFu64))
+    types.TyU32 -> ast.signed_pos(bit.and(bits, 0xFFFFFFFFu64))
+    types.TyU64 -> ast.signed_pos(bits)
+    types.TyI8 -> {
+      let low = bit.and(bits, 0xFFu64)
+      if low >= 128u64 {
+        ast.signed_neg(256u64 - low)
+      } else {
+        ast.signed_pos(low)
+      }
+    }
+    types.TyI16 -> {
+      let low = bit.and(bits, 0xFFFFu64)
+      if low >= 32768u64 {
+        ast.signed_neg(65536u64 - low)
+      } else {
+        ast.signed_pos(low)
+      }
+    }
+    types.TyI32 -> {
+      let low = bit.and(bits, 0xFFFFFFFFu64)
+      if low >= 2147483648u64 {
+        ast.signed_neg(4294967296u64 - low)
+      } else {
+        ast.signed_pos(low)
+      }
+    }
+    types.TyInt -> {
+      if bits >= 9223372036854775808u64 {
+        ast.signed_neg((18446744073709551615u64 - bits) + 1u64)
+      } else {
+        ast.signed_pos(bits)
+      }
+    }
+    _ -> val
+  }
+}
+
+pub fn check_int_range(
+  ty: &types.Type,
+  val: ast.SignedInt,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  case types.int_range(ty) {
+    Some(bounds) -> {
+      if !types.signed_in_bounds(val, bounds) {
+        let val_s = types.signed_to_string(val)
+        let disp = types.type_display(ty)
+        let lo_s = types.signed_to_string(bounds.lo)
+        let hi_s = types.signed_to_string(bounds.hi)
+        return Err(
+          span.diag_new(
+            "integer literal `{val_s}` out of range for `{disp}` ({lo_s}..={hi_s})",
+            sp,
+          ),
+        )
+      }
+    }
+    None -> {}
+  }
+  Ok(Nil)
+}
+
+pub fn numeric_cast_target(name: StrView) -> Option(types.Type) {
+  if str.eq(name, "i8") {
+    Some(types.TyI8)
+  } else if str.eq(name, "i16") {
+    Some(types.TyI16)
+  } else if str.eq(name, "i32") {
+    Some(types.TyI32)
+  } else if str.eq(name, "i64") || str.eq(name, "int") {
+    Some(types.TyInt)
+  } else if str.eq(name, "u8") || str.eq(name, "byte") {
+    Some(types.TyU8)
+  } else if str.eq(name, "u16") {
+    Some(types.TyU16)
+  } else if str.eq(name, "u32") {
+    Some(types.TyU32)
+  } else if str.eq(name, "u64") {
+    Some(types.TyU64)
+  } else if str.eq(name, "f32") {
+    Some(types.TyF32)
+  } else if str.eq(name, "f64") || str.eq(name, "float") {
+    Some(types.TyFloat)
+  } else {
+    None
+  }
+}
+
+fn merge_const_num_types(
+  ta: &Option(types.Type),
+  tb: &Option(types.Type),
+  sp: span.Span,
+) -> Result(Option(types.Type), span.Diagnostic) {
+  case ta {
+    None -> Ok(clone(tb))
+    Some(a) -> {
+      case tb {
+        None -> Ok(Some(clone(a)))
+        Some(b) -> {
+          if a == b {
+            Ok(Some(clone(a)))
+          } else {
+            let sa = types.type_display(a)
+            let sb = types.type_display(b)
+            Err(span.diag_new("type mismatch in const expression: `{sa}` vs `{sb}`", sp))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn cast_const_val(
+  val: ConstVal,
+  target: &types.Type,
+  sp: span.Span,
+) -> Result(ConstVal, span.Diagnostic) {
+  let n = case &val {
+    CvInt(iv, _) -> iv
+    CvFloat(f, _) -> {
+      if types.is_float(target) {
+        let fv = if target == types.TyF32 { float(f32(f)) } else { f }
+        return Ok(CvFloat(fv, Some(clone(target))))
+      }
+      if f < 0.0 {
+        ast.signed_neg(u64(-f))
+      } else {
+        ast.signed_pos(u64(f))
+      }
+    }
+    _ -> {
+      let disp = types.type_display(&const_val_ty(&val))
+      return Err(span.diag_new("cannot cast `{disp}` in const expression", sp))
+    }
+  }
+  if types.is_float(target) {
+    let mag_f = float(n.mag)
+    let signed_f = if n.neg { -mag_f } else { mag_f }
+    let fv = if target == types.TyF32 { float(f32(signed_f)) } else { signed_f }
+    return Ok(CvFloat(fv, Some(clone(target))))
+  }
+  Ok(CvInt(mask_const_int(n, target), Some(clone(target))))
+}
+
+fn eval_const_bit_call(
+  op: StrView,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+  defs: &Vec(ast.ConstDef),
+  def_idx: &Map(String, Int),
+  env: &types.TypeEnv,
+  visiting: mut Map(String, Nil),
+  resolved: mut Map(String, ConstEntry),
+) -> Result(ConstVal, span.Diagnostic) {
+  let expected = if str.eq(op, "not") { 1 } else { 2 }
+  let is_known_op = str.eq(op, "not")
+    || str.eq(op, "and")
+    || str.eq(op, "or")
+    || str.eq(op, "xor")
+    || str.eq(op, "shl")
+    || str.eq(op, "shr")
+  let argc = vec.len(args)
+  if argc != expected && is_known_op {
+    return Err(
+      span.diag_new("function `bit.{op}` expects {expected} argument(s), found {argc}", sp),
+    )
+  }
+  if str.eq(op, "not") {
+    let v = eval_const_expr(&args[0].value, defs, def_idx, env, mut visiting, mut resolved)?
+    case v {
+      CvInt(n, ty_opt) -> {
+        let t = case &ty_opt {
+          Some(ty) -> clone(ty)
+          None -> types.TyInt
+        }
+        let bits = bit.not(signed_to_u64_bits(n))
+        let inv = case signed_from_bits(!n.neg, bits) {
+          Some(s) -> s
+          None -> ast.signed_pos(bits)
+        }
+        Ok(CvInt(mask_const_int(inv, &t), ty_opt))
+      }
+      other -> {
+        let disp = types.type_display(&const_val_ty(&other))
+        Err(
+          span.diag_new(
+            "`bit.not` requires an integer type, found `{disp}`",
+            args[0].value.span,
+          ),
+        )
+      }
+    }
+  } else if str.eq(op, "and") || str.eq(op, "or") || str.eq(op, "xor") {
+    let lv = eval_const_expr(&args[0].value, defs, def_idx, env, mut visiting, mut resolved)?
+    let rv = eval_const_expr(&args[1].value, defs, def_idx, env, mut visiting, mut resolved)?
+    case &lv {
+      CvInt(a, ta) -> {
+        case &rv {
+          CvInt(b, tb) -> {
+            let ty_opt = merge_const_num_types(ta, tb, sp)?
+            let abits = signed_to_u64_bits(a)
+            let bbits = signed_to_u64_bits(b)
+            let asign = a.neg && a.mag != 0u64
+            let bsign = b.neg && b.mag != 0u64
+            let rbits = if str.eq(op, "and") {
+              bit.and(abits, bbits)
+            } else if str.eq(op, "or") {
+              bit.or(abits, bbits)
+            } else {
+              bit.xor(abits, bbits)
+            }
+            let rsign = if str.eq(op, "and") {
+              asign && bsign
+            } else if str.eq(op, "or") {
+              asign || bsign
+            } else {
+              asign != bsign
+            }
+            let val = case signed_from_bits(rsign, rbits) {
+              Some(s) -> s
+              None -> return Err(span.diag_new("integer overflow in const expression", sp))
+            }
+            case &ty_opt {
+              Some(ty) -> check_int_range(ty, val, sp)?
+              None -> {}
+            }
+            return Ok(CvInt(val, ty_opt))
+          }
+          _ -> {}
+        }
+      }
+      _ -> {}
+    }
+    let ls = types.type_display(&const_val_ty(&lv))
+    let rs = types.type_display(&const_val_ty(&rv))
+    Err(span.diag_new("invalid operands `{ls}` and `{rs}` for `bit.{op}` in const expression", sp))
+  } else if str.eq(op, "shl") || str.eq(op, "shr") {
+    let lv = eval_const_expr(&args[0].value, defs, def_idx, env, mut visiting, mut resolved)?
+    let rv = eval_const_expr(&args[1].value, defs, def_idx, env, mut visiting, mut resolved)?
+    case &lv {
+      CvInt(a, ta) -> {
+        case &rv {
+          CvInt(b, _) -> {
+            let check_ty = case ta {
+              Some(ty) -> clone(ty)
+              None -> types.TyInt
+            }
+            let width = case types.int_bit_width(&check_ty) {
+              Some(w) -> w
+              None -> 64
+            }
+            if b.neg || b.mag >= u64(width) {
+              let bs = types.signed_to_string(b)
+              let ts = types.type_display(&check_ty)
+              return Err(span.diag_new("shift amount `{bs}` out of range for `{ts}`", sp))
+            }
+            let sh = int(b.mag)
+            if str.eq(op, "shl") {
+              let shifted_bits = bit.shl(signed_to_u64_bits(a), sh)
+              case ta {
+                Some(ty) -> {
+                  let masked = mask_const_int(ast.signed_pos(shifted_bits), ty)
+                  return Ok(CvInt(masked, Some(clone(ty))))
+                }
+                None -> {
+                  let max_unshifted = if sh == 0 {
+                    18446744073709551615u64
+                  } else {
+                    bit.shr(18446744073709551615u64, sh)
+                  }
+                  if a.mag > max_unshifted {
+                    return Err(span.diag_new("integer overflow in const expression", sp))
+                  }
+                  let val = signed_norm(a.neg, bit.shl(a.mag, sh))
+                  return Ok(CvInt(val, None))
+                }
+              }
+            } else {
+              let raw = if !a.neg || a.mag == 0u64 {
+                ast.signed_pos(bit.shr(a.mag, sh))
+              } else if sh == 0 {
+                a
+              } else {
+                let bits = signed_to_u64_bits(a)
+                let hi_mask = bit.shl(18446744073709551615u64, 64 - sh)
+                let sbits = bit.or(bit.shr(bits, sh), hi_mask)
+                case signed_from_bits(True, sbits) {
+                  Some(sv) -> sv
+                  None -> return Err(span.diag_new("integer overflow in const expression", sp))
+                }
+              }
+              case ta {
+                Some(ty) -> return Ok(CvInt(mask_const_int(raw, ty), Some(clone(ty))))
+                None -> return Ok(CvInt(raw, None))
+              }
+            }
+          }
+          _ -> {}
+        }
+      }
+      _ -> {}
+    }
+    let ls = types.type_display(&const_val_ty(&lv))
+    let rs = types.type_display(&const_val_ty(&rv))
+    Err(span.diag_new("invalid operands `{ls}` and `{rs}` for `bit.{op}` in const expression", sp))
+  } else {
+    Err(span.diag_new("expression is not a compile-time constant", sp))
+  }
+}
+
+pub fn eval_const_by_name(
+  name: &String,
+  defs: &Vec(ast.ConstDef),
+  def_idx: &Map(String, Int),
+  env: &types.TypeEnv,
+  visiting: mut Map(String, Nil),
+  resolved: mut Map(String, ConstEntry),
+) -> Result(ConstEntry, span.Diagnostic) {
+  case map.get_clone(&resolved, name) {
+    Some(entry) -> return Ok(entry)
+    None -> {}
+  }
+  let idx = case map.get(def_idx, name) {
+    Some(i) -> i
+    None -> return Err(span.diag_new("unknown constant `{name}`", span.span_default()))
+  }
+  let cd_span = defs[idx].span
+  if map.has(&visiting, name) {
+    return Err(span.diag_new("cyclic const definition involving `{name}`", cd_span))
+  }
+  map.set(mut visiting, clone(name), Nil)
+  let val = eval_const_expr(&defs[idx].value, defs, def_idx, env, mut visiting, mut resolved)?
+  let _ = map.remove(mut visiting, name)
+  let entry = case &defs[idx].ty {
+    Some(te) -> {
+      let empty_params: Map(String, Nil) = map.new()
+      let ann = resolve_type_expr(te, env, &resolved, &empty_params)?
+      if types.contains_view(&ann) {
+        let disp = types.type_display(&ann)
+        return Err(
+          span.diag_new("cannot use second-class view type `{disp}` in `const`", te.span),
+        )
+      }
+      let coerced = case val {
+        CvInt(n, None) -> {
+          if types.is_int(&ann) {
+            check_int_range(&ann, n, cd_span)?
+            CvInt(n, Some(clone(&ann)))
+          } else {
+            let act_s = types.type_display(&types.TyInt)
+            let ann_s = types.type_display(&ann)
+            return Err(
+              span.diag_new(
+                "type mismatch in const `{name}`: expected `{ann_s}`, found `{act_s}`",
+                cd_span,
+              ),
+            )
+          }
+        }
+        CvFloat(f, None) -> {
+          if types.is_float(&ann) {
+            CvFloat(f, Some(clone(&ann)))
+          } else {
+            let act_s = types.type_display(&types.TyFloat)
+            let ann_s = types.type_display(&ann)
+            return Err(
+              span.diag_new(
+                "type mismatch in const `{name}`: expected `{ann_s}`, found `{act_s}`",
+                cd_span,
+              ),
+            )
+          }
+        }
+        other -> {
+          let actual = const_val_ty(&other)
+          if ann != actual {
+            let ann_s = types.type_display(&ann)
+            let act_s = types.type_display(&actual)
+            return Err(
+              span.diag_new(
+                "type mismatch in const `{name}`: expected `{ann_s}`, found `{act_s}`",
+                cd_span,
+              ),
+            )
+          }
+          case &other {
+            CvInt(n, _) -> check_int_range(&ann, n, cd_span)?
+            _ -> {}
+          }
+          other
+        }
+      }
+      ConstEntry(ann, coerced)
+    }
+    None -> {
+      let defaulted = case val {
+        CvInt(n, None) -> {
+          check_int_range(&types.TyInt, n, cd_span)?
+          CvInt(n, Some(types.TyInt))
+        }
+        CvFloat(f, None) -> CvFloat(f, Some(types.TyFloat))
+        other -> other
+      }
+      let dty = const_val_ty(&defaulted)
+      ConstEntry(dty, defaulted)
+    }
+  }
+  map.set(mut resolved, clone(name), clone(&entry))
+  Ok(entry)
+}
+
+fn eval_const_int_cmp(op: ast.BinaryOp, a: ast.SignedInt, b: ast.SignedInt) -> Bool {
+  let c = types.signed_cmp(a, b)
+  case op {
+    ast.BinEq -> c == 0
+    ast.BinNotEq -> c != 0
+    ast.BinLt -> c < 0
+    ast.BinLtEq -> c <= 0
+    ast.BinGt -> c > 0
+    _ -> c >= 0
+  }
+}
+
+fn eval_const_float_cmp(op: ast.BinaryOp, a: Float, b: Float) -> Bool {
+  case op {
+    ast.BinEq -> a == b
+    ast.BinNotEq -> a != b
+    ast.BinLt -> a < b
+    ast.BinLtEq -> a <= b
+    ast.BinGt -> a > b
+    _ -> a >= b
+  }
+}
+
+fn is_var_expr_named(e: &ast.Expr, expected: StrView) -> Bool {
+  case &e.kind {
+    ast.EkVar(m) -> str.eq(m, expected)
+    _ -> False
+  }
+}
+
+fn eval_const_call(
+  callee: &ast.Expr,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+  defs: &Vec(ast.ConstDef),
+  def_idx: &Map(String, Int),
+  env: &types.TypeEnv,
+  visiting: mut Map(String, Nil),
+  resolved: mut Map(String, ConstEntry),
+) -> Result(ConstVal, span.Diagnostic) {
+  case &callee.kind {
+    ast.EkVar(fn_name) -> {
+      case numeric_cast_target(fn_name) {
+        Some(target_ty) -> {
+          let argc = vec.len(args)
+          if argc != 1 {
+            return Err(
+              span.diag_new("function `{fn_name}` expects 1 argument, found {argc}", sp),
+            )
+          }
+          let inner = eval_const_expr(&args[0].value, defs, def_idx, env, mut visiting, mut resolved)?
+          return cast_const_val(inner, &target_ty, sp)
+        }
+        None -> {}
+      }
+    }
+    ast.EkFieldAccess(target, field) -> {
+      if is_var_expr_named(target, "bit") {
+        return eval_const_bit_call(
+          field,
+          args,
+          sp,
+          defs,
+          def_idx,
+          env,
+          mut visiting,
+          mut resolved,
+        )
+      }
+    }
+    _ -> {}
+  }
+  Err(span.diag_new("expression is not a compile-time constant", sp))
+}
+
+fn try_eval_neg_int_lit(e: &ast.Expr, sp: span.Span) -> Result(Option(ConstVal), span.Diagnostic) {
+  case &e.kind {
+    ast.EkInt(v, suffix) -> {
+      let neg = ast.signed_neg(v)
+      let ty_opt = case suffix {
+        Some(suf) -> Some(types.from_int_suffix(suf))
+        None -> None
+      }
+      case &ty_opt {
+        Some(ty) -> {
+          if !types.is_signed_int(ty) {
+            let disp = types.type_display(ty)
+            return Err(
+              span.diag_new(
+                "cannot negate unsigned integer `{disp}` in const expression",
+                sp,
+              ),
+            )
+          }
+          check_int_range(ty, neg, sp)?
+        }
+        None -> {}
+      }
+      Ok(Some(CvInt(neg, ty_opt)))
+    }
+    _ -> Ok(None)
+  }
+}
+
+fn type_expr_span(te: &ast.TypeExpr) -> span.Span {
+  te.span
+}
+
+pub fn eval_const_expr(
+  expr: &ast.Expr,
+  defs: &Vec(ast.ConstDef),
+  def_idx: &Map(String, Int),
+  env: &types.TypeEnv,
+  visiting: mut Map(String, Nil),
+  resolved: mut Map(String, ConstEntry),
+) -> Result(ConstVal, span.Diagnostic) {
+  let sp = expr.span
+  case &expr.kind {
+    ast.EkInt(v, suffix) -> {
+      let ty_opt = case suffix {
+        Some(suf) -> Some(types.from_int_suffix(suf))
+        None -> None
+      }
+      let sv = ast.signed_pos(v)
+      case &ty_opt {
+        Some(ty) -> check_int_range(ty, sv, sp)?
+        None -> {}
+      }
+      Ok(CvInt(sv, ty_opt))
+    }
+    ast.EkFloat(v, suffix) -> {
+      let ty_opt = case suffix {
+        Some(suf) -> Some(types.from_float_suffix(suf))
+        None -> None
+      }
+      Ok(CvFloat(v, ty_opt))
+    }
+    ast.EkBool(v) -> Ok(CvBool(v))
+    ast.EkNil -> Ok(CvNil)
+    ast.EkString(s) -> Ok(CvString(clone(s)))
+    ast.EkVar(name) -> {
+      if map.has(def_idx, name) {
+        let ConstEntry(_, val) = eval_const_by_name(
+          name,
+          defs,
+          def_idx,
+          env,
+          mut visiting,
+          mut resolved,
+        )?
+        Ok(val)
+      } else {
+        Err(span.diag_new("undefined constant `{name}` in const expression", sp))
+      }
+    }
+    ast.EkConstructor(mod_opt, name, args) -> {
+      if option.is_none(mod_opt) && vec.is_empty(args) && map.has(def_idx, name) {
+        let ConstEntry(_, val) = eval_const_by_name(
+          name,
+          defs,
+          def_idx,
+          env,
+          mut visiting,
+          mut resolved,
+        )?
+        Ok(val)
+      } else {
+        Err(span.diag_new("expression is not a compile-time constant", sp))
+      }
+    }
+    ast.EkCall(callee, args) -> {
+      eval_const_call(callee, args, sp, defs, def_idx, env, mut visiting, mut resolved)
+    }
+    ast.EkUnary(op, inner) -> {
+      if op == ast.UnNeg {
+        case try_eval_neg_int_lit(inner, sp)? {
+          Some(cv) -> return Ok(cv)
+          None -> {}
+        }
+      }
+      let v = eval_const_expr(inner, defs, def_idx, env, mut visiting, mut resolved)?
+      case op {
+        ast.UnNeg -> {
+          case v {
+            CvInt(n, ty_opt) -> {
+              case &ty_opt {
+                Some(ty) -> {
+                  if !types.is_signed_int(ty) {
+                    let disp = types.type_display(ty)
+                    return Err(
+                      span.diag_new(
+                        "cannot negate unsigned integer `{disp}` in const expression",
+                        sp,
+                      ),
+                    )
+                  }
+                }
+                None -> {}
+              }
+              let neg = signed_negate(n)
+              case &ty_opt {
+                Some(ty) -> check_int_range(ty, neg, sp)?
+                None -> {}
+              }
+              Ok(CvInt(neg, ty_opt))
+            }
+            CvFloat(f, ty_opt) -> Ok(CvFloat(-f, ty_opt))
+            other -> {
+              let disp = types.type_display(&const_val_ty(&other))
+              Err(span.diag_new("invalid unary operand `{disp}` in const expression", sp))
+            }
+          }
+        }
+        ast.UnNot -> {
+          case v {
+            CvBool(b) -> Ok(CvBool(!b))
+            other -> {
+              let disp = types.type_display(&const_val_ty(&other))
+              Err(span.diag_new("invalid unary operand `{disp}` in const expression", sp))
+            }
+          }
+        }
+      }
+    }
+    ast.EkBinary(op, lhs, rhs) -> {
+      let lv = eval_const_expr(lhs, defs, def_idx, env, mut visiting, mut resolved)?
+      let rv = eval_const_expr(rhs, defs, def_idx, env, mut visiting, mut resolved)?
+      case &lv {
+        CvInt(a, ta) -> {
+          case &rv {
+            CvInt(b, tb) -> {
+              case op {
+                ast.BinAdd | ast.BinSub | ast.BinMul | ast.BinDiv | ast.BinMod -> {
+                  let ty_opt = merge_const_num_types(ta, tb, sp)?
+                  let res_val = case op {
+                    ast.BinAdd -> {
+                      case signed_add(a, b) {
+                        Some(v) -> v
+                        None -> return Err(span.diag_new("integer overflow in const expression", sp))
+                      }
+                    }
+                    ast.BinSub -> {
+                      case signed_sub(a, b) {
+                        Some(v) -> v
+                        None -> return Err(span.diag_new("integer overflow in const expression", sp))
+                      }
+                    }
+                    ast.BinMul -> {
+                      case signed_mul(a, b) {
+                        Some(v) -> v
+                        None -> return Err(span.diag_new("integer overflow in const expression", sp))
+                      }
+                    }
+                    ast.BinDiv -> {
+                      if b.mag == 0u64 {
+                        return Err(span.diag_new("division by zero in const expression", sp))
+                      }
+                      signed_div(a, b)
+                    }
+                    _ -> {
+                      if b.mag == 0u64 {
+                        return Err(span.diag_new("modulo by zero in const expression", sp))
+                      }
+                      signed_rem(a, b)
+                    }
+                  }
+                  case &ty_opt {
+                    Some(ty) -> check_int_range(ty, res_val, sp)?
+                    None -> {}
+                  }
+                  return Ok(CvInt(res_val, ty_opt))
+                }
+                ast.BinEq | ast.BinNotEq | ast.BinLt | ast.BinLtEq | ast.BinGt | ast.BinGtEq -> {
+                  let _ = merge_const_num_types(ta, tb, sp)?
+                  return Ok(CvBool(eval_const_int_cmp(op, a, b)))
+                }
+                _ -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+        CvFloat(a, ta) -> {
+          case &rv {
+            CvFloat(b, tb) -> {
+              case op {
+                ast.BinAdd | ast.BinSub | ast.BinMul | ast.BinDiv -> {
+                  let ty_opt = merge_const_num_types(ta, tb, sp)?
+                  let fv = case op {
+                    ast.BinAdd -> a + b
+                    ast.BinSub -> a - b
+                    ast.BinMul -> a * b
+                    _ -> a / b
+                  }
+                  return Ok(CvFloat(fv, ty_opt))
+                }
+                ast.BinEq | ast.BinNotEq | ast.BinLt | ast.BinLtEq | ast.BinGt | ast.BinGtEq -> {
+                  let _ = merge_const_num_types(ta, tb, sp)?
+                  return Ok(CvBool(eval_const_float_cmp(op, a, b)))
+                }
+                _ -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+        CvString(a) -> {
+          case &rv {
+            CvString(b) -> {
+              case op {
+                ast.BinConcat -> return Ok(CvString("{a}{b}"))
+                ast.BinEq -> return Ok(CvBool(str.eq(a, b)))
+                ast.BinNotEq -> return Ok(CvBool(!str.eq(a, b)))
+                _ -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+        CvBool(a) -> {
+          case &rv {
+            CvBool(b) -> {
+              case op {
+                ast.BinEq -> return Ok(CvBool(a == b))
+                ast.BinNotEq -> return Ok(CvBool(a != b))
+                ast.BinAnd -> return Ok(CvBool(a && b))
+                ast.BinOr -> return Ok(CvBool(a || b))
+                _ -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+        CvNil -> {
+          case &rv {
+            CvNil -> {
+              case op {
+                ast.BinEq -> return Ok(CvBool(True))
+                ast.BinNotEq -> return Ok(CvBool(False))
+                _ -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+      }
+      let ls = types.type_display(&const_val_ty(&lv))
+      let rs = types.type_display(&const_val_ty(&rv))
+      Err(span.diag_new("invalid binary operands `{ls}` and `{rs}` in const expression", sp))
+    }
+    _ -> Err(span.diag_new("expression is not a compile-time constant", sp))
+  }
+}
+
+pub fn collect_params(ty: &types.Type, out: mut Vec(String)) -> Nil {
+  case ty {
+    types.TyParam(p) -> {
+      let mut found = False
+      for existing in &out {
+        if str.eq(existing, p) {
+          found = True
+          break
+        }
+      }
+      if !found {
+        vec.push(mut out, clone(p))
+      }
+    }
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> collect_params(inner, mut out)
+    types.TyMap(k, v) -> {
+      collect_params(k, mut out)
+      collect_params(v, mut out)
+    }
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        collect_params(&p.ty, mut out)
+      }
+      collect_params(ret, mut out)
+    }
+    types.TyAdt(_, args) -> {
+      for a in args {
+        collect_params(a, mut out)
+      }
+    }
+    _ -> {}
+  }
+}
+
+pub fn collect_type_params(
+  te: &ast.TypeExpr,
+  out: mut Vec(String),
+  seen: mut Map(String, Nil),
+) -> Nil {
+  if option.is_none(&te.array_len) && option.is_none(&te.fn_sig) {
+    case str.byte_at(&te.name, 0) {
+      Some(first) -> {
+        if char.is_lower(first) && vec.is_empty(&te.args) && !str.eq(&te.name, "Nil") {
+          if !map.has(&seen, &te.name) {
+            map.set(mut seen, clone(&te.name), Nil)
+            vec.push(mut out, clone(&te.name))
+          }
+        }
+      }
+      None -> {}
+    }
+  }
+  for a in &te.args {
+    collect_type_params(a, mut out, mut seen)
+  }
+  case &te.fn_sig {
+    Some(sig) -> {
+      for fp in &sig.params {
+        collect_type_params(&fp.ty, mut out, mut seen)
+      }
+      collect_type_params(&sig.ret, mut out, mut seen)
+    }
+    None -> {}
+  }
+}
+
+pub fn resolve_array_len(
+  len: &ast.ArrayLen,
+  consts: &Map(String, ConstEntry),
+  fallback_span: span.Span,
+) -> Result(Int, span.Diagnostic) {
+  case len {
+    ast.ArrayLenInt(n) -> {
+      if n == 0 {
+        return Err(span.diag_new("fixed-size array length must be at least 1", fallback_span))
+      }
+      Ok(n)
+    }
+    ast.ArrayLenConst(mod_opt, name, sp) -> {
+      case mod_opt {
+        Some(pkg) -> {
+          return Err(span.diag_new("unknown package `{pkg}` for constant `{name}`", sp))
+        }
+        None -> {}
+      }
+      let entry = case map.get_clone(consts, name) {
+        Some(e) -> e
+        None -> return Err(span.diag_new("unknown constant `{name}` in array length", sp))
+      }
+      case &entry.val {
+        CvInt(n, _) -> {
+          if n.neg || n.mag < 1u64 {
+            return Err(span.diag_new("array length constant `{name}` must be at least 1", sp))
+          }
+          Ok(int(n.mag))
+        }
+        _ -> Err(span.diag_new("array length constant `{name}` must have type `Int`", sp))
+      }
+    }
+  }
+}
+
+pub fn reject_view_in_container(
+  ty: &types.Type,
+  container: StrView,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  if types.contains_view(ty) {
+    let disp = types.type_display(ty)
+    return Err(span.diag_new("view type `{disp}` cannot be stored inside `{container}`", sp))
+  }
+  Ok(Nil)
+}
+
+pub fn expect_arity(te: &ast.TypeExpr, expected: Int) -> Result(Nil, span.Diagnostic) {
+  let found = vec.len(&te.args)
+  if found != expected {
+    return Err(
+      span.diag_new(
+        "type `{te.name}` expects {expected} type argument(s), found {found}",
+        te.span,
+      ),
+    )
+  }
+  Ok(Nil)
+}
+
+fn resolve_container_inner(
+  te: &ast.TypeExpr,
+  container: StrView,
+  env: &types.TypeEnv,
+  consts: &Map(String, ConstEntry),
+  allowed_params: &Map(String, Nil),
+) -> Result(types.Type, span.Diagnostic) {
+  expect_arity(te, 1)?
+  let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?
+  reject_view_in_container(&inner, container, te.args[0].span)?
+  Ok(inner)
+}
+
+fn resolve_named_type(
+  te: &ast.TypeExpr,
+  nm: StrView,
+  env: &types.TypeEnv,
+  consts: &Map(String, ConstEntry),
+  allowed_params: &Map(String, Nil),
+) -> Result(types.Type, span.Diagnostic) {
+  if str.eq(nm, "Int") || str.eq(nm, "I64") {
+    expect_arity(te, 0)?
+    Ok(types.TyInt)
+  } else if str.eq(nm, "I8") {
+    expect_arity(te, 0)?
+    Ok(types.TyI8)
+  } else if str.eq(nm, "I16") {
+    expect_arity(te, 0)?
+    Ok(types.TyI16)
+  } else if str.eq(nm, "I32") {
+    expect_arity(te, 0)?
+    Ok(types.TyI32)
+  } else if str.eq(nm, "U8") || str.eq(nm, "Byte") {
+    expect_arity(te, 0)?
+    Ok(types.TyU8)
+  } else if str.eq(nm, "U16") {
+    expect_arity(te, 0)?
+    Ok(types.TyU16)
+  } else if str.eq(nm, "U32") {
+    expect_arity(te, 0)?
+    Ok(types.TyU32)
+  } else if str.eq(nm, "U64") {
+    expect_arity(te, 0)?
+    Ok(types.TyU64)
+  } else if str.eq(nm, "Float") || str.eq(nm, "F64") {
+    expect_arity(te, 0)?
+    Ok(types.TyFloat)
+  } else if str.eq(nm, "F32") {
+    expect_arity(te, 0)?
+    Ok(types.TyF32)
+  } else if str.eq(nm, "Bool") {
+    expect_arity(te, 0)?
+    Ok(types.TyBool)
+  } else if str.eq(nm, "Nil") {
+    expect_arity(te, 0)?
+    Ok(types.TyNil)
+  } else if str.eq(nm, "String") {
+    expect_arity(te, 0)?
+    Ok(types.TyString)
+  } else if str.eq(nm, "StrView") {
+    expect_arity(te, 0)?
+    Ok(types.TyStrView)
+  } else if str.eq(nm, "Arena") {
+    expect_arity(te, 0)?
+    Ok(types.TyArena)
+  } else if str.eq(nm, "ArenaStr") {
+    expect_arity(te, 0)?
+    Ok(types.TyArenaStr)
+  } else if str.eq(nm, "ArenaMark") {
+    expect_arity(te, 0)?
+    Ok(types.TyArenaMark)
+  } else if str.eq(nm, "WaitGroup") {
+    expect_arity(te, 0)?
+    Ok(types.TyWaitGroup)
+  } else if str.eq(nm, "Slice") {
+    expect_arity(te, 1)?
+    let inner = resolve_type_expr(&te.args[0], env, consts, allowed_params)?
+    if types.contains_view(&inner) {
+      return Err(span.diag_new("cannot nest a view type inside `Slice`", te.args[0].span))
+    }
+    Ok(types.TySlice(box.new(inner)))
+  } else if str.eq(nm, "Vec") {
+    let inner = resolve_container_inner(te, "Vec", env, consts, allowed_params)?
+    Ok(types.TyVec(box.new(inner)))
+  } else if str.eq(nm, "Box") {
+    let inner = resolve_container_inner(te, "Box", env, consts, allowed_params)?
+    Ok(types.TyBox(box.new(inner)))
+  } else if str.eq(nm, "Pool") {
+    let inner = resolve_container_inner(te, "Pool", env, consts, allowed_params)?
+    Ok(types.TyPool(box.new(inner)))
+  } else if str.eq(nm, "Handle") {
+    let inner = resolve_container_inner(te, "Handle", env, consts, allowed_params)?
+    Ok(types.TyHandle(box.new(inner)))
+  } else if str.eq(nm, "ArenaRef") {
+    let inner = resolve_container_inner(te, "ArenaRef", env, consts, allowed_params)?
+    Ok(types.TyArenaRef(box.new(inner)))
+  } else if str.eq(nm, "ArenaSlice") {
+    let inner = resolve_container_inner(te, "ArenaSlice", env, consts, allowed_params)?
+    Ok(types.TyArenaSlice(box.new(inner)))
+  } else if str.eq(nm, "Mutex") {
+    let inner = resolve_container_inner(te, "Mutex", env, consts, allowed_params)?
+    Ok(types.TyMutex(box.new(inner)))
+  } else if str.eq(nm, "Thread") {
+    let inner = resolve_container_inner(te, "Thread", env, consts, allowed_params)?
+    Ok(types.TyThread(box.new(inner)))
+  } else if str.eq(nm, "Chan") {
+    let inner = resolve_container_inner(te, "Chan", env, consts, allowed_params)?
+    Ok(types.TyChan(box.new(inner)))
+  } else if str.eq(nm, "Map") {
+    expect_arity(te, 2)?
+    let key = resolve_type_expr(&te.args[0], env, consts, allowed_params)?
+    let val = resolve_type_expr(&te.args[1], env, consts, allowed_params)?
+    reject_view_in_container(&key, "Map", te.args[0].span)?
+    reject_view_in_container(&val, "Map", te.args[1].span)?
+    if !types.is_hashable_type_allowing_params(env, &key) {
+      let disp = types.type_display(&key)
+      return Err(span.diag_new("`Map` key type `{disp}` is not hashable", te.args[0].span))
+    }
+    Ok(types.TyMap(box.new(key), box.new(val)))
+  } else {
+    let sig = case map.get_clone(&env.types, &te.name) {
+      Some(s) -> s
+      None -> return Err(span.diag_new("unknown type `{te.name}`", te.span))
+    }
+    expect_arity(te, vec.len(&sig.type_params))?
+    let mut args: Vec(types.Type) = vec.new()
+    for a in &te.args {
+      let resolved_arg = resolve_type_expr(a, env, consts, allowed_params)?
+      reject_view_in_container(&resolved_arg, &te.name, a.span)?
+      vec.push(mut args, resolved_arg)
+    }
+    Ok(types.TyAdt(clone(&te.name), args))
+  }
+}
+
+pub fn resolve_type_expr(
+  te: &ast.TypeExpr,
+  env: &types.TypeEnv,
+  consts: &Map(String, ConstEntry),
+  allowed_params: &Map(String, Nil),
+) -> Result(types.Type, span.Diagnostic) {
+  case &te.array_len {
+    Some(alen) -> {
+      let elem = resolve_type_expr(&te.args[0], env, consts, allowed_params)?
+      if types.contains_view(&elem) {
+        let disp = types.type_display(&elem)
+        return Err(
+          span.diag_new(
+            "view type `{disp}` cannot be stored inside fixed-size array",
+            te.args[0].span,
+          ),
+        )
+      }
+      let n = resolve_array_len(alen, consts, te.span)?
+      return Ok(types.TyArray(box.new(elem), n))
+    }
+    None -> {}
+  }
+  case &te.fn_sig {
+    Some(fsig) -> {
+      let mut params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&fsig.params))
+      for fp in &fsig.params {
+        let pty = resolve_type_expr(&fp.ty, env, consts, allowed_params)?
+        if fp.mode != ast.ModeOwned && types.is_second_class(&pty) {
+          let disp = types.type_display(&pty)
+          return Err(
+            span.diag_new(
+              "second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
+              fp.ty.span,
+            ),
+          )
+        }
+        vec.push(mut params, types.FnParamType(fp.mode, pty))
+      }
+      let ret = resolve_type_expr(&fsig.ret, env, consts, allowed_params)?
+      if types.contains_second_class(&ret) {
+        let disp = types.type_display(&ret)
+        return Err(
+          span.diag_new("cannot return second-class type `{disp}` from a closure", type_expr_span(&fsig.ret)),
+        )
+      }
+      if str.eq(&te.name, "__OwnedFn") {
+        return Ok(types.TyOwnedFn(params, box.new(ret)))
+      }
+      return Ok(types.TyFn(params, box.new(ret)))
+    }
+    None -> {}
+  }
+  case &te.module {
+    Some(pkg) -> {
+      return Err(span.diag_new("unknown package `{pkg}` for type `{te.name}`", te.span))
+    }
+    None -> {}
+  }
+  let is_lower = case str.byte_at(&te.name, 0) {
+    Some(first) -> char.is_lower(first)
+    None -> False
+  }
+  if is_lower {
+    if !vec.is_empty(&te.args) {
+      return Err(span.diag_new("type parameter `{te.name}` cannot take type arguments", te.span))
+    }
+    if map.has(allowed_params, &te.name) {
+      return Ok(types.TyParam(clone(&te.name)))
+    }
+    return Err(span.diag_new("unknown type parameter `{te.name}`", te.span))
+  }
+  resolve_named_type(te, &te.name, env, consts, allowed_params)
+}
