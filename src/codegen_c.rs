@@ -3513,6 +3513,28 @@ impl<'a> Codegen<'a> {
                 "static inline El_Result__Int__String el_rt_int_parse_hex(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_hex_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex Int\") }} }} }};\n}}"
             )
             .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Int__String el_rt_int_parse_radix(ElStrView s, int64_t radix) {{\n    int64_t v = 0;\n    if (el_parse_int_radix_raw(s, radix, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix Int\") }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_result(&Type::U64, &Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Result__U64__String el_rt_u64_parse(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid U64\") }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__U64__String el_rt_u64_parse_hex(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_hex_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex U64\") }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__U64__String el_rt_u64_parse_radix(ElStrView s, int64_t radix) {{\n    uint64_t v = 0;\n    if (el_parse_u64_radix_raw(s, radix, UINT64_MAX, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix U64\") }} }} }};\n}}"
+            )
+            .unwrap();
         }
         if self.has_option(&Type::String) {
             writeln!(
@@ -7289,6 +7311,15 @@ impl<'a> Codegen<'a> {
                     format!("el_int_clamp({}, {}, {})", c_args[0], c_args[1], c_args[2])
                 }
                 BuiltinFn::IntParseHex => format!("el_rt_int_parse_hex({})", c_args[0]),
+                BuiltinFn::IntParseRadix => {
+                    format!("el_rt_int_parse_radix({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::U64ToString => format!("el_u64_to_string({})", c_args[0]),
+                BuiltinFn::U64Parse => format!("el_rt_u64_parse({})", c_args[0]),
+                BuiltinFn::U64ParseHex => format!("el_rt_u64_parse_hex({})", c_args[0]),
+                BuiltinFn::U64ParseRadix => {
+                    format!("el_rt_u64_parse_radix({}, {})", c_args[0], c_args[1])
+                }
                 BuiltinFn::FloatToString => format!("el_float_to_string({})", c_args[0]),
                 BuiltinFn::FloatFormat => format!("el_float_format({}, {})", c_args[0], c_args[1]),
                 BuiltinFn::FloatMin => format!("el_float_min({}, {})", c_args[0], c_args[1]),

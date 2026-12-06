@@ -1170,30 +1170,76 @@ static inline int64_t el_int_clamp(int64_t x, int64_t lo, int64_t hi) {
     return x;
 }
 
-static inline bool el_parse_hex_raw(ElStrView v, int64_t* out) {
+static inline int el_digit_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static inline bool el_parse_u64_radix_raw(ElStrView v, int64_t radix, uint64_t limit, uint64_t* out) {
+    if (radix < 2 || radix > 36 || !v.data || v.len <= 0) return false;
+    uint64_t r = (uint64_t)radix;
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < v.len; i++) {
+        int dv = el_digit_value((unsigned char)v.data[i]);
+        if (dv < 0 || (uint64_t)dv >= r) return false;
+        uint64_t d = (uint64_t)dv;
+        if (acc > (limit - d) / r) return false;
+        acc = acc * r + d;
+    }
+    *out = acc;
+    return true;
+}
+
+static inline bool el_parse_u64_raw(ElStrView v, uint64_t* out) {
+    return el_parse_u64_radix_raw(v, 10, UINT64_MAX, out);
+}
+
+static inline bool el_parse_u64_hex_raw(ElStrView v, uint64_t* out) {
     if (!v.data || v.len <= 0) return false;
-    int64_t i = 0;
+    if (v.len >= 2 && v.data[0] == '0' && (v.data[1] == 'x' || v.data[1] == 'X')) {
+        v.data += 2;
+        v.len -= 2;
+    }
+    return el_parse_u64_radix_raw(v, 16, UINT64_MAX, out);
+}
+
+static inline bool el_parse_int_radix_raw(ElStrView v, int64_t radix, int64_t* out) {
+    if (radix < 2 || radix > 36 || !v.data || v.len <= 0) return false;
     bool neg = false;
-    if (v.data[i] == '-') {
+    if (v.data[0] == '-') {
         neg = true;
-        i++;
+        v.data++;
+        v.len--;
     }
-    if (i + 1 < v.len && v.data[i] == '0' && (v.data[i + 1] == 'x' || v.data[i + 1] == 'X')) {
-        i += 2;
-    }
-    if (i >= v.len) return false;
     uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
     uint64_t acc = 0;
-    for (; i < v.len; i++) {
-        unsigned char c = (unsigned char)v.data[i];
-        uint64_t d;
-        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
-        else return false;
-        if (acc > (limit - d) / 16ULL) return false;
-        acc = acc * 16ULL + d;
+    if (!el_parse_u64_radix_raw(v, radix, limit, &acc)) return false;
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1ULL) *out = INT64_MIN;
+        else *out = -(int64_t)acc;
+    } else {
+        *out = (int64_t)acc;
     }
+    return true;
+}
+
+static inline bool el_parse_hex_raw(ElStrView v, int64_t* out) {
+    if (!v.data || v.len <= 0) return false;
+    bool neg = false;
+    if (v.data[0] == '-') {
+        neg = true;
+        v.data++;
+        v.len--;
+    }
+    if (v.len >= 2 && v.data[0] == '0' && (v.data[1] == 'x' || v.data[1] == 'X')) {
+        v.data += 2;
+        v.len -= 2;
+    }
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    uint64_t acc = 0;
+    if (!el_parse_u64_radix_raw(v, 16, limit, &acc)) return false;
     if (neg) {
         if (acc == (uint64_t)INT64_MAX + 1ULL) *out = INT64_MIN;
         else *out = -(int64_t)acc;

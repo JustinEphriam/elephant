@@ -2034,6 +2034,11 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     add("int.abs", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntAbs, None);
     add("int.clamp", vec![], vec![(ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntClamp, None);
     add("int.parse_hex", vec![], vec![(ParamMode::Owned, Type::StrView)], res(Type::Int, Type::String), BuiltinFn::IntParseHex, None);
+    add("int.parse_radix", vec![], vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)], res(Type::Int, Type::String), BuiltinFn::IntParseRadix, None);
+    add("u64.to_string", vec![], vec![(ParamMode::Owned, Type::U64)], Type::String, BuiltinFn::U64ToString, None);
+    add("u64.parse", vec![], vec![(ParamMode::Owned, Type::StrView)], res(Type::U64, Type::String), BuiltinFn::U64Parse, None);
+    add("u64.parse_hex", vec![], vec![(ParamMode::Owned, Type::StrView)], res(Type::U64, Type::String), BuiltinFn::U64ParseHex, None);
+    add("u64.parse_radix", vec![], vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)], res(Type::U64, Type::String), BuiltinFn::U64ParseRadix, None);
     add("float.to_string", vec![], vec![(ParamMode::Owned, Type::Float)], Type::String, BuiltinFn::FloatToString, None);
     add("float.min", vec![], vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatMin, None);
     add("float.max", vec![], vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatMax, None);

@@ -459,6 +459,11 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `bool.to_string(b: Bool) -> String`
   - `int.parse(s: StrView) -> Result(Int, String)`
   - `int.parse_hex(s: StrView) -> Result(Int, String)`
+  - `int.parse_radix(s: StrView, radix: Int) -> Result(Int, String)`
+  - `u64.to_string(n: U64) -> String`
+  - `u64.parse(s: StrView) -> Result(U64, String)`
+  - `u64.parse_hex(s: StrView) -> Result(U64, String)`
+  - `u64.parse_radix(s: StrView, radix: Int) -> Result(U64, String)`
   - `float.parse(s: StrView) -> Result(Float, String)`
   - `io.println(s: StrView) -> Nil`
   - `io.print(s: StrView) -> Nil`

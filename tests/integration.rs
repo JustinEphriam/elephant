@@ -8591,6 +8591,27 @@ pub fn main() -> Nil {
   assert(float.abs(-3.25) == 3.25)
   assert(float.clamp(12.0, 0.0, 5.0) == 5.0)
 
+  let min_i64 = -9223372036854775807 - 1
+  assert_eq(int.parse_radix("-1010", 2), Ok(-10))
+  assert_eq(int.parse_radix("1010", 2), Ok(10))
+  assert_eq(int.parse_radix("-8000000000000000", 16), Ok(min_i64))
+  assert(result.is_err(&int.parse_radix("8000000000000000", 16)))
+  assert(result.is_err(&int.parse_radix("10", 1)))
+  assert(result.is_err(&int.parse_radix("10", 37)))
+
+  assert_eq(&u64.to_string(18446744073709551615u64), &"18446744073709551615")
+  assert_eq(u64.parse("18446744073709551615"), Ok(18446744073709551615u64))
+  assert(result.is_err(&u64.parse("18446744073709551616")))
+  assert(result.is_err(&u64.parse("-1")))
+  assert_eq(u64.parse_hex("0xFFFFFFFFFFFFFFFF"), Ok(18446744073709551615u64))
+  assert_eq(u64.parse_hex("deadbeef"), Ok(3735928559u64))
+  assert(result.is_err(&u64.parse_hex("10000000000000000")))
+  assert_eq(u64.parse_radix("101101", 2), Ok(45u64))
+  assert_eq(u64.parse_radix("777", 8), Ok(511u64))
+  assert_eq(u64.parse_radix("z", 36), Ok(35u64))
+  assert(result.is_err(&u64.parse_radix("z", 10)))
+  assert(result.is_err(&u64.parse_radix("10", 1)))
+
   io.println("stdlib_str_char_num_ok")
 }
 "#;

@@ -1615,11 +1615,21 @@ fn collect_from_expr(
                                 seen,
                             );
                         }
-                        BuiltinFn::IntParse | BuiltinFn::IntParseHex => {
+                        BuiltinFn::IntParse | BuiltinFn::IntParseHex | BuiltinFn::IntParseRadix => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Result".into(),
                                     args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::U64Parse | BuiltinFn::U64ParseHex | BuiltinFn::U64ParseRadix => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![Type::U64, Type::String],
                                 },
                                 env,
                                 seen,
