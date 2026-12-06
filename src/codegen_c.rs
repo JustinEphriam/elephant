@@ -5524,21 +5524,17 @@ impl<'a> Codegen<'a> {
                             .collect();
                         format!("(({}){{ {} }})", cname, fields.join(", "))
                     }
-                } else if arg_vals.is_empty() {
-                    format!("(({}){{ .tag = {} }})", cname, variant_idx)
                 } else {
-                    let fields: Vec<String> = arg_vals
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| format!(".f{} = {}", i, v))
-                        .collect();
-                    format!(
-                        "(({}){{ .tag = {}, .data = {{ .v{} = {{ {} }} }} }})",
-                        cname,
-                        variant_idx,
-                        variant_idx,
-                        fields.join(", ")
-                    )
+                    let tmp = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {{0}};", cname, tmp).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}.tag = {};", tmp, variant_idx).unwrap();
+                    for (i, v) in arg_vals.iter().enumerate() {
+                        Self::indent(buf, depth);
+                        writeln!(buf, "{}.data.v{}.f{} = {};", tmp, variant_idx, i, v).unwrap();
+                    }
+                    tmp
                 }
             }
             CheckedExprKind::Case {
