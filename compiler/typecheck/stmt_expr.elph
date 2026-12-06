@@ -1,0 +1,1671 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type IndexOpResult {
+  IndexOpResult(
+    index: types.TypedExpr,
+    index_borrow: Option(types.ArgPassMode),
+    kind: types.IndexKind,
+    elem_ty: types.Type,
+  )
+}
+
+pub type ConcatOperandResult {
+  ConcatOperandResult(expr: types.TypedExpr, borrow_mode: Option(types.ArgPassMode))
+}
+
+type ForIterResult {
+  ForIterResult(
+    iter: types.TypedExpr,
+    elem_ty: types.Type,
+    borrowed: Bool,
+    iter_kind: types.ForIterKind,
+    iter_var: Option(types.VarId),
+  )
+}
+
+pub fn check_block(
+  c: mut Checker,
+  block: &ast.Block,
+  expected: &Option(types.Type),
+) -> Result(types.TypedBlock, span.Diagnostic) {
+  check_block_slice(mut c, &block.stmts, 0, &block.tail, block.span, expected)
+}
+
+fn is_builtin_call_te(expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekCall(callee, _) -> {
+      case callee {
+        types.CalleeBuiltin(_, _) -> True
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+fn check_let_pat_scrut(
+  c: mut Checker,
+  value: &ast.Expr,
+) -> Result(ScrutineeResult, span.Diagnostic) {
+  let needs_borrow = case &value.kind {
+    ast.EkVar(v) -> {
+      if str.starts_with(v, "__destruct_param_") {
+        case lookup_or_capture_binding(mut c, v, value.span) {
+          Some(info) -> info.mode == ast.ModeRef
+          None -> False
+        }
+      } else {
+        False
+      }
+    }
+    _ -> False
+  }
+  if needs_borrow {
+    let eff = ast.Expr(ast.EkBorrow(False, box.new(clone(value))), value.span)
+    check_case_scrutinee(mut c, &eff, "`let` destructuring")
+  } else {
+    check_case_scrutinee(mut c, value, "`let` destructuring")
+  }
+}
+
+fn reject_block_tail_raw_borrow(
+  c: mut Checker,
+  block: &types.TypedBlock,
+) -> Result(Nil, span.Diagnostic) {
+  case &block.tail {
+    Some(te) -> reject_raw_borrow_expr(mut c, te)
+    None -> Ok(Nil)
+  }
+}
+
+pub fn check_block_slice(
+  c: mut Checker,
+  stmts: &Vec(ast.Stmt),
+  start_idx: Int,
+  tail: &Option(Box(ast.Expr)),
+  block_span: span.Span,
+  expected: &Option(types.Type),
+) -> Result(types.TypedBlock, span.Diagnostic) {
+  push_scope(mut c)
+  let mut typed_stmts: Vec(types.TypedStmt) = vec.new()
+  let mut stmts_diverge = False
+  let n_stmts = vec.len(stmts)
+
+  for idx in start_idx..<n_stmts {
+    case &stmts[idx] {
+      ast.StmtLetPat(pat, value, sp) -> {
+        let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_let_pat_scrut(mut c, value)?
+        let scrut_ty = clone(&scrut_t.ty)
+        push_scope(mut c)
+        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+        let check_arm = types.TypedCaseArm(
+          clone(&typed_pat),
+          types.TypedExpr(types.TekNil, types.TyNil, sp),
+          sp,
+        )
+        let mut check_arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+        vec.push(mut check_arms, check_arm)
+        case check_exhaustiveness(mut c, &scrut_ty, &check_arms, sp) {
+          Ok(_) -> {}
+          Err(err) -> {
+            pop_scope(mut c)
+            pop_scope(mut c)
+            let diag = span.diag_new(
+              "refutable pattern in `let` destructuring ({err.message})",
+              sp,
+            )
+            return Err(
+              span.diag_with_help(
+                diag,
+                "use `let <pattern> = <expr> else {{ ... }}` or `case` for multi-variant patterns",
+              ),
+            )
+          }
+        }
+        let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
+        pop_scope(mut c)
+        reject_block_tail_raw_borrow(mut c, &rest_block)?
+
+        let arm0_diverges = stmts_diverge || typed_block_diverges(&rest_block)
+        let arm0_ty = clone(&rest_block.ty)
+        let case_ty = if arm0_diverges { types.TyNever } else { clone(&arm0_ty) }
+        let rest_span = rest_block.span
+        let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+        vec.push(
+          mut arms,
+          types.TypedCaseArm(
+            typed_pat,
+            types.TypedExpr(types.TekBlock(rest_block), arm0_ty, rest_span),
+            sp,
+          ),
+        )
+        let case_expr = types.TypedExpr(
+          types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+          case_ty,
+          block_span,
+        )
+        case expected {
+          Some(exp) -> unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span)?
+          None -> {}
+        }
+        let final_ty = if arm0_diverges {
+          types.TyNever
+        } else {
+          unifier_resolve(mut c.unifier, &case_expr.ty)
+        }
+        pop_scope(mut c)
+        return Ok(types.TypedBlock(typed_stmts, Some(box.new(case_expr)), final_ty, block_span))
+      }
+      ast.StmtLetElse(pat, value, else_body, sp) -> {
+        let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+          mut c,
+          value,
+          "`let ... else`",
+        )?
+        let scrut_ty = clone(&scrut_t.ty)
+        let no_exp: Option(types.Type) = None
+        let else_typed = check_block(mut c, else_body, &no_exp)?
+        if !typed_block_diverges(&else_typed) {
+          pop_scope(mut c)
+          return Err(
+            span.diag_new(
+              "`else` branch of `let ... else` must diverge (using `return`, `break`, or `continue`)",
+              else_body.span,
+            ),
+          )
+        }
+        push_scope(mut c)
+        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+        let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
+        pop_scope(mut c)
+        reject_block_tail_raw_borrow(mut c, &rest_block)?
+
+        let arm0_diverges = stmts_diverge || typed_block_diverges(&rest_block)
+        let arm0_ty = clone(&rest_block.ty)
+        let case_ty = if arm0_diverges { types.TyNever } else { clone(&arm0_ty) }
+        let rest_span = rest_block.span
+        let else_span = else_typed.span
+        let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(2)
+        vec.push(
+          mut arms,
+          types.TypedCaseArm(
+            typed_pat,
+            types.TypedExpr(types.TekBlock(rest_block), arm0_ty, rest_span),
+            sp,
+          ),
+        )
+        vec.push(
+          mut arms,
+          types.TypedCaseArm(
+            types.TypedPattern(
+              types.TpkWildcard,
+              unifier_resolve(mut c.unifier, &scrut_ty),
+              else_span,
+            ),
+            types.TypedExpr(types.TekBlock(else_typed), types.TyNever, else_span),
+            else_span,
+          ),
+        )
+        let case_expr = types.TypedExpr(
+          types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+          case_ty,
+          block_span,
+        )
+        case expected {
+          Some(exp) -> unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span)?
+          None -> {}
+        }
+        let final_ty = if arm0_diverges {
+          types.TyNever
+        } else {
+          unifier_resolve(mut c.unifier, &case_expr.ty)
+        }
+        pop_scope(mut c)
+        return Ok(types.TypedBlock(typed_stmts, Some(box.new(case_expr)), final_ty, block_span))
+      }
+      stmt -> {
+        let ts = check_stmt(mut c, stmt)?
+        if typed_stmt_diverges(&ts) {
+          stmts_diverge = True
+        }
+        vec.push(mut typed_stmts, ts)
+      }
+    }
+  }
+
+  case tail {
+    Some(tail_expr) -> {
+      let te = check_expr_expected(mut c, tail_expr, expected)?
+      let is_nil_exp = case expected {
+        Some(exp) -> unifier_resolve(mut c.unifier, exp) == types.TyNil
+        None -> False
+      }
+      if is_nil_exp && is_discardable_bool_expr(mut c, &te) {
+        if is_builtin_call_te(&te) {
+          vec.push(mut typed_stmts, types.TsExpr(te))
+          let final_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
+          pop_scope(mut c)
+          return Ok(types.TypedBlock(typed_stmts, None, final_ty, block_span))
+        }
+        let coerced = coerce_discardable_bool_to_nil(mut c, te)
+        let final_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
+        pop_scope(mut c)
+        return Ok(types.TypedBlock(typed_stmts, Some(box.new(coerced)), final_ty, block_span))
+      }
+      case expected {
+        Some(exp) -> unifier_unify(mut c.unifier, exp, &te.ty, te.span)?
+        None -> {}
+      }
+      let final_ty = if stmts_diverge || typed_expr_diverges(&te) {
+        types.TyNever
+      } else {
+        unifier_resolve(mut c.unifier, &te.ty)
+      }
+      pop_scope(mut c)
+      Ok(types.TypedBlock(typed_stmts, Some(box.new(te)), final_ty, block_span))
+    }
+    None -> {
+      let block_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
+      case expected {
+        Some(exp) -> unifier_unify(mut c.unifier, exp, &block_ty, block_span)?
+        None -> {}
+      }
+      pop_scope(mut c)
+      Ok(types.TypedBlock(typed_stmts, None, block_ty, block_span))
+    }
+  }
+}
+
+fn owned_closure_captures_non_clonable(c: mut Checker, expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekOwnedClosure(caps, _, _, _) -> {
+      for cap in caps {
+        let r = unifier_resolve(mut c.unifier, &cap.ty)
+        if types.contains_thread(&c.env, &r) || types.contains_arena(&c.env, &r) {
+          return True
+        }
+      }
+      False
+    }
+    types.TekVar(src_id, _, _) -> map.has(&c.non_clonable_fn_vars, &src_id.id)
+    _ -> False
+  }
+}
+
+pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, span.Diagnostic) {
+  case stmt {
+    ast.StmtLet(name, mutable, ty_opt, value, sp) -> {
+      let ann_opt: Option(types.Type) = case ty_opt {
+        Some(te) -> {
+          let mut allowed: Map(String, Nil) = map.new()
+          Some(resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed)?)
+        }
+        None -> None
+      }
+      let mut val = check_expr_expected(mut c, value, &ann_opt)?
+      let is_plain_str_lit = case &val.kind {
+        types.TekString(_) -> True
+        _ -> False
+      }
+      reject_raw_borrow_expr(mut c, &val)?
+      case &ann_opt {
+        Some(ann) -> {
+          if ann == types.TyStrView {
+            let str_lit_s = case &val.kind {
+              types.TekString(s) -> Some(clone(s))
+              _ -> None
+            }
+            case str_lit_s {
+              Some(s) -> {
+                val = types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, val.span)
+              }
+              None -> {}
+            }
+          }
+          unifier_unify(mut c.unifier, ann, &val.ty, sp)?
+        }
+        None -> {}
+      }
+      val.ty = unifier_resolve(mut c.unifier, &val.ty)
+      if types.is_fn(&val.ty) {
+        return Err(
+          span.diag_new(
+            "closures are second-class and can only be passed directly as function call arguments",
+            sp,
+          ),
+        )
+      }
+      if mutable && types.contains_second_class(&val.ty) {
+        let disp = types.type_display(&val.ty)
+        return Err(
+          span.diag_new("cannot declare mutable binding of second-class type `{disp}`", sp),
+        )
+      }
+      check_no_chan_of_thread(&val.ty, &c.env, sp)?
+      let id = fresh_var_id(mut c)
+      if !mutable && is_plain_str_lit && val.ty == types.TyString {
+        map.set(mut c.str_lit_vars, id.id, Nil)
+      }
+      if owned_closure_captures_non_clonable(mut c, &val) {
+        map.set(mut c.non_clonable_fn_vars, id.id, Nil)
+      }
+      insert_binding(
+        mut c,
+        clone(name),
+        BindingInfo(id, clone(&val.ty), ast.ModeOwned, mutable),
+      )
+      let stored_ty = clone(&val.ty)
+      Ok(types.TsLet(id, clone(name), mutable, stored_ty, val, sp))
+    }
+    ast.StmtAssign(target, value, sp) -> {
+      let info = case lookup_or_capture_binding(mut c, &target.root, target.span) {
+        Some(bi) -> bi
+        None -> {
+          let mut diag = span.diag_new("undefined variable `{target.root}`", target.span)
+          case suggest_var(&c, &target.root) {
+            Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+            None -> {}
+          }
+          return Err(diag)
+        }
+      }
+      if info.mode == ast.ModeRef {
+        return Err(
+          span.diag_new("cannot mutate through shared `&` borrow `{target.root}`", sp),
+        )
+      }
+      let mut cur_ty = unifier_resolve(mut c.unifier, &info.ty)
+      let mut steps: Vec(types.TypedPlaceStep) = vec.with_capacity(vec.len(&target.steps))
+      for step in &target.steps {
+        case step {
+          ast.StepField(field_name) -> {
+            let types.FieldLookup(field_idx, field_ty) = types.lookup_record_field(
+              &c.env,
+              &cur_ty,
+              field_name,
+              target.span,
+            )?
+            let resolved_fty = unifier_resolve(mut c.unifier, &field_ty)
+            vec.push(
+              mut steps,
+              types.TpsField(field_idx, clone(field_name), clone(&resolved_fty)),
+            )
+            cur_ty = resolved_fty
+          }
+          ast.StepIndex(idx_expr) -> {
+            let container_ty = unifier_resolve(mut c.unifier, &cur_ty)
+            let IndexOpResult(index_t, index_borrow, kind, elem_ty) = check_index_op(
+              mut c,
+              &container_ty,
+              idx_expr,
+              target.span,
+            )?
+            if kind == types.IdxStringByte || kind == types.IdxStrViewByte {
+              return Err(
+                span.diag_new("cannot mutate bytes of `String` or `StrView` via indexing", sp),
+              )
+            }
+            if kind == types.IdxSlice {
+              return Err(span.diag_new("cannot assign through immutable `Slice`", sp))
+            }
+            let resolved_elem = unifier_resolve(mut c.unifier, &elem_ty)
+            vec.push(
+              mut steps,
+              types.TpsIndex(
+                box.new(index_t),
+                index_borrow,
+                kind,
+                container_ty,
+                clone(&resolved_elem),
+              ),
+            )
+            cur_ty = resolved_elem
+          }
+        }
+      }
+      let exp_cur: Option(types.Type) = Some(clone(&cur_ty))
+      let val = check_expr_expected(mut c, value, &exp_cur)?
+      reject_raw_borrow_expr(mut c, &val)?
+      unifier_unify(mut c.unifier, &cur_ty, &val.ty, val.span)?
+      Ok(types.TsAssign(info.id, clone(&target.root), info.mode, steps, val, sp))
+    }
+    ast.StmtLetElse(_, _, _, sp) | ast.StmtLetPat(_, _, sp) -> {
+      Err(span.diag_new("internal typecheck error in block statement", sp))
+    }
+    ast.StmtWhile(cond, body, sp) -> {
+      let cond_t = check_expr(mut c, cond)?
+      unifier_unify(mut c.unifier, &types.TyBool, &cond_t.ty, cond_t.span)?
+      c.loop_depth += 1
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let body_res = check_block(mut c, body, &nil_exp)
+      c.loop_depth -= 1
+      let body_t = body_res?
+      Ok(types.TsWhile(cond_t, body_t, sp))
+    }
+    ast.StmtWhileLet(pat, scrutinee, body, sp) -> {
+      let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+        mut c,
+        scrutinee,
+        "`while let`",
+      )?
+      let scrut_ty = clone(&scrut_t.ty)
+      let scrut_span = scrutinee.span
+      push_scope(mut c)
+      let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+      c.loop_depth += 1
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let body_res = check_block(mut c, body, &nil_exp)
+      c.loop_depth -= 1
+      pop_scope(mut c)
+      let typed_body = body_res?
+      let body_span = typed_body.span
+      let arm_ty = clone(&typed_body.ty)
+      let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(2)
+      vec.push(
+        mut arms,
+        types.TypedCaseArm(
+          typed_pat,
+          types.TypedExpr(types.TekBlock(typed_body), arm_ty, body_span),
+          sp,
+        ),
+      )
+      vec.push(
+        mut arms,
+        types.TypedCaseArm(
+          types.TypedPattern(
+            types.TpkWildcard,
+            unifier_resolve(mut c.unifier, &scrut_ty),
+            scrut_span,
+          ),
+          types.TypedExpr(types.TekBreak, types.TyNever, scrut_span),
+          scrut_span,
+        ),
+      )
+      let case_expr = types.TypedExpr(
+        types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+        types.TyNil,
+        sp,
+      )
+      let mut wstmts: Vec(types.TypedStmt) = vec.with_capacity(1)
+      vec.push(mut wstmts, types.TsExpr(case_expr))
+      Ok(
+        types.TsWhile(
+          types.TypedExpr(types.TekBool(True), types.TyBool, sp),
+          types.TypedBlock(wstmts, None, types.TyNil, sp),
+          sp,
+        ),
+      )
+    }
+    ast.StmtFor(var, var_span, iter, body, sp) -> check_for(mut c, var, var_span, iter, body, sp)
+    ast.StmtDefer(expr, sp) -> {
+      let prev_in_defer = c.in_defer
+      let prev_loop_depth = c.loop_depth
+      c.in_defer = True
+      c.loop_depth = 0
+      let expr_res = check_expr(mut c, expr)
+      c.in_defer = prev_in_defer
+      c.loop_depth = prev_loop_depth
+      let expr_t = expr_res?
+      reject_raw_borrow_expr(mut c, &expr_t)?
+      Ok(types.TsDefer(expr_t, sp))
+    }
+    ast.StmtExpr(expr) -> Ok(types.TsExpr(check_expr(mut c, expr)?))
+  }
+}
+
+pub fn reject_raw_borrow_expr(
+  c: mut Checker,
+  expr: &types.TypedExpr,
+) -> Result(Nil, span.Diagnostic) {
+  let resolved = unifier_resolve(mut c.unifier, &expr.ty)
+  if types.is_copy(&c.env, &resolved) {
+    return Ok(Nil)
+  }
+  case &expr.kind {
+    types.TekVar(_, name, mode) -> {
+      if mode != ast.ModeOwned {
+        let borrow_lbl = if mode == ast.ModeRef { "&" } else { "mut" }
+        let diag = span.diag_new(
+          "cannot move owned value `{name}` out of a `{borrow_lbl}` borrow; use `clone(&{name})` to make an owned copy",
+          expr.span,
+        )
+        return Err(span.diag_with_help(diag, "call `clone(&{name})` to create an owned copy"))
+      }
+    }
+    types.TekFieldAccess(_, _, field_name) -> {
+      return Err(
+        span.diag_new(
+          "cannot move owned field `{field_name}` out of record; borrow it with `&` or use `clone(&...)` or `case`",
+          expr.span,
+        ),
+      )
+    }
+    _ -> {}
+  }
+  Ok(Nil)
+}
+
+pub fn check_expr_expected(
+  c: mut Checker,
+  expr: &ast.Expr,
+  expected: &Option(types.Type),
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  case &expr.kind {
+    ast.EkOwnedClosure(params, ret_type, body) -> {
+      check_owned_closure_expr(mut c, params, ret_type, body, expected, expr.span)
+    }
+    ast.EkBlock(block) -> {
+      let tb = check_block(mut c, block, expected)?
+      let ty = clone(&tb.ty)
+      Ok(types.TypedExpr(types.TekBlock(tb), ty, expr.span))
+    }
+    ast.EkIf(cond, then_b, else_b) -> {
+      check_if_expected(mut c, cond, then_b, else_b, expected, expr.span)
+    }
+    _ -> check_expr(mut c, expr)
+  }
+}
+
+fn try_check_neg_int_lit_expr(
+  c: mut Checker,
+  inner: &ast.Expr,
+  outer_span: span.Span,
+) -> Result(Option(types.TypedExpr), span.Diagnostic) {
+  case &inner.kind {
+    ast.EkInt(v, suffix) -> {
+      let neg_val = ast.signed_neg(v)
+      let ty = case suffix {
+        Some(s) -> {
+          let t = types.from_int_suffix(s)
+          if !types.is_signed_int(&t) {
+            let disp = types.type_display(&t)
+            return Err(span.diag_new("cannot negate unsigned integer type `{disp}`", outer_span))
+          }
+          check_int_range(&t, neg_val, outer_span)?
+          t
+        }
+        None -> {
+          let t = unifier_fresh_int_var(mut c.unifier)
+          vec.push(mut c.int_lit_checks, IntLitCheck(clone(&t), neg_val, outer_span))
+          vec.push(mut c.neg_checks, TypeSpanCheck(clone(&t), outer_span))
+          t
+        }
+      }
+      Ok(Some(types.TypedExpr(types.TekInt(neg_val), ty, outer_span)))
+    }
+    _ -> Ok(None)
+  }
+}
+
+pub fn check_expr(
+  c: mut Checker,
+  expr: &ast.Expr,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  case &expr.kind {
+    ast.EkInt(v, suffix) -> {
+      let sv = ast.signed_pos(v)
+      let ty = case suffix {
+        Some(s) -> {
+          let t = types.from_int_suffix(s)
+          check_int_range(&t, sv, expr.span)?
+          t
+        }
+        None -> {
+          let t = unifier_fresh_int_var(mut c.unifier)
+          vec.push(mut c.int_lit_checks, IntLitCheck(clone(&t), sv, expr.span))
+          t
+        }
+      }
+      Ok(types.TypedExpr(types.TekInt(sv), ty, expr.span))
+    }
+    ast.EkFloat(v, suffix) -> {
+      let ty = case suffix {
+        Some(s) -> types.from_float_suffix(s)
+        None -> unifier_fresh_float_var(mut c.unifier)
+      }
+      Ok(types.TypedExpr(types.TekFloat(v), ty, expr.span))
+    }
+    ast.EkBool(v) -> Ok(types.TypedExpr(types.TekBool(v), types.TyBool, expr.span))
+    ast.EkNil -> Ok(types.TypedExpr(types.TekNil, types.TyNil, expr.span))
+    ast.EkString(s) -> {
+      Ok(types.TypedExpr(types.TekString(clone(s)), types.TyString, expr.span))
+    }
+    ast.EkVar(name) -> {
+      case lookup_or_capture_binding(mut c, name, expr.span) {
+        Some(info) -> {
+          let BindingInfo(bid, bty, bmode, _) = info
+          Ok(
+            types.TypedExpr(
+              types.TekVar(bid, clone(name), bmode),
+              bty,
+              expr.span,
+            ),
+          )
+        }
+        None -> {
+          case map.get_clone(&c.consts, name) {
+            Some(ConstEntry(_, val)) -> Ok(const_val_to_typed_expr(&val, expr.span))
+            None -> {
+              let mut diag = span.diag_new("undefined variable `{name}`", expr.span)
+              case suggest_var(&c, name) {
+                Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+                None -> {}
+              }
+              Err(diag)
+            }
+          }
+        }
+      }
+    }
+    ast.EkBorrow(_, _) -> {
+      Err(
+        span.diag_new(
+          "borrows (`&` / `mut`) can only appear as function call arguments or `case` scrutinees",
+          expr.span,
+        ),
+      )
+    }
+    ast.EkUnary(op, inner) -> {
+      if op == ast.UnNeg {
+        case try_check_neg_int_lit_expr(mut c, inner, expr.span)? {
+          Some(te) -> return Ok(te)
+          None -> {}
+        }
+      }
+      let inner_t = check_expr(mut c, inner)?
+      case op {
+        ast.UnNot -> {
+          unifier_unify(mut c.unifier, &types.TyBool, &inner_t.ty, inner_t.span)?
+          Ok(types.TypedExpr(types.TekUnary(op, box.new(inner_t)), types.TyBool, expr.span))
+        }
+        ast.UnNeg -> {
+          let r = unifier_resolve(mut c.unifier, &inner_t.ty)
+          if types.is_signed_int(&r) || types.is_float(&r) || r == types.TyNever {
+            Ok(types.TypedExpr(types.TekUnary(op, box.new(inner_t)), r, expr.span))
+          } else {
+            case &r {
+              types.TyVar(_) -> {
+                vec.push(mut c.neg_checks, TypeSpanCheck(clone(&r), expr.span))
+                Ok(types.TypedExpr(types.TekUnary(op, box.new(inner_t)), clone(&r), expr.span))
+              }
+              _ -> {
+                let disp = types.type_display(&r)
+                Err(span.diag_new("cannot negate value of type `{disp}`", expr.span))
+              }
+            }
+          }
+        }
+      }
+    }
+    ast.EkBinary(op, lhs, rhs) -> check_binary(mut c, op, lhs, rhs, expr.span)
+    ast.EkStringInterp(parts) -> check_string_interp(mut c, parts, expr.span)
+    ast.EkArrayLit(elems) -> check_array_lit(mut c, elems, expr.span)
+    ast.EkArrayRepeat(val, len) -> check_array_repeat(mut c, val, len, expr.span)
+    ast.EkIndex(target, index) -> check_index_expr(mut c, target, index, expr.span)
+    ast.EkCall(callee, args) -> check_call(mut c, callee, args, expr.span)
+    ast.EkFieldAccess(target, field) -> check_field_access(mut c, target, field, expr.span)
+    ast.EkConstructor(mod_opt, name, args) -> {
+      case mod_opt {
+        Some(pkg) -> {
+          return Err(span.diag_new("unknown package `{pkg}` for constructor `{name}`", expr.span))
+        }
+        None -> {}
+      }
+      if vec.is_empty(args) {
+        case map.get_clone(&c.consts, name) {
+          Some(ConstEntry(_, val)) -> return Ok(const_val_to_typed_expr(&val, expr.span))
+          None -> {}
+        }
+      }
+      check_constructor(mut c, name, args, expr.span)
+    }
+    ast.EkCase(scrutinee, arms) -> check_case(mut c, scrutinee, arms, expr.span)
+    ast.EkTry(inner) -> check_try(mut c, inner, expr.span)
+    ast.EkIf(cond, then_b, else_b) -> {
+      let no_exp: Option(types.Type) = None
+      check_if_expected(mut c, cond, then_b, else_b, &no_exp, expr.span)
+    }
+    ast.EkBlock(block) -> {
+      let no_exp: Option(types.Type) = None
+      let tb = check_block(mut c, block, &no_exp)?
+      let ty = clone(&tb.ty)
+      Ok(types.TypedExpr(types.TekBlock(tb), ty, expr.span))
+    }
+    ast.EkSpawn(block) -> check_spawn_expr(mut c, block, expr.span)
+    ast.EkClosure(_, _, _) -> {
+      Err(
+        span.diag_new("closures can only be passed directly as function call arguments", expr.span),
+      )
+    }
+    ast.EkOwnedClosure(params, ret_type, body) -> {
+      let no_exp: Option(types.Type) = None
+      check_owned_closure_expr(mut c, params, ret_type, body, &no_exp, expr.span)
+    }
+    ast.EkThreadScope(block) -> check_thread_scope_expr(mut c, block, expr.span)
+    ast.EkBreak -> {
+      if c.loop_depth == 0 {
+        return Err(span.diag_new("`break` can only be used inside a loop", expr.span))
+      }
+      Ok(types.TypedExpr(types.TekBreak, types.TyNever, expr.span))
+    }
+    ast.EkContinue -> {
+      if c.loop_depth == 0 {
+        return Err(span.diag_new("`continue` can only be used inside a loop", expr.span))
+      }
+      Ok(types.TypedExpr(types.TekContinue, types.TyNever, expr.span))
+    }
+    ast.EkReturn(val) -> check_return_expr(mut c, val, expr.span)
+  }
+}
+
+pub fn check_array_lit(
+  c: mut Checker,
+  elems: &Vec(ast.Expr),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let elem_ty = unifier_fresh_var(mut c.unifier)
+  let mut typed_elems: Vec(types.TypedExpr) = vec.with_capacity(vec.len(elems))
+  for e in elems {
+    let te = check_expr(mut c, e)?
+    reject_raw_borrow_expr(mut c, &te)?
+    unifier_unify(mut c.unifier, &elem_ty, &te.ty, te.span)?
+    vec.push(mut typed_elems, te)
+  }
+  let resolved_elem = unifier_resolve(mut c.unifier, &elem_ty)
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&resolved_elem), sp, "fixed-size array"),
+  )
+  let len = vec.len(&typed_elems)
+  Ok(
+    types.TypedExpr(
+      types.TekArrayLit(clone(&resolved_elem), typed_elems),
+      types.TyArray(box.new(resolved_elem), len),
+      sp,
+    ),
+  )
+}
+
+pub fn check_array_repeat(
+  c: mut Checker,
+  value: &ast.Expr,
+  len: &ast.ArrayLen,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let count = resolve_array_len(len, &c.consts, sp)?
+  let val_t = check_expr(mut c, value)?
+  reject_raw_borrow_expr(mut c, &val_t)?
+  let elem_ty = unifier_resolve(mut c.unifier, &val_t.ty)
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&elem_ty), val_t.span, "fixed-size array"),
+  )
+  vec.push(
+    mut c.copy_checks,
+    TypeSpanMsgCheck(clone(&elem_ty), val_t.span, "array repeat `[val; N]`"),
+  )
+  Ok(
+    types.TypedExpr(
+      types.TekArrayRepeat(clone(&elem_ty), box.new(val_t), count),
+      types.TyArray(box.new(elem_ty), count),
+      sp,
+    ),
+  )
+}
+
+pub fn check_index_expr(
+  c: mut Checker,
+  target: &ast.Expr,
+  index: &ast.Expr,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let target_t = check_expr(mut c, target)?
+  let IndexOpResult(index_t, index_borrow, kind, elem_ty) = check_index_op(
+    mut c,
+    &target_t.ty,
+    index,
+    sp,
+  )?
+  Ok(
+    types.TypedExpr(
+      types.TekIndex(box.new(target_t), box.new(index_t), index_borrow, kind),
+      elem_ty,
+      sp,
+    ),
+  )
+}
+
+pub fn check_field_access(
+  c: mut Checker,
+  target: &ast.Expr,
+  field: StrView,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let target_t = check_expr(mut c, target)?
+  let resolved_target = unifier_resolve(mut c.unifier, &target_t.ty)
+  let types.FieldLookup(field_idx, field_ty) = types.lookup_record_field(
+    &c.env,
+    &resolved_target,
+    field,
+    sp,
+  )?
+  Ok(
+    types.TypedExpr(
+      types.TekFieldAccess(box.new(target_t), field_idx, str.to_string(field)),
+      field_ty,
+      sp,
+    ),
+  )
+}
+
+pub fn check_spawn_expr(
+  c: mut Checker,
+  block: &ast.Block,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let prev_ret = clone(&c.current_ret_type)
+  let prev_loop = c.loop_depth
+  let prev_in_defer = c.in_defer
+  let prev_ts = c.thread_scope_depth
+  let spawn_ret = unifier_fresh_var(mut c.unifier)
+  c.current_ret_type = clone(&spawn_ret)
+  c.loop_depth = 0
+  c.in_defer = False
+  c.thread_scope_depth = None
+  vec.push(
+    mut c.spawn_frames,
+    SpawnFrame(vec.len(&c.scopes), prev_ts, vec.new(), map.new()),
+  )
+  let exp_ret: Option(types.Type) = Some(clone(&spawn_ret))
+  let body_res = check_block(mut c, block, &exp_ret)
+  let frame = case vec.pop(mut c.spawn_frames) {
+    Some(f) -> f
+    None -> SpawnFrame(0, None, vec.new(), map.new())
+  }
+  c.current_ret_type = prev_ret
+  c.loop_depth = prev_loop
+  c.in_defer = prev_in_defer
+  c.thread_scope_depth = prev_ts
+  let body = body_res?
+  let SpawnFrame(_, _, frame_captures, _) = frame
+  let ret_resolved = unifier_resolve(mut c.unifier, &spawn_ret)
+  Ok(
+    types.TypedExpr(
+      types.TekSpawn(frame_captures, body),
+      types.TyThread(box.new(ret_resolved)),
+      sp,
+    ),
+  )
+}
+
+pub fn check_thread_scope_expr(
+  c: mut Checker,
+  block: &ast.Block,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let prev_ts = c.thread_scope_depth
+  c.thread_scope_depth = Some(vec.len(&c.scopes))
+  let no_exp: Option(types.Type) = None
+  let body_res = check_block(mut c, block, &no_exp)
+  c.thread_scope_depth = prev_ts
+  let tb = body_res?
+  let ty = clone(&tb.ty)
+  vec.push(
+    mut c.scope_escape_checks,
+    TypeSpanMsgCheck(clone(&ty), sp, "`thread.scope` result"),
+  )
+  Ok(types.TypedExpr(types.TekThreadScope(tb), ty, sp))
+}
+
+pub fn check_return_expr(
+  c: mut Checker,
+  value: &Option(Box(ast.Expr)),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  if c.in_defer {
+    return Err(span.diag_new("cannot `return` inside `defer`", sp))
+  }
+  let expected = clone(&c.current_ret_type)
+  if option.is_some(&c.thread_scope_depth) && vec.is_empty(&c.spawn_frames) {
+    vec.push(
+      mut c.scope_escape_checks,
+      TypeSpanMsgCheck(clone(&expected), sp, "early `return` inside `thread.scope`"),
+    )
+  }
+  let val_t = case value {
+    Some(val_expr) -> {
+      let exp_opt: Option(types.Type) = Some(clone(&expected))
+      let e = check_expr_expected(mut c, val_expr, &exp_opt)?
+      reject_raw_borrow_expr(mut c, &e)?
+      unifier_unify(mut c.unifier, &expected, &e.ty, e.span)?
+      Some(box.new(e))
+    }
+    None -> {
+      unifier_unify(mut c.unifier, &expected, &types.TyNil, sp)?
+      None
+    }
+  }
+  Ok(types.TypedExpr(types.TekReturn(val_t), types.TyNever, sp))
+}
+
+pub fn check_index_op(
+  c: mut Checker,
+  target_ty: &types.Type,
+  index: &ast.Expr,
+  sp: span.Span,
+) -> Result(IndexOpResult, span.Diagnostic) {
+  let resolved = unifier_resolve(mut c.unifier, target_ty)
+  case resolved {
+    types.TyVec(elem) -> {
+      let idx_t = check_expr(mut c, index)?
+      unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxVec, box.unbox(elem)))
+    }
+    types.TyArray(elem, n) -> {
+      let idx_t = check_expr(mut c, index)?
+      unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxArray(n), box.unbox(elem)))
+    }
+    types.TyString -> {
+      let idx_t = check_expr(mut c, index)?
+      unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxStringByte, types.TyInt))
+    }
+    types.TyStrView -> {
+      let idx_t = check_expr(mut c, index)?
+      unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxStrViewByte, types.TyInt))
+    }
+    types.TySlice(elem) -> {
+      let idx_t = check_expr(mut c, index)?
+      unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxSlice, box.unbox(elem)))
+    }
+    types.TyMap(k, v) -> {
+      let k_ty = box.unbox(k)
+      let types.TypedCallArg(arg_e, pass_mode, _, _, _, _) = check_call_arg(
+        mut c,
+        index,
+        ast.ModeRef,
+        &k_ty,
+      )?
+      Ok(IndexOpResult(arg_e, Some(pass_mode), types.IdxMap, box.unbox(v)))
+    }
+    types.TyPool(elem) -> {
+      let idx_t = check_expr(mut c, index)?
+      let elem_ty = box.unbox(elem)
+      let expected_handle = types.TyHandle(box.new(clone(&elem_ty)))
+      unifier_unify(mut c.unifier, &expected_handle, &idx_t.ty, idx_t.span)?
+      Ok(IndexOpResult(idx_t, None, types.IdxPool, elem_ty))
+    }
+    types.TyArena -> {
+      let idx_t = check_expr(mut c, index)?
+      let elem = unifier_fresh_var(mut c.unifier)
+      let expected_ref = types.TyArenaRef(box.new(clone(&elem)))
+      unifier_unify(mut c.unifier, &expected_ref, &idx_t.ty, idx_t.span)?
+      let resolved_elem = unifier_resolve(mut c.unifier, &elem)
+      Ok(IndexOpResult(idx_t, None, types.IdxArena, resolved_elem))
+    }
+    other -> {
+      let disp = types.type_display(&other)
+      Err(span.diag_new("cannot index into value of type `{disp}`", sp))
+    }
+  }
+}
+
+fn check_interp_inner_expr(c: mut Checker, e: &ast.Expr) -> Result(types.TypedExpr, span.Diagnostic) {
+  case &e.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        Err(span.diag_new("cannot use `mut` borrow inside string interpolation", e.span))
+      } else {
+        check_expr(mut c, inner)
+      }
+    }
+    _ -> check_expr(mut c, e)
+  }
+}
+
+pub fn check_string_interp(
+  c: mut Checker,
+  parts: &Vec(ast.InterpPart),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let single_part = vec.len(parts) == 1
+  let mut typed_parts: Vec(types.TypedExpr) = vec.with_capacity(vec.len(parts))
+  for part in parts {
+    case part {
+      ast.InterpLit(s) -> {
+        if single_part {
+          vec.push(mut typed_parts, types.TypedExpr(types.TekString(clone(s)), types.TyString, sp))
+        } else {
+          vec.push(
+            mut typed_parts,
+            types.TypedExpr(types.TekStrViewLit(clone(s)), types.TyStrView, sp),
+          )
+        }
+      }
+      ast.InterpExpr(e) -> {
+        let inner_t = check_interp_inner_expr(mut c, e)?
+        let arg_ty = unifier_fresh_var(mut c.unifier)
+        let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(mut c, &inner_t.ty, &arg_ty)
+        let r_eff = unifier_resolve(mut c.unifier, &effective_ty)
+        let disp_ty = if r_eff == types.TyNever {
+          types.TyNil
+        } else {
+          unifier_unify(mut c.unifier, &arg_ty, &r_eff, e.span)?
+          arg_ty
+        }
+        let pass_mode = classify_auto_borrow(&inner_t)
+        let mut targs: Vec(types.Type) = vec.with_capacity(1)
+        vec.push(mut targs, disp_ty)
+        let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+        vec.push(
+          mut cargs,
+          types.TypedCallArg(inner_t, pass_mode, deref_box, types.VcNone, ast.ModeRef, e.span),
+        )
+        vec.push(
+          mut typed_parts,
+          types.TypedExpr(
+            types.TekCall(types.CalleeBuiltin(types.BfDisplay, targs), cargs),
+            types.TyString,
+            e.span,
+          ),
+        )
+      }
+    }
+  }
+  let n_parts = vec.len(&typed_parts)
+  if n_parts == 0 {
+    return Ok(types.TypedExpr(types.TekString(""), types.TyString, sp))
+  }
+  let mut iter_parts: Vec(Option(types.TypedExpr)) = vec.with_capacity(n_parts)
+  for tp in typed_parts {
+    vec.push(mut iter_parts, Some(tp))
+  }
+  let mut acc = case option.take(mut iter_parts[0]) {
+    Some(x) -> x
+    None -> types.TypedExpr(types.TekString(""), types.TyString, sp)
+  }
+  for idx in 1..<n_parts {
+    let next = case option.take(mut iter_parts[idx]) {
+      Some(x) -> x
+      None -> continue
+    }
+    let lhs_borrow: Option(types.ArgPassMode) = if acc.ty == types.TyStrView {
+      None
+    } else {
+      Some(types.PassTempBorrow)
+    }
+    let rhs_borrow: Option(types.ArgPassMode) = if next.ty == types.TyStrView {
+      None
+    } else {
+      Some(types.PassTempBorrow)
+    }
+    acc = types.TypedExpr(
+      types.TekBinary(ast.BinConcat, box.new(acc), box.new(next), lhs_borrow, rhs_borrow),
+      types.TyString,
+      sp,
+    )
+  }
+  Ok(acc)
+}
+
+pub fn check_concat_operand(
+  c: mut Checker,
+  expr: types.TypedExpr,
+) -> Result(ConcatOperandResult, span.Diagnostic) {
+  let str_lit_opt = case &expr.kind {
+    types.TekString(s) -> Some(clone(s))
+    _ -> None
+  }
+  case str_lit_opt {
+    Some(s) -> {
+      return Ok(
+        ConcatOperandResult(
+          types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, expr.span),
+          None,
+        ),
+      )
+    }
+    None -> {}
+  }
+  let resolved = unifier_resolve(mut c.unifier, &expr.ty)
+  if resolved == types.TyStrView {
+    return Ok(ConcatOperandResult(expr, None))
+  }
+  unifier_unify(mut c.unifier, &types.TyString, &expr.ty, expr.span)?
+  let mode = classify_auto_borrow(&expr)
+  Ok(ConcatOperandResult(expr, Some(mode)))
+}
+
+pub fn check_binary(
+  c: mut Checker,
+  op: ast.BinaryOp,
+  lhs: &ast.Expr,
+  rhs: &ast.Expr,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let lhs_t = check_expr(mut c, lhs)?
+  let rhs_t = check_expr(mut c, rhs)?
+
+  case op {
+    ast.BinConcat -> {
+      let ConcatOperandResult(lhs_out, lhs_borrow) = check_concat_operand(mut c, lhs_t)?
+      let ConcatOperandResult(rhs_out, rhs_borrow) = check_concat_operand(mut c, rhs_t)?
+      Ok(
+        types.TypedExpr(
+          types.TekBinary(op, box.new(lhs_out), box.new(rhs_out), lhs_borrow, rhs_borrow),
+          types.TyString,
+          sp,
+        ),
+      )
+    }
+    ast.BinAnd | ast.BinOr -> {
+      unifier_unify(mut c.unifier, &types.TyBool, &lhs_t.ty, lhs_t.span)?
+      unifier_unify(mut c.unifier, &types.TyBool, &rhs_t.ty, rhs_t.span)?
+      Ok(
+        types.TypedExpr(
+          types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
+          types.TyBool,
+          sp,
+        ),
+      )
+    }
+    ast.BinEq | ast.BinNotEq -> {
+      let lt = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rt = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      if (lt == types.TyStrView && rt == types.TyString)
+        || (lt == types.TyString && rt == types.TyStrView)
+      {
+        let ConcatOperandResult(lhs_out, lhs_borrow) = check_concat_operand(mut c, lhs_t)?
+        let ConcatOperandResult(rhs_out, rhs_borrow) = check_concat_operand(mut c, rhs_t)?
+        return Ok(
+          types.TypedExpr(
+            types.TekBinary(op, box.new(lhs_out), box.new(rhs_out), lhs_borrow, rhs_borrow),
+            types.TyBool,
+            sp,
+          ),
+        )
+      }
+      unifier_unify(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
+      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      if types.is_numeric(&r)
+        || r == types.TyBool
+        || r == types.TyStrView
+        || r == types.TyNever
+        || unifier_is_int_var(mut c.unifier, &r)
+        || unifier_is_float_var(mut c.unifier, &r)
+      {
+        Ok(
+          types.TypedExpr(
+            types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
+            types.TyBool,
+            sp,
+          ),
+        )
+      } else if types.is_eq_type_pending(&c.env, &r) {
+        vec.push(mut c.eq_checks, TypeSpanCheck(r, sp))
+        let lhs_mode = classify_auto_borrow(&lhs_t)
+        let rhs_mode = classify_auto_borrow(&rhs_t)
+        Ok(
+          types.TypedExpr(
+            types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), Some(lhs_mode), Some(rhs_mode)),
+            types.TyBool,
+            sp,
+          ),
+        )
+      } else {
+        let disp = types.type_display(&r)
+        Err(span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp))
+      }
+    }
+    ast.BinLt | ast.BinLtEq | ast.BinGt | ast.BinGtEq -> {
+      let lt = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rt = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      let l_str = lt == types.TyString || lt == types.TyStrView
+      let r_str = rt == types.TyString || rt == types.TyStrView
+      if l_str && r_str {
+        let ConcatOperandResult(lhs_out, lhs_borrow) = check_concat_operand(mut c, lhs_t)?
+        let ConcatOperandResult(rhs_out, rhs_borrow) = check_concat_operand(mut c, rhs_t)?
+        return Ok(
+          types.TypedExpr(
+            types.TekBinary(op, box.new(lhs_out), box.new(rhs_out), lhs_borrow, rhs_borrow),
+            types.TyBool,
+            sp,
+          ),
+        )
+      }
+      unifier_unify(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
+      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      if !types.is_numeric(&r) && r != types.TyNever {
+        case &r {
+          types.TyVar(_) -> {
+            vec.push(mut c.num_op_checks, TypeSpanMsgCheck(clone(&r), sp, "comparison operator"))
+          }
+          _ -> {
+            let disp = types.type_display(&r)
+            return Err(
+              span.diag_new("comparison operator requires a numeric type, found `{disp}`", sp),
+            )
+          }
+        }
+      }
+      Ok(
+        types.TypedExpr(
+          types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
+          types.TyBool,
+          sp,
+        ),
+      )
+    }
+    ast.BinAdd | ast.BinSub | ast.BinMul | ast.BinDiv -> {
+      unifier_unify(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
+      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      if !types.is_numeric(&r) && r != types.TyNever {
+        case &r {
+          types.TyVar(_) -> {
+            vec.push(mut c.num_op_checks, TypeSpanMsgCheck(clone(&r), sp, "arithmetic operator"))
+          }
+          _ -> {
+            let disp = types.type_display(&r)
+            return Err(
+              span.diag_new("arithmetic operator requires a numeric type, found `{disp}`", sp),
+            )
+          }
+        }
+      }
+      Ok(
+        types.TypedExpr(
+          types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
+          r,
+          sp,
+        ),
+      )
+    }
+    ast.BinMod -> {
+      unifier_unify(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
+      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      if !types.is_int(&r) && r != types.TyNever {
+        case &r {
+          types.TyVar(_) -> {
+            vec.push(mut c.int_op_checks, TypeSpanMsgCheck(clone(&r), sp, "%"))
+          }
+          _ -> {
+            let disp = types.type_display(&r)
+            return Err(span.diag_new("`%` requires an integer type, found `{disp}`", sp))
+          }
+        }
+      }
+      Ok(
+        types.TypedExpr(
+          types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
+          r,
+          sp,
+        ),
+      )
+    }
+  }
+}
+
+pub fn require_int_type(
+  c: mut Checker,
+  ty: &types.Type,
+  op_label: StrView,
+  noun: StrView,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  if !types.is_int(ty) && ty != types.TyNever {
+    case ty {
+      types.TyVar(_) -> {
+        vec.push(
+          mut c.int_op_checks,
+          TypeSpanMsgCheck(clone(ty), sp, str.to_string(op_label)),
+        )
+      }
+      _ -> {
+        let disp = types.type_display(ty)
+        return Err(span.diag_new("`{op_label}` {noun} integer type, found `{disp}`", sp))
+      }
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn check_try(
+  c: mut Checker,
+  inner: &ast.Expr,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  if c.in_defer {
+    return Err(span.diag_new("cannot use `?` inside `defer`", sp))
+  }
+  let inner_t = check_expr(mut c, inner)?
+  reject_raw_borrow_expr(mut c, &inner_t)?
+  let inner_ty = unifier_resolve(mut c.unifier, &inner_t.ty)
+  case &inner_ty {
+    types.TyAdt(name, args) -> {
+      if str.eq(name, "Result") && vec.len(args) == 2 {
+        if option.is_some(&c.thread_scope_depth) && vec.is_empty(&c.spawn_frames) {
+          vec.push(
+            mut c.scope_escape_checks,
+            TypeSpanMsgCheck(
+              clone(&c.current_ret_type),
+              sp,
+              "early return via `?` inside `thread.scope`",
+            ),
+          )
+        }
+        let ok_ty = clone(&args[0])
+        let err_ty = clone(&args[1])
+        let fresh_ok = unifier_fresh_var_with_origin(
+          mut c.unifier,
+          "unresolved `Result` ok type introduced by `?`",
+          sp,
+        )
+        let mut res_args: Vec(types.Type) = vec.with_capacity(2)
+        vec.push(mut res_args, fresh_ok)
+        vec.push(mut res_args, clone(&err_ty))
+        let expected_ret = types.TyAdt("Result", res_args)
+        let cur_ret_snap = clone(&c.current_ret_type)
+        case unifier_unify(mut c.unifier, &expected_ret, &cur_ret_snap, sp) {
+          Ok(_) -> {}
+          Err(_) -> {
+            let cur = unifier_resolve(mut c.unifier, &c.current_ret_type)
+            let err_s = types.type_display(&err_ty)
+            let cur_s = types.type_display(&cur)
+            return Err(
+              span.diag_new(
+                "`?` on `Result` requires enclosing function to return `Result(_, {err_s})`, found `{cur_s}`",
+                sp,
+              ),
+            )
+          }
+        }
+        return Ok(
+          types.TypedExpr(
+            types.TekTry(box.new(inner_t), types.TryResult, clone(&c.current_ret_type)),
+            ok_ty,
+            sp,
+          ),
+        )
+      }
+      if str.eq(name, "Option") && vec.len(args) == 1 {
+        if option.is_some(&c.thread_scope_depth) && vec.is_empty(&c.spawn_frames) {
+          vec.push(
+            mut c.scope_escape_checks,
+            TypeSpanMsgCheck(
+              clone(&c.current_ret_type),
+              sp,
+              "early return via `?` inside `thread.scope`",
+            ),
+          )
+        }
+        let some_ty = clone(&args[0])
+        let fresh_some = unifier_fresh_var_with_origin(
+          mut c.unifier,
+          "unresolved `Option` element type introduced by `?`",
+          sp,
+        )
+        let mut opt_args: Vec(types.Type) = vec.with_capacity(1)
+        vec.push(mut opt_args, fresh_some)
+        let expected_ret = types.TyAdt("Option", opt_args)
+        let cur_ret_snap = clone(&c.current_ret_type)
+        case unifier_unify(mut c.unifier, &expected_ret, &cur_ret_snap, sp) {
+          Ok(_) -> {}
+          Err(_) -> {
+            let cur = unifier_resolve(mut c.unifier, &c.current_ret_type)
+            let cur_s = types.type_display(&cur)
+            return Err(
+              span.diag_new(
+                "`?` on `Option` requires enclosing function to return `Option(_)`, found `{cur_s}`",
+                sp,
+              ),
+            )
+          }
+        }
+        return Ok(
+          types.TypedExpr(
+            types.TekTry(box.new(inner_t), types.TryOption, clone(&c.current_ret_type)),
+            some_ty,
+            sp,
+          ),
+        )
+      }
+    }
+    _ -> {}
+  }
+  let disp = types.type_display(&inner_ty)
+  Err(span.diag_new("`?` operator requires `Result` or `Option`, found `{disp}`", sp))
+}
+
+pub fn check_for(
+  c: mut Checker,
+  var: &String,
+  var_span: span.Span,
+  iter: &ast.ForIter,
+  body: &ast.Block,
+  sp: span.Span,
+) -> Result(types.TypedStmt, span.Diagnostic) {
+  let _ = var_span
+  case iter {
+    ast.IterRange(start, end, inclusive) -> {
+      let start_t = check_expr(mut c, start)?
+      unifier_unify(mut c.unifier, &types.TyInt, &start_t.ty, start_t.span)?
+      let end_t = check_expr(mut c, end)?
+      unifier_unify(mut c.unifier, &types.TyInt, &end_t.ty, end_t.span)?
+      let var_id = fresh_var_id(mut c)
+      push_scope(mut c)
+      if !str.eq(var, "_") {
+        insert_binding(mut c, clone(var), BindingInfo(var_id, types.TyInt, ast.ModeOwned, False))
+      }
+      c.loop_depth += 1
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let body_res = check_block(mut c, body, &nil_exp)
+      c.loop_depth -= 1
+      pop_scope(mut c)
+      let body_t = body_res?
+      Ok(types.TsForRange(var_id, clone(var), start_t, end_t, inclusive, body_t, sp))
+    }
+    ast.IterCollection(iter_expr) -> {
+      let init_elem_ty = unifier_fresh_var_with_origin(
+        mut c.unifier,
+        "unresolved element type introduced by `for` loop",
+        iter_expr.span,
+      )
+      let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
+      let ForIterResult(iter_t, elem_ty, borrowed, iter_kind, iter_var) = case &iter_expr.kind {
+        ast.EkBorrow(mutable, inner) -> {
+          if mutable {
+            return Err(
+              span.diag_new(
+                "`for` loop only supports `&vec`/`&arr` (borrowed) or `vec`/`slice` (owned/view), not `mut`",
+                iter_expr.span,
+              ),
+            )
+          }
+          let it = check_expr(mut c, inner)?
+          let resolved_it = unifier_resolve(mut c.unifier, &it.ty)
+          let mut out_elem = clone(&init_elem_ty)
+          let ik = case resolved_it {
+            types.TyArray(arr_elem, n) -> {
+              out_elem = box.unbox(arr_elem)
+              types.ForArray(n)
+            }
+            types.TySlice(slice_elem) -> {
+              out_elem = box.unbox(slice_elem)
+              types.ForSlice
+            }
+            types.TyPool(pool_elem) -> {
+              out_elem = box.unbox(pool_elem)
+              types.ForPool
+            }
+            _ -> {
+              unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
+              types.ForVec
+            }
+          }
+          let iv: Option(types.VarId) = if ik == types.ForSlice {
+            None
+          } else {
+            case types.extract_typed_place(&it) {
+              Some(pl) -> Some(pl.id)
+              None -> None
+            }
+          }
+          ForIterResult(it, out_elem, True, ik, iv)
+        }
+        _ -> {
+          let it = check_expr(mut c, iter_expr)?
+          let resolved_it = unifier_resolve(mut c.unifier, &it.ty)
+          let borrowed_var: Option(types.VarId) = case types.extract_typed_place(&it) {
+            Some(pl) -> {
+              if pl.mode != ast.ModeOwned {
+                Some(pl.id)
+              } else {
+                None
+              }
+            }
+            None -> None
+          }
+          case resolved_it {
+            types.TyArray(arr_elem, n) -> {
+              if option.is_none(&borrowed_var) {
+                return Err(
+                  span.diag_new(
+                    "use `for x in &arr` to iterate over a fixed-size array",
+                    iter_expr.span,
+                  ),
+                )
+              }
+              ForIterResult(it, box.unbox(arr_elem), True, types.ForArray(n), borrowed_var)
+            }
+            types.TySlice(slice_elem) -> {
+              ForIterResult(it, box.unbox(slice_elem), True, types.ForSlice, None)
+            }
+            types.TyPool(pool_elem) -> {
+              if option.is_none(&borrowed_var) {
+                return Err(
+                  span.diag_new(
+                    "use `for x in &pool` to iterate over a `Pool`, or iterate over `pool.handles(&pool)`",
+                    iter_expr.span,
+                  ),
+                )
+              }
+              ForIterResult(it, box.unbox(pool_elem), True, types.ForPool, borrowed_var)
+            }
+            _ -> {
+              unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
+              case borrowed_var {
+                Some(vid) -> ForIterResult(it, init_elem_ty, True, types.ForVec, Some(vid))
+                None -> ForIterResult(it, init_elem_ty, False, types.ForVec, None)
+              }
+            }
+          }
+        }
+      }
+
+      let resolved_elem = unifier_resolve(mut c.unifier, &elem_ty)
+      let var_mode = if borrowed && !types.is_copy(&c.env, &resolved_elem) {
+        ast.ModeRef
+      } else {
+        ast.ModeOwned
+      }
+      let var_id = fresh_var_id(mut c)
+      push_scope(mut c)
+      if !str.eq(var, "_") {
+        insert_binding(
+          mut c,
+          clone(var),
+          BindingInfo(var_id, clone(&resolved_elem), var_mode, False),
+        )
+      }
+      c.loop_depth += 1
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let body_res = check_block(mut c, body, &nil_exp)
+      c.loop_depth -= 1
+      pop_scope(mut c)
+      let body_t = body_res?
+      Ok(
+        types.TsForVec(
+          var_id,
+          clone(var),
+          var_mode,
+          resolved_elem,
+          iter_t,
+          borrowed,
+          iter_kind,
+          iter_var,
+          body_t,
+          sp,
+        ),
+      )
+    }
+  }
+}
+
+fn then_tail_is_discardable_bool(c: mut Checker, block: &types.TypedBlock) -> Bool {
+  case &block.tail {
+    Some(t) -> is_discardable_bool_expr(mut c, t)
+    None -> False
+  }
+}
+
+pub fn check_if_expected(
+  c: mut Checker,
+  cond: &ast.Expr,
+  then_branch: &ast.Block,
+  else_branch: &Option(Box(ast.Expr)),
+  expected: &Option(types.Type),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let cond_t = check_expr(mut c, cond)?
+  unifier_unify(mut c.unifier, &types.TyBool, &cond_t.ty, cond_t.span)?
+
+  case else_branch {
+    Some(eb) -> {
+      let prop_exp: Option(types.Type) = case expected {
+        Some(e) -> {
+          case unifier_resolve(mut c.unifier, e) {
+            types.TyOwnedFn(_, _) -> Some(clone(e))
+            _ -> None
+          }
+        }
+        None -> None
+      }
+      let res_ty = unifier_fresh_var(mut c.unifier)
+      let mut then_t = check_block(mut c, then_branch, &prop_exp)?
+      reject_block_tail_raw_borrow(mut c, &then_t)?
+      let mut else_t = check_expr_expected(mut c, eb, &prop_exp)?
+      reject_raw_borrow_expr(mut c, &else_t)?
+      let then_ty = unifier_resolve(mut c.unifier, &then_t.ty)
+      let else_ty = unifier_resolve(mut c.unifier, &else_t.ty)
+      if then_ty == types.TyNil && is_discardable_bool_expr(mut c, &else_t) {
+        else_t = coerce_discardable_bool_to_nil(mut c, else_t)
+      } else if else_ty == types.TyNil && then_tail_is_discardable_bool(mut c, &then_t) {
+        then_t = coerce_discardable_bool_block_to_nil(mut c, then_t)
+      }
+      unifier_unify(mut c.unifier, &res_ty, &then_t.ty, then_t.span)?
+      unifier_unify(mut c.unifier, &res_ty, &else_t.ty, else_t.span)?
+      let final_ty = if typed_block_diverges(&then_t) && typed_expr_diverges(&else_t) {
+        types.TyNever
+      } else {
+        res_ty
+      }
+      Ok(
+        types.TypedExpr(
+          types.TekIf(box.new(cond_t), then_t, Some(box.new(else_t))),
+          final_ty,
+          sp,
+        ),
+      )
+    }
+    None -> {
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let then_t = check_block(mut c, then_branch, &nil_exp)?
+      Ok(types.TypedExpr(types.TekIf(box.new(cond_t), then_t, None), types.TyNil, sp))
+    }
+  }
+}

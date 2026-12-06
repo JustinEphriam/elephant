@@ -1,0 +1,491 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type ScrutineeResult {
+  ScrutineeResult(scrutinee: types.TypedExpr, borrowed: Bool, var_id: Option(types.VarId))
+}
+
+pub fn check_case_scrutinee(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+  ctx: StrView,
+) -> Result(ScrutineeResult, span.Diagnostic) {
+  case &scrutinee.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        return Err(
+          span.diag_new(
+            "{ctx} scrutinee only supports shared borrow `&x` or owned value",
+            scrutinee.span,
+          ),
+        )
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let vid = case types.extract_typed_place(&inner_t) {
+        Some(pl) -> Some(pl.id)
+        None -> None
+      }
+      Ok(ScrutineeResult(inner_t, True, vid))
+    }
+    _ -> {
+      let s = check_expr(mut c, scrutinee)?
+      let borrowed_var: Option(types.VarId) = case types.extract_typed_place(&s) {
+        Some(pl) -> {
+          if pl.mode != ast.ModeOwned {
+            Some(pl.id)
+          } else {
+            None
+          }
+        }
+        None -> None
+      }
+      case borrowed_var {
+        Some(vid) -> Ok(ScrutineeResult(s, True, Some(vid)))
+        None -> Ok(ScrutineeResult(s, False, None))
+      }
+    }
+  }
+}
+
+pub fn check_case(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+  arms: &Vec(ast.CaseArm),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  if vec.is_empty(arms) {
+    return Err(span.diag_new("`case` expression must have at least one arm", sp))
+  }
+  let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+    mut c,
+    scrutinee,
+    "`case`",
+  )?
+  let result_ty = unifier_fresh_var(mut c.unifier)
+  let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(arms))
+  for arm in arms {
+    push_scope(mut c)
+    let typed_pat = check_pattern(mut c, &arm.pattern, &scrut_t.ty, scrut_borrowed)?
+    let body_t = check_expr(mut c, &arm.body)?
+    reject_raw_borrow_expr(mut c, &body_t)?
+    pop_scope(mut c)
+    vec.push(mut typed_arms, types.TypedCaseArm(typed_pat, body_t, arm.span))
+  }
+
+  let mut any_nil = False
+  let mut all_nil_or_discard = True
+  for arm in &typed_arms {
+    if typed_expr_diverges(&arm.body) {
+      continue
+    }
+    let rty = unifier_resolve(mut c.unifier, &arm.body.ty)
+    if rty == types.TyNil {
+      any_nil = True
+    } else if !is_discardable_bool_expr(mut c, &arm.body) {
+      all_nil_or_discard = False
+      break
+    }
+  }
+  if any_nil && all_nil_or_discard {
+    let mut coerced_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&typed_arms))
+    for arm in typed_arms {
+      let types.TypedCaseArm(apat, abody, asp) = arm
+      let next_body = if !typed_expr_diverges(&abody)
+        && unifier_resolve(mut c.unifier, &abody.ty) == types.TyBool
+      {
+        coerce_discardable_bool_to_nil(mut c, abody)
+      } else {
+        abody
+      }
+      vec.push(mut coerced_arms, types.TypedCaseArm(apat, next_body, asp))
+    }
+    typed_arms = coerced_arms
+  }
+
+  for arm in &typed_arms {
+    unifier_unify(mut c.unifier, &result_ty, &arm.body.ty, arm.body.span)?
+  }
+
+  check_exhaustiveness(mut c, &scrut_t.ty, &typed_arms, sp)?
+
+  let mut all_div = True
+  for arm in &typed_arms {
+    if !typed_expr_diverges(&arm.body) {
+      all_div = False
+      break
+    }
+  }
+  let final_ty = if all_div { types.TyNever } else { result_ty }
+  Ok(
+    types.TypedExpr(
+      types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, typed_arms),
+      final_ty,
+      sp,
+    ),
+  )
+}
+
+fn extract_pat_int(pat: &types.TypedPattern) -> Option(ast.SignedInt) {
+  case &pat.kind {
+    types.TpkInt(v) -> Some(v)
+    _ -> None
+  }
+}
+
+pub fn check_pattern(
+  c: mut Checker,
+  pat: &ast.Pattern,
+  expected_ty: &types.Type,
+  borrowed: Bool,
+) -> Result(types.TypedPattern, span.Diagnostic) {
+  let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
+  case &pat.kind {
+    ast.PkWildcard -> {
+      Ok(types.TypedPattern(types.TpkWildcard, resolved_exp, pat.span))
+    }
+    ast.PkVar(name) -> {
+      let id = fresh_var_id(mut c)
+      let mode = if borrowed && !types.is_copy(&c.env, &resolved_exp) {
+        ast.ModeRef
+      } else {
+        ast.ModeOwned
+      }
+      insert_binding(
+        mut c,
+        clone(name),
+        BindingInfo(id, clone(&resolved_exp), mode, False),
+      )
+      Ok(types.TypedPattern(types.TpkVar(id, clone(name), mode), resolved_exp, pat.span))
+    }
+    ast.PkInt(v, suffix) -> {
+      let pat_ty = case suffix {
+        Some(s) -> {
+          let t = types.from_int_suffix(s)
+          check_int_range(&t, v, pat.span)?
+          unifier_unify(mut c.unifier, &t, &resolved_exp, pat.span)?
+          t
+        }
+        None -> {
+          let t = unifier_fresh_int_var(mut c.unifier)
+          unifier_unify(mut c.unifier, &t, &resolved_exp, pat.span)?
+          vec.push(mut c.int_lit_checks, IntLitCheck(clone(&t), v, pat.span))
+          t
+        }
+      }
+      Ok(types.TypedPattern(types.TpkInt(v), pat_ty, pat.span))
+    }
+    ast.PkBool(v) -> {
+      unifier_unify(mut c.unifier, &types.TyBool, &resolved_exp, pat.span)?
+      Ok(types.TypedPattern(types.TpkBool(v), types.TyBool, pat.span))
+    }
+    ast.PkNil -> {
+      unifier_unify(mut c.unifier, &types.TyNil, &resolved_exp, pat.span)?
+      Ok(types.TypedPattern(types.TpkNil, types.TyNil, pat.span))
+    }
+    ast.PkConst(mod_opt, name) -> {
+      case mod_opt {
+        Some(pkg) -> {
+          return Err(span.diag_new("unknown package `{pkg}` for constant `{name}`", pat.span))
+        }
+        None -> {}
+      }
+      check_const_pattern(mut c, name, &resolved_exp, pat.span)
+    }
+    ast.PkRange(start, end, inclusive) -> {
+      let start_t = check_pattern(mut c, start, &resolved_exp, borrowed)?
+      let end_t = check_pattern(mut c, end, &resolved_exp, borrowed)?
+      let sv = case extract_pat_int(&start_t) {
+        Some(v) -> v
+        None -> {
+          return Err(
+            span.diag_new(
+              "range pattern bounds must be integer literals, character literals, or integer constants",
+              pat.span,
+            ),
+          )
+        }
+      }
+      let ev = case extract_pat_int(&end_t) {
+        Some(v) -> v
+        None -> {
+          return Err(
+            span.diag_new(
+              "range pattern bounds must be integer literals, character literals, or integer constants",
+              pat.span,
+            ),
+          )
+        }
+      }
+      let cmp = types.signed_cmp(sv, ev)
+      if (inclusive && cmp > 0) || (!inclusive && cmp >= 0) {
+        let sv_s = types.signed_to_string(sv)
+        let ev_s = types.signed_to_string(ev)
+        let sep = if inclusive { "..=" } else { "..<" }
+        return Err(span.diag_new("empty range pattern: `{sv_s}` {sep} `{ev_s}`", pat.span))
+      }
+      unifier_unify(mut c.unifier, &start_t.ty, &end_t.ty, pat.span)?
+      Ok(
+        types.TypedPattern(
+          types.TpkIntRange(sv, ev, inclusive),
+          unifier_resolve(mut c.unifier, &start_t.ty),
+          pat.span,
+        ),
+      )
+    }
+    ast.PkOr(alts) -> {
+      push_scope(mut c)
+      let first_pat = check_pattern(mut c, &alts[0], &resolved_exp, borrowed)?
+      let b0 = pop_scope_bindings(mut c)
+      let n_alts = vec.len(alts)
+      let mut typed_alts: Vec(types.TypedPattern) = vec.with_capacity(n_alts)
+      vec.push(mut typed_alts, first_pat)
+
+      let b0_keys = map.keys(&b0)
+      for idx in 1..<n_alts {
+        push_scope(mut c)
+        let pi = check_pattern(mut c, &alts[idx], &resolved_exp, borrowed)?
+        let bi = pop_scope_bindings(mut c)
+
+        let mut missing: Vec(String) = vec.new()
+        for k in &b0_keys {
+          if !map.has(&bi, k) {
+            vec.push(mut missing, clone(k))
+          }
+        }
+        vec.sort_by(mut missing, fn(a, b) { str.cmp(a, b) })
+        if !vec.is_empty(&missing) {
+          return Err(
+            span.diag_new(
+              "variable `{missing[0]}` is not bound in all alternatives of `|` pattern",
+              alts[idx].span,
+            ),
+          )
+        }
+
+        let bi_keys = map.keys(&bi)
+        let mut extra: Vec(String) = vec.new()
+        for k in &bi_keys {
+          if !map.has(&b0, k) {
+            vec.push(mut extra, clone(k))
+          }
+        }
+        vec.sort_by(mut extra, fn(a, b) { str.cmp(a, b) })
+        if !vec.is_empty(&extra) {
+          return Err(
+            span.diag_new(
+              "variable `{extra[0]}` is not bound in all alternatives of `|` pattern",
+              alts[idx].span,
+            ),
+          )
+        }
+
+        let mut id_remap: Map(Int, VarRemap) = map.new()
+        for k in &bi_keys {
+          case map.get_clone(&bi, k) {
+            Some(info_i) -> {
+              case map.get_clone(&b0, k) {
+                Some(info_0) -> {
+                  unifier_unify(mut c.unifier, &info_0.ty, &info_i.ty, alts[idx].span)?
+                  map.set(mut id_remap, info_i.id.id, VarRemap(info_0.id, info_0.mode))
+                }
+                None -> {}
+              }
+            }
+            None -> {}
+          }
+        }
+        vec.push(mut typed_alts, remap_typed_pattern_vars(pi, &id_remap))
+      }
+
+      for k in b0_keys {
+        case map.get_clone(&b0, &k) {
+          Some(info_0) -> insert_binding(mut c, k, info_0)
+          None -> {}
+        }
+      }
+
+      Ok(
+        types.TypedPattern(
+          types.TpkOr(typed_alts),
+          unifier_resolve(mut c.unifier, &resolved_exp),
+          pat.span,
+        ),
+      )
+    }
+    ast.PkConstructor(mod_opt, name, args, has_rest) -> {
+      if option.is_none(mod_opt) && vec.is_empty(args) && !has_rest && map.has(&c.consts, name) {
+        return check_const_pattern(mut c, name, &resolved_exp, pat.span)
+      }
+      case mod_opt {
+        Some(pkg) -> {
+          return Err(span.diag_new("unknown package `{pkg}` for constructor `{name}`", pat.span))
+        }
+        None -> {}
+      }
+      let types.CtorTarget(type_name, vidx) = case map.get_clone(&c.env.constructors, name) {
+        Some(t) -> t
+        None -> return Err(span.diag_new("unknown constructor `{name}` in pattern", pat.span))
+      }
+      let sig = case map.get_clone(&c.env.types, &type_name) {
+        Some(s) -> s
+        None -> return Err(span.diag_new("unknown type `{type_name}`", pat.span))
+      }
+      let n_args = vec.len(args)
+      let mut slot_items: Vec(CtorSlotItem) = vec.with_capacity(n_args)
+      for a in args {
+        vec.push(mut slot_items, CtorSlotItem(clone(&a.label), a.pattern.span))
+      }
+      let CtorSlotsResult(_, field_to_arg) = resolve_ctor_slots(
+        name,
+        &sig.variants[vidx],
+        &slot_items,
+        n_args,
+        has_rest,
+        True,
+        pat.span,
+      )?
+
+      let mut sub: Map(String, types.Type) = map.new()
+      let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
+      for tp in &sig.type_params {
+        let fv = unifier_fresh_var(mut c.unifier)
+        map.set(mut sub, clone(tp), clone(&fv))
+        vec.push(mut type_args, fv)
+      }
+
+      let adt_ty = types.TyAdt(clone(&sig.name), clone(&type_args))
+      unifier_unify(mut c.unifier, &adt_ty, &resolved_exp, pat.span)?
+
+      let n_vfields = vec.len(&sig.variants[vidx].fields)
+      let mut typed_args: Vec(types.TypedPattern) = vec.with_capacity(n_vfields)
+      for i in 0..<n_vfields {
+        let concrete_fty = types.substitute_type(&sig.variants[vidx].fields[i], &sub)
+        case field_to_arg[i] {
+          Some(arg_idx) -> {
+            vec.push(
+              mut typed_args,
+              check_pattern(mut c, &args[arg_idx].pattern, &concrete_fty, borrowed)?,
+            )
+          }
+          None -> {
+            vec.push(
+              mut typed_args,
+              types.TypedPattern(
+                types.TpkWildcard,
+                unifier_resolve(mut c.unifier, &concrete_fty),
+                pat.span,
+              ),
+            )
+          }
+        }
+      }
+
+      Ok(
+        types.TypedPattern(
+          types.TpkConstructor(type_name, type_args, vidx, clone(name), typed_args, borrowed),
+          unifier_resolve(mut c.unifier, &adt_ty),
+          pat.span,
+        ),
+      )
+    }
+  }
+}
+
+pub fn check_const_pattern(
+  c: mut Checker,
+  name: &String,
+  resolved_exp: &types.Type,
+  sp: span.Span,
+) -> Result(types.TypedPattern, span.Diagnostic) {
+  let ConstEntry(cty, cval) = case map.get_clone(&c.consts, name) {
+    Some(entry) -> entry
+    None -> return Err(span.diag_new("unknown constant `{name}` in pattern", sp))
+  }
+  case &cval {
+    CvInt(n, _) -> {
+      unifier_unify(mut c.unifier, &cty, resolved_exp, sp)?
+      Ok(types.TypedPattern(types.TpkInt(n), cty, sp))
+    }
+    CvBool(b) -> {
+      unifier_unify(mut c.unifier, &types.TyBool, resolved_exp, sp)?
+      Ok(types.TypedPattern(types.TpkBool(b), types.TyBool, sp))
+    }
+    CvNil -> {
+      unifier_unify(mut c.unifier, &types.TyNil, resolved_exp, sp)?
+      Ok(types.TypedPattern(types.TpkNil, types.TyNil, sp))
+    }
+    CvFloat(_, _) | CvString(_) -> {
+      let disp = types.type_display(&cty)
+      Err(span.diag_new("constant `{name}` of type `{disp}` cannot be used in a pattern", sp))
+    }
+  }
+}
+
+pub fn check_exhaustiveness(
+  c: mut Checker,
+  scrut_ty: &types.Type,
+  arms: &Vec(types.TypedCaseArm),
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  let r = unifier_resolve(mut c.unifier, scrut_ty)
+  for a in arms {
+    if is_irrefutable_pattern(&a.pattern, &c.env) {
+      return Ok(Nil)
+    }
+  }
+  case &r {
+    types.TyBool -> {
+      let mut cov = BoolCoverage(False, False)
+      for a in arms {
+        mark_covered_bool(&a.pattern, mut cov)
+      }
+      if !cov.seen_true || !cov.seen_false {
+        return Err(
+          span.diag_new("non-exhaustive `case` on `Bool`: missing `True` or `False`", sp),
+        )
+      }
+      Ok(Nil)
+    }
+    types.TyNil -> {
+      for a in arms {
+        if has_nil_pattern(&a.pattern) {
+          return Ok(Nil)
+        }
+      }
+      Err(span.diag_new("non-exhaustive `case` on `Nil`", sp))
+    }
+    types.TyAdt(name, _) -> {
+      case map.get_clone(&c.env.types, name) {
+        Some(sig) -> {
+          let n_vars = vec.len(&sig.variants)
+          let mut covered: Vec(Bool) = vec.with_capacity(n_vars)
+          for _ in 0..<n_vars {
+            vec.push(mut covered, False)
+          }
+          for a in arms {
+            mark_covered_adt(&a.pattern, &c.env, mut covered)
+          }
+          let mut missing: Vec(String) = vec.new()
+          for i in 0..<n_vars {
+            if !covered[i] {
+              vec.push(mut missing, clone(&sig.variants[i].name))
+            }
+          }
+          if !vec.is_empty(&missing) {
+            let joined = str.join(&missing, ", ")
+            return Err(
+              span.diag_new("non-exhaustive `case` on `{name}`: missing pattern(s) {joined}", sp),
+            )
+          }
+          Ok(Nil)
+        }
+        None -> Ok(Nil)
+      }
+    }
+    _ -> {
+      let disp = types.type_display(&r)
+      Err(span.diag_new("non-exhaustive `case` on `{disp}`: add a wildcard `_ -> ...` arm", sp))
+    }
+  }
+}

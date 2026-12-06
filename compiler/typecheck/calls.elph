@@ -1,0 +1,2207 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type DerefBoxResult {
+  DerefBoxResult(deref_box: Bool, effective_ty: types.Type)
+}
+
+pub type CtorSlotItem {
+  CtorSlotItem(label: Option(ast.LabelInfo), span: span.Span)
+}
+
+pub type CtorSlotsResult {
+  CtorSlotsResult(arg_to_field: Vec(Int), field_to_arg: Vec(Option(Int)))
+}
+
+pub fn reject_call_labels(
+  args: &Vec(ast.CallArg),
+  msg: StrView,
+) -> Result(Nil, span.Diagnostic) {
+  for a in args {
+    case &a.label {
+      Some(lbl) -> return Err(span.diag_new(msg, lbl.span))
+      None -> {}
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn resolve_user_call_args(
+  fn_name: StrView,
+  sig: &FnSig,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(Vec(ast.Expr), span.Diagnostic) {
+  let mut has_labels = False
+  for a in args {
+    if option.is_some(&a.label) {
+      has_labels = True
+      break
+    }
+  }
+  let mut has_defaults = False
+  for d in &sig.param_defaults {
+    if option.is_some(d) {
+      has_defaults = True
+      break
+    }
+  }
+  let argc = vec.len(args)
+  let paramc = vec.len(&sig.params)
+  if !has_labels && !has_defaults {
+    if argc != paramc {
+      return Err(
+        span.diag_new("function `{fn_name}` expects {paramc} argument(s), found {argc}", sp),
+      )
+    }
+    let mut out: Vec(ast.Expr) = vec.with_capacity(argc)
+    for a in args {
+      vec.push(mut out, clone(&a.value))
+    }
+    return Ok(out)
+  }
+  if vec.is_empty(&sig.param_names) {
+    reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+    return Err(
+      span.diag_new("function `{fn_name}` expects {paramc} argument(s), found {argc}", sp),
+    )
+  }
+
+  let mut slots: Vec(Option(ast.Expr)) = vec.with_capacity(paramc)
+  for _ in 0..<paramc {
+    vec.push(mut slots, None)
+  }
+  let mut seen_labeled = False
+  let mut pos_idx = 0
+  let n_pnames = vec.len(&sig.param_names)
+
+  for arg in args {
+    case &arg.label {
+      Some(lbl_info) -> {
+        seen_labeled = True
+        let mut found_idx = -1
+        for pi in 0..<n_pnames {
+          if str.eq(&sig.param_names[pi], &lbl_info.name)
+            && !str.starts_with(&sig.param_names[pi], "__destruct_param_")
+          {
+            found_idx = pi
+            break
+          }
+        }
+        if found_idx < 0 {
+          let mut diag = span.diag_new(
+            "function `{fn_name}` has no parameter `{lbl_info.name}`",
+            lbl_info.span,
+          )
+          let mut cands: Vec(String) = vec.new()
+          for pn in &sig.param_names {
+            if !str.starts_with(pn, "__destruct_param_") {
+              vec.push(mut cands, clone(pn))
+            }
+          }
+          case span.suggest_closest(&lbl_info.name, &cands) {
+            Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+            None -> {}
+          }
+          return Err(diag)
+        }
+        if option.is_some(&slots[found_idx]) {
+          return Err(
+            span.diag_new(
+              "duplicate argument `{lbl_info.name}` in call to `{fn_name}`",
+              lbl_info.span,
+            ),
+          )
+        }
+        slots[found_idx] = Some(clone(&arg.value))
+      }
+      None -> {
+        if seen_labeled {
+          return Err(
+            span.diag_new("positional argument cannot follow a labeled argument", arg.value.span),
+          )
+        }
+        if pos_idx >= paramc {
+          return Err(
+            span.diag_new(
+              "function `{fn_name}` takes at most {paramc} argument(s), found {argc}",
+              arg.value.span,
+            ),
+          )
+        }
+        slots[pos_idx] = Some(clone(&arg.value))
+        pos_idx += 1
+      }
+    }
+  }
+
+  let mut resolved: Vec(ast.Expr) = vec.with_capacity(paramc)
+  let n_defaults = vec.len(&sig.param_defaults)
+  for i in 0..<paramc {
+    case option.take(mut slots[i]) {
+      Some(expr) -> vec.push(mut resolved, expr)
+      None -> {
+        let pushed = if i < n_defaults {
+          case &sig.param_defaults[i] {
+            Some(def) -> {
+              vec.push(mut resolved, clone(def))
+              True
+            }
+            None -> False
+          }
+        } else {
+          False
+        }
+        if !pushed {
+          return Err(
+            span.diag_new(
+              "missing required argument `{sig.param_names[i]}` in call to `{fn_name}`",
+              sp,
+            ),
+          )
+        }
+      }
+    }
+  }
+  Ok(resolved)
+}
+
+pub fn check_bit_call(
+  c: mut Checker,
+  fn_name: StrView,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let kind = if str.eq(fn_name, "bit.not") {
+    types.BfBitNot
+  } else if str.eq(fn_name, "bit.and") {
+    types.BfBitAnd
+  } else if str.eq(fn_name, "bit.or") {
+    types.BfBitOr
+  } else if str.eq(fn_name, "bit.xor") {
+    types.BfBitXor
+  } else if str.eq(fn_name, "bit.shl") {
+    types.BfBitShl
+  } else {
+    types.BfBitShr
+  }
+  let expected_args = if kind == types.BfBitNot { 1 } else { 2 }
+  let argc = vec.len(args)
+  if argc != expected_args {
+    return Err(
+      span.diag_new("function `{fn_name}` expects {expected_args} argument(s), found {argc}", sp),
+    )
+  }
+
+  if kind == types.BfBitNot {
+    let ty_var = unifier_fresh_var(mut c.unifier)
+    let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &ty_var)?
+    let r = unifier_resolve(mut c.unifier, &ty_var)
+    require_int_type(mut c, &r, fn_name, "requires an", args[0].value.span)?
+    let res_ty = if arg.expr.ty == types.TyNever { types.TyNever } else { r }
+    let mut targs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+    vec.push(mut targs, arg)
+    return Ok(
+      types.TypedExpr(
+        types.TekCall(types.CalleeBuiltin(kind, vec.new()), targs),
+        res_ty,
+        sp,
+      ),
+    )
+  }
+
+  if kind == types.BfBitShl || kind == types.BfBitShr {
+    let lhs_var = unifier_fresh_var(mut c.unifier)
+    let rhs_var = unifier_fresh_var(mut c.unifier)
+    let a0 = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &lhs_var)?
+    let a1 = check_call_arg(mut c, &args[1].value, ast.ModeOwned, &rhs_var)?
+    let l = unifier_resolve(mut c.unifier, &lhs_var)
+    let r = unifier_resolve(mut c.unifier, &rhs_var)
+    require_int_type(mut c, &l, fn_name, "requires an", args[0].value.span)?
+    require_int_type(mut c, &r, fn_name, "shift amount must be an", args[1].value.span)?
+    let res_ty = if a0.expr.ty == types.TyNever || a1.expr.ty == types.TyNever {
+      types.TyNever
+    } else {
+      l
+    }
+    let mut targs: Vec(types.TypedCallArg) = vec.with_capacity(2)
+    vec.push(mut targs, a0)
+    vec.push(mut targs, a1)
+    return Ok(
+      types.TypedExpr(
+        types.TekCall(types.CalleeBuiltin(kind, vec.new()), targs),
+        res_ty,
+        sp,
+      ),
+    )
+  }
+
+  let ty_var = unifier_fresh_var(mut c.unifier)
+  let a0 = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &ty_var)?
+  let a1 = check_call_arg(mut c, &args[1].value, ast.ModeOwned, &ty_var)?
+  let r = unifier_resolve(mut c.unifier, &ty_var)
+  require_int_type(mut c, &r, fn_name, "requires an", sp)?
+  let res_ty = if a0.expr.ty == types.TyNever || a1.expr.ty == types.TyNever {
+    types.TyNever
+  } else {
+    r
+  }
+  let mut targs: Vec(types.TypedCallArg) = vec.with_capacity(2)
+  vec.push(mut targs, a0)
+  vec.push(mut targs, a1)
+  Ok(
+    types.TypedExpr(
+      types.TekCall(types.CalleeBuiltin(kind, vec.new()), targs),
+      res_ty,
+      sp,
+    ),
+  )
+}
+
+fn extract_var_name_opt(expr: &ast.Expr) -> Option(String) {
+  case &expr.kind {
+    ast.EkVar(name) -> Some(clone(name))
+    _ -> None
+  }
+}
+
+pub fn resolve_callee_name(callee: &ast.Expr) -> Result(String, span.Diagnostic) {
+  case &callee.kind {
+    ast.EkVar(name) -> Ok(clone(name))
+    ast.EkFieldAccess(target, field) -> {
+      case extract_var_name_opt(target) {
+        Some(mod_name) -> Ok("{mod_name}.{field}")
+        None -> Err(span.diag_new("invalid function call target", callee.span))
+      }
+    }
+    _ -> Err(span.diag_new("invalid function call target", callee.span))
+  }
+}
+
+fn is_special_mod_fn(qname: StrView) -> Bool {
+  str.eq(qname, "arr.as_slice")
+    || str.eq(qname, "arr.slice")
+    || str.eq(qname, "bit.and")
+    || str.eq(qname, "bit.or")
+    || str.eq(qname, "bit.xor")
+    || str.eq(qname, "bit.not")
+    || str.eq(qname, "bit.shl")
+    || str.eq(qname, "bit.shr")
+}
+
+fn is_once_closure_builtin(b: &Option(types.BuiltinFn)) -> Bool {
+  case b {
+    Some(kind) -> {
+      case kind {
+        types.BfMutexWith
+        | types.BfMutexTryWith
+        | types.BfArenaScope
+        | types.BfOptionMap
+        | types.BfOptionAndThen
+        | types.BfOptionOrElse
+        | types.BfOptionUnwrapOrElse
+        | types.BfOptionOkOrElse
+        | types.BfResultMap
+        | types.BfResultMapErr
+        | types.BfResultAndThen
+        | types.BfResultUnwrapOrElse
+        | types.BfMapUpdate -> True
+        _ -> False
+      }
+    }
+    None -> False
+  }
+}
+
+fn expr_is_non_clonable_fn(c: mut Checker, expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekVar(id, _, _) -> map.has(&c.non_clonable_fn_vars, &id.id)
+    types.TekOwnedClosure(caps, _, _, _) -> {
+      for cap in caps {
+        let r = unifier_resolve(mut c.unifier, &cap.ty)
+        if types.contains_thread(&c.env, &r) || types.contains_arena(&c.env, &r) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+pub fn check_call(
+  c: mut Checker,
+  callee: &ast.Expr,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  case try_check_closure_var_call(mut c, callee, args, sp)? {
+    Some(res) -> return Ok(res)
+    None -> {}
+  }
+  let fn_name = resolve_callee_name(callee)?
+  if str.eq(&fn_name, "arr.as_slice") || str.eq(&fn_name, "arr.slice") {
+    return check_arr_slice_call(mut c, &fn_name, args, sp)
+  }
+  if str.eq(&fn_name, "assert") {
+    return check_assert_call(mut c, args, sp)
+  }
+  if str.eq(&fn_name, "assert_eq") || str.eq(&fn_name, "assert_ne") {
+    return check_assert_eq_call(mut c, &fn_name, args, sp)
+  }
+  if str.eq(&fn_name, "bit.and")
+    || str.eq(&fn_name, "bit.or")
+    || str.eq(&fn_name, "bit.xor")
+    || str.eq(&fn_name, "bit.not")
+    || str.eq(&fn_name, "bit.shl")
+    || str.eq(&fn_name, "bit.shr")
+  {
+    return check_bit_call(mut c, &fn_name, args, sp)
+  }
+  case numeric_cast_target(&fn_name) {
+    Some(target_ty) -> {
+      reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+      let argc = vec.len(args)
+      if argc != 1 {
+        return Err(span.diag_new("function `{fn_name}` expects 1 argument, found {argc}", sp))
+      }
+      let src_var = unifier_fresh_var(mut c.unifier)
+      let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &src_var)?
+      let resolved_src = unifier_resolve(mut c.unifier, &src_var)
+      if !types.is_numeric(&resolved_src) && resolved_src != types.TyNever {
+        case &resolved_src {
+          types.TyVar(_) -> {
+            vec.push(mut c.num_cast_checks, TypeSpanCheck(clone(&resolved_src), args[0].value.span))
+          }
+          _ -> {
+            let disp = types.type_display(&resolved_src)
+            return Err(
+              span.diag_new("`{fn_name}` expects a numeric argument, found `{disp}`", args[0].value.span),
+            )
+          }
+        }
+      }
+      let mut targs: Vec(types.Type) = vec.with_capacity(1)
+      vec.push(mut targs, clone(&target_ty))
+      let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+      vec.push(mut cargs, arg)
+      return Ok(
+        types.TypedExpr(
+          types.TekCall(types.CalleeBuiltin(types.BfNumCast, targs), cargs),
+          target_ty,
+          sp,
+        ),
+      )
+    }
+    None -> {}
+  }
+
+  let sig = case map.get_clone(&c.fns, &fn_name) {
+    Some(s) -> s
+    None -> {
+      let mut diag = span.diag_new("unknown function `{fn_name}`", callee.span)
+      case suggest_fn(&c, &fn_name) {
+        Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+        None -> {}
+      }
+      return Err(diag)
+    }
+  }
+
+  let ordered_args = resolve_user_call_args(&fn_name, &sig, args, sp)?
+  let mut sub: Map(String, types.Type) = map.new()
+  let mut inst_vars: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
+  for tp in &sig.type_params {
+    let fv = unifier_fresh_var_with_origin(
+      mut c.unifier,
+      "unresolved type parameter `{tp}` introduced by call to `{fn_name}`",
+      sp,
+    )
+    map.set(mut sub, clone(tp), clone(&fv))
+    vec.push(mut inst_vars, fv)
+  }
+
+  let is_once_callee = is_once_closure_builtin(&sig.builtin)
+  let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(vec.len(&ordered_args))
+  let n_ord = vec.len(&ordered_args)
+  for idx in 0..<n_ord {
+    let param_mode = sig.params[idx].mode
+    let expected_ty = types.substitute_type(&sig.params[idx].ty, &sub)
+    let prev_once = c.allow_once_closure_move
+    c.allow_once_closure_move = is_once_callee && types.is_fn(&sig.params[idx].ty)
+    let typed_arg_res = check_call_arg(mut c, &ordered_args[idx], param_mode, &expected_ty)
+    c.allow_once_closure_move = prev_once
+    vec.push(mut typed_args, typed_arg_res?)
+  }
+
+  if sig.builtin == Some(types.BfClone) && !vec.is_empty(&typed_args) {
+    if expr_is_non_clonable_fn(mut c, &typed_args[0].expr) {
+      return Err(
+        span.diag_new(
+          "cannot `clone` `Fn` closure because it captures a non-clonable `Thread` or `Arena`",
+          sp,
+        ),
+      )
+    }
+  }
+
+  record_call_checks(mut c, &sig, &inst_vars, sp)
+  if option.is_none(&sig.builtin) && !vec.is_empty(&inst_vars) {
+    vec.push(mut c.pending_calls, PendingCall(clone(&fn_name), clone(&inst_vars), sp))
+  }
+
+  let ret_ty = types.substitute_type(&sig.ret_type, &sub)
+  let callee_t = case sig.builtin {
+    Some(kind) -> types.CalleeBuiltin(kind, inst_vars)
+    None -> types.CalleeUser(fn_name, inst_vars)
+  }
+  Ok(types.TypedExpr(types.TekCall(callee_t, typed_args), ret_ty, sp))
+}
+
+fn check_closure_arg_list(
+  c: mut Checker,
+  params: &Vec(types.FnParamType),
+  args: &Vec(ast.CallArg),
+  closure_desc: StrView,
+  sp: span.Span,
+) -> Result(Vec(types.TypedCallArg), span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are not supported on closure calls")?
+  let exp_n = vec.len(params)
+  let act_n = vec.len(args)
+  if act_n != exp_n {
+    return Err(span.diag_new("{closure_desc} expects {exp_n} argument(s), found {act_n}", sp))
+  }
+  let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(act_n)
+  for idx in 0..<act_n {
+    vec.push(
+      mut typed_args,
+      check_call_arg(mut c, &args[idx].value, params[idx].mode, &params[idx].ty)?,
+    )
+  }
+  Ok(typed_args)
+}
+
+pub fn try_check_closure_var_call(
+  c: mut Checker,
+  callee: &ast.Expr,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(Option(types.TypedExpr), span.Diagnostic) {
+  case extract_var_name_opt(callee) {
+    Some(var_name) -> {
+      let info = case lookup_or_capture_binding(mut c, &var_name, callee.span) {
+        Some(bi) -> bi
+        None -> return Ok(None)
+      }
+      let resolved_cal = unifier_resolve(mut c.unifier, &info.ty)
+      case resolved_cal {
+        types.TyFn(params, ret) -> {
+          let typed_args = check_closure_arg_list(
+            mut c,
+            &params,
+            args,
+            "closure `{var_name}`",
+            sp,
+          )?
+          return Ok(
+            Some(
+              types.TypedExpr(
+                types.TekCall(types.CalleeClosureVar(info.id, var_name, info.mode), typed_args),
+                box.unbox(ret),
+                sp,
+              ),
+            ),
+          )
+        }
+        types.TyOwnedFn(params, ret) -> {
+          let ret_ty = box.unbox(ret)
+          let typed_args = check_closure_arg_list(
+            mut c,
+            &params,
+            args,
+            "closure `{var_name}`",
+            sp,
+          )?
+          let callee_t = types.TypedExpr(
+            types.TekVar(info.id, var_name, info.mode),
+            types.TyOwnedFn(params, box.new(clone(&ret_ty))),
+            callee.span,
+          )
+          return Ok(
+            Some(
+              types.TypedExpr(
+                types.TekOwnedClosureCall(box.new(callee_t), True, typed_args),
+                ret_ty,
+                sp,
+              ),
+            ),
+          )
+        }
+        _ -> return Ok(None)
+      }
+    }
+    None -> {}
+  }
+
+  let should_try_expr = case &callee.kind {
+    ast.EkFieldAccess(target, field) -> {
+      case extract_var_name_opt(target) {
+        Some(mod_name) -> {
+          let local_ty: Option(types.Type) = case lookup_binding_with_depth(&c, &mod_name) {
+            Some(DepthBinding(_, BindingInfo(_, lty, _, _))) -> Some(lty)
+            None -> {
+              case map.get_clone(&c.consts, &mod_name) {
+                Some(ConstEntry(cty, _)) -> Some(cty)
+                None -> None
+              }
+            }
+          }
+          let lty = case local_ty {
+            Some(t) -> t
+            None -> return Ok(None)
+          }
+          let qname = "{mod_name}.{field}"
+          if map.has(&c.fns, &qname) || is_special_mod_fn(&qname) {
+            let resolved_lty = unifier_resolve(mut c.unifier, &lty)
+            let has_field = case &resolved_lty {
+              types.TyAdt(tname, _) -> {
+                case map.get_clone(&c.env.types, tname) {
+                  Some(sig) -> {
+                    if vec.len(&sig.variants) == 1 {
+                      let mut found_fnm = False
+                      for fnm in &sig.variants[0].field_names {
+                        case fnm {
+                          Some(s) -> {
+                            if str.eq(s, field) {
+                              found_fnm = True
+                              break
+                            }
+                          }
+                          None -> {}
+                        }
+                      }
+                      found_fnm
+                    } else {
+                      False
+                    }
+                  }
+                  None -> False
+                }
+              }
+              _ -> False
+            }
+            if !has_field {
+              return Ok(None)
+            }
+          }
+        }
+        None -> {}
+      }
+      True
+    }
+    ast.EkIndex(_, _)
+    | ast.EkCall(_, _)
+    | ast.EkBlock(_)
+    | ast.EkIf(_, _, _)
+    | ast.EkCase(_, _)
+    | ast.EkOwnedClosure(_, _, _) -> True
+    _ -> False
+  }
+  if !should_try_expr {
+    return Ok(None)
+  }
+
+  let callee_t = check_expr(mut c, callee)?
+  let resolved_cal = unifier_resolve(mut c.unifier, &callee_t.ty)
+  case resolved_cal {
+    types.TyOwnedFn(params, ret) -> {
+      let typed_args = check_closure_arg_list(mut c, &params, args, "closure", sp)?
+      let is_place = option.is_some(&types.extract_typed_place(&callee_t))
+      Ok(
+        Some(
+          types.TypedExpr(
+            types.TekOwnedClosureCall(box.new(callee_t), is_place, typed_args),
+            box.unbox(ret),
+            sp,
+          ),
+        ),
+      )
+    }
+    other -> {
+      let disp = types.type_display(&other)
+      Err(span.diag_new("expected function value of type `Fn(...)`, found `{disp}`", callee.span))
+    }
+  }
+}
+
+fn require_copy_label(b: &Option(types.BuiltinFn)) -> String {
+  case b {
+    Some(types.BfMapGet) -> "map.get"
+    Some(types.BfSliceGet) -> "slice.get"
+    Some(types.BfPoolGet) -> "pool.get"
+    Some(types.BfArenaGet) -> "arena.get"
+    Some(types.BfArenaAllocRepeat) -> "arena.alloc_repeat"
+    Some(types.BfArenaTryAllocRepeat) -> "arena.try_alloc_repeat"
+    Some(types.BfArenaSliceGet) -> "arena.slice_get"
+    Some(types.BfMutexGet) -> "mutex.get"
+    _ -> "vec.get"
+  }
+}
+
+pub fn record_call_checks(
+  c: mut Checker,
+  sig: &FnSig,
+  inst_vars: &Vec(types.Type),
+  sp: span.Span,
+) -> Nil {
+  let n_inst = vec.len(inst_vars)
+  case sig.require_copy_param {
+    Some(idx) -> {
+      if idx >= 0 && idx < n_inst {
+        vec.push(
+          mut c.copy_checks,
+          TypeSpanMsgCheck(
+            clone(&inst_vars[idx]),
+            sp,
+            require_copy_label(&sig.builtin),
+          ),
+        )
+      }
+    }
+    None -> {}
+  }
+  let check_no_views = case &sig.builtin {
+    None -> True
+    Some(types.BfDebug | types.BfEcho | types.BfDisplay) -> False
+    Some(_) -> n_inst > 0
+  }
+  if check_no_views {
+    let label = case &sig.builtin {
+      None -> "generic function"
+      Some(types.BfClone) -> "clone"
+      Some(types.BfMemSwap) -> "mem.swap"
+      Some(types.BfMemReplace) -> "mem.replace"
+      Some(types.BfArenaScope) -> "arena.scope"
+      Some(_) -> "container or slice operation"
+    }
+    for tv in inst_vars {
+      vec.push(mut c.no_view_checks, TypeSpanMsgCheck(clone(tv), sp, clone(&label)))
+    }
+  }
+  case &sig.builtin {
+    Some(kind) -> {
+      case kind {
+        types.BfMapNew
+        | types.BfMapWithCapacity
+        | types.BfMapSet
+        | types.BfMapHas
+        | types.BfMapGet
+        | types.BfMapGetClone
+        | types.BfMapRemove
+        | types.BfMapClear
+        | types.BfMapLen
+        | types.BfMapIsEmpty
+        | types.BfMapKeys
+        | types.BfMapValues
+        | types.BfMapEach
+        | types.BfMapUpdate -> {
+          if n_inst > 0 {
+            vec.push(mut c.map_key_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        types.BfVecContains -> {
+          if n_inst > 0 {
+            vec.push(mut c.eq_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        _ -> {}
+      }
+      case kind {
+        types.BfClone
+        | types.BfPoolGetClone
+        | types.BfVecGetClone
+        | types.BfVecExtendSlice
+        | types.BfVecFilter
+        | types.BfVecFind
+        | types.BfMutexGetClone
+        | types.BfSliceGetClone
+        | types.BfSliceToVec
+        | types.BfArenaGetClone
+        | types.BfArenaSliceGetClone
+        | types.BfArenaAllocSlice
+        | types.BfArenaTryAllocSlice -> {
+          if n_inst > 0 {
+            vec.push(mut c.clone_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        types.BfMapGetClone | types.BfMapValues -> {
+          if n_inst > 1 {
+            vec.push(mut c.clone_checks, TypeSpanCheck(clone(&inst_vars[1]), sp))
+          }
+        }
+        _ -> {}
+      }
+      case kind {
+        types.BfArenaAlloc
+        | types.BfArenaTryAlloc
+        | types.BfArenaAllocSlice
+        | types.BfArenaTryAllocSlice
+        | types.BfArenaAllocRepeat
+        | types.BfArenaTryAllocRepeat
+        | types.BfArenaSet
+        | types.BfArenaSliceSet -> {
+          if n_inst > 0 {
+            vec.push(mut c.arena_elem_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        types.BfChanNew
+        | types.BfChanUnbounded
+        | types.BfChanSend
+        | types.BfChanRecv
+        | types.BfChanClose -> {
+          if n_inst > 0 {
+            vec.push(mut c.chan_elem_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        types.BfMutexNew
+        | types.BfMutexWith
+        | types.BfMutexTryWith
+        | types.BfMutexGet
+        | types.BfMutexGetClone
+        | types.BfMutexSet
+        | types.BfMutexReplace -> {
+          if n_inst > 0 {
+            vec.push(mut c.mutex_elem_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        _ -> {}
+      }
+    }
+    None -> {}
+  }
+}
+
+pub fn check_arr_slice_call(
+  c: mut Checker,
+  fn_name: StrView,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let is_range = str.eq(fn_name, "arr.slice")
+  let expected_len = if is_range { 3 } else { 1 }
+  let argc = vec.len(args)
+  if argc != expected_len {
+    return Err(
+      span.diag_new("function `{fn_name}` expects {expected_len} argument(s), found {argc}", sp),
+    )
+  }
+  let arr_var = unifier_fresh_var(mut c.unifier)
+  let arr_arg = check_call_arg(mut c, &args[0].value, ast.ModeRef, &arr_var)?
+  let resolved_arr = unifier_resolve(mut c.unifier, &arr_var)
+  case resolved_arr {
+    types.TyArray(elem_ty, n) -> {
+      let et = box.unbox(elem_ty)
+      let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(expected_len)
+      vec.push(mut typed_args, arr_arg)
+      if is_range {
+        vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyInt)?)
+        vec.push(mut typed_args, check_call_arg(mut c, &args[2].value, ast.ModeOwned, &types.TyInt)?)
+      }
+      let kind = if is_range { types.BfArrSlice } else { types.BfArrAsSlice }
+      let mut targs: Vec(types.Type) = vec.with_capacity(1)
+      vec.push(mut targs, types.TyArray(box.new(clone(&et)), n))
+      Ok(
+        types.TypedExpr(
+          types.TekCall(types.CalleeBuiltin(kind, targs), typed_args),
+          types.TySlice(box.new(et)),
+          sp,
+        ),
+      )
+    }
+    other -> {
+      let disp = types.type_display(&other)
+      Err(
+        span.diag_new(
+          "`{fn_name}` expects a fixed-size array `[T; N]`, found `{disp}`",
+          args[0].value.span,
+        ),
+      )
+    }
+  }
+}
+
+pub fn check_assert_call(
+  c: mut Checker,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let argc = vec.len(args)
+  if argc != 1 && argc != 2 {
+    return Err(span.diag_new("function `assert` expects 1 or 2 arguments, found {argc}", sp))
+  }
+  let cond_arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &types.TyBool)?
+  let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(argc)
+  vec.push(mut typed_args, cond_arg)
+  if argc == 2 {
+    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
+  }
+  Ok(
+    types.TypedExpr(
+      types.TekCall(types.CalleeBuiltin(types.BfAssert, vec.new()), typed_args),
+      types.TyNil,
+      sp,
+    ),
+  )
+}
+
+pub fn check_assert_eq_operand(
+  c: mut Checker,
+  fn_name: StrView,
+  arg: &ast.Expr,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        Err(span.diag_new("cannot use `mut` borrow in `{fn_name}`", arg.span))
+      } else {
+        check_expr(mut c, inner)
+      }
+    }
+    _ -> check_expr(mut c, arg)
+  }
+}
+
+pub fn to_assert_str_view_arg(expr: types.TypedExpr) -> types.TypedCallArg {
+  let sp = expr.span
+  let str_lit_opt = case &expr.kind {
+    types.TekString(s) -> Some(clone(s))
+    _ -> None
+  }
+  case str_lit_opt {
+    Some(s) -> {
+      return types.TypedCallArg(
+        types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, sp),
+        types.PassMove,
+        False,
+        types.VcNone,
+        ast.ModeOwned,
+        sp,
+      )
+    }
+    None -> {}
+  }
+  if expr.ty == types.TyStrView {
+    return types.TypedCallArg(expr, types.PassMove, False, types.VcNone, ast.ModeOwned, sp)
+  }
+  let pass_mode = classify_auto_borrow(&expr)
+  types.TypedCallArg(expr, pass_mode, False, types.VcStrToView, ast.ModeOwned, sp)
+}
+
+pub fn check_assert_eq_call(
+  c: mut Checker,
+  fn_name: StrView,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let argc = vec.len(args)
+  if argc != 2 {
+    return Err(span.diag_new("function `{fn_name}` expects 2 argument(s), found {argc}", sp))
+  }
+  let kind = if str.eq(fn_name, "assert_eq") { types.BfAssertEq } else { types.BfAssertNe }
+  let lhs_t = check_assert_eq_operand(mut c, fn_name, &args[0].value)?
+  let rhs_t = check_assert_eq_operand(mut c, fn_name, &args[1].value)?
+  let lt = unifier_resolve(mut c.unifier, &lhs_t.ty)
+  let rt = unifier_resolve(mut c.unifier, &rhs_t.ty)
+  if (lt == types.TyStrView && rt == types.TyString)
+    || (lt == types.TyString && rt == types.TyStrView)
+  {
+    let mut targs: Vec(types.Type) = vec.with_capacity(1)
+    vec.push(mut targs, types.TyStrView)
+    let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(2)
+    vec.push(mut cargs, to_assert_str_view_arg(lhs_t))
+    vec.push(mut cargs, to_assert_str_view_arg(rhs_t))
+    return Ok(
+      types.TypedExpr(
+        types.TekCall(types.CalleeBuiltin(kind, targs), cargs),
+        types.TyNil,
+        sp,
+      ),
+    )
+  }
+  unifier_unify(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
+  let eq_ty = if unifier_resolve(mut c.unifier, &lhs_t.ty) == types.TyNever {
+    clone(&rhs_t.ty)
+  } else {
+    clone(&lhs_t.ty)
+  }
+  let r = unifier_resolve(mut c.unifier, &eq_ty)
+  if !(types.is_numeric(&r)
+    || r == types.TyBool
+    || r == types.TyStrView
+    || r == types.TyNever
+    || unifier_is_int_var(mut c.unifier, &r)
+    || unifier_is_float_var(mut c.unifier, &r))
+  {
+    if types.is_eq_type_pending(&c.env, &r) {
+      vec.push(mut c.eq_checks, TypeSpanCheck(clone(&r), sp))
+    } else {
+      let disp = types.type_display(&r)
+      return Err(span.diag_new("`{fn_name}` is not supported for type `{disp}`", sp))
+    }
+  }
+  let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(2)
+  if r == types.TyStrView {
+    let lsp = lhs_t.span
+    let rsp = rhs_t.span
+    vec.push(mut cargs, types.TypedCallArg(lhs_t, types.PassMove, False, types.VcNone, ast.ModeOwned, lsp))
+    vec.push(mut cargs, types.TypedCallArg(rhs_t, types.PassMove, False, types.VcNone, ast.ModeOwned, rsp))
+  } else {
+    let m0 = classify_auto_borrow(&lhs_t)
+    let m1 = classify_auto_borrow(&rhs_t)
+    let lsp = lhs_t.span
+    let rsp = rhs_t.span
+    vec.push(mut cargs, types.TypedCallArg(lhs_t, m0, False, types.VcNone, ast.ModeRef, lsp))
+    vec.push(mut cargs, types.TypedCallArg(rhs_t, m1, False, types.VcNone, ast.ModeRef, rsp))
+  }
+  let mut targs: Vec(types.Type) = vec.with_capacity(1)
+  vec.push(mut targs, eq_ty)
+  Ok(
+    types.TypedExpr(
+      types.TekCall(types.CalleeBuiltin(kind, targs), cargs),
+      types.TyNil,
+      sp,
+    ),
+  )
+}
+
+pub fn check_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  param_mode: ast.ParamMode,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  if param_mode == ast.ModeOwned {
+    let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
+    if resolved_exp == types.TyStrView {
+      return check_str_view_call_arg(mut c, arg, expected_ty)
+    }
+    case resolved_exp {
+      types.TySlice(elem_expected) -> {
+        let elem = box.unbox(elem_expected)
+        return check_slice_call_arg(mut c, arg, expected_ty, &elem)
+      }
+      _ -> {}
+    }
+  }
+  case param_mode {
+    ast.ModeOwned -> {
+      case &arg.kind {
+        ast.EkBorrow(mutable, _) -> {
+          let bl = if mutable { "mut" } else { "&" }
+          Err(span.diag_new("parameter expects an owned value, not a `{bl}` borrow", arg.span))
+        }
+        ast.EkClosure(params, ret_type, body) -> {
+          check_closure_expr(mut c, params, ret_type, body, expected_ty, arg.span)
+        }
+        _ -> {
+          let exp_opt: Option(types.Type) = Some(clone(expected_ty))
+          let expr_t = check_expr_expected(mut c, arg, &exp_opt)?
+          reject_raw_borrow_expr(mut c, &expr_t)?
+          unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+          Ok(
+            types.TypedCallArg(
+              expr_t,
+              types.PassMove,
+              False,
+              types.VcNone,
+              param_mode,
+              arg.span,
+            ),
+          )
+        }
+      }
+    }
+    ast.ModeRef -> check_ref_call_arg(mut c, arg, expected_ty)
+    ast.ModeMut -> check_mut_call_arg(mut c, arg, expected_ty)
+  }
+}
+
+fn extract_str_lit_opt(e: &ast.Expr) -> Option(String) {
+  case &e.kind {
+    ast.EkString(s) -> Some(clone(s))
+    _ -> None
+  }
+}
+
+pub fn check_str_view_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        return Err(span.diag_new("parameter expects `StrView`, not a `mut` borrow", arg.span))
+      }
+      case extract_str_lit_opt(inner) {
+        Some(s) -> {
+          return Ok(
+            types.TypedCallArg(
+              types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, arg.span),
+              types.PassMove,
+              False,
+              types.VcNone,
+              ast.ModeOwned,
+              arg.span,
+            ),
+          )
+        }
+        None -> {}
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        &types.TyString,
+      )
+      unifier_unify(mut c.unifier, &types.TyString, &effective_ty, arg.span)?
+      let pass_mode = classify_auto_borrow(&inner_t)
+      Ok(
+        types.TypedCallArg(
+          inner_t,
+          pass_mode,
+          deref_box,
+          types.VcStrToView,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
+    ast.EkString(s) -> {
+      Ok(
+        types.TypedCallArg(
+          types.TypedExpr(types.TekStrViewLit(clone(s)), types.TyStrView, arg.span),
+          types.PassMove,
+          False,
+          types.VcNone,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
+    _ -> {
+      let expr_t = check_expr(mut c, arg)?
+      let resolved = unifier_resolve(mut c.unifier, &expr_t.ty)
+      if resolved == types.TyStrView {
+        return Ok(
+          types.TypedCallArg(
+            expr_t,
+            types.PassMove,
+            False,
+            types.VcNone,
+            ast.ModeOwned,
+            arg.span,
+          ),
+        )
+      }
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &expr_t.ty,
+        &types.TyString,
+      )
+      if unifier_resolve(mut c.unifier, &effective_ty) == types.TyString {
+        let lit_opt = if deref_box {
+          None
+        } else {
+          case &expr_t.kind {
+            types.TekString(s) -> Some(clone(s))
+            _ -> None
+          }
+        }
+        case lit_opt {
+          Some(s) -> {
+            return Ok(
+              types.TypedCallArg(
+                types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, arg.span),
+                types.PassMove,
+                False,
+                types.VcNone,
+                ast.ModeOwned,
+                arg.span,
+              ),
+            )
+          }
+          None -> {}
+        }
+        case types.extract_typed_place(&expr_t) {
+          Some(types.TypedPlace(id, name, mode, path)) -> {
+            if mode == ast.ModeOwned
+              && !(vec.is_empty(&path) && map.has(&c.str_lit_vars, &id.id))
+            {
+              let hint = if vec.is_empty(&path) {
+                "cannot pass owned variable `{name}` to `StrView` parameter without `&` (write `&{name}`)"
+              } else {
+                "cannot pass owned record field to `StrView` parameter without `&`"
+              }
+              return Err(span.diag_new(&hint, arg.span))
+            }
+            return Ok(
+              types.TypedCallArg(
+                expr_t,
+                types.PassBorrowRef,
+                deref_box,
+                types.VcStrToView,
+                ast.ModeOwned,
+                arg.span,
+              ),
+            )
+          }
+          None -> {}
+        }
+        return Ok(
+          types.TypedCallArg(
+            expr_t,
+            types.PassTempBorrow,
+            deref_box,
+            types.VcStrToView,
+            ast.ModeOwned,
+            arg.span,
+          ),
+        )
+      }
+      reject_raw_borrow_expr(mut c, &expr_t)?
+      unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+      Ok(
+        types.TypedCallArg(
+          expr_t,
+          types.PassMove,
+          False,
+          types.VcNone,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
+  }
+}
+
+pub fn check_slice_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+  elem_expected: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        return Err(span.diag_new("parameter expects `Slice`, not a `mut` borrow", arg.span))
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        expected_ty,
+      )
+      let vc = case unifier_resolve(mut c.unifier, &effective_ty) {
+        types.TyVec(elem_actual) -> {
+          unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
+          types.VcVecToSlice
+        }
+        types.TyArray(elem_actual, n) -> {
+          unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
+          types.VcArrToSlice(n)
+        }
+        other -> {
+          unifier_unify(mut c.unifier, expected_ty, &other, arg.span)?
+          types.VcNone
+        }
+      }
+      let pass_mode = classify_auto_borrow(&inner_t)
+      Ok(
+        types.TypedCallArg(
+          inner_t,
+          pass_mode,
+          deref_box,
+          vc,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
+    _ -> {
+      let expr_t = check_expr(mut c, arg)?
+      case unifier_resolve(mut c.unifier, &expr_t.ty) {
+        types.TySlice(elem_actual) -> {
+          unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
+          return Ok(
+            types.TypedCallArg(
+              expr_t,
+              types.PassMove,
+              False,
+              types.VcNone,
+              ast.ModeOwned,
+              arg.span,
+            ),
+          )
+        }
+        _ -> {}
+      }
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &expr_t.ty,
+        expected_ty,
+      )
+      let vc_opt: Option(types.ViewCoercion) = case unifier_resolve(mut c.unifier, &effective_ty) {
+        types.TyVec(elem_actual) -> {
+          unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
+          Some(types.VcVecToSlice)
+        }
+        types.TyArray(elem_actual, n) -> {
+          unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
+          Some(types.VcArrToSlice(n))
+        }
+        _ -> None
+      }
+      case vc_opt {
+        Some(vc) -> {
+          case types.extract_typed_place(&expr_t) {
+            Some(types.TypedPlace(_, name, mode, path)) -> {
+              if mode == ast.ModeOwned {
+                let hint = if vec.is_empty(&path) {
+                  "cannot pass owned variable `{name}` to `Slice` parameter without `&` (write `&{name}`)"
+                } else {
+                  "cannot pass owned record field to `Slice` parameter without `&`"
+                }
+                return Err(span.diag_new(&hint, arg.span))
+              }
+              return Ok(
+                types.TypedCallArg(
+                  expr_t,
+                  types.PassBorrowRef,
+                  deref_box,
+                  vc,
+                  ast.ModeOwned,
+                  arg.span,
+                ),
+              )
+            }
+            None -> {}
+          }
+          return Ok(
+            types.TypedCallArg(
+              expr_t,
+              types.PassTempBorrow,
+              deref_box,
+              vc,
+              ast.ModeOwned,
+              arg.span,
+            ),
+          )
+        }
+        None -> {}
+      }
+      reject_raw_borrow_expr(mut c, &expr_t)?
+      unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+      Ok(
+        types.TypedCallArg(
+          expr_t,
+          types.PassMove,
+          False,
+          types.VcNone,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
+  }
+}
+
+pub fn check_ref_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        return Err(
+          span.diag_new("expected `&` shared borrow, found `mut` exclusive borrow", arg.span),
+        )
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        expected_ty,
+      )
+      unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+      let pass_mode = classify_auto_borrow(&inner_t)
+      Ok(
+        types.TypedCallArg(
+          inner_t,
+          pass_mode,
+          deref_box,
+          types.VcNone,
+          ast.ModeRef,
+          arg.span,
+        ),
+      )
+    }
+    _ -> {
+      let inner_t = check_expr(mut c, arg)?
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        expected_ty,
+      )
+      unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+      case types.extract_typed_place(&inner_t) {
+        Some(types.TypedPlace(_, name, mode, path)) -> {
+          let r_inner = unifier_resolve(mut c.unifier, &inner_t.ty)
+          let is_cp = types.is_copy(&c.env, &r_inner)
+          if mode == ast.ModeOwned && !is_cp {
+            let hint = if vec.is_empty(&path) {
+              "cannot pass owned variable `{name}` to `&` parameter without `&` (write `&{name}`)"
+            } else {
+              "cannot pass owned record field to `&` parameter without `&`"
+            }
+            return Err(span.diag_new(&hint, arg.span))
+          }
+          let pass_mode = if mode == ast.ModeOwned {
+            types.PassTempBorrow
+          } else {
+            types.PassBorrowRef
+          }
+          Ok(
+            types.TypedCallArg(
+              inner_t,
+              pass_mode,
+              deref_box,
+              types.VcNone,
+              ast.ModeRef,
+              arg.span,
+            ),
+          )
+        }
+        None -> {
+          Ok(
+            types.TypedCallArg(
+              inner_t,
+              types.PassTempBorrow,
+              deref_box,
+              types.VcNone,
+              ast.ModeRef,
+              arg.span,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+pub fn check_mut_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if !mutable {
+        return Err(
+          span.diag_new("expected `mut` exclusive borrow, found `&` shared borrow", arg.span),
+        )
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let mode = case types.extract_typed_place(&inner_t) {
+        Some(pl) -> pl.mode
+        None -> {
+          return Err(
+            span.diag_new("`mut` borrow must target a variable or record field", arg.span),
+          )
+        }
+      }
+      if mode == ast.ModeRef {
+        return Err(span.diag_new("cannot take `mut` borrow from a shared `&` parameter", arg.span))
+      }
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        expected_ty,
+      )
+      unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+      Ok(
+        types.TypedCallArg(
+          inner_t,
+          types.PassBorrowMut,
+          deref_box,
+          types.VcNone,
+          ast.ModeMut,
+          arg.span,
+        ),
+      )
+    }
+    _ -> {
+      let inner_t = check_expr(mut c, arg)?
+      let is_mut_place = case types.extract_typed_place(&inner_t) {
+        Some(pl) -> pl.mode == ast.ModeMut
+        None -> False
+      }
+      if is_mut_place {
+        let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+          mut c,
+          &inner_t.ty,
+          expected_ty,
+        )
+        unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+        Ok(
+          types.TypedCallArg(
+            inner_t,
+            types.PassBorrowMut,
+            deref_box,
+            types.VcNone,
+            ast.ModeMut,
+            arg.span,
+          ),
+        )
+      } else {
+        Err(span.diag_new("exclusive `mut` parameter requires `mut <place>` at call site", arg.span))
+      }
+    }
+  }
+}
+
+pub fn maybe_deref_box(
+  c: mut Checker,
+  arg_ty: &types.Type,
+  expected_ty: &types.Type,
+) -> DerefBoxResult {
+  let r_arg = unifier_resolve(mut c.unifier, arg_ty)
+  let r_exp = unifier_resolve(mut c.unifier, expected_ty)
+  case &r_arg {
+    types.TyBox(inner) -> {
+      let exp_is_box = case &r_exp {
+        types.TyBox(_) -> True
+        _ -> False
+      }
+      if !exp_is_box {
+        return DerefBoxResult(True, clone(inner))
+      }
+    }
+    _ -> {}
+  }
+  DerefBoxResult(False, r_arg)
+}
+
+pub fn check_closure_expr(
+  c: mut Checker,
+  params: &Vec(ast.ClosureParam),
+  ret_type: &Option(ast.TypeExpr),
+  body: &ast.Block,
+  expected_ty: &types.Type,
+  sp: span.Span,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  let resolved_expected = unifier_resolve(mut c.unifier, expected_ty)
+  let exp_fn_params = case resolved_expected {
+    types.TyFn(ep, er) -> types.TyFn(ep, er)
+    other -> {
+      let disp = types.type_display(&other)
+      return Err(span.diag_new("closure cannot be passed for parameter of type `{disp}`", sp))
+    }
+  }
+  let types.TyFn(exp_params, exp_ret_box) = exp_fn_params else {
+    return Err(span.diag_new("internal closure signature error", sp))
+  }
+  let exp_ret = box.unbox(exp_ret_box)
+  let p_len = vec.len(params)
+  let e_len = vec.len(&exp_params)
+  if p_len != e_len {
+    return Err(span.diag_new("closure expects {e_len} parameter(s), found {p_len}", sp))
+  }
+
+  let allow_once_move = c.allow_once_closure_move
+  c.allow_once_closure_move = False
+
+  let mut mutated_names: Map(String, Nil) = map.new()
+  let mut initial_shadowed: Map(String, Nil) = map.new()
+  for p in params {
+    map.set(mut initial_shadowed, clone(&p.name), Nil)
+  }
+  collect_mutated_vars_in_block(body, &initial_shadowed, mut mutated_names)
+  let mut moved_names: Map(String, Nil) = map.new()
+  if allow_once_move {
+    collect_moved_vars_in_block(body, &initial_shadowed, True, mut moved_names)
+  }
+
+  let prev_ret = clone(&c.current_ret_type)
+  let prev_loop = c.loop_depth
+  let prev_in_defer = c.in_defer
+  let prev_ts = c.thread_scope_depth
+  c.current_ret_type = clone(&exp_ret)
+  c.loop_depth = 0
+  c.in_defer = False
+  c.thread_scope_depth = None
+
+  vec.push(
+    mut c.closure_frames,
+    ClosureFrame(vec.len(&c.scopes), allow_once_move, mutated_names, moved_names, vec.new(), map.new()),
+  )
+  push_scope(mut c)
+
+  let mut typed_params: Vec(types.TypedParam) = vec.with_capacity(p_len)
+  let mut seen_names: Map(String, Nil) = map.new()
+  for idx in 0..<p_len {
+    let exp_mode = exp_params[idx].mode
+    if map.has(&seen_names, &params[idx].name) {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(span.diag_new("duplicate closure parameter `{params[idx].name}`", params[idx].span))
+    }
+    map.set(mut seen_names, clone(&params[idx].name), Nil)
+    case &params[idx].ty {
+      Some(te) -> {
+        let cp_mode = case params[idx].mode {
+          Some(m) -> m
+          None -> ast.ModeOwned
+        }
+        if cp_mode != exp_mode {
+          pop_scope(mut c)
+          let _ = vec.pop(mut c.closure_frames)
+          c.current_ret_type = prev_ret
+          c.loop_depth = prev_loop
+          c.in_defer = prev_in_defer
+          c.thread_scope_depth = prev_ts
+          return Err(
+            span.diag_new(
+              "closure parameter `{params[idx].name}` mode mismatch with expected function signature",
+              params[idx].span,
+            ),
+          )
+        }
+        let mut allowed: Map(String, Nil) = map.new()
+        let ann_res = resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed)
+        let ann = case ann_res {
+          Ok(t) -> t
+          Err(d) -> {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            return Err(d)
+          }
+        }
+        case unifier_unify(mut c.unifier, &exp_params[idx].ty, &ann, params[idx].span) {
+          Ok(_) -> {}
+          Err(d) -> {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            return Err(d)
+          }
+        }
+      }
+      None -> {}
+    }
+    let pid = fresh_var_id(mut c)
+    let pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+    insert_binding(
+      mut c,
+      clone(&params[idx].name),
+      BindingInfo(pid, clone(&pty), exp_mode, exp_mode == ast.ModeMut),
+    )
+    vec.push(
+      mut typed_params,
+      types.TypedParam(pid, clone(&params[idx].name), exp_mode, pty, params[idx].span),
+    )
+  }
+
+  case ret_type {
+    Some(rte) -> {
+      let mut allowed: Map(String, Nil) = map.new()
+      let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)
+      case ann_ret_res {
+        Ok(ann_ret) -> {
+          case unifier_unify(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
+            Ok(_) -> {}
+            Err(d) -> {
+              pop_scope(mut c)
+              let _ = vec.pop(mut c.closure_frames)
+              c.current_ret_type = prev_ret
+              c.loop_depth = prev_loop
+              c.in_defer = prev_in_defer
+              c.thread_scope_depth = prev_ts
+              return Err(d)
+            }
+          }
+        }
+        Err(d) -> {
+          pop_scope(mut c)
+          let _ = vec.pop(mut c.closure_frames)
+          c.current_ret_type = prev_ret
+          c.loop_depth = prev_loop
+          c.in_defer = prev_in_defer
+          c.thread_scope_depth = prev_ts
+          return Err(d)
+        }
+      }
+    }
+    None -> {}
+  }
+
+  let exp_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
+  let body_res = check_block(mut c, body, &exp_ret_opt)
+  pop_scope(mut c)
+  let frame = case vec.pop(mut c.closure_frames) {
+    Some(f) -> f
+    None -> ClosureFrame(0, False, map.new(), map.new(), vec.new(), map.new())
+  }
+  c.current_ret_type = prev_ret
+  c.loop_depth = prev_loop
+  c.in_defer = prev_in_defer
+  c.thread_scope_depth = prev_ts
+
+  let typed_body = body_res?
+  let ClosureFrame(_, _, _, _, frame_captures, _) = frame
+  let final_ret = unifier_resolve(mut c.unifier, &exp_ret)
+  let mut final_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&typed_params))
+  for p in &typed_params {
+    vec.push(mut final_params, types.FnParamType(p.mode, unifier_resolve(mut c.unifier, &p.ty)))
+  }
+  Ok(
+    types.TypedCallArg(
+      types.TypedExpr(
+        types.TekClosure(frame_captures, typed_params, clone(&final_ret), typed_body),
+        types.TyFn(final_params, box.new(final_ret)),
+        sp,
+      ),
+      types.PassMove,
+      False,
+      types.VcNone,
+      ast.ModeOwned,
+      sp,
+    ),
+  )
+}
+
+pub fn check_owned_closure_expr(
+  c: mut Checker,
+  params: &Vec(ast.ClosureParam),
+  ret_type: &Option(ast.TypeExpr),
+  body: &ast.Block,
+  expected: &Option(types.Type),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let p_len = vec.len(params)
+  let mut has_exp_sig = False
+  let mut exp_params: Vec(types.FnParamType) = vec.new()
+  let mut exp_ret_opt: Option(types.Type) = None
+  case expected {
+    Some(e) -> {
+      case unifier_resolve(mut c.unifier, e) {
+        types.TyOwnedFn(ep, er) -> {
+          let e_len = vec.len(&ep)
+          if p_len != e_len {
+            return Err(span.diag_new("`Fn` closure expects {e_len} parameter(s), found {p_len}", sp))
+          }
+          has_exp_sig = True
+          exp_params = ep
+          exp_ret_opt = Some(box.unbox(er))
+        }
+        _ -> {}
+      }
+    }
+    None -> {}
+  }
+
+  let exp_ret = case exp_ret_opt {
+    Some(r) -> r
+    None -> {
+      case ret_type {
+        Some(rte) -> {
+          let mut allowed: Map(String, Nil) = map.new()
+          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)?
+          if types.contains_second_class(&ann) {
+            let disp = types.type_display(&ann)
+            return Err(
+              span.diag_new("cannot return second-class type `{disp}` from a closure", rte.span),
+            )
+          }
+          ann
+        }
+        None -> unifier_fresh_var(mut c.unifier)
+      }
+    }
+  }
+
+  let prev_ret = clone(&c.current_ret_type)
+  let prev_loop = c.loop_depth
+  let prev_in_defer = c.in_defer
+  let prev_ts = c.thread_scope_depth
+  c.current_ret_type = clone(&exp_ret)
+  c.loop_depth = 0
+  c.in_defer = False
+  c.thread_scope_depth = None
+
+  vec.push(
+    mut c.owned_closure_frames,
+    OwnedClosureFrame(vec.len(&c.scopes), vec.new(), map.new()),
+  )
+  push_scope(mut c)
+
+  let mut typed_params: Vec(types.TypedParam) = vec.with_capacity(p_len)
+  let mut seen_names: Map(String, Nil) = map.new()
+  for idx in 0..<p_len {
+    if map.has(&seen_names, &params[idx].name) {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.owned_closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(span.diag_new("duplicate closure parameter `{params[idx].name}`", params[idx].span))
+    }
+    map.set(mut seen_names, clone(&params[idx].name), Nil)
+
+    let mut pmode = ast.ModeOwned
+    let mut pty = types.TyNil
+    if has_exp_sig {
+      let em = exp_params[idx].mode
+      case &params[idx].ty {
+        Some(te) -> {
+          let cm = case params[idx].mode {
+            Some(m) -> m
+            None -> ast.ModeOwned
+          }
+          if cm != em {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.owned_closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            return Err(
+              span.diag_new(
+                "closure parameter `{params[idx].name}` mode mismatch with expected function signature",
+                params[idx].span,
+              ),
+            )
+          }
+          let mut allowed: Map(String, Nil) = map.new()
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed) {
+            Ok(t) -> t
+            Err(d) -> {
+              pop_scope(mut c)
+              let _ = vec.pop(mut c.owned_closure_frames)
+              c.current_ret_type = prev_ret
+              c.loop_depth = prev_loop
+              c.in_defer = prev_in_defer
+              c.thread_scope_depth = prev_ts
+              return Err(d)
+            }
+          }
+          case unifier_unify(mut c.unifier, &exp_params[idx].ty, &ann, params[idx].span) {
+            Ok(_) -> {}
+            Err(d) -> {
+              pop_scope(mut c)
+              let _ = vec.pop(mut c.owned_closure_frames)
+              c.current_ret_type = prev_ret
+              c.loop_depth = prev_loop
+              c.in_defer = prev_in_defer
+              c.thread_scope_depth = prev_ts
+              return Err(d)
+            }
+          }
+          pmode = cm
+          pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+        }
+        None -> {
+          pmode = em
+          pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+        }
+      }
+    } else {
+      case &params[idx].ty {
+        Some(te) -> {
+          let cm = case params[idx].mode {
+            Some(m) -> m
+            None -> ast.ModeOwned
+          }
+          let mut allowed: Map(String, Nil) = map.new()
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed) {
+            Ok(t) -> t
+            Err(d) -> {
+              pop_scope(mut c)
+              let _ = vec.pop(mut c.owned_closure_frames)
+              c.current_ret_type = prev_ret
+              c.loop_depth = prev_loop
+              c.in_defer = prev_in_defer
+              c.thread_scope_depth = prev_ts
+              return Err(d)
+            }
+          }
+          if cm != ast.ModeOwned && types.is_second_class(&ann) {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.owned_closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            let disp = types.type_display(&ann)
+            return Err(
+              span.diag_new(
+                "second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
+                te.span,
+              ),
+            )
+          }
+          pmode = cm
+          pty = ann
+        }
+        None -> {
+          pop_scope(mut c)
+          let _ = vec.pop(mut c.owned_closure_frames)
+          c.current_ret_type = prev_ret
+          c.loop_depth = prev_loop
+          c.in_defer = prev_in_defer
+          c.thread_scope_depth = prev_ts
+          return Err(
+            span.diag_new(
+              "cannot infer type for `Fn` closure parameter `{params[idx].name}`; add a type annotation",
+              params[idx].span,
+            ),
+          )
+        }
+      }
+    }
+
+    let pid = fresh_var_id(mut c)
+    insert_binding(
+      mut c,
+      clone(&params[idx].name),
+      BindingInfo(pid, clone(&pty), pmode, pmode == ast.ModeMut),
+    )
+    vec.push(
+      mut typed_params,
+      types.TypedParam(pid, clone(&params[idx].name), pmode, pty, params[idx].span),
+    )
+  }
+
+  if has_exp_sig {
+    case ret_type {
+      Some(rte) -> {
+        let mut allowed: Map(String, Nil) = map.new()
+        let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)
+        case ann_ret_res {
+          Ok(ann_ret) -> {
+            case unifier_unify(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
+              Ok(_) -> {}
+              Err(d) -> {
+                pop_scope(mut c)
+                let _ = vec.pop(mut c.owned_closure_frames)
+                c.current_ret_type = prev_ret
+                c.loop_depth = prev_loop
+                c.in_defer = prev_in_defer
+                c.thread_scope_depth = prev_ts
+                return Err(d)
+              }
+            }
+          }
+          Err(d) -> {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.owned_closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            return Err(d)
+          }
+        }
+      }
+      None -> {}
+    }
+  }
+
+  let check_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
+  let body_res = check_block(mut c, body, &check_ret_opt)
+  pop_scope(mut c)
+  let frame = case vec.pop(mut c.owned_closure_frames) {
+    Some(f) -> f
+    None -> OwnedClosureFrame(0, vec.new(), map.new())
+  }
+  c.current_ret_type = prev_ret
+  c.loop_depth = prev_loop
+  c.in_defer = prev_in_defer
+  c.thread_scope_depth = prev_ts
+
+  let typed_body = body_res?
+  let OwnedClosureFrame(_, frame_captures, _) = frame
+  let mut captures: Vec(types.TypedOwnedClosureCapture) = vec.with_capacity(vec.len(&frame_captures))
+  for cap in frame_captures {
+    let types.TypedOwnedClosureCapture(oid, iid, cname, cty, omode, cmode, cmut, csp) = cap
+    let rty = unifier_resolve(mut c.unifier, &cty)
+    if types.contains_second_class(&rty) {
+      let disp = types.type_display(&rty)
+      let diag = span.diag_new(
+        "escaping `Fn` closure cannot capture second-class value `{cname}` of type `{disp}`",
+        csp,
+      )
+      return Err(
+        span.diag_with_help(
+          diag,
+          "convert views to owned `String` or `Vec` before capturing in `Fn`",
+        ),
+      )
+    }
+    if !types.is_copy(&c.env, &rty) && omode != ast.ModeOwned {
+      let diag = span.diag_new(
+        "escaping `Fn` closure cannot capture borrowed value `{cname}` by move",
+        csp,
+      )
+      return Err(
+        span.diag_with_help(diag, "call `clone(&{cname})` into a local variable before capturing"),
+      )
+    }
+    vec.push(
+      mut captures,
+      types.TypedOwnedClosureCapture(oid, iid, cname, rty, omode, cmode, cmut, csp),
+    )
+  }
+
+  let final_ret = unifier_resolve(mut c.unifier, &exp_ret)
+  let mut final_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&typed_params))
+  for p in &typed_params {
+    vec.push(mut final_params, types.FnParamType(p.mode, unifier_resolve(mut c.unifier, &p.ty)))
+  }
+  Ok(
+    types.TypedExpr(
+      types.TekOwnedClosure(captures, typed_params, clone(&final_ret), typed_body),
+      types.TyOwnedFn(final_params, box.new(final_ret)),
+      sp,
+    ),
+  )
+}
+
+pub fn resolve_ctor_slots(
+  ctor_name: StrView,
+  variant: &types.VariantSig,
+  items: &Vec(CtorSlotItem),
+  arg_count: Int,
+  allow_omitted: Bool,
+  is_pattern: Bool,
+  sp: span.Span,
+) -> Result(CtorSlotsResult, span.Diagnostic) {
+  let mut any_labeled = False
+  for it in items {
+    if option.is_some(&it.label) {
+      any_labeled = True
+      break
+    }
+  }
+  let n_fields = vec.len(&variant.fields)
+  if !any_labeled && !allow_omitted && arg_count != n_fields {
+    let noun = if is_pattern { "field(s)" } else { "argument(s)" }
+    return Err(
+      span.diag_new("constructor `{ctor_name}` expects {n_fields} {noun}, found {arg_count}", sp),
+    )
+  }
+  let n_items = vec.len(items)
+  let mut arg_to_field: Vec(Int) = vec.with_capacity(n_items)
+  let mut field_to_arg: Vec(Option(Int)) = vec.with_capacity(n_fields)
+  for _ in 0..<n_fields {
+    vec.push(mut field_to_arg, None)
+  }
+  let mut seen_labeled = False
+  let mut pos_idx = 0
+  let n_fnames = vec.len(&variant.field_names)
+
+  for arg_idx in 0..<n_items {
+    let item_sp = items[arg_idx].span
+    let field_idx = case &items[arg_idx].label {
+      Some(lbl_info) -> {
+        seen_labeled = True
+        let mut found_fi = -1
+        for fi in 0..<n_fnames {
+          case &variant.field_names[fi] {
+            Some(fnm) -> {
+              if str.eq(fnm, &lbl_info.name) {
+                found_fi = fi
+                break
+              }
+            }
+            None -> {}
+          }
+        }
+        if found_fi < 0 {
+          let mut diag = span.diag_new(
+            "constructor `{ctor_name}` has no field `{lbl_info.name}`",
+            lbl_info.span,
+          )
+          let mut cands: Vec(String) = vec.new()
+          for fnm_opt in &variant.field_names {
+            case fnm_opt {
+              Some(fnm) -> vec.push(mut cands, clone(fnm))
+              None -> {}
+            }
+          }
+          case span.suggest_closest(&lbl_info.name, &cands) {
+            Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+            None -> {}
+          }
+          return Err(diag)
+        }
+        if option.is_some(&field_to_arg[found_fi]) {
+          let ctx = if is_pattern { "pattern for" } else { "constructor" }
+          return Err(
+            span.diag_new(
+              "duplicate field `{lbl_info.name}` in {ctx} `{ctor_name}`",
+              lbl_info.span,
+            ),
+          )
+        }
+        found_fi
+      }
+      None -> {
+        if seen_labeled {
+          let msg = if is_pattern {
+            "positional field pattern cannot follow a labeled field pattern"
+          } else {
+            "positional argument cannot follow a labeled argument"
+          }
+          return Err(span.diag_new(&msg, item_sp))
+        }
+        if pos_idx >= n_fields {
+          let msg = if is_pattern {
+            "constructor `{ctor_name}` expects at most {n_fields} field(s)"
+          } else {
+            "constructor `{ctor_name}` expects {n_fields} argument(s), found {arg_count}"
+          }
+          return Err(span.diag_new(&msg, item_sp))
+        }
+        let fi = pos_idx
+        pos_idx += 1
+        fi
+      }
+    }
+    field_to_arg[field_idx] = Some(arg_idx)
+    vec.push(mut arg_to_field, field_idx)
+  }
+
+  if !allow_omitted {
+    for i in 0..<n_fields {
+      if option.is_none(&field_to_arg[i]) {
+        let fname = if i < n_fnames {
+          case &variant.field_names[i] {
+            Some(s) -> clone(s)
+            None -> "#{i}"
+          }
+        } else {
+          "#{i}"
+        }
+        let msg = if is_pattern {
+          "missing field `{fname}` in pattern for `{ctor_name}` (use `..` to ignore remaining fields)"
+        } else {
+          "missing field `{fname}` in constructor `{ctor_name}`"
+        }
+        return Err(span.diag_new(&msg, sp))
+      }
+    }
+  }
+  Ok(CtorSlotsResult(arg_to_field, field_to_arg))
+}
+
+pub fn check_constructor(
+  c: mut Checker,
+  name: &String,
+  args: &Vec(ast.ConstructorArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let types.CtorTarget(type_name, vidx) = case map.get_clone(&c.env.constructors, name) {
+    Some(t) -> t
+    None -> return Err(span.diag_new("unknown constructor `{name}`", sp))
+  }
+  let sig = case map.get_clone(&c.env.types, &type_name) {
+    Some(s) -> s
+    None -> return Err(span.diag_new("unknown type `{type_name}`", sp))
+  }
+  let n_args = vec.len(args)
+  let mut slot_items: Vec(CtorSlotItem) = vec.with_capacity(n_args)
+  for a in args {
+    vec.push(mut slot_items, CtorSlotItem(clone(&a.label), a.value.span))
+  }
+  let CtorSlotsResult(arg_to_field, field_to_arg) = resolve_ctor_slots(
+    name,
+    &sig.variants[vidx],
+    &slot_items,
+    n_args,
+    False,
+    False,
+    sp,
+  )?
+
+  let mut sub: Map(String, types.Type) = map.new()
+  let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
+  for tp in &sig.type_params {
+    let fv = unifier_fresh_var_with_origin(
+      mut c.unifier,
+      "unresolved type parameter `{tp}` introduced by constructor `{name}`",
+      sp,
+    )
+    map.set(mut sub, clone(tp), clone(&fv))
+    vec.push(mut type_args, clone(&fv))
+    vec.push(mut c.no_view_checks, TypeSpanMsgCheck(fv, sp, "type constructor"))
+  }
+
+  let mut checked_by_arg: Vec(Option(types.TypedExpr)) = vec.with_capacity(n_args)
+  for arg_idx in 0..<n_args {
+    let field_i = arg_to_field[arg_idx]
+    let expected = types.substitute_type(&sig.variants[vidx].fields[field_i], &sub)
+    let exp_opt: Option(types.Type) = Some(clone(&expected))
+    let ta = check_expr_expected(mut c, &args[arg_idx].value, &exp_opt)?
+    reject_raw_borrow_expr(mut c, &ta)?
+    unifier_unify(mut c.unifier, &expected, &ta.ty, ta.span)?
+    vec.push(mut checked_by_arg, Some(ta))
+  }
+
+  let n_vfields = vec.len(&sig.variants[vidx].fields)
+  let mut typed_args: Vec(types.TypedExpr) = vec.with_capacity(n_vfields)
+  for slot in &field_to_arg {
+    case slot {
+      Some(arg_idx) -> {
+        case option.take(mut checked_by_arg[arg_idx]) {
+          Some(te) -> vec.push(mut typed_args, te)
+          None -> {}
+        }
+      }
+      None -> {}
+    }
+  }
+
+  let mut adt_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
+  for tp in &sig.type_params {
+    case map.get_clone(&sub, tp) {
+      Some(t) -> vec.push(mut adt_args, t)
+      None -> {}
+    }
+  }
+  Ok(
+    types.TypedExpr(
+      types.TekConstructor(type_name, type_args, vidx, clone(name), typed_args),
+      types.TyAdt(clone(&sig.name), adt_args),
+      sp,
+    ),
+  )
+}

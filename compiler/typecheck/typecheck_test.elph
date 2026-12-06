@@ -1,0 +1,89 @@
+import "../span"
+import "../ast"
+import "../types"
+import "../parser"
+import "../pkg"
+
+fn tc_source(src: StrView) -> Result(types.TypedModule, span.Diagnostic) {
+  let m = parser.parse_source(src)?
+  typecheck_module(&m)
+}
+
+fn assert_tc_err(src: StrView, substr: StrView) -> Nil {
+  case tc_source(src) {
+    Ok(_) -> assert(False, "expected typecheck failure containing `{substr}`")
+    Err(d) -> {
+      if !str.contains(&d.message, substr) {
+        assert(False, "expected `{substr}` in error `{d.message}`")
+      }
+    }
+  }
+}
+
+fn check_pkg_ok(base: StrView, rel_path: StrView) -> Nil {
+  let full = path.join(base, rel_path)
+  case pkg.load_package_from_path(&full) {
+    Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
+    Ok(loaded) -> {
+      case typecheck_module(&loaded.module) {
+        Ok(_) -> {}
+        Err(d) -> {
+          let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+          assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
+        }
+      }
+    }
+  }
+}
+
+test "typecheck_module positive language features" {
+  let src = "const N = 3\nconst FLAG = True\ntype Point {{\n  Point(x: Int, y: Int)\n}}\ntype Color {{\n  Red\n  Rgb(r: U8, g: U8, b: U8)\n}}\nfn make_map(k: a, v: b) -> Map(a, b) {{\n  let mut m = map.new()\n  map.set(mut m, k, v)\n  m\n}}\nfn greet(name: StrView, prefix: String = \"hi\") -> String {{\n  \"{{prefix}} {{name}}\"\n}}\nfn unwrap_or_zero(x: Option(Int)) -> Option(Int) {{\n  let v = x?\n  Some(v)\n}}\nfn sum_arr(a: &[Int; N]) -> Int {{\n  let mut total = 0\n  for x in a {{\n    total += x\n  }}\n  total\n}}\nfn main() -> Nil {{\n  let mut p = Point(y: 2, x: 1)\n  p.x += 5\n  let Point(px, py) = p\n  let _ = px + py\n  let m = make_map(\"k\", 42)\n  assert_eq(map.get(&m, &\"k\"), Some(42))\n  let msg = greet(name: \"elph\")\n  assert(str.contains(&msg, \"elph\"))\n  let arr: [Int; N] = [0; N]\n  assert_eq(sum_arr(&arr), 0)\n  let sl: Slice(Int) = arr.as_slice(&arr)\n  assert_eq(slice.len(sl), 3)\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + px }}\n  assert_eq(f(10), 11)\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  vec.contains(vec.as_slice(&v), &\"a\")\n  let opt: Option(Int) = Some(7)\n  let Some(ov) = opt else {{ return Nil }}\n  let _ = unwrap_or_zero(Some(ov))\n  let mut i = ov\n  while i > 0 {{\n    if i == 5 {{ break }}\n    i -= 1\n  }}\n  let c: Color = Rgb(1u8, 2u8, 3u8)\n  let code = case c {{\n    Red -> 0\n    Rgb(r, _, _) -> int(r)\n  }}\n  let r_ok = case FLAG {{\n    True -> 1\n    False -> 0\n  }}\n  let thr = thread.scope {{\n    let t = spawn {{ px + code + r_ok }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let ch: Chan(Int) = chan.new(1)\n  chan.send(&ch, 1)\n  let mut a = arena.new()\n  let ar = arena.alloc(mut a, 99)\n  assert_eq(a[ar], 99)\n  let _ = bit.and(0xFFu8, 0x0Fu8)\n  Nil\n}}\n"
+  case tc_source(src) {
+    Ok(tm) -> {
+      assert_eq(vec.len(&tm.functions), 5)
+    }
+    Err(d) -> assert(False, "unexpected typecheck error: {d.message}")
+  }
+}
+
+test "typecheck_module negative diagnostics" {
+  assert_tc_err("fn f() -> Int {{ \"oops\" }}\n", "type mismatch")
+  assert_tc_err(
+    "fn ins(k: a) -> Nil {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n}}\nfn main() -> Nil {{ ins(1.5) }}\n",
+    "not hashable",
+  )
+  assert_tc_err(
+    "type AB {{\n  A\n  B\n}}\nfn f(x: AB) -> Int {{ case x {{ A -> 1 }} }}\n",
+    "non-exhaustive",
+  )
+  assert_tc_err(
+    "type Pt {{ Pt(x: Int, y: Int) }}\nfn f(p: Pt) -> Int {{ p.z }}\n",
+    "has no field",
+  )
+  assert_tc_err("type Bad {{ Bad(s: StrView) }}\n", "view type")
+  assert_tc_err("fn f() -> StrView {{ \"hi\" }}\n", "second-class view type")
+  assert_tc_err("fn f(c: Chan(Thread(Int))) -> Nil {{ Nil }}\n", "`Chan` cannot hold")
+  assert_tc_err(
+    "fn f() -> Thread(Int) {{ thread.scope {{ spawn {{ 1 }} }} }}\n",
+    "cannot contain `Thread` and escape",
+  )
+  assert_tc_err("fn f() -> Nil {{\n  defer {{ return Nil }}\n  Nil\n}}\n", "inside `defer`")
+  assert_tc_err("fn f() -> Nil {{ break }}\n", "inside a loop")
+  assert_tc_err(
+    "fn f(v: &Vec(String)) -> Option(String) {{ vec.get(v, 0) }}\n",
+    "requires a Copy value type",
+  )
+  assert_tc_err("fn dup(x: Int, x: Int) -> Int {{ x }}\n", "duplicate parameter")
+}
+
+test "self-hosted typecheck of examples and compiler packages" {
+  let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
+  check_pkg_ok(&base, "examples/ckw")
+  check_pkg_ok(&base, "compiler/span")
+  check_pkg_ok(&base, "compiler/ast")
+  check_pkg_ok(&base, "compiler/lexer")
+  check_pkg_ok(&base, "compiler/parser")
+  check_pkg_ok(&base, "compiler/pkg")
+  check_pkg_ok(&base, "compiler/types")
+  check_pkg_ok(&base, "compiler/typecheck")
+}
