@@ -2671,6 +2671,9 @@ impl<'a> BorrowChecker<'a> {
                         vs.unreassigned_path = first_unreassigned;
                         self.drop_flag_vars.insert(id);
                     }
+                } else if any_owned {
+                    vs.state = OwnershipState::Owned;
+                    vs.unreassigned_path = None;
                 } else if matches!(vs.state, OwnershipState::Owned) {
                     vs.unreassigned_path = None;
                 }
