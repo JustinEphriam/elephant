@@ -1375,6 +1375,25 @@ impl<'a> Codegen<'a> {
         writeln!(self.out, "static inline ElNil {}_reserve({}* v, int64_t additional);", vname, vname).unwrap();
         writeln!(self.out, "static inline int64_t {}_capacity(const {}* v);", vname, vname).unwrap();
         writeln!(self.out, "static inline bool {}_is_empty(const {}* v);", vname, vname).unwrap();
+        writeln!(self.out, "static inline ElNil {}_append({}* v, {} other);", vname, vname, vname)
+            .unwrap();
+        writeln!(self.out, "static inline ElNil {}_reverse({}* v);", vname, vname).unwrap();
+        writeln!(self.out, "static inline ElNil {}_truncate({}* v, int64_t new_len);", vname, vname)
+            .unwrap();
+        writeln!(self.out, "static inline {} {}_remove({}* v, int64_t idx);", c_inner, vname, vname)
+            .unwrap();
+        writeln!(
+            self.out,
+            "static inline {} {}_swap_remove({}* v, int64_t idx);",
+            c_inner, vname, vname
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "static inline ElNil {}_insert({}* v, int64_t idx, {} item);",
+            vname, vname, c_inner
+        )
+        .unwrap();
         writeln!(
             self.out,
             "static inline ElNil {}_set({}* v, int64_t idx, {} item);",
@@ -1671,6 +1690,53 @@ impl<'a> Codegen<'a> {
 
         writeln!(
             self.out,
+            "static inline ElNil {}_append({}* v, {} other) {{\n    if (other.len > 0) {{\n        {}_reserve(v, (int64_t)other.len);\n        memcpy(v->data + v->len, other.data, other.len * sizeof({}));\n        v->len += other.len;\n    }}\n    free(other.data);\n    return el_nil();\n}}",
+            vname, vname, vname, vname, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_reverse({}* v) {{\n    for (size_t i = 0; i < v->len / 2; i++) {{\n        size_t j = v->len - 1 - i;\n        {} tmp = v->data[i];\n        v->data[i] = v->data[j];\n        v->data[j] = tmp;\n    }}\n    return el_nil();\n}}",
+            vname, vname, c_inner
+        )
+        .unwrap();
+
+        writeln!(self.out, "static inline ElNil {}_truncate({}* v, int64_t new_len) {{", vname, vname)
+            .unwrap();
+        writeln!(self.out, "    if (new_len < 0) el_panic(\"vec.truncate length cannot be negative\");")
+            .unwrap();
+        writeln!(self.out, "    if ((size_t)new_len >= v->len) return el_nil();").unwrap();
+        if !inner_copy {
+            writeln!(self.out, "    for (size_t i = (size_t)new_len; i < v->len; i++) {{").unwrap();
+            writeln!(self.out, "        {};", self.c_drop_stmt(inner, "&v->data[i]")).unwrap();
+            writeln!(self.out, "    }}").unwrap();
+        }
+        writeln!(self.out, "    v->len = (size_t)new_len;\n    return el_nil();\n}}").unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_remove({}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) el_panic(\"vec.remove index out of bounds\");\n    {} out = v->data[idx];\n    size_t tail = v->len - 1 - (size_t)idx;\n    if (tail > 0) memmove(&v->data[idx], &v->data[idx + 1], tail * sizeof({}));\n    v->len--;\n    return out;\n}}",
+            c_inner, vname, vname, c_inner, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline {} {}_swap_remove({}* v, int64_t idx) {{\n    if (idx < 0 || (size_t)idx >= v->len) el_panic(\"vec.swap_remove index out of bounds\");\n    {} out = v->data[idx];\n    v->len--;\n    if ((size_t)idx < v->len) v->data[idx] = v->data[v->len];\n    return out;\n}}",
+            c_inner, vname, vname, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
+            "static inline ElNil {}_insert({}* v, int64_t idx, {} item) {{\n    if (idx < 0 || (size_t)idx > v->len) el_panic(\"vec.insert index out of bounds\");\n    {}_reserve(v, 1);\n    size_t tail = v->len - (size_t)idx;\n    if (tail > 0) memmove(&v->data[idx + 1], &v->data[idx], tail * sizeof({}));\n    v->data[idx] = item;\n    v->len++;\n    return el_nil();\n}}",
+            vname, vname, c_inner, vname, c_inner
+        )
+        .unwrap();
+
+        writeln!(
+            self.out,
             "static inline ElNil {}_set({}* v, int64_t idx, {} item) {{",
             vname, vname, c_inner
         )
@@ -1936,6 +2002,15 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
+        if self.has_vec(v) {
+            let vec_name = format!("El_Vec__{}", mangle_type(v));
+            writeln!(
+                self.out,
+                "static inline {} {}_values(const {}* m);",
+                vec_name, mname, mname
+            )
+            .unwrap();
+        }
     }
 
     fn emit_map_impls(&mut self, k: &Type, v: &Type) {
@@ -2163,6 +2238,21 @@ impl<'a> Codegen<'a> {
                 vec_name,
                 vec_name,
                 self.c_clone_expr(k, "&m->keys[i]")
+            )
+            .unwrap();
+        }
+        if self.has_vec(v) {
+            let vec_name = format!("El_Vec__{}", mangle_type(v));
+            writeln!(
+                self.out,
+                "static inline {} {}_values(const {}* m) {{\n    {} out = {}_new();\n    for (size_t i = 0; i < m->cap; i++) {{\n        if (m->states[i] == 1) {}_push(&out, {});\n    }}\n    return out;\n}}",
+                vec_name,
+                mname,
+                mname,
+                vec_name,
+                vec_name,
+                vec_name,
+                self.c_clone_expr(v, "&m->vals[i]")
             )
             .unwrap();
         }
@@ -3418,6 +3508,23 @@ impl<'a> Codegen<'a> {
                 "static inline El_Result__Int__String el_rt_int_parse(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}"
             )
             .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Int__String el_rt_int_parse_hex(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_hex_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex Int\") }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self.has_option(&Type::String) {
+            writeln!(
+                self.out,
+                "static inline El_Option__String el_rt_io_read_line(void) {{\n    ElString line = {{ NULL, 0, 0 }};\n    if (el_io_read_line_raw(&line)) return (El_Option__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = line }} }} }};\n    return (El_Option__String){{ .tag = 1 }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Option__String el_rt_os_env_get(ElStrView name) {{\n    ElString val = {{ NULL, 0, 0 }};\n    if (el_os_env_get_raw(name, &val)) return (El_Option__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = val }} }} }};\n    return (El_Option__String){{ .tag = 1 }};\n}}"
+            )
+            .unwrap();
         }
         if self.has_result(&Type::Float, &Type::String) {
             writeln!(
@@ -3432,6 +3539,21 @@ impl<'a> Codegen<'a> {
                 "static inline El_Result__String__String el_rt_fs_read_file(ElStrView path) {{\n    ElString content = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_raw(path, &content, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = content }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__String__String el_rt_io_read_all_stdin(void) {{\n    ElString content = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_io_read_all_stdin_raw(&content, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = content }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__String__String el_rt_fs_canonicalize(ElStrView path) {{\n    ElString res = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_canonicalize_raw(path, &res, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = res }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__String__String el_rt_os_cwd(void) {{\n    ElString res = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_os_cwd_raw(&res, &err)) return (El_Result__String__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = res }} }} }};\n    return (El_Result__String__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
         }
         if self.has_result(&Type::Nil, &Type::String) {
             writeln!(
@@ -3442,6 +3564,36 @@ impl<'a> Codegen<'a> {
             writeln!(
                 self.out,
                 "static inline El_Result__Nil__String el_rt_fs_read_file_into(ElStrView path, ElString* buf) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_read_into_raw(path, buf, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_mkdir(ElStrView path) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_mkdir_raw(path, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_mkdir_all(ElStrView path) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_mkdir_all_raw(path, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_remove(ElStrView path) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_remove_raw(path, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_remove_all(ElStrView path) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_remove_all_raw(path, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_rename(ElStrView from, ElStrView to) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_rename_raw(from, to, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "static inline El_Result__Nil__String el_rt_fs_append_file(ElStrView path, ElStrView content) {{\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_fs_append_raw(path, content, &err)) return (El_Result__Nil__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = el_nil() }} }} }};\n    return (El_Result__Nil__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -3492,6 +3644,32 @@ impl<'a> Codegen<'a> {
             writeln!(
                 self.out,
                 "static inline El_Result__Vec__DirEntry__String el_rt_fs_read_dir(ElStrView path) {{\n    char stack_buf[512];\n    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));\n    if (!p) return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"path contains null byte\") }} }} }};\n    DIR* d = opendir(p);\n    if (!d) {{\n        if (p != stack_buf) free(p);\n        return (El_Result__Vec__DirEntry__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(strerror(errno)) }} }} }};\n    }}\n    El_Vec__DirEntry entries = El_Vec__DirEntry_new();\n    struct dirent* ent;\n    while ((ent = readdir(d)) != NULL) {{\n        if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n        bool is_d = el_dirent_is_dir(p, (size_t)path.len, ent);\n        El_DirEntry item = {{ .f0 = el_string_from_cstr(ent->d_name), .f1 = is_d }};\n        El_Vec__DirEntry_push(&entries, item);\n    }}\n    closedir(d);\n    if (p != stack_buf) free(p);\n    return (El_Result__Vec__DirEntry__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = entries }} }} }};\n}}"
+            )
+            .unwrap();
+        }
+        if self
+            .value_type_set
+            .contains(&Type::Slice(Box::new(Type::String)))
+        {
+            writeln!(
+                self.out,
+                "static inline ElString el_rt_str_join(El_Slice__String s, ElStrView sep) {{\n    return el_str_join_raw(s.data, (size_t)s.len, sep);\n}}"
+            )
+            .unwrap();
+        }
+        let cmd_out = Type::Adt {
+            name: "CmdOutput".into(),
+            args: vec![],
+        };
+        if self.value_type_set.contains(&cmd_out)
+            && self.has_result(&cmd_out, &Type::String)
+            && self
+                .value_type_set
+                .contains(&Type::Slice(Box::new(Type::String)))
+        {
+            writeln!(
+                self.out,
+                "static inline El_Result__CmdOutput__String el_rt_os_exec_capture(ElStrView cmd, El_Slice__String args) {{\n    int64_t code = 0;\n    ElString out = {{ NULL, 0, 0 }};\n    ElString err_out = {{ NULL, 0, 0 }};\n    ElString err = {{ NULL, 0, 0 }};\n    if (el_os_exec_capture_raw(cmd, args.data, (size_t)args.len, &code, &out, &err_out, &err)) {{\n        El_CmdOutput item = {{ .f0 = code, .f1 = out, .f2 = err_out }};\n        return (El_Result__CmdOutput__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = item }} }} }};\n    }}\n    return (El_Result__CmdOutput__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = err }} }} }};\n}}"
             )
             .unwrap();
         }
@@ -6465,6 +6643,92 @@ impl<'a> Codegen<'a> {
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
                     c_args[0]
                 ),
+                BuiltinFn::VecExtendSlice => {
+                    let vp = self.fresh_tmp();
+                    let sl = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let vname = c_type_name(&Type::Vec(Box::new(type_args[0].clone())));
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{}* {} = {};", vname, vp, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "if ({}.len > 0) {}_reserve({}, {}.len);", sl, vname, vp, sl)
+                        .unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx)
+                        .unwrap();
+                    let item_expr = self.c_clone_expr(&type_args[0], &format!("&{}.data[{}]", sl, idx));
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}_push({}, {});", vname, vp, item_expr).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
+                BuiltinFn::VecAppend => format!(
+                    "{}_append({}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::VecReverse => format!(
+                    "{}_reverse({})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0]
+                ),
+                BuiltinFn::VecTruncate => format!(
+                    "{}_truncate({}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::VecRemove => format!(
+                    "{}_remove({}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::VecSwapRemove => format!(
+                    "{}_swap_remove({}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1]
+                ),
+                BuiltinFn::VecInsert => format!(
+                    "{}_insert({}, {}, {})",
+                    c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
+                    c_args[0],
+                    c_args[1],
+                    c_args[2]
+                ),
+                BuiltinFn::VecContains => {
+                    let sl = self.fresh_tmp();
+                    let np = self.fresh_tmp();
+                    let found = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let sname = c_type_name(&Type::Slice(Box::new(type_args[0].clone())));
+                    let cty = c_type_name(&type_args[0]);
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", sname, sl, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", cty, np, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "bool {} = false;", found).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "for (int64_t {} = 0; {} < {}.len; {}++) {{", idx, idx, sl, idx)
+                        .unwrap();
+                    let eq_expr = if type_args[0] == Type::StrView {
+                        format!("el_str_view_eq({}.data[{}], *({}))", sl, idx, np)
+                    } else {
+                        self.c_eq_expr(&type_args[0], &format!("&{}.data[{}]", sl, idx), &np)
+                    };
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}) {{ {} = true; break; }}", eq_expr, found).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    found
+                }
                 BuiltinFn::VecSortBy => format!(
                     "{}_sort_by({})",
                     c_type_name(&Type::Vec(Box::new(type_args[0].clone()))),
@@ -6966,6 +7230,40 @@ impl<'a> Codegen<'a> {
                     "el_nil()".into()
                 }
                 BuiltinFn::StrToLower => format!("el_str_view_to_lower({})", c_args[0]),
+                BuiltinFn::StrToUpper => format!("el_str_view_to_upper({})", c_args[0]),
+                BuiltinFn::StrContains => {
+                    format!("el_str_view_contains({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrReplace => {
+                    format!("el_str_view_replace({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
+                BuiltinFn::StrTrimStart => format!("el_str_view_trim_start({})", c_args[0]),
+                BuiltinFn::StrTrimEnd => format!("el_str_view_trim_end({})", c_args[0]),
+                BuiltinFn::StrStripPrefix => {
+                    format!("el_str_view_strip_prefix({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrStripSuffix => {
+                    format!("el_str_view_strip_suffix({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrRepeat => format!("el_str_view_repeat({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrJoin => format!("el_rt_str_join({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrPushInt => format!("el_str_push_int({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrPushU64 => format!("el_str_push_u64({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::StrPushFloat => {
+                    format!("el_str_push_float({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::StrPushRepeat => {
+                    format!("el_str_push_repeat({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
+                BuiltinFn::CharIsAlpha => format!("el_char_is_alpha({})", c_args[0]),
+                BuiltinFn::CharIsDigit => format!("el_char_is_digit({})", c_args[0]),
+                BuiltinFn::CharIsAlnum => format!("el_char_is_alnum({})", c_args[0]),
+                BuiltinFn::CharIsHexDigit => format!("el_char_is_hex_digit({})", c_args[0]),
+                BuiltinFn::CharIsWhitespace => format!("el_char_is_whitespace({})", c_args[0]),
+                BuiltinFn::CharIsUpper => format!("el_char_is_upper({})", c_args[0]),
+                BuiltinFn::CharIsLower => format!("el_char_is_lower({})", c_args[0]),
+                BuiltinFn::CharToLower => format!("el_char_to_lower({})", c_args[0]),
+                BuiltinFn::CharToUpper => format!("el_char_to_upper({})", c_args[0]),
                 BuiltinFn::StrWithCapacity => format!("el_string_with_capacity({})", c_args[0]),
                 BuiltinFn::StrAsView => format!("el_str_as_view({})", c_args[0]),
                 BuiltinFn::StrView => {
@@ -6977,12 +7275,28 @@ impl<'a> Codegen<'a> {
                 BuiltinFn::StrCapacity => format!("el_string_capacity({})", c_args[0]),
                 BuiltinFn::IoPrintln => format!("el_io_println({})", c_args[0]),
                 BuiltinFn::IoPrint => format!("el_io_print({})", c_args[0]),
+                BuiltinFn::IoEprint => format!("el_io_eprint({})", c_args[0]),
                 BuiltinFn::IoEprintln => format!("el_io_eprintln({})", c_args[0]),
+                BuiltinFn::IoReadLine => "el_rt_io_read_line()".into(),
+                BuiltinFn::IoReadAllStdin => "el_rt_io_read_all_stdin()".into(),
                 BuiltinFn::IoPrintlnInt => format!("el_io_println_int({})", c_args[0]),
                 BuiltinFn::IntToString => format!("el_int_to_string({})", c_args[0]),
                 BuiltinFn::IntToFloat => format!("el_int_to_float({})", c_args[0]),
+                BuiltinFn::IntMin => format!("el_int_min({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::IntMax => format!("el_int_max({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::IntAbs => format!("el_int_abs({})", c_args[0]),
+                BuiltinFn::IntClamp => {
+                    format!("el_int_clamp({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
+                BuiltinFn::IntParseHex => format!("el_rt_int_parse_hex({})", c_args[0]),
                 BuiltinFn::FloatToString => format!("el_float_to_string({})", c_args[0]),
                 BuiltinFn::FloatFormat => format!("el_float_format({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::FloatMin => format!("el_float_min({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::FloatMax => format!("el_float_max({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::FloatAbs => format!("el_float_abs({})", c_args[0]),
+                BuiltinFn::FloatClamp => {
+                    format!("el_float_clamp({}, {}, {})", c_args[0], c_args[1], c_args[2])
+                }
                 BuiltinFn::BoolToString => format!("el_bool_to_string({})", c_args[0]),
                 BuiltinFn::IntParse => format!("el_rt_int_parse({})", c_args[0]),
                 BuiltinFn::FloatParse => format!("el_rt_float_parse({})", c_args[0]),
@@ -6995,12 +7309,37 @@ impl<'a> Codegen<'a> {
                 }
                 BuiltinFn::FsExists => format!("el_fs_exists({})", c_args[0]),
                 BuiltinFn::FsIsDir => format!("el_fs_is_dir({})", c_args[0]),
+                BuiltinFn::FsIsFile => format!("el_fs_is_file({})", c_args[0]),
                 BuiltinFn::FsIsRealDir => format!("el_fs_is_real_dir({})", c_args[0]),
                 BuiltinFn::FsListDir => format!("el_rt_fs_list_dir({})", c_args[0]),
                 BuiltinFn::FsReadDir => format!("el_rt_fs_read_dir({})", c_args[0]),
+                BuiltinFn::FsMkdir => format!("el_rt_fs_mkdir({})", c_args[0]),
+                BuiltinFn::FsMkdirAll => format!("el_rt_fs_mkdir_all({})", c_args[0]),
+                BuiltinFn::FsRemove => format!("el_rt_fs_remove({})", c_args[0]),
+                BuiltinFn::FsRemoveAll => format!("el_rt_fs_remove_all({})", c_args[0]),
+                BuiltinFn::FsRename => format!("el_rt_fs_rename({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::FsAppendFile => {
+                    format!("el_rt_fs_append_file({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::FsCanonicalize => format!("el_rt_fs_canonicalize({})", c_args[0]),
                 BuiltinFn::TimeNowSecs => "el_time_now_secs()".into(),
+                BuiltinFn::TimeSleepMs => format!("el_time_sleep_ms({})", c_args[0]),
+                BuiltinFn::PathJoin => format!("el_path_join({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::PathDirname => format!("el_path_dirname({})", c_args[0]),
+                BuiltinFn::PathBasename => format!("el_path_basename({})", c_args[0]),
+                BuiltinFn::PathStem => format!("el_path_stem({})", c_args[0]),
+                BuiltinFn::PathExt => format!("el_path_ext({})", c_args[0]),
+                BuiltinFn::PathIsAbs => format!("el_path_is_abs({})", c_args[0]),
+                BuiltinFn::PathNormalize => format!("el_path_normalize({})", c_args[0]),
                 BuiltinFn::OsArgs => "el_rt_os_args()".into(),
                 BuiltinFn::OsExec => format!("el_rt_os_exec({}, {})", c_args[0], c_args[1]),
+                BuiltinFn::OsExecCapture => {
+                    format!("el_rt_os_exec_capture({}, {})", c_args[0], c_args[1])
+                }
+                BuiltinFn::OsEnvGet => format!("el_rt_os_env_get({})", c_args[0]),
+                BuiltinFn::OsCwd => "el_rt_os_cwd()".into(),
+                BuiltinFn::OsTempDir => "el_os_temp_dir()".into(),
+                BuiltinFn::OsPid => "el_os_pid()".into(),
                 BuiltinFn::OsExit => format!("el_os_exit({})", c_args[0]),
                 BuiltinFn::OptionIsSome => format!("(({})->tag == 0)", c_args[0]),
                 BuiltinFn::OptionIsNone => format!("(({})->tag == 1)", c_args[0]),
@@ -7673,6 +8012,54 @@ impl<'a> Codegen<'a> {
                     )),
                     c_args.join(", ")
                 ),
+                BuiltinFn::MapValues => format!(
+                    "{}_values({})",
+                    c_type_name(&Type::Map(
+                        Box::new(type_args[0].clone()),
+                        Box::new(type_args[1].clone())
+                    )),
+                    c_args.join(", ")
+                ),
+                BuiltinFn::MapEach => {
+                    let kty = &type_args[0];
+                    let vty = &type_args[1];
+                    let mname = c_type_name(&Type::Map(
+                        Box::new(kty.clone()),
+                        Box::new(vty.clone()),
+                    ));
+                    let fname = c_type_name(&Type::Fn {
+                        params: vec![(ParamMode::Ref, kty.clone()), (ParamMode::Ref, vty.clone())],
+                        ret: Box::new(Type::Nil),
+                    });
+                    let mp = self.fresh_tmp();
+                    let fp = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "const {}* {} = {};", mname, mp, c_args[0]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "{} {} = {};", fname, fp, c_args[1]).unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(
+                        buf,
+                        "for (size_t {} = 0; {} < {}->cap; {}++) {{",
+                        idx, idx, mp, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "if ({}->states[{}] == 1) {{", mp, idx).unwrap();
+                    Self::indent(buf, depth + 2);
+                    writeln!(
+                        buf,
+                        "{}.call({}.env, &{}->keys[{}], &{}->vals[{}]);",
+                        fp, fp, mp, idx, mp, idx
+                    )
+                    .unwrap();
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "}}").unwrap();
+                    Self::indent(buf, depth);
+                    writeln!(buf, "}}").unwrap();
+                    "el_nil()".into()
+                }
                 BuiltinFn::MapUpdate => {
                     let kty = &type_args[0];
                     let vty = &type_args[1];

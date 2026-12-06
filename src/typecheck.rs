@@ -1177,6 +1177,7 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
     let v = || Type::Param("v".into());
     let vec_a = || Type::Vec(Box::new(a()));
     let vec_k = || Type::Vec(Box::new(k()));
+    let vec_v = || Type::Vec(Box::new(v()));
     let slice_a = || Type::Slice(Box::new(a()));
     let box_a = || Type::Box(Box::new(a()));
     let thread_a = || Type::Thread(Box::new(a()));
@@ -1334,6 +1335,74 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Ref, vec_a())],
         Type::Bool,
         BuiltinFn::VecIsEmpty,
+        None,
+    );
+    add(
+        "vec.extend_slice",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, slice_a())],
+        Type::Nil,
+        BuiltinFn::VecExtendSlice,
+        None,
+    );
+    add(
+        "vec.append",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, vec_a())],
+        Type::Nil,
+        BuiltinFn::VecAppend,
+        None,
+    );
+    add(
+        "vec.reverse",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a())],
+        Type::Nil,
+        BuiltinFn::VecReverse,
+        None,
+    );
+    add(
+        "vec.truncate",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::VecTruncate,
+        None,
+    );
+    add(
+        "vec.remove",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, Type::Int)],
+        a(),
+        BuiltinFn::VecRemove,
+        None,
+    );
+    add(
+        "vec.swap_remove",
+        vec!["a"],
+        vec![(ParamMode::Mut, vec_a()), (ParamMode::Owned, Type::Int)],
+        a(),
+        BuiltinFn::VecSwapRemove,
+        None,
+    );
+    add(
+        "vec.insert",
+        vec!["a"],
+        vec![
+            (ParamMode::Mut, vec_a()),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, a()),
+        ],
+        Type::Nil,
+        BuiltinFn::VecInsert,
+        None,
+    );
+    add(
+        "vec.contains",
+        vec!["a"],
+        vec![(ParamMode::Owned, slice_a()), (ParamMode::Ref, a())],
+        Type::Bool,
+        BuiltinFn::VecContains,
         None,
     );
     add(
@@ -1699,6 +1768,130 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
+        "str.to_upper",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::String,
+        BuiltinFn::StrToUpper,
+        None,
+    );
+    add(
+        "str.contains",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::StrContains,
+        None,
+    );
+    add(
+        "str.replace",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::StrView),
+        ],
+        Type::String,
+        BuiltinFn::StrReplace,
+        None,
+    );
+    add(
+        "str.trim_start",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::StrView,
+        BuiltinFn::StrTrimStart,
+        None,
+    );
+    add(
+        "str.trim_end",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::StrView,
+        BuiltinFn::StrTrimEnd,
+        None,
+    );
+    add(
+        "str.strip_prefix",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::StrView,
+        BuiltinFn::StrStripPrefix,
+        None,
+    );
+    add(
+        "str.strip_suffix",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::StrView,
+        BuiltinFn::StrStripSuffix,
+        None,
+    );
+    add(
+        "str.repeat",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::Int)],
+        Type::String,
+        BuiltinFn::StrRepeat,
+        None,
+    );
+    add(
+        "str.join",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::Slice(Box::new(Type::String))),
+            (ParamMode::Owned, Type::StrView),
+        ],
+        Type::String,
+        BuiltinFn::StrJoin,
+        None,
+    );
+    add(
+        "str.push_int",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::Int)],
+        Type::Nil,
+        BuiltinFn::StrPushInt,
+        None,
+    );
+    add(
+        "str.push_u64",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::U64)],
+        Type::Nil,
+        BuiltinFn::StrPushU64,
+        None,
+    );
+    add(
+        "str.push_float",
+        vec![],
+        vec![(ParamMode::Mut, Type::String), (ParamMode::Owned, Type::Float)],
+        Type::Nil,
+        BuiltinFn::StrPushFloat,
+        None,
+    );
+    add(
+        "str.push_repeat",
+        vec![],
+        vec![
+            (ParamMode::Mut, Type::String),
+            (ParamMode::Owned, Type::Int),
+            (ParamMode::Owned, Type::Int),
+        ],
+        Type::Nil,
+        BuiltinFn::StrPushRepeat,
+        None,
+    );
+    add("char.is_alpha", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsAlpha, None);
+    add("char.is_digit", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsDigit, None);
+    add("char.is_alnum", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsAlnum, None);
+    add("char.is_hex_digit", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsHexDigit, None);
+    add("char.is_whitespace", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsWhitespace, None);
+    add("char.is_upper", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsUpper, None);
+    add("char.is_lower", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Bool, BuiltinFn::CharIsLower, None);
+    add("char.to_lower", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::CharToLower, None);
+    add("char.to_upper", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::CharToUpper, None);
+    add(
         "str.cmp",
         vec![],
         vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
@@ -1828,12 +2021,24 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
 
     add("io.println", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrintln, None);
     add("io.print", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoPrint, None);
+    add("io.eprint", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoEprint, None);
     add("io.eprintln", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Nil, BuiltinFn::IoEprintln, None);
+    add("io.read_line", vec![], vec![], opt(Type::String), BuiltinFn::IoReadLine, None);
+    add("io.read_all_stdin", vec![], vec![], res(Type::String, Type::String), BuiltinFn::IoReadAllStdin, None);
     add("io.println_int", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::IoPrintlnInt, None);
 
     add("int.to_string", vec![], vec![(ParamMode::Owned, Type::Int)], Type::String, BuiltinFn::IntToString, None);
     add("int.to_float", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Float, BuiltinFn::IntToFloat, None);
+    add("int.min", vec![], vec![(ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntMin, None);
+    add("int.max", vec![], vec![(ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntMax, None);
+    add("int.abs", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntAbs, None);
+    add("int.clamp", vec![], vec![(ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int), (ParamMode::Owned, Type::Int)], Type::Int, BuiltinFn::IntClamp, None);
+    add("int.parse_hex", vec![], vec![(ParamMode::Owned, Type::StrView)], res(Type::Int, Type::String), BuiltinFn::IntParseHex, None);
     add("float.to_string", vec![], vec![(ParamMode::Owned, Type::Float)], Type::String, BuiltinFn::FloatToString, None);
+    add("float.min", vec![], vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatMin, None);
+    add("float.max", vec![], vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatMax, None);
+    add("float.abs", vec![], vec![(ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatAbs, None);
+    add("float.clamp", vec![], vec![(ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float), (ParamMode::Owned, Type::Float)], Type::Float, BuiltinFn::FloatClamp, None);
     add(
         "float.format",
         vec![],
@@ -1901,6 +2106,14 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         None,
     );
     add(
+        "fs.is_file",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        Type::Bool,
+        BuiltinFn::FsIsFile,
+        None,
+    );
+    add(
         "fs.is_real_dir",
         vec![],
         vec![(ParamMode::Owned, Type::StrView)],
@@ -1930,7 +2143,79 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         BuiltinFn::FsReadDir,
         None,
     );
+    add(
+        "fs.mkdir",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsMkdir,
+        None,
+    );
+    add(
+        "fs.mkdir_all",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsMkdirAll,
+        None,
+    );
+    add(
+        "fs.remove",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsRemove,
+        None,
+    );
+    add(
+        "fs.remove_all",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsRemoveAll,
+        None,
+    );
+    add(
+        "fs.rename",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsRename,
+        None,
+    );
+    add(
+        "fs.append_file",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        res(Type::Nil, Type::String),
+        BuiltinFn::FsAppendFile,
+        None,
+    );
+    add(
+        "fs.canonicalize",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView)],
+        res(Type::String, Type::String),
+        BuiltinFn::FsCanonicalize,
+        None,
+    );
     add("time.now_secs", vec![], vec![], Type::Float, BuiltinFn::TimeNowSecs, None);
+    add("time.sleep_ms", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::TimeSleepMs, None);
+
+    add(
+        "path.join",
+        vec![],
+        vec![(ParamMode::Owned, Type::StrView), (ParamMode::Owned, Type::StrView)],
+        Type::String,
+        BuiltinFn::PathJoin,
+        None,
+    );
+    add("path.dirname", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::StrView, BuiltinFn::PathDirname, None);
+    add("path.basename", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::StrView, BuiltinFn::PathBasename, None);
+    add("path.stem", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::StrView, BuiltinFn::PathStem, None);
+    add("path.ext", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::StrView, BuiltinFn::PathExt, None);
+    add("path.is_abs", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::Bool, BuiltinFn::PathIsAbs, None);
+    add("path.normalize", vec![], vec![(ParamMode::Owned, Type::StrView)], Type::String, BuiltinFn::PathNormalize, None);
 
     add(
         "os.args",
@@ -1951,6 +2236,27 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         BuiltinFn::OsExec,
         None,
     );
+    add(
+        "os.exec_capture",
+        vec![],
+        vec![
+            (ParamMode::Owned, Type::StrView),
+            (ParamMode::Owned, Type::Slice(Box::new(Type::String))),
+        ],
+        res(
+            Type::Adt {
+                name: "CmdOutput".into(),
+                args: vec![],
+            },
+            Type::String,
+        ),
+        BuiltinFn::OsExecCapture,
+        None,
+    );
+    add("os.env_get", vec![], vec![(ParamMode::Owned, Type::StrView)], opt(Type::String), BuiltinFn::OsEnvGet, None);
+    add("os.cwd", vec![], vec![], res(Type::String, Type::String), BuiltinFn::OsCwd, None);
+    add("os.temp_dir", vec![], vec![], Type::String, BuiltinFn::OsTempDir, None);
+    add("os.pid", vec![], vec![], Type::Int, BuiltinFn::OsPid, None);
     add("os.exit", vec![], vec![(ParamMode::Owned, Type::Int)], Type::Nil, BuiltinFn::OsExit, None);
 
     let ok_p = || Type::Param("ok".into());
@@ -2274,6 +2580,31 @@ fn register_builtins(fns: &mut HashMap<String, FnSig>) {
         vec![(ParamMode::Ref, map_kv())],
         vec_k(),
         BuiltinFn::MapKeys,
+        None,
+    );
+    add(
+        "map.values",
+        vec!["k", "v"],
+        vec![(ParamMode::Ref, map_kv())],
+        vec_v(),
+        BuiltinFn::MapValues,
+        None,
+    );
+    add(
+        "map.each",
+        vec!["k", "v"],
+        vec![
+            (ParamMode::Ref, map_kv()),
+            (
+                ParamMode::Owned,
+                Type::Fn {
+                    params: vec![(ParamMode::Ref, k()), (ParamMode::Ref, v())],
+                    ret: Box::new(Type::Nil),
+                },
+            ),
+        ],
+        Type::Nil,
+        BuiltinFn::MapEach,
         None,
     );
     add(
@@ -5716,11 +6047,18 @@ impl<'a> Checker<'a> {
                     | BuiltinFn::MapLen
                     | BuiltinFn::MapIsEmpty
                     | BuiltinFn::MapKeys
+                    | BuiltinFn::MapValues
+                    | BuiltinFn::MapEach
                     | BuiltinFn::MapUpdate
             )
         ) {
             if let Some(kty) = inst_vars.first() {
                 self.map_key_checks.push((kty.clone(), span));
+            }
+        }
+        if matches!(sig.builtin, Some(BuiltinFn::VecContains)) {
+            if let Some(ty) = inst_vars.first() {
+                self.eq_checks.push((ty.clone(), span));
             }
         }
         if matches!(
@@ -5729,6 +6067,7 @@ impl<'a> Checker<'a> {
                 BuiltinFn::Clone
                     | BuiltinFn::PoolGetClone
                     | BuiltinFn::VecGetClone
+                    | BuiltinFn::VecExtendSlice
                     | BuiltinFn::VecFilter
                     | BuiltinFn::VecFind
                     | BuiltinFn::MutexGetClone
@@ -5744,7 +6083,7 @@ impl<'a> Checker<'a> {
                 self.clone_checks.push((ty.clone(), span));
             }
         }
-        if matches!(sig.builtin, Some(BuiltinFn::MapGetClone)) {
+        if matches!(sig.builtin, Some(BuiltinFn::MapGetClone | BuiltinFn::MapValues)) {
             if let Some(ty) = inst_vars.get(1) {
                 self.clone_checks.push((ty.clone(), span));
             }

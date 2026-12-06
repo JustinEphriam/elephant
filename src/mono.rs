@@ -528,17 +528,14 @@ fn validate_mono_expr(expr: &CheckedExpr, env: &TypeEnv) -> Result<(), Diagnosti
         }
         CheckedExprKind::Call { callee, args } => {
             if let Callee::Builtin {
-                kind: BuiltinFn::AssertEq | BuiltinFn::AssertNe,
+                kind: BuiltinFn::AssertEq | BuiltinFn::AssertNe | BuiltinFn::VecContains,
                 type_args,
             } = callee
             {
                 if let Some(ty) = type_args.first() {
                     if !env.is_eq_type(ty) {
                         return Err(Diagnostic::new(
-                            format!(
-                                "`assert_eq` / `assert_ne` is not supported for type `{}`",
-                                ty.display()
-                            ),
+                            format!("`==` / `vec.contains` / `assert_eq` is not supported for type `{}`", ty.display()),
                             expr.span,
                         ));
                     }
@@ -554,6 +551,8 @@ fn validate_mono_expr(expr: &CheckedExpr, env: &TypeEnv) -> Result<(), Diagnosti
                     | BuiltinFn::MapRemove
                     | BuiltinFn::MapLen
                     | BuiltinFn::MapKeys
+                    | BuiltinFn::MapValues
+                    | BuiltinFn::MapEach
                     | BuiltinFn::MapUpdate,
                 type_args,
             } = callee
@@ -1205,6 +1204,13 @@ fn collect_from_expr(
                             | BuiltinFn::VecReserve
                             | BuiltinFn::VecCapacity
                             | BuiltinFn::VecIsEmpty
+                            | BuiltinFn::VecExtendSlice
+                            | BuiltinFn::VecAppend
+                            | BuiltinFn::VecReverse
+                            | BuiltinFn::VecTruncate
+                            | BuiltinFn::VecRemove
+                            | BuiltinFn::VecSwapRemove
+                            | BuiltinFn::VecInsert
                             | BuiltinFn::VecSortBy
                             | BuiltinFn::VecAsSlice
                             | BuiltinFn::VecSlice
@@ -1232,10 +1238,18 @@ fn collect_from_expr(
                             };
                             collect_type(&oty, env, seen);
                         }
-                        if matches!(kind, BuiltinFn::VecAsSlice | BuiltinFn::VecSlice) {
+                        if matches!(
+                            kind,
+                            BuiltinFn::VecAsSlice
+                                | BuiltinFn::VecSlice
+                                | BuiltinFn::VecExtendSlice
+                        ) {
                             let sty = Type::Slice(Box::new(type_args[0].clone()));
                             collect_type(&sty, env, seen);
                         }
+                    }
+                    if matches!(kind, BuiltinFn::VecContains) && !type_args.is_empty() {
+                        collect_type(&Type::Slice(Box::new(type_args[0].clone())), env, seen);
                     }
                     if matches!(
                         kind,
@@ -1399,6 +1413,8 @@ fn collect_from_expr(
                             | BuiltinFn::MapLen
                             | BuiltinFn::MapIsEmpty
                             | BuiltinFn::MapKeys
+                            | BuiltinFn::MapValues
+                            | BuiltinFn::MapEach
                             | BuiltinFn::MapUpdate
                     ) && type_args.len() >= 2
                     {
@@ -1422,6 +1438,22 @@ fn collect_from_expr(
                         }
                         if matches!(kind, BuiltinFn::MapKeys) {
                             collect_type(&Type::Vec(Box::new(type_args[0].clone())), env, seen);
+                        }
+                        if matches!(kind, BuiltinFn::MapValues) {
+                            collect_type(&Type::Vec(Box::new(type_args[1].clone())), env, seen);
+                        }
+                        if matches!(kind, BuiltinFn::MapEach) {
+                            collect_type(
+                                &Type::Fn {
+                                    params: vec![
+                                        (ParamMode::Ref, type_args[0].clone()),
+                                        (ParamMode::Ref, type_args[1].clone()),
+                                    ],
+                                    ret: Box::new(Type::Nil),
+                                },
+                                env,
+                                seen,
+                            );
                         }
                         if matches!(kind, BuiltinFn::MapUpdate) {
                             collect_type(
@@ -1583,11 +1615,24 @@ fn collect_from_expr(
                                 seen,
                             );
                         }
-                        BuiltinFn::IntParse => {
+                        BuiltinFn::IntParse | BuiltinFn::IntParseHex => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Result".into(),
                                     args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::StrJoin => {
+                            collect_type(&Type::Slice(Box::new(Type::String)), env, seen);
+                        }
+                        BuiltinFn::IoReadLine | BuiltinFn::OsEnvGet => {
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Option".into(),
+                                    args: vec![Type::String],
                                 },
                                 env,
                                 seen,
@@ -1599,6 +1644,22 @@ fn collect_from_expr(
                                 &Type::Adt {
                                     name: "Result".into(),
                                     args: vec![Type::Int, Type::String],
+                                },
+                                env,
+                                seen,
+                            );
+                        }
+                        BuiltinFn::OsExecCapture => {
+                            collect_type(&Type::Slice(Box::new(Type::String)), env, seen);
+                            let cmd_out = Type::Adt {
+                                name: "CmdOutput".into(),
+                                args: vec![],
+                            };
+                            collect_type(&cmd_out, env, seen);
+                            collect_type(
+                                &Type::Adt {
+                                    name: "Result".into(),
+                                    args: vec![cmd_out, Type::String],
                                 },
                                 env,
                                 seen,
@@ -1811,7 +1872,10 @@ fn collect_from_expr(
                                 seen,
                             );
                         }
-                        BuiltinFn::FsReadFile => {
+                        BuiltinFn::FsReadFile
+                        | BuiltinFn::IoReadAllStdin
+                        | BuiltinFn::FsCanonicalize
+                        | BuiltinFn::OsCwd => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Result".into(),
@@ -1821,7 +1885,14 @@ fn collect_from_expr(
                                 seen,
                             );
                         }
-                        BuiltinFn::FsWriteFile | BuiltinFn::FsReadFileInto => {
+                        BuiltinFn::FsWriteFile
+                        | BuiltinFn::FsReadFileInto
+                        | BuiltinFn::FsMkdir
+                        | BuiltinFn::FsMkdirAll
+                        | BuiltinFn::FsRemove
+                        | BuiltinFn::FsRemoveAll
+                        | BuiltinFn::FsRename
+                        | BuiltinFn::FsAppendFile => {
                             collect_type(
                                 &Type::Adt {
                                     name: "Result".into(),

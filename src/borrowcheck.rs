@@ -792,7 +792,17 @@ impl<'a> BorrowChecker<'a> {
                         Vec::new()
                     }
                 }
-                BuiltinFn::StrView | BuiltinFn::StrTrim | BuiltinFn::SliceSub => {
+                BuiltinFn::StrView
+                | BuiltinFn::StrTrim
+                | BuiltinFn::StrTrimStart
+                | BuiltinFn::StrTrimEnd
+                | BuiltinFn::StrStripPrefix
+                | BuiltinFn::StrStripSuffix
+                | BuiltinFn::PathDirname
+                | BuiltinFn::PathBasename
+                | BuiltinFn::PathStem
+                | BuiltinFn::PathExt
+                | BuiltinFn::SliceSub => {
                     if let Some(a0) = args.first() {
                         if a0.view_coercion != ViewCoercion::None {
                             if let Some((id, name, _, path)) = extract_typed_place(&a0.expr) {
@@ -1907,6 +1917,14 @@ impl<'a> BorrowChecker<'a> {
                 BuiltinFn::StrAsView
                     | BuiltinFn::StrView
                     | BuiltinFn::StrTrim
+                    | BuiltinFn::StrTrimStart
+                    | BuiltinFn::StrTrimEnd
+                    | BuiltinFn::StrStripPrefix
+                    | BuiltinFn::StrStripSuffix
+                    | BuiltinFn::PathDirname
+                    | BuiltinFn::PathBasename
+                    | BuiltinFn::PathStem
+                    | BuiltinFn::PathExt
                     | BuiltinFn::VecAsSlice
                     | BuiltinFn::VecSlice
                     | BuiltinFn::ArrAsSlice
@@ -1916,7 +1934,20 @@ impl<'a> BorrowChecker<'a> {
                     | BuiltinFn::SliceSub
             ) {
                 if let Some(arg0) = args.first() {
-                    let is_temp = if matches!(kind, BuiltinFn::StrView | BuiltinFn::StrTrim | BuiltinFn::SliceSub) {
+                    let is_temp = if matches!(
+                        kind,
+                        BuiltinFn::StrView
+                            | BuiltinFn::StrTrim
+                            | BuiltinFn::StrTrimStart
+                            | BuiltinFn::StrTrimEnd
+                            | BuiltinFn::StrStripPrefix
+                            | BuiltinFn::StrStripSuffix
+                            | BuiltinFn::PathDirname
+                            | BuiltinFn::PathBasename
+                            | BuiltinFn::PathStem
+                            | BuiltinFn::PathExt
+                            | BuiltinFn::SliceSub
+                    ) {
                         arg0.pass_mode == ArgPassMode::TempBorrow
                     } else {
                         extract_typed_place(&arg0.expr).is_none()

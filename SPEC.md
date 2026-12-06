@@ -94,6 +94,9 @@ pub type Result(ok, err) {
 pub type DirEntry {
   DirEntry(name: String, is_dir: Bool)
 }
+
+pub type CmdOutput {
+  CmdOutput(status: Int, stdout: String, stderr: String)
 }
 ```
 
@@ -297,6 +300,14 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.reserve(v: mut Vec(a), additional: Int) -> Nil`
   - `vec.capacity(v: &Vec(a)) -> Int`
   - `vec.is_empty(v: &Vec(a)) -> Bool`
+  - `vec.extend_slice(v: mut Vec(a), xs: Slice(a)) -> Nil` *(requires `a` to be `Clone`; accepts `&Vec`/`&[T; N]` coercions)*
+  - `vec.append(v: mut Vec(a), other: Vec(a)) -> Nil` *(moves elements from `other` into `v` in O(N) without cloning)*
+  - `vec.reverse(v: mut Vec(a)) -> Nil`
+  - `vec.truncate(v: mut Vec(a), new_len: Int) -> Nil` *(drops elements past `new_len`; panics if `new_len < 0`)*
+  - `vec.remove(v: mut Vec(a), idx: Int) -> a` *(ordered remove; panics if out of bounds)*
+  - `vec.swap_remove(v: mut Vec(a), idx: Int) -> a` *(O(1) swap-last remove; panics if out of bounds)*
+  - `vec.insert(v: mut Vec(a), idx: Int, item: a) -> Nil` *(inserts at `idx`; panics if `idx < 0 || idx > len`)*
+  - `vec.contains(xs: Slice(a), item: &a) -> Bool` *(requires `a` to be `Eq`; accepts `&Vec`/`&[T; N]` coercions)*
   - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
   - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
   - `vec.sort_by(v: mut Vec(a), cmp: fn(&a, &a) -> Int) -> Nil` *(in-place sort; negative `< 0` orders first)*
@@ -334,6 +345,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `map.len(m: &Map(k, v)) -> Int`
   - `map.is_empty(m: &Map(k, v)) -> Bool`
   - `map.keys(m: &Map(k, v)) -> Vec(k)`
+  - `map.values(m: &Map(k, v)) -> Vec(v)` *(requires `v` to be `Clone`)*
+  - `map.each(m: &Map(k, v), f: fn(&k, &v) -> Nil) -> Nil`
   - `map.update(m: mut Map(k, v), key: k, default: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `default` if absent, otherwise updates existing value via `f` without double hashing)*
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
@@ -399,19 +412,35 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.rfind_byte(s: StrView, b: Int) -> Option(Int)`
   - `str.rfind_sub(s: StrView, needle: StrView) -> Option(Int)`
   - `str.to_lower(s: StrView) -> String`
+  - `str.to_upper(s: StrView) -> String`
+  - `str.contains(s: StrView, needle: StrView) -> Bool`
+  - `str.replace(s: StrView, from: StrView, to: StrView) -> String`
   - `str.cmp(a: StrView, b: StrView) -> Int` *(lexicographic byte order: `-1`, `0` or `1`; usable in `vec.sort_by`)*
   - `str.trim(s: StrView) -> StrView` *(zero-copy view without leading and trailing ASCII whitespace)*
+  - `str.trim_start(s: StrView) -> StrView`
+  - `str.trim_end(s: StrView) -> StrView`
+  - `str.strip_prefix(s: StrView, prefix: StrView) -> StrView`
+  - `str.strip_suffix(s: StrView, suffix: StrView) -> StrView`
+  - `str.repeat(s: StrView, count: Int) -> String`
+  - `str.join(parts: Slice(String), sep: StrView) -> String` *(accepts `&Vec(String)` / `&[String; N]` coercions)*
   - `str.split(s: StrView, sep: StrView) -> Vec(String)` *(keeps empty parts; an empty `sep` returns the whole string as one part)*
   - `str.lines(s: StrView) -> Vec(String)` *(splits on `\n`, strips a trailing `\r`, no final empty line; `""` yields no lines)*
   - `str.each_split(s: StrView, sep: StrView, f: fn(StrView) -> Nil) -> Nil` *(zero-allocation iteration over split parts as `StrView`)*
   - `str.each_line(s: StrView, f: fn(StrView) -> Nil) -> Nil` *(zero-allocation iteration over lines as `StrView`)*
   - `str.with_capacity(cap: Int) -> String`
+  - `str.push_int(s: mut String, n: Int) -> Nil`
+  - `str.push_u64(s: mut String, n: U64) -> Nil`
+  - `str.push_float(s: mut String, f: Float) -> Nil`
+  - `str.push_repeat(s: mut String, b: Int, count: Int) -> Nil`
   - `str.as_view(s: &String) -> StrView`
   - `str.view(s: StrView, start: Int, end: Int) -> StrView`
   - `str.to_string(s: StrView) -> String`
   - `str.clear(s: mut String) -> Nil` *(clears length to `0` while keeping allocated capacity)*
   - `str.reserve(s: mut String, additional: Int) -> Nil`
   - `str.capacity(s: &String) -> Int`
+- **ASCII Byte Helpers (`char`)**:
+  - `char.is_alpha(b: Int) -> Bool`, `char.is_digit(b: Int) -> Bool`, `char.is_alnum(b: Int) -> Bool`, `char.is_hex_digit(b: Int) -> Bool`, `char.is_whitespace(b: Int) -> Bool`, `char.is_upper(b: Int) -> Bool`, `char.is_lower(b: Int) -> Bool`
+  - `char.to_lower(b: Int) -> Int`, `char.to_upper(b: Int) -> Int`
 - **Bitwise operations (`bit`)**:
   - `bit.and(a: T, b: T) -> T` *(for any integer type `T`)*
   - `bit.or(a: T, b: T) -> T` *(for any integer type `T`)*
@@ -423,27 +452,54 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - Explicit numeric conversions: `i8(x)`, `i16(x)`, `i32(x)`, `i64(x)`, `int(x)`, `u8(x)`, `byte(x)`, `u16(x)`, `u32(x)`, `u64(x)`, `f32(x)`, `f64(x)`, `float(x)` (accept any numeric type, including via `|>`)
   - `int.to_string(n: Int) -> String`
   - `int.to_float(n: Int) -> Float`
+  - `int.min(a: Int, b: Int) -> Int`, `int.max(a: Int, b: Int) -> Int`, `int.abs(n: Int) -> Int`, `int.clamp(x: Int, lo: Int, hi: Int) -> Int`
   - `float.to_string(f: Float) -> String`
   - `float.format(f: Float, decimals: Int) -> String`
+  - `float.min(a: Float, b: Float) -> Float`, `float.max(a: Float, b: Float) -> Float`, `float.abs(x: Float) -> Float`, `float.clamp(x: Float, lo: Float, hi: Float) -> Float`
   - `bool.to_string(b: Bool) -> String`
   - `int.parse(s: StrView) -> Result(Int, String)`
+  - `int.parse_hex(s: StrView) -> Result(Int, String)`
   - `float.parse(s: StrView) -> Result(Float, String)`
   - `io.println(s: StrView) -> Nil`
   - `io.print(s: StrView) -> Nil`
+  - `io.eprint(s: StrView) -> Nil`
   - `io.eprintln(s: StrView) -> Nil`
+  - `io.read_line() -> Option(String)`
+  - `io.read_all_stdin() -> Result(String, String)`
   - `io.println_int(n: Int) -> Nil`
-- **Filesystem, Time & OS (`fs`, `time`, `os`)**:
+- **Paths, Filesystem, Time & OS (`path`, `fs`, `time`, `os`)**:
+  - `path.join(a: StrView, b: StrView) -> String`
+  - `path.dirname(p: StrView) -> StrView`
+  - `path.basename(p: StrView) -> StrView`
+  - `path.stem(p: StrView) -> StrView`
+  - `path.ext(p: StrView) -> StrView`
+  - `path.is_abs(p: StrView) -> Bool`
+  - `path.normalize(p: StrView) -> String`
   - `fs.read_file(path: StrView) -> Result(String, String)`
   - `fs.read_file_into(path: StrView, buf: mut String) -> Result(Nil, String)`
   - `fs.write_file(path: StrView, content: StrView) -> Result(Nil, String)`
+  - `fs.append_file(path: StrView, content: StrView) -> Result(Nil, String)`
   - `fs.exists(path: StrView) -> Bool`
   - `fs.is_dir(path: StrView) -> Bool`
+  - `fs.is_file(path: StrView) -> Bool`
   - `fs.is_real_dir(path: StrView) -> Bool` *(does not follow symlinks)*
   - `fs.list_dir(path: StrView) -> Result(Vec(String), String)`
   - `fs.read_dir(path: StrView) -> Result(Vec(DirEntry), String)` *(uses `dirent.d_type` when available, falling back to `lstat`)*
+  - `fs.mkdir(path: StrView) -> Result(Nil, String)`
+  - `fs.mkdir_all(path: StrView) -> Result(Nil, String)`
+  - `fs.remove(path: StrView) -> Result(Nil, String)`
+  - `fs.remove_all(path: StrView) -> Result(Nil, String)`
+  - `fs.rename(from: StrView, to: StrView) -> Result(Nil, String)`
+  - `fs.canonicalize(path: StrView) -> Result(String, String)`
   - `time.now_secs() -> Float`
+  - `time.sleep_ms(ms: Int) -> Nil`
   - `os.args() -> Vec(String)`
   - `os.exec(cmd: StrView, args: Slice(String)) -> Result(Int, String)` *(accepts `&Vec(String)` and `&[String; N]` coercions)*
+  - `os.exec_capture(cmd: StrView, args: Slice(String)) -> Result(CmdOutput, String)` *(captures exit status, stdout, and stderr without shell expansion)*
+  - `os.env_get(name: StrView) -> Option(String)`
+  - `os.cwd() -> Result(String, String)`
+  - `os.temp_dir() -> String`
+  - `os.pid() -> Int`
   - `os.exit(code: Int) -> Nil`
 - **Option & Result (`option`, `result`)**:
   - `option.is_some(opt: &Option(a)) -> Bool`

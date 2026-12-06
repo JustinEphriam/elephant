@@ -22,6 +22,8 @@
 #include <time.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <limits.h>
 
 static int el_argc = 0;
 static char** el_argv = NULL;
@@ -950,6 +952,280 @@ static inline ElString el_str_view_to_string(ElStrView v) {
     return out;
 }
 
+static inline ElString el_str_view_to_upper(ElStrView v) {
+    size_t len = v.len > 0 ? (size_t)v.len : 0;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) el_panic("out of memory");
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)v.data[i];
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
+        buf[i] = (char)c;
+    }
+    buf[len] = '\0';
+    ElString out = { buf, len, len + 1 };
+    return out;
+}
+
+static inline bool el_str_view_contains(ElStrView s, ElStrView needle) {
+    return el_str_view_find_sub_raw(s, needle, 0) >= 0;
+}
+
+static inline ElString el_str_view_replace(ElStrView s, ElStrView from, ElStrView to) {
+    if (from.len <= 0 || s.len < from.len) {
+        return el_str_view_to_string(s);
+    }
+    ElString out = { NULL, 0, 0 };
+    int64_t pos = 0;
+    while (pos <= s.len) {
+        int64_t hit = el_str_view_find_sub_raw(s, from, pos);
+        if (hit < 0) {
+            ElStrView tail = { s.data && pos < s.len ? s.data + pos : NULL, s.len - pos };
+            el_string_push(&out, tail);
+            break;
+        }
+        ElStrView pre = { s.data && hit > pos ? s.data + pos : NULL, hit - pos };
+        el_string_push(&out, pre);
+        el_string_push(&out, to);
+        pos = hit + from.len;
+    }
+    if (!out.data) {
+        char* empty = (char*)malloc(1);
+        if (!empty) el_panic("out of memory");
+        empty[0] = '\0';
+        out.data = empty;
+        out.cap = 1;
+    }
+    return out;
+}
+
+static inline ElStrView el_str_view_trim_start(ElStrView v) {
+    int64_t start = 0;
+    while (start < v.len && el_is_space_byte(v.data[start])) start++;
+    ElStrView out = { start < v.len ? v.data + start : NULL, v.len - start };
+    return out;
+}
+
+static inline ElStrView el_str_view_trim_end(ElStrView v) {
+    int64_t end = v.len;
+    while (end > 0 && el_is_space_byte(v.data[end - 1])) end--;
+    ElStrView out = { end > 0 ? v.data : NULL, end };
+    return out;
+}
+
+static inline ElStrView el_str_view_strip_prefix(ElStrView v, ElStrView prefix) {
+    if (!el_str_view_starts_with(v, prefix)) return v;
+    int64_t rem = v.len - prefix.len;
+    ElStrView out = { rem > 0 ? v.data + prefix.len : NULL, rem };
+    return out;
+}
+
+static inline ElStrView el_str_view_strip_suffix(ElStrView v, ElStrView suffix) {
+    if (!el_str_view_ends_with(v, suffix)) return v;
+    int64_t rem = v.len - suffix.len;
+    ElStrView out = { rem > 0 ? v.data : NULL, rem };
+    return out;
+}
+
+static inline ElString el_str_view_repeat(ElStrView v, int64_t count) {
+    if (count < 0) el_panic("str.repeat count cannot be negative");
+    if (count == 0 || v.len <= 0) return el_string_from_cstr("");
+    size_t ulen = (size_t)v.len;
+    size_t ucount = (size_t)count;
+    if (ucount > (SIZE_MAX - 1) / ulen) el_panic("str.repeat size overflow");
+    size_t total = ulen * ucount;
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) el_panic("out of memory");
+    for (size_t i = 0; i < ucount; i++) {
+        memcpy(buf + i * ulen, v.data, ulen);
+    }
+    buf[total] = '\0';
+    ElString out = { buf, total, total + 1 };
+    return out;
+}
+
+static inline ElString el_str_join_raw(const ElString* items, size_t count, ElStrView sep) {
+    if (count == 0) return el_string_from_cstr("");
+    size_t slen = sep.len > 0 ? (size_t)sep.len : 0;
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].len > SIZE_MAX - 1 - total) el_panic("str.join size overflow");
+        total += items[i].len;
+        if (i > 0) {
+            if (slen > SIZE_MAX - 1 - total) el_panic("str.join size overflow");
+            total += slen;
+        }
+    }
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) el_panic("out of memory");
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0 && slen > 0 && sep.data) {
+            memcpy(buf + pos, sep.data, slen);
+            pos += slen;
+        }
+        if (items[i].len > 0 && items[i].data) {
+            memcpy(buf + pos, items[i].data, items[i].len);
+            pos += items[i].len;
+        }
+    }
+    buf[pos] = '\0';
+    ElString out = { buf, pos, total + 1 };
+    return out;
+}
+
+static inline ElNil el_str_push_int(ElString* s, int64_t n) {
+    el_debug_append_int(s, n);
+    return el_nil();
+}
+
+static inline ElNil el_str_push_u64(ElString* s, uint64_t n) {
+    el_debug_append_u64(s, n);
+    return el_nil();
+}
+
+static inline ElNil el_str_push_float(ElString* s, double f) {
+    el_debug_append_float(s, f);
+    return el_nil();
+}
+
+static inline ElNil el_str_push_repeat(ElString* s, int64_t b, int64_t count) {
+    if (count < 0) el_panic("str.push_repeat count cannot be negative");
+    if (count == 0) return el_nil();
+    size_t ucount = (size_t)count;
+    if (ucount > SIZE_MAX - 1 - s->len) el_panic("str.push_repeat size overflow");
+    size_t new_len = s->len + ucount;
+    if (new_len + 1 > s->cap) {
+        size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
+        while (new_cap < new_len + 1) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = new_len + 1;
+                break;
+            }
+            new_cap *= 2;
+        }
+        char* buf = (char*)realloc(s->data, new_cap);
+        if (!buf) el_panic("out of memory");
+        s->data = buf;
+        s->cap = new_cap;
+    }
+    memset(s->data + s->len, (unsigned char)(b & 0xFF), ucount);
+    s->len = new_len;
+    s->data[s->len] = '\0';
+    return el_nil();
+}
+
+static inline bool el_char_is_alpha(int64_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static inline bool el_char_is_digit(int64_t c) {
+    return c >= '0' && c <= '9';
+}
+
+static inline bool el_char_is_alnum(int64_t c) {
+    return el_char_is_alpha(c) || el_char_is_digit(c);
+}
+
+static inline bool el_char_is_hex_digit(int64_t c) {
+    return el_char_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static inline bool el_char_is_whitespace(int64_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static inline bool el_char_is_upper(int64_t c) {
+    return c >= 'A' && c <= 'Z';
+}
+
+static inline bool el_char_is_lower(int64_t c) {
+    return c >= 'a' && c <= 'z';
+}
+
+static inline int64_t el_char_to_lower(int64_t c) {
+    return el_char_is_upper(c) ? c + ('a' - 'A') : c;
+}
+
+static inline int64_t el_char_to_upper(int64_t c) {
+    return el_char_is_lower(c) ? c - ('a' - 'A') : c;
+}
+
+static inline int64_t el_int_min(int64_t a, int64_t b) {
+    return a < b ? a : b;
+}
+
+static inline int64_t el_int_max(int64_t a, int64_t b) {
+    return a > b ? a : b;
+}
+
+static inline int64_t el_int_abs(int64_t x) {
+    if (x == INT64_MIN) el_panic("integer overflow");
+    return x < 0 ? -x : x;
+}
+
+static inline int64_t el_int_clamp(int64_t x, int64_t lo, int64_t hi) {
+    if (lo > hi) el_panic("int.clamp min > max");
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static inline bool el_parse_hex_raw(ElStrView v, int64_t* out) {
+    if (!v.data || v.len <= 0) return false;
+    int64_t i = 0;
+    bool neg = false;
+    if (v.data[i] == '-') {
+        neg = true;
+        i++;
+    }
+    if (i + 1 < v.len && v.data[i] == '0' && (v.data[i + 1] == 'x' || v.data[i + 1] == 'X')) {
+        i += 2;
+    }
+    if (i >= v.len) return false;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    uint64_t acc = 0;
+    for (; i < v.len; i++) {
+        unsigned char c = (unsigned char)v.data[i];
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else return false;
+        if (acc > (limit - d) / 16ULL) return false;
+        acc = acc * 16ULL + d;
+    }
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1ULL) *out = INT64_MIN;
+        else *out = -(int64_t)acc;
+    } else {
+        *out = (int64_t)acc;
+    }
+    return true;
+}
+
+static inline double el_float_min(double a, double b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    return a < b ? a : b;
+}
+
+static inline double el_float_max(double a, double b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    return a > b ? a : b;
+}
+
+static inline double el_float_abs(double x) {
+    return x < 0.0 ? -x : (x == 0.0 ? 0.0 : x);
+}
+
+static inline double el_float_clamp(double x, double lo, double hi) {
+    if (lo > hi) el_panic("float.clamp min > max");
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
 static inline void el_str_view_debug_into(ElString* out, const ElStrView* v) {
     el_string_push_byte(out, '"');
     if (v && v->data) {
@@ -1643,6 +1919,653 @@ static inline uint64_t el_div_u64(uint64_t a, uint64_t b) {
 static inline uint64_t el_mod_u64(uint64_t a, uint64_t b) {
     if (b == 0) el_panic("division by zero");
     return a % b;
+}
+
+static inline bool el_path_is_abs(ElStrView p) {
+    return p.len > 0 && p.data && p.data[0] == '/';
+}
+
+static inline ElString el_path_join(ElStrView a, ElStrView b) {
+    if (el_path_is_abs(b) || a.len <= 0) {
+        return el_str_view_to_string(b);
+    }
+    if (b.len <= 0) {
+        return el_str_view_to_string(a);
+    }
+    ElString out = el_str_view_to_string(a);
+    if (out.len > 0 && out.data[out.len - 1] != '/') {
+        el_string_push_byte(&out, '/');
+    }
+    el_string_push(&out, b);
+    return out;
+}
+
+static inline ElStrView el_path_trim_slashes(ElStrView p) {
+    int64_t end = p.len;
+    while (end > 1 && p.data && p.data[end - 1] == '/') {
+        end--;
+    }
+    ElStrView out = { end > 0 ? p.data : NULL, end };
+    return out;
+}
+
+static inline ElStrView el_path_dirname(ElStrView p) {
+    ElStrView t = el_path_trim_slashes(p);
+    if (t.len <= 0 || !t.data) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    int64_t slash = -1;
+    for (int64_t i = t.len - 1; i >= 0; i--) {
+        if (t.data[i] == '/') {
+            slash = i;
+            break;
+        }
+    }
+    if (slash < 0) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    if (slash == 0) {
+        ElStrView root = { t.data, 1 };
+        return root;
+    }
+    int64_t end = slash;
+    while (end > 1 && t.data[end - 1] == '/') end--;
+    ElStrView out = { t.data, end };
+    return out;
+}
+
+static inline ElStrView el_path_basename(ElStrView p) {
+    ElStrView t = el_path_trim_slashes(p);
+    if (t.len <= 0 || !t.data || (t.len == 1 && t.data[0] == '/')) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    int64_t slash = -1;
+    for (int64_t i = t.len - 1; i >= 0; i--) {
+        if (t.data[i] == '/') {
+            slash = i;
+            break;
+        }
+    }
+    int64_t start = slash + 1;
+    int64_t len = t.len - start;
+    ElStrView out = { len > 0 ? t.data + start : NULL, len };
+    return out;
+}
+
+static inline ElStrView el_path_stem(ElStrView p) {
+    ElStrView b = el_path_basename(p);
+    if (b.len <= 0 || !b.data) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    if ((b.len == 1 && b.data[0] == '.') || (b.len == 2 && b.data[0] == '.' && b.data[1] == '.')) {
+        return b;
+    }
+    int64_t dot = -1;
+    for (int64_t i = b.len - 1; i > 0; i--) {
+        if (b.data[i] == '.') {
+            dot = i;
+            break;
+        }
+    }
+    if (dot <= 0) return b;
+    ElStrView out = { b.data, dot };
+    return out;
+}
+
+static inline ElStrView el_path_ext(ElStrView p) {
+    ElStrView b = el_path_basename(p);
+    if (b.len <= 1 || !b.data) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    if (b.len == 2 && b.data[0] == '.' && b.data[1] == '.') {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    int64_t dot = -1;
+    for (int64_t i = b.len - 1; i > 0; i--) {
+        if (b.data[i] == '.') {
+            dot = i;
+            break;
+        }
+    }
+    if (dot <= 0 || dot + 1 >= b.len) {
+        ElStrView empty = { NULL, 0 };
+        return empty;
+    }
+    ElStrView out = { b.data + dot + 1, b.len - dot - 1 };
+    return out;
+}
+
+static inline ElString el_path_normalize(ElStrView p) {
+    bool is_abs = el_path_is_abs(p);
+    if (p.len <= 0 || !p.data) return el_string_from_cstr(".");
+    ElStrView* segs = NULL;
+    size_t seg_len = 0;
+    size_t seg_cap = 0;
+    int64_t i = 0;
+    while (i < p.len) {
+        while (i < p.len && p.data[i] == '/') i++;
+        if (i >= p.len) break;
+        int64_t start = i;
+        while (i < p.len && p.data[i] != '/') i++;
+        int64_t len = i - start;
+        if (len == 1 && p.data[start] == '.') {
+            continue;
+        }
+        if (len == 2 && p.data[start] == '.' && p.data[start + 1] == '.') {
+            if (seg_len > 0 && !(segs[seg_len - 1].len == 2 && memcmp(segs[seg_len - 1].data, "..", 2) == 0)) {
+                seg_len--;
+                continue;
+            }
+            if (is_abs) continue;
+        }
+        if (seg_len == seg_cap) {
+            seg_cap = seg_cap == 0 ? 16 : seg_cap * 2;
+            ElStrView* next = (ElStrView*)realloc(segs, seg_cap * sizeof(ElStrView));
+            if (!next) el_panic("out of memory");
+            segs = next;
+        }
+        ElStrView seg = { p.data + start, len };
+        segs[seg_len++] = seg;
+    }
+    ElString out = { NULL, 0, 0 };
+    if (seg_len == 0) {
+        free(segs);
+        return el_string_from_cstr(is_abs ? "/" : ".");
+    }
+    if (is_abs) el_string_push_byte(&out, '/');
+    for (size_t k = 0; k < seg_len; k++) {
+        if (k > 0) el_string_push_byte(&out, '/');
+        el_string_push(&out, segs[k]);
+    }
+    free(segs);
+    return out;
+}
+
+static inline ElNil el_io_eprint(ElStrView s) {
+    if (s.data && s.len > 0) {
+        fwrite(s.data, 1, (size_t)s.len, stderr);
+    }
+    return el_nil();
+}
+
+static inline bool el_io_read_line_raw(ElString* out) {
+    size_t cap = 64;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) el_panic("out of memory");
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (ch == '\n') break;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char* nb = (char*)realloc(buf, cap);
+            if (!nb) el_panic("out of memory");
+            buf = nb;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (ch == EOF && len == 0) {
+        free(buf);
+        return false;
+    }
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    buf[len] = '\0';
+    out->data = buf;
+    out->len = len;
+    out->cap = cap;
+    return true;
+}
+
+static inline bool el_io_read_all_stdin_raw(ElString* out, ElString* out_err) {
+    size_t cap = 4096;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) el_panic("out of memory");
+    while (1) {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char* nb = (char*)realloc(buf, cap);
+            if (!nb) el_panic("out of memory");
+            buf = nb;
+        }
+        size_t n = fread(buf + len, 1, cap - 1 - len, stdin);
+        len += n;
+        if (n == 0) {
+            if (ferror(stdin)) {
+                free(buf);
+                *out_err = el_string_from_cstr(strerror(errno));
+                return false;
+            }
+            break;
+        }
+    }
+    buf[len] = '\0';
+    out->data = buf;
+    out->len = len;
+    out->cap = cap;
+    return true;
+}
+
+static inline bool el_fs_is_file(ElStrView path) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) return false;
+    struct stat st;
+    bool ok = stat(p, &st) == 0 && S_ISREG(st.st_mode);
+    if (p != stack_buf) free(p);
+    return ok;
+}
+
+static inline bool el_fs_mkdir_raw(ElStrView path, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    bool ok = mkdir(p, 0755) == 0;
+    if (!ok) *out_err = el_string_from_cstr(strerror(errno));
+    if (p != stack_buf) free(p);
+    return ok;
+}
+
+static inline bool el_fs_mkdir_all_raw(ElStrView path, ElString* out_err) {
+    if (path.len <= 0) return true;
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    size_t plen = strlen(p);
+    char* mut_p = (char*)malloc(plen + 1);
+    if (!mut_p) el_panic("out of memory");
+    memcpy(mut_p, p, plen + 1);
+    if (p != stack_buf) free(p);
+    for (size_t i = 1; i <= plen; i++) {
+        if (mut_p[i] == '/' || mut_p[i] == '\0') {
+            char saved = mut_p[i];
+            mut_p[i] = '\0';
+            if (strcmp(mut_p, "/") != 0 && strcmp(mut_p, ".") != 0) {
+                if (mkdir(mut_p, 0755) != 0) {
+                    if (errno == EEXIST) {
+                        struct stat st;
+                        if (stat(mut_p, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                            *out_err = el_string_from_cstr(strerror(ENOTDIR));
+                            free(mut_p);
+                            return false;
+                        }
+                    } else {
+                        *out_err = el_string_from_cstr(strerror(errno));
+                        free(mut_p);
+                        return false;
+                    }
+                }
+            }
+            mut_p[i] = saved;
+        }
+    }
+    free(mut_p);
+    return true;
+}
+
+static inline bool el_fs_remove_raw(ElStrView path, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    bool ok = unlink(p) == 0;
+    if (!ok && (errno == EISDIR || errno == EPERM)) {
+        ok = rmdir(p) == 0;
+    }
+    if (!ok) *out_err = el_string_from_cstr(strerror(errno));
+    if (p != stack_buf) free(p);
+    return ok;
+}
+
+static inline bool el_fs_remove_all_cstr(const char* p, ElString* out_err) {
+    struct stat st;
+    if (lstat(p, &st) != 0) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(p) != 0) {
+            *out_err = el_string_from_cstr(strerror(errno));
+            return false;
+        }
+        return true;
+    }
+    DIR* d = opendir(p);
+    if (!d) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    size_t plen = strlen(p);
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nlen = strlen(ent->d_name);
+        char* child = (char*)malloc(plen + 1 + nlen + 1);
+        if (!child) el_panic("out of memory");
+        memcpy(child, p, plen);
+        size_t pos = plen;
+        if (pos == 0 || child[pos - 1] != '/') child[pos++] = '/';
+        memcpy(child + pos, ent->d_name, nlen + 1);
+        bool ok = el_fs_remove_all_cstr(child, out_err);
+        free(child);
+        if (!ok) {
+            closedir(d);
+            return false;
+        }
+    }
+    closedir(d);
+    if (rmdir(p) != 0) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static inline bool el_fs_remove_all_raw(ElStrView path, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    bool ok = el_fs_remove_all_cstr(p, out_err);
+    if (p != stack_buf) free(p);
+    return ok;
+}
+
+static inline bool el_fs_rename_raw(ElStrView from, ElStrView to, ElString* out_err) {
+    char s1[512];
+    char s2[512];
+    char* p1 = el_str_view_to_cpath(from, s1, sizeof(s1));
+    if (!p1) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    char* p2 = el_str_view_to_cpath(to, s2, sizeof(s2));
+    if (!p2) {
+        if (p1 != s1) free(p1);
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    bool ok = rename(p1, p2) == 0;
+    if (!ok) *out_err = el_string_from_cstr(strerror(errno));
+    if (p1 != s1) free(p1);
+    if (p2 != s2) free(p2);
+    return ok;
+}
+
+static inline bool el_fs_append_raw(ElStrView path, ElStrView content, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (p != stack_buf) free(p);
+    if (fd < 0) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    size_t written = 0;
+    size_t total = content.len > 0 ? (size_t)content.len : 0;
+    while (written < total) {
+        ssize_t n = write(fd, content.data + written, total - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *out_err = el_string_from_cstr(strerror(errno));
+            close(fd);
+            return false;
+        }
+        written += (size_t)n;
+    }
+    close(fd);
+    return true;
+}
+
+static inline bool el_fs_canonicalize_raw(ElStrView path, ElString* out, ElString* out_err) {
+    char stack_buf[512];
+    char* p = el_str_view_to_cpath(path, stack_buf, sizeof(stack_buf));
+    if (!p) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    char* rp = realpath(p, NULL);
+    if (p != stack_buf) free(p);
+    if (!rp) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    *out = el_string_from_cstr(rp);
+    free(rp);
+    return true;
+}
+
+static inline bool el_os_env_get_raw(ElStrView name, ElString* out) {
+    char stack_buf[256];
+    char* p = el_str_view_to_cpath(name, stack_buf, sizeof(stack_buf));
+    if (!p) return false;
+    const char* val = getenv(p);
+    if (p != stack_buf) free(p);
+    if (!val) return false;
+    *out = el_string_from_cstr(val);
+    return true;
+}
+
+static inline bool el_os_cwd_raw(ElString* out, ElString* out_err) {
+    size_t cap = 512;
+    char* buf = (char*)malloc(cap);
+    if (!buf) el_panic("out of memory");
+    while (!getcwd(buf, cap)) {
+        if (errno != ERANGE) {
+            *out_err = el_string_from_cstr(strerror(errno));
+            free(buf);
+            return false;
+        }
+        cap *= 2;
+        char* nb = (char*)realloc(buf, cap);
+        if (!nb) el_panic("out of memory");
+        buf = nb;
+    }
+    size_t len = strlen(buf);
+    out->data = buf;
+    out->len = len;
+    out->cap = cap;
+    return true;
+}
+
+static inline ElString el_os_temp_dir(void) {
+    const char* td = getenv("TMPDIR");
+    if (!td || !*td) td = "/tmp";
+    return el_string_from_cstr(td);
+}
+
+static inline int64_t el_os_pid(void) {
+    return (int64_t)getpid();
+}
+
+static inline void el_drain_fd_into(int fd, ElString* out, bool* open_flag) {
+    char buf[4096];
+    while (1) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            ElStrView chunk = { buf, (int64_t)n };
+            el_string_push(out, chunk);
+        } else if (n == 0) {
+            *open_flag = false;
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            *open_flag = false;
+            break;
+        }
+    }
+}
+
+static inline bool el_os_exec_capture_raw(
+    ElStrView cmd,
+    const ElString* argv_items,
+    size_t arg_count,
+    int64_t* out_code,
+    ElString* out_stdout,
+    ElString* out_stderr,
+    ElString* out_err
+) {
+    char stack_buf[512];
+    char* c = el_str_view_to_cpath(cmd, stack_buf, sizeof(stack_buf));
+    if (!c) {
+        *out_err = el_string_from_cstr("path contains null byte");
+        return false;
+    }
+    char** exec_argv = (char**)malloc(sizeof(char*) * (arg_count + 2));
+    if (!exec_argv) el_panic("out of memory");
+    exec_argv[0] = c;
+    for (size_t i = 0; i < arg_count; i++) {
+        exec_argv[i + 1] = argv_items[i].data ? argv_items[i].data : (char*)"";
+    }
+    exec_argv[arg_count + 1] = NULL;
+
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int exec_pipe[2] = { -1, -1 };
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
+        free(exec_argv);
+        if (c != stack_buf) free(c);
+        return false;
+    }
+    fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        *out_err = el_string_from_cstr(strerror(errno));
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        free(exec_argv);
+        if (c != stack_buf) free(c);
+        return false;
+    }
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        execvp(c, exec_argv);
+        int child_err = errno;
+        ssize_t ignored = write(exec_pipe[1], &child_err, sizeof(child_err));
+        (void)ignored;
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+    free(exec_argv);
+    if (c != stack_buf) free(c);
+
+    int exec_errno = 0;
+    ssize_t en = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+    close(exec_pipe[0]);
+    if (en == (ssize_t)sizeof(exec_errno)) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        *out_err = el_string_from_cstr(strerror(exec_errno));
+        return false;
+    }
+
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+    *out_stdout = el_string_from_cstr("");
+    *out_stderr = el_string_from_cstr("");
+    bool out_open = true;
+    bool err_open = true;
+    while (out_open || err_open) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int out_slot = -1;
+        int err_slot = -1;
+        if (out_open) {
+            out_slot = (int)nfds;
+            fds[nfds].fd = out_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_open) {
+            err_slot = (int)nfds;
+            fds[nfds].fd = err_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(fds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (out_slot >= 0 && (fds[out_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
+            el_drain_fd_into(out_pipe[0], out_stdout, &out_open);
+        }
+        if (err_slot >= 0 && (fds[err_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
+            el_drain_fd_into(err_pipe[0], out_stderr, &err_open);
+        }
+    }
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        el_string_drop(out_stdout);
+        el_string_drop(out_stderr);
+        *out_err = el_string_from_cstr(strerror(errno));
+        return false;
+    }
+    if (WIFEXITED(status)) {
+        *out_code = (int64_t)WEXITSTATUS(status);
+        return true;
+    }
+    if (WIFSIGNALED(status)) {
+        *out_code = (int64_t)(128 + WTERMSIG(status));
+        return true;
+    }
+    el_string_drop(out_stdout);
+    el_string_drop(out_stderr);
+    *out_err = el_string_from_cstr("process terminated abnormally");
+    return false;
+}
+
+static inline ElNil el_time_sleep_ms(int64_t ms) {
+    if (ms <= 0) return el_nil();
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    return el_nil();
 }
 
 #endif

@@ -8518,3 +8518,412 @@ pub fn main() -> Nil {
         "captures a non-clonable",
     );
 }
+
+
+#[test]
+fn stdlib_str_char_and_num_asan() {
+    let src = r#"
+pub fn main() -> Nil {
+  assert_eq(&str.to_upper("Hello, World!"), &"HELLO, WORLD!")
+  assert(str.contains("abcdef", "cde"))
+  assert(!str.contains("abcdef", "xyz"))
+  assert_eq(&str.replace("foo bar foo", "foo", "baz"), &"baz bar baz")
+  assert_eq(&str.replace("abc", "", "x"), &"abc")
+
+  let padded = "  \t hello \n "
+  assert(str.trim_start(padded) == "hello \n ")
+  assert(str.trim_end(padded) == "  \t hello")
+
+  let prefixed = "fn_main_test"
+  assert(str.strip_prefix(prefixed, "fn_") == "main_test")
+  assert(str.strip_prefix(prefixed, "nope") == "fn_main_test")
+  assert(str.strip_suffix(prefixed, "_test") == "fn_main")
+  assert(str.strip_suffix(prefixed, "nope") == "fn_main_test")
+
+  assert_eq(&str.repeat("ab", 3), &"ababab")
+  assert_eq(&str.repeat("ab", 0), &"")
+
+  let mut parts: Vec(String) = vec.new()
+  vec.push(mut parts, "a")
+  vec.push(mut parts, "b")
+  vec.push(mut parts, "c")
+  assert_eq(&str.join(&parts, "::"), &"a::b::c")
+  let empty_parts: Vec(String) = vec.new()
+  assert_eq(&str.join(&empty_parts, ","), &"")
+
+  let mut sb = str.with_capacity(32)
+  str.push(mut sb, "n=")
+  str.push_int(mut sb, -42)
+  str.push(mut sb, ",u=")
+  str.push_u64(mut sb, u64(99))
+  str.push(mut sb, ",f=")
+  str.push_float(mut sb, 2.5)
+  str.push_repeat(mut sb, '!', 3)
+  assert_eq(&sb, &"n=-42,u=99,f=2.5!!!")
+
+  assert(char.is_alpha('Z'))
+  assert(!char.is_alpha('5'))
+  assert(char.is_digit('7'))
+  assert(char.is_alnum('9') && char.is_alnum('q'))
+  assert(char.is_hex_digit('F') && !char.is_hex_digit('G'))
+  assert(char.is_whitespace('\t') && !char.is_whitespace('x'))
+  assert(char.is_upper('A') && char.is_lower('z'))
+  assert_eq(char.to_lower('Q'), 'q')
+  assert_eq(char.to_upper('m'), 'M')
+
+  assert_eq(int.min(10, -3), -3)
+  assert_eq(int.max(10, -3), 10)
+  assert_eq(int.abs(-42), 42)
+  assert_eq(int.abs(42), 42)
+  assert_eq(int.clamp(5, 0, 10), 5)
+  assert_eq(int.clamp(-5, 0, 10), 0)
+  assert_eq(int.clamp(99, 0, 10), 10)
+
+  assert_eq(int.parse_hex("0xff"), Ok(255))
+  assert_eq(int.parse_hex("1A2b"), Ok(6699))
+  assert_eq(int.parse_hex("-0X10"), Ok(-16))
+  assert(result.is_err(&int.parse_hex("")))
+  assert(result.is_err(&int.parse_hex("0x")))
+  assert(result.is_err(&int.parse_hex("zz")))
+
+  assert(float.min(1.5, 2.5) == 1.5)
+  assert(float.max(1.5, 2.5) == 2.5)
+  assert(float.abs(-3.25) == 3.25)
+  assert(float.clamp(12.0, 0.0, 5.0) == 5.0)
+
+  io.println("stdlib_str_char_num_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "stdlib_str_char_num.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "stdlib_str_char_num.elph");
+    assert_eq!(out, "stdlib_str_char_num_ok\n");
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let min = -9223372036854775807 - 1
+  let _ = int.abs(min)
+}
+"#,
+        "int_abs_min.elph",
+        "integer overflow",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = "hi "
+  let b = "there"
+  let _v = str.trim_start(a <> b)
+}
+"#,
+        "cannot create a view from a temporary",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "prefix_rest"
+  let v = str.strip_prefix(&s, "prefix_")
+  str.push(mut s, "!")
+  io.println(v)
+}
+"#,
+        "while it is borrowed by a view",
+    );
+}
+
+#[test]
+fn stdlib_vec_and_map_expansion_asan() {
+    let src = r#"
+type Pair { Pair(a: Int, b: String) }
+
+pub fn main() -> Nil {
+  let mut v: Vec(String) = vec.new()
+  let extra = ["x", "y"]
+  vec.extend_slice(mut v, &extra)
+  assert_eq(vec.len(&v), 2)
+
+  let mut v2: Vec(String) = vec.new()
+  vec.push(mut v2, "z")
+  vec.push(mut v2, "w")
+  vec.append(mut v, v2)
+  assert_eq(&str.join(&v, ","), &"x,y,z,w")
+
+  vec.reverse(mut v)
+  assert_eq(&str.join(&v, ","), &"w,z,y,x")
+
+  vec.insert(mut v, 1, "INS")
+  assert_eq(&str.join(&v, ","), &"w,INS,z,y,x")
+
+  let rem = vec.remove(mut v, 1)
+  assert_eq(&rem, &"INS")
+  assert_eq(&str.join(&v, ","), &"w,z,y,x")
+
+  let srem = vec.swap_remove(mut v, 0)
+  assert_eq(&srem, &"w")
+  assert_eq(&str.join(&v, ","), &"x,z,y")
+
+  vec.truncate(mut v, 2)
+  assert_eq(&str.join(&v, ","), &"x,z")
+
+  let p1 = Pair(a: 1, b: "one")
+  let p2 = Pair(a: 2, b: "two")
+  let p3 = Pair(a: 3, b: "three")
+  let mut ps: Vec(Pair) = vec.new()
+  vec.push(mut ps, p1)
+  vec.push(mut ps, p2)
+  let look1 = Pair(a: 2, b: "two")
+  assert(vec.contains(&ps, &look1))
+  assert(!vec.contains(&ps, &p3))
+
+  let mut m: Map(String, Int) = map.new()
+  map.set(mut m, "alpha", 10)
+  map.set(mut m, "beta", 20)
+  map.set(mut m, "gamma", 30)
+
+  let mut vals = map.values(&m)
+  vec.sort_by(mut vals, fn(x, y) { x - y })
+  assert_eq(vec.len(&vals), 3)
+  assert_eq(vals[0], 10)
+  assert_eq(vals[1], 20)
+  assert_eq(vals[2], 30)
+
+  let mut key_concat = ""
+  let mut sum = 0
+  map.each(&m, fn(k, val) {
+    sum = sum + val
+    str.push(mut key_concat, k)
+  })
+  assert_eq(sum, 60)
+  assert_eq(str.len(&key_concat), 14)
+
+  io.println("stdlib_vec_map_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "stdlib_vec_map.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "stdlib_vec_map.elph");
+    assert_eq!(out, "stdlib_vec_map_ok\n");
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut fs: Vec(Fn(Int) -> Int) = vec.new()
+  let f = Fn(x: Int) -> Int { x }
+  vec.push(mut fs, Fn(x: Int) -> Int { x })
+  let _ = vec.contains(&fs, &f)
+}
+"#,
+        "is not supported for type",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut a: Vec(Arena) = vec.new()
+  let mut b: Vec(Arena) = vec.new()
+  vec.push(mut a, arena.new())
+  vec.extend_slice(mut b, &a)
+}
+"#,
+        "Clone",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut m: Map(String, Arena) = map.new()
+  map.set(mut m, "a", arena.new())
+  let _vs = map.values(&m)
+}
+"#,
+        "Clone",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let mut v: Vec(Int) = vec.new()
+  vec.push(mut v, 1)
+  vec.extend_slice(mut v, &v)
+}
+"#,
+        "overlapping",
+    );
+}
+
+#[test]
+fn stdlib_path_fs_os_io_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = env::temp_dir().join(format!("elephant_path_fs_{}_{}", std::process::id(), id));
+    let _ = fs::remove_dir_all(&base);
+
+    let src = format!(
+        r#"
+pub fn main() -> Nil {{
+  assert(path.is_abs("/usr/bin"))
+  assert(!path.is_abs("foo/bar"))
+  assert_eq(&path.join("a/b", "c"), &"a/b/c")
+  assert_eq(&path.join("a/b/", "c"), &"a/b/c")
+  assert_eq(&path.join("a/b", "/etc"), &"/etc")
+
+  let p1 = "/a/b/file.elph"
+  assert(path.dirname(p1) == "/a/b")
+  assert(path.basename(p1) == "file.elph")
+  assert(path.stem(p1) == "file")
+  assert(path.ext(p1) == "elph")
+
+  let dotf = "/a/.gitignore"
+  assert(path.stem(dotf) == ".gitignore")
+  assert(path.ext(dotf) == "")
+
+  let just_name = "plain.txt"
+  assert(path.dirname(just_name) == "")
+  assert(path.basename(just_name) == "plain.txt")
+
+  assert_eq(&path.normalize("/a/b/../c/./d//"), &"/a/c/d")
+  assert_eq(&path.normalize("a/b/../../.."), &"..")
+  assert_eq(&path.normalize("./"), &".")
+
+  let root = "{base}"
+  let nested = path.join(root, "sub/dir")
+  assert(result.is_ok(&fs.mkdir_all(&nested)))
+  assert(fs.is_dir(&nested))
+  assert(!fs.is_file(&nested))
+
+  let fpath = path.join(&nested, "data.txt")
+  assert(result.is_ok(&fs.write_file(&fpath, "line1\n")))
+  assert(fs.is_file(&fpath))
+  assert(!fs.is_dir(&fpath))
+  assert(result.is_ok(&fs.append_file(&fpath, "line2\n")))
+  case fs.read_file(&fpath) {{
+    Ok(content) -> assert_eq(&content, &"line1\nline2\n")
+    Err(_) -> assert(False, "read appended file failed")
+  }}
+
+  let fpath2 = path.join(&nested, "renamed.txt")
+  assert(result.is_ok(&fs.rename(&fpath, &fpath2)))
+  assert(!fs.exists(&fpath))
+  assert(fs.is_file(&fpath2))
+
+  let canon = fs.canonicalize(&fpath2)
+  assert(result.is_ok(&canon))
+
+  assert(result.is_ok(&fs.remove(&fpath2)))
+  assert(!fs.exists(&fpath2))
+  assert(result.is_ok(&fs.remove_all(root)))
+  assert(!fs.exists(root))
+
+  let td = os.temp_dir()
+  assert(str.len(&td) > 0)
+  assert(os.pid() > 0)
+  assert(result.is_ok(&os.cwd()))
+  assert(option.is_some(&os.env_get("PATH")))
+  assert(option.is_none(&os.env_get("ELEPHANT_MISSING_ENV_VAR_999")))
+
+  let args = ["one", "two"]
+  case os.exec_capture("sh", &["-c", "echo out_ok; echo err_ok >&2; exit 3"]) {{
+    Ok(CmdOutput(status:, stdout:, stderr:)) -> {{
+      assert_eq(status, 3)
+      assert(str.trim(&stdout) == "out_ok")
+      assert(str.trim(&stderr) == "err_ok")
+    }}
+    Err(e) -> assert(False, &e)
+  }}
+  let no_args: Vec(String) = vec.new()
+  assert(result.is_err(&os.exec_capture("elephant_nonexistent_cmd_999", &no_args)))
+
+  time.sleep_ms(1)
+  io.eprint("")
+  io.println("stdlib_path_fs_os_ok")
+}}
+"#,
+        base = base.to_str().unwrap()
+    );
+    let c_src = elephant::compile_to_c(&src, "stdlib_path_fs_os.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "stdlib_path_fs_os.elph");
+    assert_eq!(out, "stdlib_path_fs_os_ok\n");
+    let _ = fs::remove_dir_all(&base);
+
+    let stdin_line_src = r#"
+pub fn main() -> Nil {
+  while let Some(line) = io.read_line() {
+    io.println("LINE:" <> line)
+  }
+}
+"#;
+    let c_line = elephant::compile_to_c(stdin_line_src, "stdin_line.elph").unwrap();
+    let tmp_dir = env::temp_dir().join(format!("elephant_stdin_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("main.c");
+    let bin_path = tmp_dir.join("prog");
+    fs::write(&c_path, &c_line).unwrap();
+    let st = Command::new("cc")
+        .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-variable", "-pthread"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut child = Command::new(&bin_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"first\r\nsecond\n").unwrap();
+    }
+    let line_out = child.wait_with_output().unwrap();
+    assert!(line_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&line_out.stdout),
+        "LINE:first\nLINE:second\n"
+    );
+
+    let stdin_all_src = r#"
+pub fn main() -> Nil {
+  case io.read_all_stdin() {
+    Ok(all) -> io.print("ALL:" <> all)
+    Err(e) -> assert(False, &e)
+  }
+}
+"#;
+    let c_all = elephant::compile_to_c(stdin_all_src, "stdin_all.elph").unwrap();
+    fs::write(&c_path, &c_all).unwrap();
+    let st2 = Command::new("cc")
+        .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-variable", "-pthread"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(st2.success());
+    let mut child2 = Command::new(&bin_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child2.stdin.as_mut().unwrap();
+        stdin.write_all(b"alpha\nbeta").unwrap();
+    }
+    let all_out = child2.wait_with_output().unwrap();
+    assert!(all_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&all_out.stdout), "ALL:alpha\nbeta");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = "dir/"
+  let b = "file.txt"
+  let _ = path.basename(a <> b)
+}
+"#,
+        "cannot create a view from a temporary",
+    );
+}
