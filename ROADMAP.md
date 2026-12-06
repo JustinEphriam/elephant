@@ -26,7 +26,7 @@ Follow-ups from previous session (completed):
 Ordered milestones to build a 100% standalone self-hosted Elephant compiler in Odin-style `.elph` packages:
 
 - [x] **Stage 0: Compile-time `embed_str` in the Rust compiler** — `embed_str("relative/path")` built-in resolving relative to the `.elph` source file, emitting static `unsigned char[]` C11 data (avoiding C11 string-literal limits), supporting `const` and `StrView` coercion, documented in `SPEC.md` with ASan tests.
-- [ ] **Stage 1: Front-end (`span`, `ast`, `lexer`, `parser`, `package`)** — tokenizer, AST, recursive-descent + Pratt parser, and Odin-style multi-file package loader; parses every file in `examples/` and `compiler/`.
+- [x] **Stage 1: Front-end (`span`, `ast`, `lexer`, `parser`, `package`)** — tokenizer, AST, recursive-descent + Pratt parser, and Odin-style multi-file package loader; parses every file in `examples/` and `compiler/`.
 - [ ] **Stage 2: Type system & typechecker (`types`, `typecheck`)** — unification inference, generics + inferred capabilities, destructuring, labeled/default args, view coercions, exhaustiveness, const eval, and `embed_str`; matches Rust `check` on valid and negative test cases.
 - [ ] **Stage 3: Borrow checker & monomorphizer (`borrowcheck`, `mono`)** — ownership/move states, aliasing, frozen `case &x`, view provenance, loop definite-reassignment, drop flags/schedules, and reachable monomorphization.
 - [ ] **Stage 4: C11 codegen & CLI (`codegen_c`, `main`)** — embeds `runtime/elephant_rt.h` via `embed_str`, emits strict ISO C11, and wires `check`, `build`, `run`, `test`, `--checked`/`--release`, and `--asan`.
