@@ -1,0 +1,602 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type CapKey {
+  CapKey(fn_name: String, param_name: String)
+}
+
+pub type DepthBinding {
+  DepthBinding(depth: Int, info: BindingInfo)
+}
+
+pub type TypeSpanCheck {
+  TypeSpanCheck(ty: types.Type, span: span.Span)
+}
+
+pub type TypeSpanMsgCheck {
+  TypeSpanMsgCheck(ty: types.Type, span: span.Span, msg: String)
+}
+
+pub type IntLitCheck {
+  IntLitCheck(ty: types.Type, val: ast.SignedInt, span: span.Span)
+}
+
+pub type PendingCall {
+  PendingCall(callee: String, inst: Vec(types.Type), span: span.Span)
+}
+
+pub type SpawnFrame {
+  SpawnFrame(
+    base_scope_depth: Int,
+    enclosing_thread_scope_depth: Option(Int),
+    captures: Vec(types.TypedSpawnCapture),
+    captured_map: Map(Int, BindingInfo),
+  )
+}
+
+pub type ClosureFrame {
+  ClosureFrame(
+    base_scope_depth: Int,
+    allow_once_move: Bool,
+    mutated_names: Map(String, Nil),
+    moved_names: Map(String, Nil),
+    captures: Vec(types.TypedClosureCapture),
+    captured_map: Map(Int, BindingInfo),
+  )
+}
+
+pub type OwnedClosureFrame {
+  OwnedClosureFrame(
+    base_scope_depth: Int,
+    captures: Vec(types.TypedOwnedClosureCapture),
+    captured_map: Map(Int, BindingInfo),
+  )
+}
+
+pub type Checker {
+  Checker(
+    env: types.TypeEnv,
+    fns: Map(String, FnSig),
+    consts: Map(String, ConstEntry),
+    unifier: Unifier,
+    next_var_id: Int,
+    scopes: Vec(Map(String, BindingInfo)),
+    current_ret_type: types.Type,
+    copy_checks: Vec(TypeSpanMsgCheck),
+    map_key_checks: Vec(TypeSpanCheck),
+    eq_checks: Vec(TypeSpanCheck),
+    clone_checks: Vec(TypeSpanCheck),
+    current_fn: String,
+    cap_reqs: Map(CapKey, Vec(CapReq)),
+    pending_calls: Vec(PendingCall),
+    call_edges: Vec(CallEdge),
+    chan_elem_checks: Vec(TypeSpanCheck),
+    mutex_elem_checks: Vec(TypeSpanCheck),
+    arena_elem_checks: Vec(TypeSpanCheck),
+    scope_escape_checks: Vec(TypeSpanMsgCheck),
+    no_view_checks: Vec(TypeSpanMsgCheck),
+    int_lit_checks: Vec(IntLitCheck),
+    int_op_checks: Vec(TypeSpanMsgCheck),
+    num_op_checks: Vec(TypeSpanMsgCheck),
+    neg_checks: Vec(TypeSpanCheck),
+    num_cast_checks: Vec(TypeSpanCheck),
+    loop_depth: Int,
+    in_defer: Bool,
+    thread_scope_depth: Option(Int),
+    spawn_frames: Vec(SpawnFrame),
+    closure_frames: Vec(ClosureFrame),
+    owned_closure_frames: Vec(OwnedClosureFrame),
+    non_clonable_fn_vars: Map(Int, Nil),
+    allow_once_closure_move: Bool,
+    str_lit_vars: Map(Int, Nil),
+  )
+}
+
+pub fn checker_new(
+  env: types.TypeEnv,
+  fns: Map(String, FnSig),
+  consts: Map(String, ConstEntry),
+) -> Checker {
+  Checker(
+    env,
+    fns,
+    consts,
+    unifier_new(),
+    1,
+    vec.new(),
+    types.TyNil,
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    "",
+    map.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    0,
+    False,
+    None,
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    map.new(),
+    False,
+    map.new(),
+  )
+}
+
+pub fn fresh_var_id(c: mut Checker) -> types.VarId {
+  let id = types.VarId(c.next_var_id)
+  c.next_var_id += 1
+  id
+}
+
+pub fn push_scope(c: mut Checker) -> Nil {
+  vec.push(mut c.scopes, map.new())
+}
+
+pub fn pop_scope(c: mut Checker) -> Nil {
+  let _ = vec.pop(mut c.scopes)
+}
+
+pub fn pop_scope_bindings(c: mut Checker) -> Map(String, BindingInfo) {
+  case vec.pop(mut c.scopes) {
+    Some(m) -> m
+    None -> map.new()
+  }
+}
+
+pub fn insert_binding(c: mut Checker, name: String, info: BindingInfo) -> Nil {
+  let n = vec.len(&c.scopes)
+  if n > 0 {
+    map.set(mut c.scopes[n - 1], name, info)
+  }
+}
+
+pub fn lookup_binding_with_depth(c: &Checker, name: &String) -> Option(DepthBinding) {
+  let n = vec.len(&c.scopes)
+  let mut idx = n - 1
+  while idx >= 0 {
+    case map.get_clone(&c.scopes[idx], name) {
+      Some(info) -> return Some(DepthBinding(idx, info))
+      None -> {}
+    }
+    idx -= 1
+  }
+  None
+}
+
+pub fn lookup_or_capture_binding(
+  c: mut Checker,
+  name: &String,
+  sp: span.Span,
+) -> Option(BindingInfo) {
+  let DepthBinding(init_depth, init_info) = case lookup_binding_with_depth(&c, name) {
+    Some(db) -> db
+    None -> return None
+  }
+  if vec.is_empty(&c.spawn_frames)
+    && vec.is_empty(&c.closure_frames)
+    && vec.is_empty(&c.owned_closure_frames)
+  {
+    return Some(init_info)
+  }
+  let mut cur_info = init_info
+  let mut cur_origin_depth = init_depth
+  let mut si = 0
+  let mut ci = 0
+  let mut oi = 0
+  let n_spawn = vec.len(&c.spawn_frames)
+  let n_closure = vec.len(&c.closure_frames)
+  let n_owned = vec.len(&c.owned_closure_frames)
+
+  while True {
+    let mut next_kind = -1
+    let mut next_depth = 9223372036854775807
+    if si < n_spawn {
+      next_kind = 0
+      next_depth = c.spawn_frames[si].base_scope_depth
+    }
+    if ci < n_closure {
+      if c.closure_frames[ci].base_scope_depth < next_depth {
+        next_kind = 1
+        next_depth = c.closure_frames[ci].base_scope_depth
+      }
+    }
+    if oi < n_owned {
+      if c.owned_closure_frames[oi].base_scope_depth < next_depth {
+        next_kind = 2
+      }
+    }
+    if next_kind < 0 {
+      break
+    } else if next_kind == 0 {
+      let base_depth = c.spawn_frames[si].base_scope_depth
+      if cur_origin_depth >= base_depth {
+        si += 1
+        continue
+      }
+      case map.get_clone(&c.spawn_frames[si].captured_map, &cur_info.id.id) {
+        Some(existing) -> {
+          cur_info = existing
+          cur_origin_depth = base_depth
+          si += 1
+          continue
+        }
+        None -> {}
+      }
+      let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
+      let is_cp = types.is_copy(&c.env, &resolved_ty)
+      let can_ref = case c.spawn_frames[si].enclosing_thread_scope_depth {
+        Some(tsd) -> cur_origin_depth < tsd
+        None -> False
+      }
+      let cap_mode = if is_cp {
+        types.CapCopy
+      } else if can_ref {
+        types.CapRef
+      } else {
+        types.CapMove
+      }
+      let inner_mode = if is_cp {
+        ast.ModeOwned
+      } else if can_ref {
+        ast.ModeRef
+      } else {
+        ast.ModeOwned
+      }
+      let inner_id = fresh_var_id(mut c)
+      let cap = types.TypedSpawnCapture(
+        cur_info.id,
+        inner_id,
+        clone(name),
+        clone(&cur_info.ty),
+        cur_info.mode,
+        cap_mode,
+        sp,
+      )
+      let inner_info = BindingInfo(
+        inner_id,
+        clone(&cur_info.ty),
+        inner_mode,
+        cap_mode == types.CapMove && cur_info.mutable,
+      )
+      if map.has(&c.str_lit_vars, &cur_info.id.id) {
+        map.set(mut c.str_lit_vars, inner_id.id, Nil)
+      }
+      vec.push(mut c.spawn_frames[si].captures, cap)
+      map.set(mut c.spawn_frames[si].captured_map, cur_info.id.id, clone(&inner_info))
+      cur_info = inner_info
+      cur_origin_depth = base_depth
+      si += 1
+    } else if next_kind == 1 {
+      let base_depth = c.closure_frames[ci].base_scope_depth
+      if cur_origin_depth >= base_depth {
+        ci += 1
+        continue
+      }
+      case map.get_clone(&c.closure_frames[ci].captured_map, &cur_info.id.id) {
+        Some(existing) -> {
+          cur_info = existing
+          cur_origin_depth = base_depth
+          ci += 1
+          continue
+        }
+        None -> {}
+      }
+      let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
+      let can_move = c.closure_frames[ci].allow_once_move
+        && cur_info.mode == ast.ModeOwned
+        && !types.is_copy(&c.env, &resolved_ty)
+        && !types.is_second_class(&resolved_ty)
+        && map.has(&c.closure_frames[ci].moved_names, name)
+      let is_mut = types.is_fn(&resolved_ty)
+        || map.has(&c.closure_frames[ci].mutated_names, name)
+      let cap_mode = if can_move {
+        types.ClCapMove
+      } else if is_mut {
+        types.ClCapMut
+      } else {
+        types.ClCapRef
+      }
+      let inner_mode = if can_move {
+        ast.ModeOwned
+      } else if is_mut {
+        ast.ModeMut
+      } else {
+        ast.ModeRef
+      }
+      let inner_id = fresh_var_id(mut c)
+      let cap = types.TypedClosureCapture(
+        cur_info.id,
+        inner_id,
+        clone(name),
+        clone(&cur_info.ty),
+        cur_info.mode,
+        cap_mode,
+        sp,
+      )
+      let inner_info = BindingInfo(
+        inner_id,
+        clone(&cur_info.ty),
+        inner_mode,
+        cap_mode == types.ClCapMut || (cap_mode == types.ClCapMove && cur_info.mutable),
+      )
+      if map.has(&c.str_lit_vars, &cur_info.id.id) {
+        map.set(mut c.str_lit_vars, inner_id.id, Nil)
+      }
+      vec.push(mut c.closure_frames[ci].captures, cap)
+      map.set(mut c.closure_frames[ci].captured_map, cur_info.id.id, clone(&inner_info))
+      cur_info = inner_info
+      cur_origin_depth = base_depth
+      ci += 1
+    } else {
+      let base_depth = c.owned_closure_frames[oi].base_scope_depth
+      if cur_origin_depth >= base_depth {
+        oi += 1
+        continue
+      }
+      case map.get_clone(&c.owned_closure_frames[oi].captured_map, &cur_info.id.id) {
+        Some(existing) -> {
+          cur_info = existing
+          cur_origin_depth = base_depth
+          oi += 1
+          continue
+        }
+        None -> {}
+      }
+      let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
+      let is_cp = types.is_copy(&c.env, &resolved_ty)
+      let cap_mode = if is_cp { types.CapCopy } else { types.CapMove }
+      let inner_mode = if cur_info.mutable { ast.ModeMut } else { ast.ModeRef }
+      let inner_id = fresh_var_id(mut c)
+      let cap = types.TypedOwnedClosureCapture(
+        cur_info.id,
+        inner_id,
+        clone(name),
+        clone(&cur_info.ty),
+        cur_info.mode,
+        cap_mode,
+        cur_info.mutable,
+        sp,
+      )
+      let inner_info = BindingInfo(
+        inner_id,
+        clone(&cur_info.ty),
+        inner_mode,
+        cur_info.mutable,
+      )
+      if map.has(&c.str_lit_vars, &cur_info.id.id) {
+        map.set(mut c.str_lit_vars, inner_id.id, Nil)
+      }
+      vec.push(mut c.owned_closure_frames[oi].captures, cap)
+      map.set(mut c.owned_closure_frames[oi].captured_map, cur_info.id.id, clone(&inner_info))
+      cur_info = inner_info
+      cur_origin_depth = base_depth
+      oi += 1
+    }
+  }
+  Some(cur_info)
+}
+
+pub fn cannot_infer_diag(
+  c: &Checker,
+  msg: StrView,
+  resolved: &types.Type,
+  sp: span.Span,
+  help: StrView,
+) -> span.Diagnostic {
+  let mut diag = span.diag_new(msg, sp)
+  case first_unresolved_var(resolved) {
+    Some(vid) -> {
+      case map.get_clone(&c.unifier.var_origins, &vid) {
+        Some(origin) -> {
+          if origin.span != sp {
+            diag = span.diag_with_note(diag, &origin.desc, origin.span)
+          }
+        }
+        None -> {}
+      }
+    }
+    None -> {}
+  }
+  span.diag_with_help(diag, help)
+}
+
+pub fn suggest_var(c: &Checker, name: StrView) -> Option(String) {
+  let mut cands: Vec(String) = vec.new()
+  for sc in &c.scopes {
+    let ks = map.keys(sc)
+    for k in ks {
+      vec.push(mut cands, k)
+    }
+  }
+  let cks = map.keys(&c.consts)
+  for ck in cks {
+    vec.push(mut cands, ck)
+  }
+  span.suggest_closest(name, &cands)
+}
+
+pub fn suggest_fn(c: &Checker, name: StrView) -> Option(String) {
+  let mut cands = map.keys(&c.fns)
+  vec.push(mut cands, "assert")
+  vec.push(mut cands, "assert_eq")
+  vec.push(mut cands, "assert_ne")
+  vec.push(mut cands, "int")
+  vec.push(mut cands, "float")
+  vec.push(mut cands, "i8")
+  vec.push(mut cands, "i16")
+  vec.push(mut cands, "i32")
+  vec.push(mut cands, "u8")
+  vec.push(mut cands, "u16")
+  vec.push(mut cands, "u32")
+  vec.push(mut cands, "u64")
+  vec.push(mut cands, "f32")
+  vec.push(mut cands, "bit.and")
+  vec.push(mut cands, "bit.or")
+  vec.push(mut cands, "bit.xor")
+  vec.push(mut cands, "bit.not")
+  vec.push(mut cands, "bit.shl")
+  vec.push(mut cands, "bit.shr")
+  vec.push(mut cands, "arr.as_slice")
+  vec.push(mut cands, "arr.slice")
+  span.suggest_closest(name, &cands)
+}
+
+fn push_cap_req_unique(reqs: mut Vec(CapReq), req: CapReq) -> Bool {
+  for r in &reqs {
+    if r.cap == req.cap {
+      return False
+    }
+  }
+  vec.push(mut reqs, req)
+  True
+}
+
+pub fn note_cap_reqs(
+  c: mut Checker,
+  ty: &types.Type,
+  cap: Cap,
+  sp: span.Span,
+  reason: StrView,
+) -> Nil {
+  let mut params: Vec(String) = vec.new()
+  collect_params(ty, mut params)
+  for p in params {
+    let key = CapKey(clone(&c.current_fn), p)
+    let mut reqs = case map.get_clone(&c.cap_reqs, &key) {
+      Some(existing) -> existing
+      None -> vec.new()
+    }
+    let added = push_cap_req_unique(
+      mut reqs,
+      CapReq(cap, sp, str.to_string(reason), None, vec.new()),
+    )
+    if added {
+      map.set(mut c.cap_reqs, key, reqs)
+    }
+  }
+}
+
+pub fn cap_holds(env: &types.TypeEnv, ty: &types.Type, cap: Cap) -> Bool {
+  case cap {
+    CapEq -> types.is_eq_type_allowing_params(env, ty)
+    CapHash -> types.is_hashable_type_allowing_params(env, ty)
+    CapClone -> !types.contains_thread(env, ty) && !types.contains_arena(env, ty)
+  }
+}
+
+pub fn check_capabilities(c: mut Checker) -> Result(Nil, span.Diagnostic) {
+  let edges = clone(&c.call_edges)
+  while True {
+    let mut changed = False
+    for edge in &edges {
+      let sig = case map.get_clone(&c.fns, &edge.callee) {
+        Some(s) -> s
+        None -> continue
+      }
+      let n_tp = vec.len(&sig.type_params)
+      let n_inst = vec.len(&edge.inst)
+      for idx in 0..<n_tp {
+        if idx >= n_inst {
+          break
+        }
+        let key = CapKey(clone(&edge.callee), clone(&sig.type_params[idx]))
+        let reqs = case map.get_clone(&c.cap_reqs, &key) {
+          Some(r) -> r
+          None -> continue
+        }
+        let mut inst_params: Vec(String) = vec.new()
+        collect_params(&edge.inst[idx], mut inst_params)
+        for req in &reqs {
+          for p in &inst_params {
+            let caller_key = CapKey(clone(&edge.caller), clone(p))
+            let mut caller_reqs = case map.get_clone(&c.cap_reqs, &caller_key) {
+              Some(existing) -> existing
+              None -> vec.new()
+            }
+            let mut has_cap = False
+            for existing_req in &caller_reqs {
+              if existing_req.cap == req.cap {
+                has_cap = True
+                break
+              }
+            }
+            if !has_cap {
+              let mut hops: Vec(CapHop) = vec.with_capacity(1 + vec.len(&req.hops))
+              vec.push(mut hops, CapHop(clone(&edge.callee), edge.span))
+              for h in &req.hops {
+                vec.push(mut hops, clone(h))
+              }
+              vec.push(
+                mut caller_reqs,
+                CapReq(req.cap, req.span, clone(&req.reason), Some(clone(&edge.callee)), hops),
+              )
+              map.set(mut c.cap_reqs, caller_key, caller_reqs)
+              changed = True
+            }
+          }
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+  }
+  for edge in &edges {
+    let sig = case map.get_clone(&c.fns, &edge.callee) {
+      Some(s) -> s
+      None -> continue
+    }
+    let n_tp = vec.len(&sig.type_params)
+    let n_inst = vec.len(&edge.inst)
+    for idx in 0..<n_tp {
+      if idx >= n_inst {
+        break
+      }
+      let pname = clone(&sig.type_params[idx])
+      let key = CapKey(clone(&edge.callee), clone(&pname))
+      let reqs = case map.get_clone(&c.cap_reqs, &key) {
+        Some(r) -> r
+        None -> continue
+      }
+      for req in &reqs {
+        if !cap_holds(&c.env, &edge.inst[idx], req.cap) {
+          let via = case &req.via {
+            Some(v) -> " (via `{v}`)"
+            None -> ""
+          }
+          let inst_s = types.type_display(&edge.inst[idx])
+          let adj = cap_adjective(req.cap)
+          let mut diag = span.diag_new(
+            "`{inst_s}` is not {adj}; required by `{edge.callee}` for type parameter `{pname}` because of {req.reason}{via}",
+            edge.span,
+          )
+          for h in &req.hops {
+            diag = span.diag_with_note(
+              diag,
+              "propagated through call to `{h.name}` here",
+              h.span,
+            )
+          }
+          diag = span.diag_with_note(diag, "capability required here", req.span)
+          diag = span.diag_with_help(diag, &cap_help(&edge.inst[idx], req.cap))
+          return Err(diag)
+        }
+      }
+    }
+  }
+  Ok(Nil)
+}

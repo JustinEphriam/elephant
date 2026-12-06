@@ -1,0 +1,317 @@
+import "../span"
+import "../ast"
+import "../types"
+import "../parser"
+
+fn make_test_checker() -> Checker {
+  let env = types.type_env_new()
+  let mut fns: Map(String, FnSig) = map.new()
+  register_builtins(mut fns)
+  let consts: Map(String, ConstEntry) = map.new()
+  checker_new(env, fns, consts)
+}
+
+test "scopes and nested capture resolution across closure spawn and owned fn" {
+  let mut c = make_test_checker()
+  push_scope(mut c)
+  let sp = span.Span(1, 4)
+
+  let id_s = fresh_var_id(mut c)
+  let id_n = fresh_var_id(mut c)
+  let id_mv = fresh_var_id(mut c)
+  map.set(mut c.str_lit_vars, id_s.id, Nil)
+  insert_binding(mut c, "s", BindingInfo(id_s, types.TyString, ast.ModeOwned, True))
+  insert_binding(mut c, "n", BindingInfo(id_n, types.TyInt, ast.ModeOwned, False))
+  insert_binding(mut c, "mv", BindingInfo(id_mv, types.TyString, ast.ModeOwned, False))
+
+  let mut moved: Map(String, Nil) = map.new()
+  map.set(mut moved, "mv", Nil)
+  let mut mutated: Map(String, Nil) = map.new()
+  map.set(mut mutated, "s", Nil)
+
+  vec.push(mut c.closure_frames, ClosureFrame(1, True, mutated, moved, vec.new(), map.new()))
+  push_scope(mut c)
+
+  case lookup_or_capture_binding(mut c, &"s", sp) {
+    Some(bi) -> {
+      assert_eq(bi.mode, ast.ModeMut)
+      assert(bi.mutable)
+      assert(map.has(&c.str_lit_vars, &bi.id.id))
+    }
+    None -> assert(False, "expected s")
+  }
+  case lookup_or_capture_binding(mut c, &"mv", sp) {
+    Some(bi) -> assert_eq(bi.mode, ast.ModeOwned)
+    None -> assert(False, "expected mv")
+  }
+  case lookup_or_capture_binding(mut c, &"n", sp) {
+    Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
+    None -> assert(False, "expected n")
+  }
+
+  vec.push(mut c.spawn_frames, SpawnFrame(2, Some(2), vec.new(), map.new()))
+  push_scope(mut c)
+  case lookup_or_capture_binding(mut c, &"s", sp) {
+    Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
+    None -> assert(False, "expected spawn s")
+  }
+  case lookup_or_capture_binding(mut c, &"n", sp) {
+    Some(bi) -> assert_eq(bi.mode, ast.ModeOwned)
+    None -> assert(False, "expected spawn n")
+  }
+  pop_scope(mut c)
+  let sf = case vec.pop(mut c.spawn_frames) {
+    Some(x) -> x
+    None -> {
+      assert(False, "expected spawn frame")
+      SpawnFrame(0, None, vec.new(), map.new())
+    }
+  }
+  assert_eq(vec.len(&sf.captures), 2)
+  assert_eq(sf.captures[0].capture_mode, types.CapRef)
+  assert_eq(sf.captures[1].capture_mode, types.CapCopy)
+
+  vec.push(mut c.owned_closure_frames, OwnedClosureFrame(2, vec.new(), map.new()))
+  push_scope(mut c)
+  case lookup_or_capture_binding(mut c, &"s", sp) {
+    Some(bi) -> {
+      assert_eq(bi.mode, ast.ModeMut)
+      assert(bi.mutable)
+    }
+    None -> assert(False, "expected owned fn s")
+  }
+  case lookup_or_capture_binding(mut c, &"n", sp) {
+    Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
+    None -> assert(False, "expected owned fn n")
+  }
+  pop_scope(mut c)
+  let ocf = case vec.pop(mut c.owned_closure_frames) {
+    Some(x) -> x
+    None -> {
+      assert(False, "expected owned closure frame")
+      OwnedClosureFrame(0, vec.new(), map.new())
+    }
+  }
+  assert_eq(vec.len(&ocf.captures), 2)
+  assert_eq(ocf.captures[0].capture_mode, types.CapMove)
+  assert_eq(ocf.captures[1].capture_mode, types.CapCopy)
+
+  let _ = pop_scope_bindings(mut c)
+  let cf = case vec.pop(mut c.closure_frames) {
+    Some(x) -> x
+    None -> {
+      assert(False, "expected closure frame")
+      ClosureFrame(0, False, map.new(), map.new(), vec.new(), map.new())
+    }
+  }
+  assert_eq(vec.len(&cf.captures), 3)
+  assert_eq(cf.captures[0].capture_mode, types.ClCapMut)
+  assert_eq(cf.captures[1].capture_mode, types.ClCapMove)
+  assert_eq(cf.captures[2].capture_mode, types.ClCapRef)
+
+  assert_eq(suggest_fn(&c, "assrt_eq"), Some("assert_eq"))
+  pop_scope(mut c)
+}
+
+test "capability propagation fixpoint across generic calls" {
+  let mut env = types.type_env_new()
+  let mut fns: Map(String, FnSig) = map.new()
+  register_builtins(mut fns)
+  let mut tp_a: Vec(String) = vec.new()
+  vec.push(mut tp_a, "a")
+  map.set(
+    mut fns,
+    "f",
+    FnSig(clone(&tp_a), vec.new(), vec.new(), vec.new(), types.TyNil, None, None),
+  )
+  map.set(
+    mut fns,
+    "g",
+    FnSig(tp_a, vec.new(), vec.new(), vec.new(), types.TyNil, None, None),
+  )
+
+  let mut c = checker_new(env, fns, map.new())
+  c.current_fn = "g"
+  note_cap_reqs(mut c, &types.TyParam("a"), CapHash, span.Span(10, 20), "use as `Map` key")
+
+  let mut inst_a: Vec(types.Type) = vec.new()
+  vec.push(mut inst_a, types.TyParam("a"))
+  vec.push(mut c.call_edges, CallEdge("f", "g", inst_a, span.Span(30, 35)))
+
+  let mut inst_float: Vec(types.Type) = vec.new()
+  vec.push(mut inst_float, types.TyFloat)
+  vec.push(mut c.call_edges, CallEdge("main", "f", inst_float, span.Span(50, 55)))
+
+  case check_capabilities(mut c) {
+    Ok(_) -> assert(False, "expected hashability error for Float")
+    Err(d) -> {
+      assert(str.contains(&d.message, "not hashable"))
+      assert(str.contains(&d.message, "via `g`"))
+      assert_eq(vec.len(&d.notes), 2)
+      assert(str.contains(&d.helps[0], "floating-point"))
+    }
+  }
+
+  let mut c_ok = make_test_checker()
+  let mut tp_a2: Vec(String) = vec.new()
+  vec.push(mut tp_a2, "a")
+  map.set(
+    mut c_ok.fns,
+    "g",
+    FnSig(tp_a2, vec.new(), vec.new(), vec.new(), types.TyNil, None, None),
+  )
+  c_ok.current_fn = "g"
+  note_cap_reqs(mut c_ok, &types.TyParam("a"), CapHash, span.Span(1, 2), "use as `Map` key")
+  let mut inst_int: Vec(types.Type) = vec.new()
+  vec.push(mut inst_int, types.TyInt)
+  vec.push(mut c_ok.call_edges, CallEdge("main", "g", inst_int, span.Span(3, 4)))
+  assert(result.is_ok(&check_capabilities(mut c_ok)))
+}
+
+test "chan of thread validation and ast move mutation analysis" {
+  let env = types.type_env_new()
+  let mut opt_t_args: Vec(types.Type) = vec.new()
+  vec.push(mut opt_t_args, types.TyThread(box.new(types.TyInt)))
+  let bad_chan = types.TyChan(box.new(types.TyAdt("Option", opt_t_args)))
+  case check_no_chan_of_thread(&bad_chan, &env, span.Span(0, 5)) {
+    Ok(_) -> assert(False, "expected Chan(Option(Thread)) error")
+    Err(d) -> assert(str.contains(&d.message, "`Chan` cannot hold"))
+  }
+  let bad_mutex = types.TyMutex(box.new(types.TyVec(box.new(types.TyThread(box.new(types.TyInt))))))
+  assert(result.is_err(&check_no_chan_of_thread(&bad_mutex, &env, span.Span(0, 5))))
+  assert(result.is_ok(&check_no_chan_of_thread(&types.TyChan(box.new(types.TyVec(box.new(types.TyInt)))), &env, span.Span(0, 5))))
+
+  let src = "fn demo() -> Nil {{\n  let mut loc = 1\n  loc = 2\n  outer_mut = outer_mut + 1\n  mutate_me(mut m_call)\n  assert_eq(a_ref, 1)\n  take_val(moved_v)\n  case &opt_ref {{\n    Some(local_s) -> take_val(local_s)\n    None -> {{}}\n  }}\n  Nil\n}}\n"
+  let m = case parser.parse_source(src) {
+    Ok(parsed) -> parsed
+    Err(d) -> {
+      assert(False, "parse failed: {d.message}")
+      ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new())
+    }
+  }
+  let empty: Map(String, Nil) = map.new()
+  let mut moved_vars: Map(String, Nil) = map.new()
+  collect_moved_vars_in_block(&m.functions[0].body, &empty, True, mut moved_vars)
+  assert(map.has(&moved_vars, &"moved_v"))
+  assert(!map.has(&moved_vars, &"a_ref"))
+  assert(!map.has(&moved_vars, &"opt_ref"))
+  assert(!map.has(&moved_vars, &"local_s"))
+
+  let mut mutated_vars: Map(String, Nil) = map.new()
+  collect_mutated_vars_in_block(&m.functions[0].body, &empty, mut mutated_vars)
+  assert(map.has(&mutated_vars, &"outer_mut"))
+  assert(map.has(&mutated_vars, &"m_call"))
+  assert(!map.has(&mutated_vars, &"loc"))
+}
+
+test "resolve passes divergence discardable bool and pattern helpers" {
+  let mut c = make_test_checker()
+  let sp = span.Span(1, 5)
+  let tv = unifier_fresh_var_with_origin(mut c.unifier, "inferred from call", span.Span(0, 1))
+  let mut bad_stmts: Vec(types.TypedStmt) = vec.new()
+  vec.push(
+    mut bad_stmts,
+    types.TsLet(types.VarId(1), "x", False, clone(&tv), types.TypedExpr(types.TekNil, types.TyNil, sp), sp),
+  )
+  let bad_blk = types.TypedBlock(bad_stmts, None, types.TyNil, sp)
+  case resolve_block(mut c, bad_blk) {
+    Ok(_) -> assert(False, "expected cannot infer error")
+    Err(d) -> {
+      assert(str.contains(&d.message, "cannot infer"))
+      assert_eq(vec.len(&d.notes), 1)
+    }
+  }
+
+  let vid = types.VarId(4)
+  let mut fv_stmts: Vec(types.TypedStmt) = vec.new()
+  vec.push(
+    mut fv_stmts,
+    types.TsExpr(types.TypedExpr(types.TekVar(vid, "item", ast.ModeRef), types.TyInt, sp)),
+  )
+  let mut fv_top: Vec(types.TypedStmt) = vec.new()
+  vec.push(
+    mut fv_top,
+    types.TsForVec(
+      vid,
+      "item",
+      ast.ModeRef,
+      types.TyInt,
+      types.TypedExpr(types.TekNil, types.TyNil, sp),
+      True,
+      types.ForVec,
+      None,
+      types.TypedBlock(fv_stmts, None, types.TyNil, sp),
+      sp,
+    ),
+  )
+  case resolve_block(mut c, types.TypedBlock(fv_top, None, types.TyNil, sp)) {
+    Err(d) -> assert(False, "unexpected resolve error: {d.message}")
+    Ok(rb) -> {
+      case &rb.stmts[0] {
+        types.TsForVec(_, _, mode, _, _, _, _, _, inner_b, _) -> {
+          assert_eq(mode, ast.ModeOwned)
+          case &inner_b.stmts[0] {
+            types.TsExpr(e) -> {
+              case &e.kind {
+                types.TekVar(_, _, inner_mode) -> assert_eq(inner_mode, ast.ModeOwned)
+                _ -> assert(False, "expected TekVar")
+              }
+            }
+            _ -> assert(False, "expected TsExpr")
+          }
+        }
+        _ -> assert(False, "expected TsForVec")
+      }
+    }
+  }
+
+  let mut div_stmts: Vec(types.TypedStmt) = vec.new()
+  vec.push(mut div_stmts, types.TsExpr(types.TypedExpr(types.TekReturn(None), types.TyNever, sp)))
+  let div_blk = types.TypedBlock(div_stmts, None, types.TyNever, sp)
+  assert(typed_block_diverges(&div_blk))
+
+  let call_bool = types.TypedExpr(
+    types.TekCall(types.CalleeBuiltin(types.BfVecIsEmpty, vec.new()), vec.new()),
+    types.TyBool,
+    sp,
+  )
+  let disc_blk = types.TypedBlock(vec.new(), Some(box.new(call_bool)), types.TyBool, sp)
+  assert(is_discardable_bool_expr(mut c, &types.TypedExpr(types.TekBlock(clone(&disc_blk)), types.TyBool, sp)))
+  let coerced = coerce_discardable_bool_block_to_nil(mut c, disc_blk)
+  assert_eq(coerced.ty, types.TyNil)
+  assert_eq(vec.len(&coerced.stmts), 1)
+  assert(option.is_none(&coerced.tail))
+
+  let mut cov = BoolCoverage(False, False)
+  let mut or_alts: Vec(types.TypedPattern) = vec.new()
+  vec.push(mut or_alts, types.TypedPattern(types.TpkBool(True), types.TyBool, sp))
+  vec.push(mut or_alts, types.TypedPattern(types.TpkBool(False), types.TyBool, sp))
+  mark_covered_bool(&types.TypedPattern(types.TpkOr(or_alts), types.TyBool, sp), mut cov)
+  assert(cov.seen_true && cov.seen_false)
+  assert(has_nil_pattern(&types.TypedPattern(types.TpkNil, types.TyNil, sp)))
+
+  let mut opt_int_args: Vec(types.Type) = vec.new()
+  vec.push(mut opt_int_args, types.TyInt)
+  let opt_int = types.TyAdt("Option", clone(&opt_int_args))
+  let mut some_sub: Vec(types.TypedPattern) = vec.new()
+  vec.push(mut some_sub, types.TypedPattern(types.TpkVar(types.VarId(9), "v", ast.ModeOwned), types.TyInt, sp))
+  let some_pat = types.TypedPattern(
+    types.TpkConstructor("Option", opt_int_args, 0, "Some", some_sub, False),
+    clone(&opt_int),
+    sp,
+  )
+  assert(!is_irrefutable_pattern(&some_pat, &c.env))
+  let mut adt_cov: Vec(Bool) = vec.new()
+  vec.push(mut adt_cov, False)
+  vec.push(mut adt_cov, False)
+  mark_covered_adt(&some_pat, &c.env, mut adt_cov)
+  assert(adt_cov[0] && !adt_cov[1])
+  assert_eq(
+    classify_auto_borrow(&types.TypedExpr(types.TekVar(vid, "v", ast.ModeOwned), types.TyInt, sp)),
+    types.PassBorrowRef,
+  )
+  assert_eq(
+    classify_auto_borrow(&types.TypedExpr(types.TekNil, types.TyNil, sp)),
+    types.PassTempBorrow,
+  )
+}
