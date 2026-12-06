@@ -1377,7 +1377,7 @@ impl<'a> Codegen<'a> {
                         writeln!(self.out, "    return out;\n}}").unwrap();
                     }
                 } else {
-                    writeln!(self.out, "    {} out;\n    out.tag = p->tag;", cname).unwrap();
+                    writeln!(self.out, "    {} out = {{0}};\n    out.tag = p->tag;", cname).unwrap();
                     writeln!(self.out, "    switch (p->tag) {{").unwrap();
                     for (vi, v) in sig.variants.iter().enumerate() {
                         if !v.fields.is_empty() {
@@ -5217,18 +5217,12 @@ impl<'a> Codegen<'a> {
                 let ret_tmp = self.fresh_tmp();
                 let rcty = c_type_name(ret_type);
                 Self::indent(buf, depth + 1);
-                match kind {
-                    TryKind::Result => {
-                        writeln!(
-                            buf,
-                            "{} {} = ({}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {}.data.v1.f0 }} }} }};",
-                            rcty, ret_tmp, rcty, tmp
-                        )
-                        .unwrap();
-                    }
-                    TryKind::Option => {
-                        writeln!(buf, "{} {} = ({}){{ .tag = 1 }};", rcty, ret_tmp, rcty).unwrap();
-                    }
+                writeln!(buf, "{} {} = {{0}};", rcty, ret_tmp).unwrap();
+                Self::indent(buf, depth + 1);
+                writeln!(buf, "{}.tag = 1;", ret_tmp).unwrap();
+                if matches!(kind, TryKind::Result) {
+                    Self::indent(buf, depth + 1);
+                    writeln!(buf, "{}.data.v1.f0 = {}.data.v1.f0;", ret_tmp, tmp).unwrap();
                 }
                 self.emit_active_temp_drops(buf, depth + 1);
                 self.emit_drops(early_drops, drop_flags, ret_sink, buf, depth + 1);
