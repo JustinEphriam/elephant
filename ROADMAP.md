@@ -21,6 +21,17 @@ Follow-ups from previous session (completed):
 - [x] **Simplify `examples/calc.elph`** — replaced `mem.replace(mut lhs, Num(0))` in `parse_product` / `parse_sum` with move-then-reassign (`lhs = Bin(op, box.new(lhs), box.new(rhs))`).
 - [x] **Borrow-checker diagnostics for loop moves** — "moved inside a loop but not reassigned" errors now include a second note naming the `if` / `else` / `case` path that skips reassignment.
 
+## Self-Hosting Stages (`compiler/` in `.elph`)
+
+Ordered milestones to build a 100% standalone self-hosted Elephant compiler in Odin-style `.elph` packages:
+
+- [x] **Stage 0: Compile-time `embed_str` in the Rust compiler** — `embed_str("relative/path")` built-in resolving relative to the `.elph` source file, emitting static `unsigned char[]` C11 data (avoiding C11 string-literal limits), supporting `const` and `StrView` coercion, documented in `SPEC.md` with ASan tests.
+- [ ] **Stage 1: Front-end (`span`, `ast`, `lexer`, `parser`, `package`)** — tokenizer, AST, recursive-descent + Pratt parser, and Odin-style multi-file package loader; parses every file in `examples/` and `compiler/`.
+- [ ] **Stage 2: Type system & typechecker (`types`, `typecheck`)** — unification inference, generics + inferred capabilities, destructuring, labeled/default args, view coercions, exhaustiveness, const eval, and `embed_str`; matches Rust `check` on valid and negative test cases.
+- [ ] **Stage 3: Borrow checker & monomorphizer (`borrowcheck`, `mono`)** — ownership/move states, aliasing, frozen `case &x`, view provenance, loop definite-reassignment, drop flags/schedules, and reachable monomorphization.
+- [ ] **Stage 4: C11 codegen & CLI (`codegen_c`, `main`)** — embeds `runtime/elephant_rt.h` via `embed_str`, emits strict ISO C11, and wires `check`, `build`, `run`, `test`, `--checked`/`--release`, and `--asan`.
+- [ ] **Stage 5: 3-stage fixed-point bootstrap** — `stage0` (Rust) compiles `compiler/` → `stage1`, `stage1` compiles `compiler/` → `stage2`, `stage2` compiles `compiler/` → `stage3`; `stage2` and `stage3` produce byte-for-byte identical C and pass the full integration/ASan suite.
+
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
 Evidence-gated: **second-class borrow-carrying structs** (a struct holding a `StrView`/`Slice`/`&` that can be passed down but never returned, stored, or put in a container; transitive, no lifetimes). Not scheduled. Revisit only after the self-hosted compiler (or a comparable large program) shows repeated friction from the existing patterns:
@@ -133,7 +144,7 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
 - [ ] **Separate per-package compilation (`.o` caching)**
   - Compile Odin-style packages incrementally to `.o` object files to keep large-codebase build times fast.
 - [ ] **Self-hosted Elephant compiler in `.elph`**
-  - Rewrite lexer, parser, AST, typechecker, borrowchecker, monomorphizer, and C11 backend in `.elph` using Odin-style packages.
+  - Rewrite lexer, parser, AST, typechecker, borrowchecker, monomorphizer, and C11 backend in `.elph` using Odin-style packages (tracked stage-by-stage under *Self-Hosting Stages* above).
 - [ ] **Future native backend (Flat Basic-Block SSA vs. Sea of Nodes)**
   - Replace reliance on an external C compiler (`cc`) with a direct native backend (instruction selection + register allocation for fast builds).
   - **Recommended: Flat Basic-Block SSA with block parameters** (QBE / Cranelift / V8 Turboshaft style) stored in flat `Vec` arrays—fast compilation, simple memory semantics, easy to inspect/debug, avoids complex global code motion scheduling, and fits single-owner self-hosting in `.elph` naturally.

@@ -82,6 +82,8 @@ pub fn generate_c_with_options(
         mode,
         proven_ranges: HashMap::new(),
         proven_len_bounds: HashMap::new(),
+        str_blobs: Vec::new(),
+        str_blob_map: HashMap::new(),
     };
     g.emit_program();
     g.out
@@ -98,6 +100,8 @@ struct Codegen<'a> {
     mode: BuildMode,
     proven_ranges: HashMap<VarId, (i128, i128)>,
     proven_len_bounds: HashMap<VarId, VarId>,
+    str_blobs: Vec<String>,
+    str_blob_map: HashMap<String, usize>,
 }
 
 impl<'a> Codegen<'a> {
@@ -118,6 +122,38 @@ impl<'a> Codegen<'a> {
         let id = self.tmp_counter;
         self.tmp_counter += 1;
         format!("__t{}", id)
+    }
+
+    fn intern_str_blob(&mut self, s: &str) -> String {
+        if let Some(&id) = self.str_blob_map.get(s) {
+            return format!("el_str_blob_{}", id);
+        }
+        let id = self.str_blobs.len();
+        let owned = s.to_string();
+        self.str_blob_map.insert(owned.clone(), id);
+        self.str_blobs.push(owned);
+        format!("el_str_blob_{}", id)
+    }
+
+    fn emit_str_blobs(&self, out: &mut String) {
+        for (id, content) in self.str_blobs.iter().enumerate() {
+            let bytes = content.as_bytes();
+            writeln!(
+                out,
+                "static const unsigned char el_str_blob_{}[{}] = {{",
+                id,
+                bytes.len() + 1
+            )
+            .unwrap();
+            for chunk in bytes.chunks(24) {
+                out.push_str("    ");
+                for b in chunk {
+                    write!(out, "{},", b).unwrap();
+                }
+                out.push('\n');
+            }
+            out.push_str("    0\n};\n");
+        }
     }
 
     fn has_option(&self, inner: &Type) -> bool {
@@ -379,6 +415,8 @@ impl<'a> Codegen<'a> {
             self.emit_closure_drop_uncalled(cl);
         }
 
+        let mut header_out = std::mem::take(&mut self.out);
+
         for sp in &self.prog.spawns {
             self.emit_spawn_fn(sp);
         }
@@ -393,6 +431,13 @@ impl<'a> Codegen<'a> {
         for f in &self.prog.functions {
             self.emit_fn(f);
         }
+
+        if !self.str_blobs.is_empty() {
+            self.emit_str_blobs(&mut header_out);
+            header_out.push('\n');
+        }
+        header_out.push_str(&self.out);
+        self.out = header_out;
 
         if self.prog.test_mode {
             self.emit_test_main();
@@ -5092,14 +5137,28 @@ impl<'a> Codegen<'a> {
             CheckedExprKind::Bool(v) => if *v { "true" } else { "false" }.into(),
             CheckedExprKind::Nil => "el_nil()".into(),
             CheckedExprKind::String(s) => {
-                format!("el_string_from_cstr({})", c_string_literal(s))
+                if s.len() > 256 || s.as_bytes().contains(&0) {
+                    let blob = self.intern_str_blob(s);
+                    format!("el_string_from_bytes((const char*){}, (size_t){})", blob, s.len())
+                } else {
+                    format!("el_string_from_cstr({})", c_string_literal(s))
+                }
             }
             CheckedExprKind::StrViewLit(s) => {
-                format!(
-                    "((ElStrView){{ .data = {}, .len = (int64_t){} }})",
-                    c_string_literal(s),
-                    s.len()
-                )
+                if s.len() > 256 || s.as_bytes().contains(&0) {
+                    let blob = self.intern_str_blob(s);
+                    format!(
+                        "((ElStrView){{ .data = (const char*){}, .len = (int64_t){} }})",
+                        blob,
+                        s.len()
+                    )
+                } else {
+                    format!(
+                        "((ElStrView){{ .data = {}, .len = (int64_t){} }})",
+                        c_string_literal(s),
+                        s.len()
+                    )
+                }
             }
             CheckedExprKind::Var {
                 id,

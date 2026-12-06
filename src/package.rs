@@ -108,6 +108,7 @@ impl Loader {
         let mut module = parser
             .parse_module()
             .map_err(|d| format_diagnostic(&source, &filename, &d))?;
+        expand_embeds(&mut module, file_path).map_err(|d| format_diagnostic(&source, &filename, &d))?;
         shift_module_spans(&mut module, base_offset);
 
         self.units.push(SourceUnit {
@@ -1485,5 +1486,202 @@ fn shift_pattern_spans(p: &mut Pattern, off: usize) {
             }
         }
         _ => {}
+    }
+}
+
+pub fn expand_embeds(module: &mut Module, source_file: &Path) -> Result<(), Diagnostic> {
+    let base_dir = source_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for c in &mut module.consts {
+        expand_embeds_in_expr(&mut c.value, base_dir)?;
+    }
+    for f in &mut module.functions {
+        if f.name == "embed_str" {
+            return Err(Diagnostic::new(
+                "cannot define function named `embed_str` (reserved built-in)",
+                f.span,
+            ));
+        }
+        for p in &mut f.params {
+            if let Some(d) = &mut p.default {
+                expand_embeds_in_expr(d, base_dir)?;
+            }
+        }
+        expand_embeds_in_block(&mut f.body, base_dir)?;
+    }
+    for t in &mut module.tests {
+        expand_embeds_in_block(&mut t.body, base_dir)?;
+    }
+    Ok(())
+}
+
+fn expand_embeds_in_block(block: &mut Block, base_dir: &Path) -> Result<(), Diagnostic> {
+    for stmt in &mut block.stmts {
+        expand_embeds_in_stmt(stmt, base_dir)?;
+    }
+    if let Some(tail) = &mut block.tail {
+        expand_embeds_in_expr(tail, base_dir)?;
+    }
+    Ok(())
+}
+
+fn expand_embeds_in_stmt(stmt: &mut Stmt, base_dir: &Path) -> Result<(), Diagnostic> {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::LetPat { value, .. } => {
+            expand_embeds_in_expr(value, base_dir)
+        }
+        Stmt::LetElse {
+            value, else_body, ..
+        } => {
+            expand_embeds_in_expr(value, base_dir)?;
+            expand_embeds_in_block(else_body, base_dir)
+        }
+        Stmt::Assign { target, value, .. } => {
+            for step in &mut target.steps {
+                if let PlaceStep::Index(idx) = step {
+                    expand_embeds_in_expr(idx, base_dir)?;
+                }
+            }
+            expand_embeds_in_expr(value, base_dir)
+        }
+        Stmt::While { cond, body, .. } => {
+            expand_embeds_in_expr(cond, base_dir)?;
+            expand_embeds_in_block(body, base_dir)
+        }
+        Stmt::WhileLet {
+            scrutinee, body, ..
+        } => {
+            expand_embeds_in_expr(scrutinee, base_dir)?;
+            expand_embeds_in_block(body, base_dir)
+        }
+        Stmt::For { iter, body, .. } => {
+            match iter {
+                ForIter::Range { start, end, .. } => {
+                    expand_embeds_in_expr(start, base_dir)?;
+                    expand_embeds_in_expr(end, base_dir)?;
+                }
+                ForIter::Collection(expr) => {
+                    expand_embeds_in_expr(expr, base_dir)?;
+                }
+            }
+            expand_embeds_in_block(body, base_dir)
+        }
+        Stmt::Defer { expr, .. } | Stmt::Expr(expr) => expand_embeds_in_expr(expr, base_dir),
+    }
+}
+
+fn expand_embeds_in_expr(expr: &mut Expr, base_dir: &Path) -> Result<(), Diagnostic> {
+    match &mut expr.kind {
+        ExprKind::Int(_, _)
+        | ExprKind::Float(_, _)
+        | ExprKind::Bool(_)
+        | ExprKind::Nil
+        | ExprKind::String(_)
+        | ExprKind::Var(_)
+        | ExprKind::Break
+        | ExprKind::Continue => Ok(()),
+        ExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    expand_embeds_in_expr(e, base_dir)?;
+                }
+            }
+            Ok(())
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                expand_embeds_in_expr(e, base_dir)?;
+            }
+            Ok(())
+        }
+        ExprKind::ArrayRepeat { value, .. } => expand_embeds_in_expr(value, base_dir),
+        ExprKind::Index { target, index } => {
+            expand_embeds_in_expr(target, base_dir)?;
+            expand_embeds_in_expr(index, base_dir)
+        }
+        ExprKind::Borrow { inner, .. }
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try(inner) => expand_embeds_in_expr(inner, base_dir),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expand_embeds_in_expr(lhs, base_dir)?;
+            expand_embeds_in_expr(rhs, base_dir)
+        }
+        ExprKind::Call { callee, args } => {
+            if matches!(&callee.kind, ExprKind::Var(name) if name == "embed_str") {
+                let rel_path = match args.as_slice() {
+                    [arg] if arg.label.is_none() => match &arg.value.kind {
+                        ExprKind::String(p) => p.clone(),
+                        _ => {
+                            return Err(Diagnostic::new(
+                                "`embed_str` expects a single string literal file path",
+                                expr.span,
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "`embed_str` expects a single string literal file path",
+                            expr.span,
+                        ));
+                    }
+                };
+                let full_path = base_dir.join(&rel_path);
+                let bytes = fs::read(&full_path).map_err(|e| {
+                    Diagnostic::new(
+                        format!("`embed_str` failed to read `{}`: {}", rel_path, e),
+                        expr.span,
+                    )
+                })?;
+                let contents = String::from_utf8(bytes).map_err(|_| {
+                    Diagnostic::new(
+                        format!("`embed_str` file `{}` is not valid UTF-8", rel_path),
+                        expr.span,
+                    )
+                })?;
+                expr.kind = ExprKind::String(contents);
+                return Ok(());
+            }
+            expand_embeds_in_expr(callee, base_dir)?;
+            for a in args {
+                expand_embeds_in_expr(&mut a.value, base_dir)?;
+            }
+            Ok(())
+        }
+        ExprKind::FieldAccess { target, .. } => expand_embeds_in_expr(target, base_dir),
+        ExprKind::Constructor { args, .. } => {
+            for a in args {
+                expand_embeds_in_expr(&mut a.value, base_dir)?;
+            }
+            Ok(())
+        }
+        ExprKind::Case { scrutinee, arms } => {
+            expand_embeds_in_expr(scrutinee, base_dir)?;
+            for arm in arms {
+                expand_embeds_in_expr(&mut arm.body, base_dir)?;
+            }
+            Ok(())
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expand_embeds_in_expr(cond, base_dir)?;
+            expand_embeds_in_block(then_branch, base_dir)?;
+            if let Some(eb) = else_branch {
+                expand_embeds_in_expr(eb, base_dir)?;
+            }
+            Ok(())
+        }
+        ExprKind::Block(b) | ExprKind::Spawn(b) | ExprKind::ThreadScope(b) => {
+            expand_embeds_in_block(b, base_dir)
+        }
+        ExprKind::Closure { body, .. } | ExprKind::OwnedClosure { body, .. } => {
+            expand_embeds_in_block(body, base_dir)
+        }
+        ExprKind::Return(Some(v)) => expand_embeds_in_expr(v, base_dir),
+        ExprKind::Return(None) => Ok(()),
     }
 }

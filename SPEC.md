@@ -136,7 +136,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 ## 3. Bindings, Ownership & Implicit Drop
 
 ### 3.1 `let`, `let mut`, and Top-Level `const`
-- `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants and `pub const` across packages).
+- `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants, `embed_str("relative/path")`, and `pub const` across packages).
 - `let x = expr` creates an immutable binding.
 - `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`, or compound updates `+=`, `-=`, `*=`, `/=`, `%=` on mutable bindings/fields) or borrowed exclusively (`mut x`).
 - Shadowing with `let` is allowed (and creates a distinct variable binding):
@@ -279,6 +279,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 ## 6. Standard Built-ins (v0.1)
 
 - `clone(x: &a) -> a`
+- `embed_str(path: "relative/path") -> String` *(compile-time UTF-8 file embedding resolved relative to the calling `.elph` file; usable in `const` and expressions, coerces directly to `StrView` without `&`, and emits deduplicated `static const unsigned char[]` byte tables in C11)*
 - `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
 - `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
 - `assert(cond: Bool)` / `assert(cond: Bool, msg: StrView) -> Nil` *(exits with status `1` and source location if `cond` is `False`)*

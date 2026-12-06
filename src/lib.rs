@@ -18,8 +18,10 @@ pub use codegen_c::BuildMode;
 pub fn check_source(source: &str, filename: &str) -> Result<(), String> {
     let tokens = lexer::lex(source).map_err(|d| format_diagnostic(source, filename, &d))?;
     let mut parser = parser::Parser::new(tokens);
-    let module = parser
+    let mut module = parser
         .parse_module()
+        .map_err(|d| format_diagnostic(source, filename, &d))?;
+    package::expand_embeds(&mut module, Path::new(filename))
         .map_err(|d| format_diagnostic(source, filename, &d))?;
     let typed = typecheck::typecheck_module(&module)
         .map_err(|d| format_diagnostic(source, filename, &d))?;
@@ -39,8 +41,10 @@ pub fn compile_to_c_with_mode(
 ) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|d| format_diagnostic(source, filename, &d))?;
     let mut parser = parser::Parser::new(tokens);
-    let module = parser
+    let mut module = parser
         .parse_module()
+        .map_err(|d| format_diagnostic(source, filename, &d))?;
+    package::expand_embeds(&mut module, Path::new(filename))
         .map_err(|d| format_diagnostic(source, filename, &d))?;
     let typed = typecheck::typecheck_module(&module)
         .map_err(|d| format_diagnostic(source, filename, &d))?;
@@ -91,8 +95,10 @@ pub fn compile_tests_to_c_with_mode(
 ) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|d| format_diagnostic(source, filename, &d))?;
     let mut parser = parser::Parser::new(tokens);
-    let module = parser
+    let mut module = parser
         .parse_module()
+        .map_err(|d| format_diagnostic(source, filename, &d))?;
+    package::expand_embeds(&mut module, Path::new(filename))
         .map_err(|d| format_diagnostic(source, filename, &d))?;
     let typed = typecheck::typecheck_module(&module)
         .map_err(|d| format_diagnostic(source, filename, &d))?;

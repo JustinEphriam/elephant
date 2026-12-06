@@ -68,6 +68,16 @@ static inline ElString el_string_from_cstr(const char* s) {
     return out;
 }
 
+static inline ElString el_string_from_bytes(const char* s, size_t len) {
+    size_t cap = len + 1;
+    char* buf = (char*)malloc(cap);
+    if (!buf) el_panic("out of memory");
+    if (len > 0 && s) memcpy(buf, s, len);
+    buf[len] = '\0';
+    ElString out = { buf, len, cap };
+    return out;
+}
+
 static inline void el_string_drop(ElString* s) {
     if (s && s->data) {
         free(s->data);

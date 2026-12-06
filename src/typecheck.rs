@@ -4267,7 +4267,6 @@ impl<'a> Checker<'a> {
                 value,
                 span,
             } => {
-                let is_plain_str_lit = matches!(value.kind, ExprKind::String(_));
                 let ann_opt = if let Some(te) = ty {
                     let mut allowed = HashSet::new();
                     Some(resolve_type_expr_in_fn(te, self.env, self.consts, &mut allowed)?)
@@ -4275,6 +4274,7 @@ impl<'a> Checker<'a> {
                     None
                 };
                 let mut val = self.check_expr_expected(value, ann_opt.as_ref())?;
+                let is_plain_str_lit = matches!(val.kind, TypedExprKind::String(_));
                 self.reject_raw_borrow_expr(&val)?;
                 if let Some(ann) = ann_opt {
                     if ann == Type::StrView {

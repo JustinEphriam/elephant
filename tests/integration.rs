@@ -8948,3 +8948,147 @@ pub fn main() -> Nil {
         "cannot create a view from a temporary",
     );
 }
+
+#[test]
+fn embed_str_const_packages_large_file_and_errors_asan() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = env::temp_dir().join(format!("elephant_embed_test_{}_{}", std::process::id(), id));
+    let sub_dir = tmp_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let rt_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/elephant_rt.h");
+    let rt_path_str = rt_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+
+    fs::write(tmp_dir.join("root.txt"), "hello from root\n").unwrap();
+    fs::write(sub_dir.join("data.txt"), "from subpkg").unwrap();
+    fs::write(tmp_dir.join("bad.bin"), &[0xFFu8, 0xFE, 0x00]).unwrap();
+
+    fs::write(
+        sub_dir.join("mod.elph"),
+        r#"
+pub const SUB_DATA = embed_str("data.txt")
+
+pub fn sub_view() -> String {
+  let s = SUB_DATA
+  str.to_string(s)
+}
+"#,
+    )
+    .unwrap();
+
+    let main_elph = tmp_dir.join("main.elph");
+    let main_src = format!(
+        r#"
+import "sub"
+
+const ROOT = embed_str("root.txt")
+const RT = embed_str("{rt_path_str}")
+
+fn take_view(v: StrView) -> Int {{
+  str.len(v)
+}}
+
+pub fn main() -> Nil {{
+  let v: StrView = ROOT
+  assert_eq(str.len(v), 16)
+  let s = ROOT
+  assert_eq(str.len(s), 16)
+  assert_eq(take_view(ROOT), 16)
+
+  assert(str.len(RT) > 50000)
+  assert(str.contains(RT, "el_string_from_bytes"))
+  let rt_owned: String = RT
+  assert_eq(str.len(&rt_owned), str.len(RT))
+  let rt_s = RT
+  assert(str.contains(rt_s, "el_string_from_cstr"))
+
+  let sd: StrView = sub.SUB_DATA
+  assert_eq(sd, "from subpkg")
+  assert_eq(&sub.sub_view(), &"from subpkg")
+
+  let inline_owned: String = embed_str("root.txt")
+  assert_eq(&inline_owned, &"hello from root\n")
+  let v2: StrView = embed_str("root.txt")
+  assert_eq(v2, "hello from root\n")
+
+  io.println("embed_str_ok")
+}}
+"#
+    );
+    fs::write(&main_elph, &main_src).unwrap();
+
+    let c_src = elephant::compile_path_to_c(&main_elph).unwrap();
+    assert!(c_src.contains("static const unsigned char el_str_blob_0["));
+    assert_eq!(c_src.matches("static const unsigned char el_str_blob_").count(), 1);
+    let out = run_c_with_optional_asan(&c_src, "embed_str_pkg.elph");
+    assert_eq!(out, "embed_str_ok\n");
+
+    let bad_utf8_elph = tmp_dir.join("bad_utf8.elph");
+    fs::write(
+        &bad_utf8_elph,
+        r#"
+const BAD = embed_str("bad.bin")
+pub fn main() -> Nil {
+  io.println(BAD)
+}
+"#,
+    )
+    .unwrap();
+    let bad_err = elephant::check_path(&bad_utf8_elph).unwrap_err();
+    assert!(
+        bad_err.contains("not valid UTF-8"),
+        "expected UTF-8 error, got:\n{}",
+        bad_err
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = embed_str("does_not_exist_12345.txt")
+}
+"#,
+        "`embed_str` failed to read",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let p = "root.txt"
+  let _ = embed_str(p)
+}
+"#,
+        "`embed_str` expects a single string literal file path",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = embed_str()
+}
+"#,
+        "`embed_str` expects a single string literal file path",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let _ = embed_str(path: "root.txt")
+}
+"#,
+        "`embed_str` expects a single string literal file path",
+    );
+
+    assert_compile_error(
+        r#"
+fn embed_str() -> Nil {
+  Nil
+}
+pub fn main() -> Nil {
+  Nil
+}
+"#,
+        "reserved built-in",
+    );
+}
