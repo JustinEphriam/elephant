@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::ast::*;
 use crate::lexer;
 use crate::parser::Parser;
-use crate::span::{format_diagnostic, Diagnostic, Span};
+use crate::span::{format_diagnostic, format_note, Diagnostic, Span};
 
 #[derive(Debug, Clone)]
 pub struct SourceUnit {
@@ -41,10 +41,16 @@ pub fn format_package_diagnostic(units: &[SourceUnit], diag: &Diagnostic) -> Str
             extra_notes.push((nunit, msg.clone(), local_span));
         }
     }
+    if extra_notes.is_empty() {
+        return format_diagnostic(&unit.source, &unit.filename, &shifted);
+    }
+    let helps = std::mem::take(&mut shifted.helps);
     let mut out = format_diagnostic(&unit.source, &unit.filename, &shifted);
     for (nunit, msg, local_span) in extra_notes {
-        let note_diag = Diagnostic::new(msg, local_span);
-        out.push_str(&format_diagnostic(&nunit.source, &nunit.filename, &note_diag));
+        out.push_str(&format_note(&nunit.source, &nunit.filename, &msg, local_span));
+    }
+    for help_msg in helps {
+        out.push_str(&format!("help: {}\n", help_msg));
     }
     out
 }
@@ -633,10 +639,20 @@ impl<'a> Rewriter<'a> {
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
             self.add_local(&p.name);
+            let rdef = match &p.default {
+                Some(d) => {
+                    let saved_locals = std::mem::take(&mut self.locals);
+                    let res = self.rewrite_expr(d);
+                    self.locals = saved_locals;
+                    Some(res?)
+                }
+                None => None,
+            };
             params.push(Param {
                 name: p.name.clone(),
                 mode: p.mode,
                 ty: self.rewrite_type_expr(&p.ty)?,
+                default: rdef,
                 span: p.span,
             });
         }
@@ -730,6 +746,19 @@ impl<'a> Rewriter<'a> {
                     pattern: rpat,
                     value: rval,
                     else_body: relse,
+                    span: *span,
+                })
+            }
+            Stmt::LetPat {
+                pattern,
+                value,
+                span,
+            } => {
+                let rval = self.rewrite_expr(value)?;
+                let rpat = self.rewrite_pattern(pattern)?;
+                Ok(Stmt::LetPat {
+                    pattern: rpat,
+                    value: rval,
                     span: *span,
                 })
             }
@@ -906,7 +935,10 @@ impl<'a> Rewriter<'a> {
             ExprKind::Call { callee, args } => {
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
-                    rargs.push(self.rewrite_expr(a)?);
+                    rargs.push(CallArg {
+                        label: a.label.clone(),
+                        value: self.rewrite_expr(&a.value)?,
+                    });
                 }
                 let rcallee = self.rewrite_callee(callee)?;
                 ExprKind::Call {
@@ -981,31 +1013,23 @@ impl<'a> Rewriter<'a> {
                 ret_type,
                 body,
             } => {
-                let mut rparams = Vec::with_capacity(params.len());
-                self.locals.push(HashSet::new());
-                for p in params {
-                    let rty = match &p.ty {
-                        Some(t) => Some(self.rewrite_type_expr(t)?),
-                        None => None,
-                    };
-                    self.add_local(&p.name);
-                    rparams.push(ClosureParam {
-                        name: p.name.clone(),
-                        mode: p.mode,
-                        ty: rty,
-                        span: p.span,
-                    });
-                }
-                let rret = match ret_type {
-                    Some(t) => Some(self.rewrite_type_expr(t)?),
-                    None => None,
-                };
-                let rbody_res = self.rewrite_block(body);
-                self.locals.pop();
+                let (rparams, rret, rbody) = self.rewrite_closure_parts(params, ret_type, body)?;
                 ExprKind::Closure {
                     params: rparams,
                     ret_type: rret,
-                    body: rbody_res?,
+                    body: rbody,
+                }
+            }
+            ExprKind::OwnedClosure {
+                params,
+                ret_type,
+                body,
+            } => {
+                let (rparams, rret, rbody) = self.rewrite_closure_parts(params, ret_type, body)?;
+                ExprKind::OwnedClosure {
+                    params: rparams,
+                    ret_type: rret,
+                    body: rbody,
                 }
             }
             ExprKind::Break => ExprKind::Break,
@@ -1019,6 +1043,36 @@ impl<'a> Rewriter<'a> {
             kind,
             span: expr.span,
         })
+    }
+
+    fn rewrite_closure_parts(
+        &mut self,
+        params: &[ClosureParam],
+        ret_type: &Option<TypeExpr>,
+        body: &Block,
+    ) -> Result<(Vec<ClosureParam>, Option<TypeExpr>, Block), String> {
+        let mut rparams = Vec::with_capacity(params.len());
+        self.locals.push(HashSet::new());
+        for p in params {
+            let rty = match &p.ty {
+                Some(t) => Some(self.rewrite_type_expr(t)?),
+                None => None,
+            };
+            self.add_local(&p.name);
+            rparams.push(ClosureParam {
+                name: p.name.clone(),
+                mode: p.mode,
+                ty: rty,
+                span: p.span,
+            });
+        }
+        let rret = match ret_type {
+            Some(t) => Some(self.rewrite_type_expr(t)?),
+            None => None,
+        };
+        let rbody = self.rewrite_block(body);
+        self.locals.pop();
+        Ok((rparams, rret, rbody?))
     }
 
     fn rewrite_callee(&self, callee: &Expr) -> Result<Expr, String> {
@@ -1188,6 +1242,9 @@ fn shift_module_spans(m: &mut Module, off: usize) {
         for p in &mut f.params {
             shift_span(&mut p.span, off);
             shift_type_expr_spans(&mut p.ty, off);
+            if let Some(d) = &mut p.default {
+                shift_expr_spans(d, off);
+            }
         }
         if let Some(rt) = &mut f.ret_type {
             shift_type_expr_spans(rt, off);
@@ -1243,6 +1300,15 @@ fn shift_block_spans(b: &mut Block, off: usize) {
                 shift_pattern_spans(pattern, off);
                 shift_expr_spans(value, off);
                 shift_block_spans(else_body, off);
+            }
+            Stmt::LetPat {
+                pattern,
+                value,
+                span,
+            } => {
+                shift_span(span, off);
+                shift_pattern_spans(pattern, off);
+                shift_expr_spans(value, off);
             }
             Stmt::Assign { target, value, span } => {
                 shift_span(&mut target.span, off);
@@ -1315,7 +1381,10 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
         ExprKind::Call { callee, args } => {
             shift_expr_spans(callee, off);
             for a in args {
-                shift_expr_spans(a, off);
+                if let Some((_, sp)) = &mut a.label {
+                    shift_span(sp, off);
+                }
+                shift_expr_spans(&mut a.value, off);
             }
         }
         ExprKind::FieldAccess { target, .. } => shift_expr_spans(target, off),
@@ -1371,6 +1440,11 @@ fn shift_expr_spans(e: &mut Expr, off: usize) {
             shift_expr_spans(index, off);
         }
         ExprKind::Closure {
+            params,
+            ret_type,
+            body,
+        }
+        | ExprKind::OwnedClosure {
             params,
             ret_type,
             body,

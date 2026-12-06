@@ -57,6 +57,19 @@ pub struct CheckedClosureCapture {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckedOwnedClosureCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: CaptureMode,
+    pub mutable: bool,
+    pub moves_outer: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckedBlock {
     pub stmts: Vec<CheckedStmt>,
     pub tail: Option<Box<CheckedExpr>>,
@@ -263,6 +276,21 @@ pub enum CheckedExprKind {
         param_end_drops: Vec<DropTarget>,
         drop_flag_vars: HashSet<VarId>,
     },
+    OwnedClosure {
+        mono_id: u32,
+        captures: Vec<CheckedOwnedClosureCapture>,
+        params: Vec<TypedParam>,
+        ret_type: Type,
+        body: CheckedBlock,
+        param_end_drops: Vec<DropTarget>,
+        drop_flag_vars: HashSet<VarId>,
+    },
+    OwnedClosureCall {
+        callee: Box<CheckedExpr>,
+        is_place: bool,
+        drop_temp_callee: bool,
+        args: Vec<CheckedCallArg>,
+    },
     ThreadScope {
         body: CheckedBlock,
     },
@@ -339,11 +367,12 @@ struct VarState {
     is_copy: bool,
     state: OwnershipState,
     unreassigned_path: Option<(String, Span)>,
-    frozen_depth: usize,
-    for_frozen_depth: usize,
-    scope_frozen_depth: usize,
-    defer_pinned_depth: usize,
-    view_frozen_depth: usize,
+    decl_span: Span,
+    case_freeze_spans: Vec<Span>,
+    for_freeze_spans: Vec<Span>,
+    scope_freeze_spans: Vec<Span>,
+    defer_pin_spans: Vec<Span>,
+    view_freeze_spans: Vec<Span>,
     decl_depth: usize,
 }
 
@@ -390,6 +419,7 @@ fn borrowcheck_fn(env: &TypeEnv, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
         drop_flag_vars: HashSet::new(),
         loop_outer_cutoff: None,
         defer_outer_cutoff: None,
+        defer_span: None,
         loop_scope_depths: Vec::new(),
         loop_frames: Vec::new(),
         view_sources: HashMap::new(),
@@ -401,6 +431,7 @@ fn borrowcheck_fn(env: &TypeEnv, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
 
 struct LoopFrame {
     outer: HashSet<VarId>,
+    header_span: Span,
     allow_moves: bool,
     moved: Vec<(VarId, Span)>,
     break_moved: Vec<(VarId, Span)>,
@@ -413,6 +444,7 @@ struct BorrowChecker<'a> {
     drop_flag_vars: HashSet<VarId>,
     loop_outer_cutoff: Option<HashSet<VarId>>,
     defer_outer_cutoff: Option<HashSet<VarId>>,
+    defer_span: Option<Span>,
     loop_scope_depths: Vec<usize>,
     loop_frames: Vec<LoopFrame>,
     view_sources: HashMap<VarId, Vec<(VarId, Vec<usize>, String)>>,
@@ -427,9 +459,10 @@ impl<'a> BorrowChecker<'a> {
         id
     }
 
-    fn push_loop_frame(&mut self, outer: HashSet<VarId>, allow_moves: bool) {
+    fn push_loop_frame(&mut self, outer: HashSet<VarId>, header_span: Span, allow_moves: bool) {
         self.loop_frames.push(LoopFrame {
             outer,
+            header_span,
             allow_moves,
             moved: Vec::new(),
             break_moved: Vec::new(),
@@ -564,7 +597,7 @@ impl<'a> BorrowChecker<'a> {
             if let ScopeEntry::Defer { pinned_vars, .. } = entry {
                 for id in pinned_vars {
                     if let Some(vs) = self.vars.get_mut(id) {
-                        vs.defer_pinned_depth = vs.defer_pinned_depth.saturating_sub(1);
+                        vs.defer_pin_spans.pop();
                     }
                 }
             }
@@ -619,7 +652,15 @@ impl<'a> BorrowChecker<'a> {
         drops
     }
 
-    fn add_var(&mut self, id: VarId, name: String, ty: Type, mutable: bool, mode: ParamMode) {
+    fn add_var(
+        &mut self,
+        id: VarId,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        mode: ParamMode,
+        decl_span: Span,
+    ) {
         let is_copy = self.env.is_copy(&ty);
         let state = match mode {
             ParamMode::Owned => OwnershipState::Owned,
@@ -635,17 +676,66 @@ impl<'a> BorrowChecker<'a> {
                 is_copy,
                 state,
                 unreassigned_path: None,
-                frozen_depth: 0,
-                for_frozen_depth: 0,
-                scope_frozen_depth: 0,
-                defer_pinned_depth: 0,
-                view_frozen_depth: 0,
+                decl_span,
+                case_freeze_spans: Vec::new(),
+                for_freeze_spans: Vec::new(),
+                scope_freeze_spans: Vec::new(),
+                defer_pin_spans: Vec::new(),
+                view_freeze_spans: Vec::new(),
                 decl_depth: self.current_depth,
             },
         );
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(ScopeEntry::Var(id));
         }
+    }
+
+    fn check_not_frozen(&self, vs: &VarState, verb: &str, suffix: &str, span: Span, help: &str) -> Result<(), Diagnostic> {
+        if let Some(&freeze_span) = vs.case_freeze_spans.last() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot {} `{}`{} while it is borrowed by `case &{}`",
+                    verb, vs.name, suffix, vs.name
+                ),
+                span,
+            )
+            .with_note("borrowed by `case` scrutinee here", freeze_span)
+            .with_help(help));
+        }
+        if let Some(&freeze_span) = vs.for_freeze_spans.last() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot {} `{}`{} while it is borrowed by a `for` loop",
+                    verb, vs.name, suffix
+                ),
+                span,
+            )
+            .with_note("borrowed by `for` loop here", freeze_span)
+            .with_help(help));
+        }
+        if let Some(&freeze_span) = vs.scope_freeze_spans.last() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot {} `{}`{} while it is frozen by an enclosing `thread.scope`",
+                    verb, vs.name, suffix
+                ),
+                span,
+            )
+            .with_note("frozen by `thread.scope` here", freeze_span)
+            .with_help(help));
+        }
+        if let Some(&freeze_span) = vs.view_freeze_spans.last() {
+            return Err(Diagnostic::new(
+                format!(
+                    "cannot {} `{}`{} while it is borrowed by a view",
+                    verb, vs.name, suffix
+                ),
+                span,
+            )
+            .with_note("view borrows variable here", freeze_span)
+            .with_help(help));
+        }
+        Ok(())
     }
 
     fn check_fn(&mut self, f: &TypedFn) -> Result<CheckedFn, Diagnostic> {
@@ -657,6 +747,7 @@ impl<'a> BorrowChecker<'a> {
                 p.ty.clone(),
                 p.mode == ParamMode::Mut,
                 p.mode,
+                p.span,
             );
         }
         let body = self.check_block(&f.body)?;
@@ -759,18 +850,20 @@ impl<'a> BorrowChecker<'a> {
             return Ok(());
         }
         for (src_id, _, src_name) in self.collect_view_sources(expr) {
-            if self
-                .vars
-                .get(&src_id)
-                .is_some_and(|vs| vs.decl_depth >= min_decl_depth)
-            {
-                return Err(Diagnostic::new(
-                    format!(
-                        "cannot return a view borrowing local variable `{}` from this block",
-                        src_name
-                    ),
-                    span,
-                ));
+            if let Some(vs) = self.vars.get(&src_id) {
+                if vs.decl_depth >= min_decl_depth {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "cannot return a view borrowing local variable `{}` from this block",
+                            src_name
+                        ),
+                        span,
+                    )
+                    .with_note(format!("local variable `{}` declared here", src_name), vs.decl_span)
+                    .with_help(
+                        "convert the view to an owned `String` or `Vec` before returning (e.g. `str.to_string(...)` or `slice.to_vec(...)`)",
+                    ));
+                }
             }
         }
         Ok(())
@@ -819,7 +912,7 @@ impl<'a> BorrowChecker<'a> {
 
         for id in block_view_freezes {
             if let Some(vs) = self.vars.get_mut(&id) {
-                vs.view_frozen_depth = vs.view_frozen_depth.saturating_sub(1);
+                vs.view_freeze_spans.pop();
             }
         }
         self.current_depth -= 1;
@@ -858,13 +951,13 @@ impl<'a> BorrowChecker<'a> {
                     let sources = self.collect_view_sources(value);
                     for (src_id, _, _) in &sources {
                         if let Some(vs) = self.vars.get_mut(src_id) {
-                            vs.view_frozen_depth += 1;
+                            vs.view_freeze_spans.push(value.span);
                             block_view_freezes.push(*src_id);
                         }
                     }
                     self.view_sources.insert(*id, sources);
                 }
-                self.add_var(*id, name.clone(), ty.clone(), *mutable, ParamMode::Owned);
+                self.add_var(*id, name.clone(), ty.clone(), *mutable, ParamMode::Owned, *span);
                 Ok(CheckedStmt::Let {
                     id: *id,
                     name: name.clone(),
@@ -921,12 +1014,14 @@ impl<'a> BorrowChecker<'a> {
                 if !checked_steps.is_empty() {
                     self.ensure_var_usable(*target_id, *span)?;
                 }
-                let vs = self.vars.get_mut(target_id).unwrap();
+                let vs = &self.vars[target_id];
                 if matches!(vs.state, OwnershipState::SharedBorrow) {
                     return Err(Diagnostic::new(
                         format!("cannot mutate through shared `&` borrow `{}`", target_name),
                         *span,
-                    ));
+                    )
+                    .with_note(format!("shared `&` borrow `{}` declared here", target_name), vs.decl_span)
+                    .with_help(format!("change parameter or binding `{}` to `mut` if mutation is needed", target_name)));
                 }
                 if !vs.mutable {
                     return Err(Diagnostic::new(
@@ -935,44 +1030,18 @@ impl<'a> BorrowChecker<'a> {
                             target_name
                         ),
                         *span,
-                    ));
+                    )
+                    .with_note(format!("immutable `{}` declared here", target_name), vs.decl_span)
+                    .with_help(format!("change `let {}` to `let mut {}`", target_name, target_name)));
                 }
-                if vs.frozen_depth > 0 {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "cannot mutate `{}` while it is borrowed by `case &{}`",
-                            target_name, target_name
-                        ),
-                        *span,
-                    ));
-                }
-                if vs.for_frozen_depth > 0 {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "cannot mutate `{}` while it is borrowed by a `for` loop",
-                            target_name
-                        ),
-                        *span,
-                    ));
-                }
-                if vs.scope_frozen_depth > 0 {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "cannot mutate `{}` while it is frozen by an enclosing `thread.scope`",
-                            target_name
-                        ),
-                        *span,
-                    ));
-                }
-                if vs.view_frozen_depth > 0 {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "cannot mutate `{}` while it is borrowed by a view",
-                            target_name
-                        ),
-                        *span,
-                    ));
-                }
+                self.check_not_frozen(
+                    vs,
+                    "mutate",
+                    "",
+                    *span,
+                    "perform the mutation after the borrow or scope ends",
+                )?;
+                let vs = self.vars.get_mut(target_id).unwrap();
 
                 let map_assign = matches!(
                     checked_steps.last(),
@@ -1032,7 +1101,7 @@ impl<'a> BorrowChecker<'a> {
             TypedStmt::While { cond, body, span } => {
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
-                self.push_loop_frame(outer_ids.clone(), false);
+                self.push_loop_frame(outer_ids.clone(), *span, false);
                 self.loop_outer_cutoff = Some(outer_ids);
 
                 let cond_res = self.check_expr_move(cond);
@@ -1074,7 +1143,7 @@ impl<'a> BorrowChecker<'a> {
                 let end_c = self.check_expr_move(end)?;
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
-                self.push_loop_frame(outer_ids.clone(), true);
+                self.push_loop_frame(outer_ids.clone(), *span, true);
                 self.loop_outer_cutoff = Some(outer_ids);
 
                 self.loop_scope_depths.push(self.scopes.len());
@@ -1086,6 +1155,7 @@ impl<'a> BorrowChecker<'a> {
                     Type::Int,
                     false,
                     ParamMode::Owned,
+                    *span,
                 );
                 let body_res = self.check_block(body);
                 let body_res = match body_res {
@@ -1155,16 +1225,17 @@ impl<'a> BorrowChecker<'a> {
                             iter.ty.clone(),
                             false,
                             ParamMode::Owned,
+                            iter.span,
                         );
                     }
                     if let Some(vid) = iter_var {
                         if let Some(vs) = self.vars.get_mut(vid) {
-                            vs.for_frozen_depth += 1;
+                            vs.for_freeze_spans.push(iter.span);
                         }
                     }
                     for (src_id, _, _) in &slice_sources {
                         if let Some(vs) = self.vars.get_mut(src_id) {
-                            vs.for_frozen_depth += 1;
+                            vs.for_freeze_spans.push(iter.span);
                         }
                     }
                 } else if let (Some(it_id), Some(ix_id)) = (iter_id, idx_id) {
@@ -1180,7 +1251,7 @@ impl<'a> BorrowChecker<'a> {
 
                 let prev_cutoff = self.loop_outer_cutoff.clone();
                 let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
-                self.push_loop_frame(outer_ids.clone(), true);
+                self.push_loop_frame(outer_ids.clone(), *span, true);
                 self.loop_outer_cutoff = Some(outer_ids);
 
                 self.loop_scope_depths.push(self.scopes.len());
@@ -1192,6 +1263,7 @@ impl<'a> BorrowChecker<'a> {
                     elem_ty.clone(),
                     false,
                     *var_mode,
+                    *span,
                 );
                 let body_res = self.check_block(body);
                 let body_res = match body_res {
@@ -1209,12 +1281,12 @@ impl<'a> BorrowChecker<'a> {
                 if *borrowed {
                     if let Some(vid) = iter_var {
                         if let Some(vs) = self.vars.get_mut(vid) {
-                            vs.for_frozen_depth = vs.for_frozen_depth.saturating_sub(1);
+                            vs.for_freeze_spans.pop();
                         }
                     }
                     for (src_id, _, _) in &slice_sources {
                         if let Some(vs) = self.vars.get_mut(src_id) {
-                            vs.for_frozen_depth = vs.for_frozen_depth.saturating_sub(1);
+                            vs.for_freeze_spans.pop();
                         }
                     }
                 }
@@ -1256,12 +1328,22 @@ impl<'a> BorrowChecker<'a> {
                 format!("use of moved value `{}`", vs.name),
                 span,
             )
-            .with_note("value moved here", *move_span)),
+            .with_note("value moved here", *move_span)
+            .with_note(format!("`{}` declared here", vs.name), vs.decl_span)
+            .with_help(format!(
+                "borrow `{}` with `&{}` instead of moving it, or call `clone(&{})` first",
+                vs.name, vs.name, vs.name
+            ))),
             OwnershipState::MaybeMoved(move_span) => Err(Diagnostic::new(
                 format!("use of partially moved value `{}`", vs.name),
                 span,
             )
-            .with_note("value may have been moved here", *move_span)),
+            .with_note("value may have been moved here", *move_span)
+            .with_note(format!("`{}` declared here", vs.name), vs.decl_span)
+            .with_help(format!(
+                "reassign `{}` on every branch or borrow with `&{}`",
+                vs.name, vs.name
+            ))),
             _ => Ok(()),
         }
     }
@@ -1280,7 +1362,9 @@ impl<'a> BorrowChecker<'a> {
                         vs.name, vs.name
                     ),
                     span,
-                ));
+                )
+                .with_note(format!("shared `&` borrow `{}` declared here", vs.name), vs.decl_span)
+                .with_help(format!("call `clone(&{})` to get an owned copy", vs.name)));
             }
             OwnershipState::MutBorrow => {
                 return Err(Diagnostic::new(
@@ -1289,47 +1373,23 @@ impl<'a> BorrowChecker<'a> {
                         vs.name
                     ),
                     span,
-                ));
+                )
+                .with_note(format!("mutable borrow `{}` declared here", vs.name), vs.decl_span)
+                .with_help(format!(
+                    "clone `&{}` if the type is `Clone`, or pass `{}` as `mut` instead of moving",
+                    vs.name, vs.name
+                )));
             }
             OwnershipState::Owned => {}
             OwnershipState::Moved(_) | OwnershipState::MaybeMoved(_) => unreachable!(),
         }
-        if vs.frozen_depth > 0 {
-            return Err(Diagnostic::new(
-                format!(
-                    "cannot move `{}` while it is borrowed by `case &{}`",
-                    vs.name, vs.name
-                ),
-                span,
-            ));
-        }
-        if vs.for_frozen_depth > 0 {
-            return Err(Diagnostic::new(
-                format!(
-                    "cannot move `{}` while it is borrowed by a `for` loop",
-                    vs.name
-                ),
-                span,
-            ));
-        }
-        if vs.scope_frozen_depth > 0 {
-            return Err(Diagnostic::new(
-                format!(
-                    "cannot move `{}` while it is frozen by an enclosing `thread.scope`",
-                    vs.name
-                ),
-                span,
-            ));
-        }
-        if vs.view_frozen_depth > 0 {
-            return Err(Diagnostic::new(
-                format!(
-                    "cannot move `{}` while it is borrowed by a view",
-                    vs.name
-                ),
-                span,
-            ));
-        }
+        self.check_not_frozen(
+            vs,
+            "move",
+            "",
+            span,
+            "borrow with `&` instead, or wait until the borrow or scope ends",
+        )?;
         for frame in &self.loop_frames {
             if frame.outer.contains(&id) && !frame.allow_moves {
                 return Err(Diagnostic::new(
@@ -1338,7 +1398,8 @@ impl<'a> BorrowChecker<'a> {
                         vs.name, vs.name, vs.name
                     ),
                     span,
-                ));
+                )
+                .with_note("loop begins here", frame.header_span));
             }
         }
         if let Some(outer) = &self.defer_outer_cutoff {
@@ -1349,17 +1410,20 @@ impl<'a> BorrowChecker<'a> {
                         vs.name, vs.name, vs.name
                     ),
                     span,
-                ));
+                )
+                .with_note("deferred expression here", self.defer_span.unwrap_or(span)));
             }
         }
-        if vs.defer_pinned_depth > 0 {
+        if let Some(&pin_span) = vs.defer_pin_spans.last() {
             return Err(Diagnostic::new(
                 format!(
                     "cannot move `{}` while it is referenced by a pending `defer`",
                     vs.name
                 ),
                 span,
-            ));
+            )
+            .with_note("referenced by pending `defer` here", pin_span)
+            .with_help("borrow with `&` instead of moving while the `defer` is in scope"));
         }
         for frame in &mut self.loop_frames {
             if frame.outer.contains(&id) && !frame.moved.iter().any(|(i, _)| *i == id) {
@@ -1381,50 +1445,25 @@ impl<'a> BorrowChecker<'a> {
                         vs.name
                     ),
                     span,
-                ));
+                )
+                .with_note(format!("immutable `{}` declared here", vs.name), vs.decl_span)
+                .with_help(format!("change `let {}` to `let mut {}`", vs.name, vs.name)));
             }
             if matches!(vs.state, OwnershipState::SharedBorrow) {
                 return Err(Diagnostic::new(
                     format!("cannot borrow `{}` as `mut` because it is a `&` borrow", vs.name),
                     span,
-                ));
+                )
+                .with_note(format!("shared `&` borrow `{}` declared here", vs.name), vs.decl_span)
+                .with_help(format!("change parameter or binding `{}` from `&` to `mut`", vs.name)));
             }
-            if vs.frozen_depth > 0 {
-                return Err(Diagnostic::new(
-                    format!(
-                        "cannot borrow `{}` as `mut` while it is borrowed by `case &{}`",
-                        vs.name, vs.name
-                    ),
-                    span,
-                ));
-            }
-            if vs.for_frozen_depth > 0 {
-                return Err(Diagnostic::new(
-                    format!(
-                        "cannot borrow `{}` as `mut` while it is borrowed by a `for` loop",
-                        vs.name
-                    ),
-                    span,
-                ));
-            }
-            if vs.scope_frozen_depth > 0 {
-                return Err(Diagnostic::new(
-                    format!(
-                        "cannot borrow `{}` as `mut` while it is frozen by an enclosing `thread.scope`",
-                        vs.name
-                    ),
-                    span,
-                ));
-            }
-            if vs.view_frozen_depth > 0 {
-                return Err(Diagnostic::new(
-                    format!(
-                        "cannot borrow `{}` as `mut` while it is borrowed by a view",
-                        vs.name
-                    ),
-                    span,
-                ));
-            }
+            self.check_not_frozen(
+                vs,
+                "borrow",
+                " as `mut`",
+                span,
+                "borrow mutably only after the active borrow or scope ends",
+            )?;
         }
         Ok(())
     }
@@ -1519,17 +1558,28 @@ impl<'a> BorrowChecker<'a> {
                 ret_type,
                 body,
             } => self.check_closure(captures, params, ret_type, body)?,
+            TypedExprKind::OwnedClosure {
+                captures,
+                params,
+                ret_type,
+                body,
+            } => self.check_owned_closure(captures, params, ret_type, body)?,
+            TypedExprKind::OwnedClosureCall {
+                callee,
+                is_place,
+                args,
+            } => self.check_owned_closure_call(callee, *is_place, args, expr.span)?,
             TypedExprKind::ThreadScope { body } => {
                 let outer_ids: Vec<VarId> = self.vars.keys().copied().collect();
                 for id in &outer_ids {
                     if let Some(vs) = self.vars.get_mut(id) {
-                        vs.scope_frozen_depth += 1;
+                        vs.scope_freeze_spans.push(expr.span);
                     }
                 }
                 let body_res = self.check_block(body);
                 for id in &outer_ids {
                     if let Some(vs) = self.vars.get_mut(id) {
-                        vs.scope_frozen_depth = vs.scope_frozen_depth.saturating_sub(1);
+                        vs.scope_freeze_spans.pop();
                     }
                 }
                 CheckedExprKind::ThreadScope { body: body_res? }
@@ -1841,6 +1891,16 @@ impl<'a> BorrowChecker<'a> {
         args: &[TypedCallArg],
         call_span: Span,
     ) -> Result<(), Diagnostic> {
+        self.check_call_aliasing_inner(callee, None, args, call_span)
+    }
+
+    fn check_call_aliasing_inner(
+        &self,
+        callee: &Callee,
+        extra_mut_place: Option<&TypedExpr>,
+        args: &[TypedCallArg],
+        call_span: Span,
+    ) -> Result<(), Diagnostic> {
         if let Callee::Builtin { kind, .. } = callee {
             if matches!(
                 kind,
@@ -1899,12 +1959,19 @@ impl<'a> BorrowChecker<'a> {
                         ),
                         span,
                     )
-                    .with_note("conflicting argument here", *prev_span));
+                    .with_note("conflicting argument here", *prev_span)
+                    .with_help("split the call or pass a `clone(&...)` copy for one of the arguments"));
                 }
             }
             seen.push((id, path, kind, span, name));
             Ok(())
         };
+        if let Some(callee_place) = extra_mut_place {
+            if let Some((id, name, _, path)) = extract_typed_place(callee_place) {
+                self.ensure_var_usable(id, callee_place.span)?;
+                check_and_push(id, path, UseKind::Mut, callee_place.span, name)?;
+            }
+        }
         if let Callee::ClosureVar { id, name, .. } = callee {
             self.ensure_var_usable(*id, call_span)?;
             check_and_push(*id, Vec::new(), UseKind::Mut, call_span, name.clone())?;
@@ -1977,7 +2044,17 @@ impl<'a> BorrowChecker<'a> {
         call_span: Span,
     ) -> Result<CheckedExprKind, Diagnostic> {
         self.check_call_aliasing(callee, args, call_span)?;
+        let cargs = self.check_call_args_list(args)?;
+        Ok(CheckedExprKind::Call {
+            callee: callee.clone(),
+            args: cargs,
+        })
+    }
 
+    fn check_call_args_list(
+        &mut self,
+        args: &[TypedCallArg],
+    ) -> Result<Vec<CheckedCallArg>, Diagnostic> {
         let mut cargs = Vec::with_capacity(args.len());
         for a in args {
             let expr_c = match a.pass_mode {
@@ -2012,9 +2089,36 @@ impl<'a> BorrowChecker<'a> {
                 span: a.span,
             });
         }
+        Ok(cargs)
+    }
 
-        Ok(CheckedExprKind::Call {
-            callee: callee.clone(),
+    fn check_owned_closure_call(
+        &mut self,
+        callee: &TypedExpr,
+        is_place: bool,
+        args: &[TypedCallArg],
+        call_span: Span,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let dummy_callee = Callee::User {
+            name: String::new(),
+            type_args: Vec::new(),
+        };
+        self.check_call_aliasing_inner(
+            &dummy_callee,
+            if is_place { Some(callee) } else { None },
+            args,
+            call_span,
+        )?;
+        let (callee_c, drop_temp_callee) = if is_place {
+            (self.check_place_borrowed(callee, true)?, false)
+        } else {
+            (self.check_expr_move(callee)?, !self.env.is_copy(&callee.ty))
+        };
+        let cargs = self.check_call_args_list(args)?;
+        Ok(CheckedExprKind::OwnedClosureCall {
+            callee: Box::new(callee_c),
+            is_place,
+            drop_temp_callee,
             args: cargs,
         })
     }
@@ -2064,6 +2168,7 @@ impl<'a> BorrowChecker<'a> {
             drop_flag_vars: HashSet::new(),
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
+            defer_span: None,
             loop_scope_depths: Vec::new(),
             loop_frames: Vec::new(),
             view_sources: HashMap::new(),
@@ -2080,6 +2185,7 @@ impl<'a> BorrowChecker<'a> {
                         cap.ty.clone(),
                         outer_mutable,
                         ParamMode::Owned,
+                        cap.span,
                     );
                 }
                 CaptureMode::Copy => {
@@ -2089,6 +2195,7 @@ impl<'a> BorrowChecker<'a> {
                         cap.ty.clone(),
                         false,
                         ParamMode::Owned,
+                        cap.span,
                     );
                 }
                 CaptureMode::Ref => {
@@ -2098,6 +2205,7 @@ impl<'a> BorrowChecker<'a> {
                         cap.ty.clone(),
                         false,
                         ParamMode::Ref,
+                        cap.span,
                     );
                 }
             }
@@ -2158,6 +2266,7 @@ impl<'a> BorrowChecker<'a> {
             drop_flag_vars: HashSet::new(),
             loop_outer_cutoff: None,
             defer_outer_cutoff: None,
+            defer_span: None,
             loop_scope_depths: Vec::new(),
             loop_frames: Vec::new(),
             view_sources: HashMap::new(),
@@ -2174,7 +2283,14 @@ impl<'a> BorrowChecker<'a> {
                 ClosureCaptureMode::Mut => (true, ParamMode::Mut),
                 ClosureCaptureMode::Ref => (false, ParamMode::Ref),
             };
-            inner_bc.add_var(cap.inner_id, cap.name.clone(), cap.ty.clone(), mutable, mode);
+            inner_bc.add_var(
+                cap.inner_id,
+                cap.name.clone(),
+                cap.ty.clone(),
+                mutable,
+                mode,
+                cap.span,
+            );
         }
         for p in params {
             inner_bc.add_var(
@@ -2183,6 +2299,7 @@ impl<'a> BorrowChecker<'a> {
                 p.ty.clone(),
                 p.mode == ParamMode::Mut,
                 p.mode,
+                p.span,
             );
         }
         let body_c = inner_bc.check_block(body)?;
@@ -2191,6 +2308,100 @@ impl<'a> BorrowChecker<'a> {
         self.next_synth_id = inner_bc.next_synth_id;
 
         Ok(CheckedExprKind::Closure {
+            mono_id: 0,
+            captures: checked_captures,
+            params: params.to_vec(),
+            ret_type: ret_type.clone(),
+            body: body_c,
+            param_end_drops,
+            drop_flag_vars: inner_drop_flags,
+        })
+    }
+
+    fn check_owned_closure(
+        &mut self,
+        captures: &[TypedOwnedClosureCapture],
+        params: &[TypedParam],
+        ret_type: &Type,
+        body: &TypedBlock,
+    ) -> Result<CheckedExprKind, Diagnostic> {
+        let mut checked_captures = Vec::with_capacity(captures.len());
+        for cap in captures {
+            let moves_outer = match cap.capture_mode {
+                CaptureMode::Move => {
+                    self.ensure_var_usable(cap.outer_id, cap.span)?;
+                    self.move_var(cap.outer_id, cap.span)?
+                }
+                CaptureMode::Copy => {
+                    self.ensure_var_usable(cap.outer_id, cap.span)?;
+                    false
+                }
+                CaptureMode::Ref => {
+                    self.check_borrow_var(cap.outer_id, false, cap.span)?;
+                    false
+                }
+            };
+            checked_captures.push(CheckedOwnedClosureCapture {
+                outer_id: cap.outer_id,
+                inner_id: cap.inner_id,
+                name: cap.name.clone(),
+                ty: cap.ty.clone(),
+                outer_mode: cap.outer_mode,
+                capture_mode: cap.capture_mode,
+                mutable: cap.mutable,
+                moves_outer,
+                span: cap.span,
+            });
+        }
+
+        let mut inner_bc = BorrowChecker {
+            env: self.env,
+            vars: HashMap::new(),
+            scopes: Vec::new(),
+            drop_flag_vars: HashSet::new(),
+            loop_outer_cutoff: None,
+            defer_outer_cutoff: None,
+            defer_span: None,
+            loop_scope_depths: Vec::new(),
+            loop_frames: Vec::new(),
+            view_sources: HashMap::new(),
+            current_depth: 0,
+            next_synth_id: self.next_synth_id,
+        };
+        inner_bc.push_scope();
+        for cap in &checked_captures {
+            let mode = if cap.mutable {
+                ParamMode::Mut
+            } else {
+                ParamMode::Ref
+            };
+            inner_bc.add_var(
+                cap.inner_id,
+                cap.name.clone(),
+                cap.ty.clone(),
+                cap.mutable,
+                mode,
+                cap.span,
+            );
+        }
+        for p in params {
+            inner_bc.add_var(
+                p.id,
+                p.name.clone(),
+                p.ty.clone(),
+                p.mode == ParamMode::Mut,
+                p.mode,
+                p.span,
+            );
+        }
+        let body_c = inner_bc.check_block(body)?;
+        let mut param_end_drops = inner_bc.pop_scope_drops();
+        let cap_ids: HashSet<VarId> = checked_captures.iter().map(|c| c.inner_id).collect();
+        param_end_drops.retain(|d| !cap_ids.contains(&d.id));
+        let inner_drop_flags = inner_bc.drop_flag_vars;
+        self.next_synth_id = inner_bc.next_synth_id;
+
+        Ok(CheckedExprKind::OwnedClosure {
             mono_id: 0,
             captures: checked_captures,
             params: params.to_vec(),
@@ -2227,7 +2438,7 @@ impl<'a> BorrowChecker<'a> {
         if scrutinee_borrowed {
             if let Some(vid) = scrutinee_var {
                 if let Some(vs) = self.vars.get_mut(&vid) {
-                    vs.frozen_depth += 1;
+                    vs.case_freeze_spans.push(scrutinee.span);
                 }
             }
         }
@@ -2285,7 +2496,7 @@ impl<'a> BorrowChecker<'a> {
         if scrutinee_borrowed {
             if let Some(vid) = scrutinee_var {
                 if let Some(vs) = self.vars.get_mut(&vid) {
-                    vs.frozen_depth = vs.frozen_depth.saturating_sub(1);
+                    vs.case_freeze_spans.pop();
                 }
             }
         }
@@ -2457,7 +2668,7 @@ impl<'a> BorrowChecker<'a> {
             }
             TypedPatternKind::Var { id, name, mode } => {
                 if register_vars {
-                    self.add_var(*id, name.clone(), pat.ty.clone(), false, *mode);
+                    self.add_var(*id, name.clone(), pat.ty.clone(), false, *mode, pat.span);
                 }
                 CheckedPatternKind::Var {
                     id: *id,
@@ -2516,9 +2727,12 @@ impl<'a> BorrowChecker<'a> {
     fn check_defer(&mut self, expr: &TypedExpr) -> Result<(), Diagnostic> {
         let outer_ids: HashSet<VarId> = self.vars.keys().copied().collect();
         let prev_defer_cutoff = self.defer_outer_cutoff.clone();
+        let prev_defer_span = self.defer_span;
         self.defer_outer_cutoff = Some(outer_ids.clone());
+        self.defer_span = Some(expr.span);
         let expr_res = self.check_expr_move(expr);
         self.defer_outer_cutoff = prev_defer_cutoff;
+        self.defer_span = prev_defer_span;
         let expr_c = expr_res?;
 
         let mut used = HashSet::new();
@@ -2542,7 +2756,7 @@ impl<'a> BorrowChecker<'a> {
         pinned_vars.sort_by_key(|id| id.0);
         for id in &pinned_vars {
             if let Some(vs) = self.vars.get_mut(id) {
-                vs.defer_pinned_depth += 1;
+                vs.defer_pin_spans.push(expr.span);
             }
         }
         let drop_result = !self.env.is_copy(&expr_c.ty);
@@ -2697,6 +2911,18 @@ fn collect_used_vars_in_expr(expr: &CheckedExpr, out: &mut HashSet<VarId>) {
             }
             collect_used_vars_in_block(body, out);
         }
+        CheckedExprKind::OwnedClosure { captures, body, .. } => {
+            for cap in captures {
+                out.insert(cap.outer_id);
+            }
+            collect_used_vars_in_block(body, out);
+        }
+        CheckedExprKind::OwnedClosureCall { callee, args, .. } => {
+            collect_used_vars_in_expr(callee, out);
+            for a in args {
+                collect_used_vars_in_expr(&a.expr, out);
+            }
+        }
         CheckedExprKind::Return { value: Some(v), .. } => {
             collect_used_vars_in_expr(v, out);
         }
@@ -2743,6 +2969,9 @@ pub(crate) fn expr_diverges(expr: &CheckedExpr) -> bool {
             expr_diverges(target) || expr_diverges(index)
         }
         CheckedExprKind::Call { args, .. } => args.iter().any(|a| expr_diverges(&a.expr)),
+        CheckedExprKind::OwnedClosureCall { callee, args, .. } => {
+            expr_diverges(callee) || args.iter().any(|a| expr_diverges(&a.expr))
+        }
         CheckedExprKind::Constructor { args, .. } => args.iter().any(expr_diverges),
         _ => false,
     }

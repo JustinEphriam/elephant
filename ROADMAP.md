@@ -9,8 +9,8 @@ Planned improvements for language ergonomics, second-class borrow capabilities, 
 3. [x] **Iterator-style combinators over closures** — `vec.each/map/filter/fold/any/all/find/find_index`, `str.each_split/each_line`, and `Option`/`Result` combinators; the main answer to "no references in structs" (details in section 1).
 4. [x] **Pattern guide: keep references out of structs** — document owning structs, cursor structs, internal iteration, owned iterators, and `Handle`/`Arena` fields in SPEC (details in section 1).
 5. [x] **`map.update` and string literal bindings as views** — removes double hashing and the `&text` papercut.
-6. [ ] **Better compiler diagnostics** — move/borrow note chains, fix suggestions, inferred types in "cannot infer" errors.
-7. [ ] **Escaping (owned) closures** — only if a concrete need appears; static dispatch via generics may suffice first.
+6. [x] **Better compiler diagnostics** — move/borrow note chains, fix suggestions, inferred types in "cannot infer" errors, multi-hop capability notes, and typo suggestions.
+7. [x] **Escaping (owned) closures** — first-class `Fn(a) -> b` Move values owning heap environments (zero-alloc when capture-free), clonable unless capturing `Thread`/`Arena`.
 
 Follow-ups from previous session (completed):
 - [x] **String literals inside `{...}` interpolation** — `"{f("x")}"` and `"{f(\"x\")}"` both lex and parse cleanly (with nested interpolations supported).
@@ -73,7 +73,7 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Concise loop/early-exit unwrapping for `Option`/`Result` (`while let Some(x) = chan.recv(ch) { ... }`, `let Some(p) = vec.pop(mut v) else { break }`).
 - [x] **Record construction field punning**
   - Allow `Tables(token_kind:, ident_cont:, ...)` shorthand to mirror partial field patterns.
-- [ ] **Escaping (owned) closures**
+- [x] **Escaping (owned) closures**
   - Move-type `Fn(a) -> b` owning a heap-allocated environment, dropped via RAII. Captures are by move (`Copy` values copied); capturing `&`/`mut` params, `StrView`, `Slice`, or other second-class values is a compile error. Calling takes `mut` access (optional consume-on-call `FnOnce`). Clonable only if all captures are clonable. Reuse `spawn` capture logic. Inline non-escaping closures stay unchanged and zero-alloc. Enables callbacks, stored comparators, and dictionary-passing without lifetimes.
 - [x] **Inferred capability constraints for generics (no `where` clauses)**
   - Generic bodies record the capabilities they need on type params (`Eq`, `Hash`, `Clone`, `Debug`) from `==`, `Map` keys, `clone`, etc., propagate them through generic calls (fixpoint for recursion), and check them at each call site in `record_call_checks`. Fixes `check` passing while `run` fails post-monomorphization (e.g. `Map` key `Float` inside a generic fn), and errors name the call site and reason (`Float is not hashable; required by keys, Map key at line 5`). Zero runtime cost; shown by hover/doc. Optional annotation only if a public API needs pinning.
@@ -85,13 +85,13 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - `option.map/and_then/or_else/unwrap_or_else/ok_or/ok_or_else` and `result.map/map_err/and_then/unwrap_or_else`, monomorphized with one-shot move captures, complementing `?`.
 - [ ] **User-defined interfaces (only if needed)**
   - Static-dispatch `interface`/`impl` resolved at monomorphization; dynamic dispatch via records of escaping closures. Defer until inferred capabilities prove insufficient.
-- [ ] **Better compiler diagnostics**
+- [x] **Better compiler diagnostics**
   - Track why a move/borrow/capability conflict arose (note chains like "moved here"), suggest fixes (`use clone(&x)`, `add mut`), and print inferred types for "cannot infer" errors.
-- [ ] **Shadowing-friendly rebinding & `let` destructuring**
+- [x] **Shadowing-friendly rebinding & `let` destructuring**
   - `let Point(x:, y:) = p` and tuple/record destructuring in `let` and params, plus explicit shadowing rules, to cut field-access boilerplate (compiles to plain field reads).
-- [ ] **Labeled/default arguments**
+- [x] **Labeled/default arguments**
   - `f(x, scale: 2)` with call-site labels and compile-time-filled defaults, resolved statically (no runtime cost).
-- [ ] **Compile-time overflow/bounds mode switch**
+- [x] **Compile-time overflow/bounds mode switch**
   - `--checked` (default for dev) vs `--release` that elides `v[i]` bounds and arithmetic overflow checks only where the compiler can prove safety; keeps safe-by-default with fast release builds.
 - [ ] **Doc comments & `elephant doc`**
   - `///` comments emitted as docs, including inferred generic capabilities and ownership modes in signatures.
@@ -107,7 +107,7 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Single-lookup read-modify-write (`map.update(mut m, key, default, fn(v) { v + 1 })`) to replace the `map.get` then `map.set` double hash.
 - [x] **String literal bindings usable as views**
   - Immutable `let text = "literal"` bindings coerce to `StrView` at call sites without `&text`, and `let v: StrView = "literal"` is supported directly.
-- [ ] **Ergonomic `spawn` captures**
+- [x] **Ergonomic `spawn` captures**
   - Shorten the `clone` boilerplate for `Chan`/`WaitGroup` captured by `spawn { ... }` (e.g. `spawn clone(ch, wg) { ... }` or implicit shared-handle cloning), and allow `spawn f(args)` as sugar for `spawn { f(args) }`.
 
 ## 2. Runtime & Standard Library

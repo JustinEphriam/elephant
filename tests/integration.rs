@@ -7598,3 +7598,923 @@ pub fn main() -> Nil {
         "cannot borrow `m` as `mut`",
     );
 }
+
+fn check_err_all(source: &str, needles: &[&str]) {
+    let err = elephant::check_source(source, "diag_test.elph").unwrap_err();
+    for needle in needles {
+        assert!(
+            err.contains(needle),
+            "expected diagnostic containing {:?}, got:\n{}",
+            needle,
+            err
+        );
+    }
+}
+
+#[test]
+fn diagnostics_borrow_freeze_note_chains_and_helps() {
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let s = "hi"
+  let t = s
+  let _ = s
+}
+"#,
+        &[
+            "use of moved value `s`",
+            "note: value moved here",
+            "note: `s` declared here",
+            "help: borrow `s` with `&s`",
+            "^^",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let x = 1
+  x = 2
+}
+"#,
+        &[
+            "cannot mutate immutable variable `x`",
+            "note: immutable `x` declared here",
+            "help: change `let x` to `let mut x`",
+        ],
+    );
+
+    check_err_all(
+        r#"
+fn take(s: &String) -> Nil {
+  let _u = s
+}
+pub fn main() -> Nil {
+  take(&"abc")
+}
+"#,
+        &[
+            "cannot move owned value `s` out of a `&` borrow",
+            "help: call `clone(&s)`",
+        ],
+    );
+
+    check_err_all(
+        r#"
+type Opt { A(String), B }
+pub fn main() -> Nil {
+  let mut o = A("x")
+  case &o {
+    A(_) -> { o = B },
+    B -> {},
+  }
+}
+"#,
+        &[
+            "cannot mutate `o` while it is borrowed by `case &o`",
+            "note: borrowed by `case` scrutinee here",
+            "help: perform the mutation after the borrow or scope ends",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let mut xs = vec.new()
+  vec.push(mut xs, "a")
+  for x in &xs {
+    vec.clear(mut xs)
+  }
+}
+"#,
+        &[
+            "cannot borrow `xs` as `mut` while it is borrowed by a `for` loop",
+            "note: borrowed by `for` loop here",
+            "help: borrow mutably only after the active borrow or scope ends",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let mut s = "  hi  "
+  let v = str.trim(&s)
+  str.push(mut s, "!")
+  let _ = str.len(v)
+}
+"#,
+        &[
+            "cannot borrow `s` as `mut` while it is borrowed by a view",
+            "note: view borrows variable here",
+            "^^^",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let mut x = vec.new()
+  vec.push(mut x, 1)
+  let _ = thread.scope {
+    let _ = vec.len(&x)
+    x = vec.new()
+  }
+}
+"#,
+        &[
+            "cannot mutate `x` while it is frozen by an enclosing `thread.scope`",
+            "note: frozen by `thread.scope` here",
+        ],
+    );
+
+    check_err_all(
+        r#"
+fn use_s(s: &String) -> Nil {
+  let _ = str.len(s)
+}
+pub fn main() -> Nil {
+  let s = "hello"
+  defer use_s(&s)
+  let _moved = s
+}
+"#,
+        &[
+            "cannot move `s` while it is referenced by a pending `defer`",
+            "note: referenced by pending `defer` here",
+            "help: borrow with `&` instead of moving while the `defer` is in scope",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let v = {
+    let local = "hello"
+    str.trim(&local)
+  }
+  let _ = str.len(v)
+}
+"#,
+        &[
+            "cannot return a view borrowing local variable `local`",
+            "note: local variable `local` declared here",
+            "help: convert the view to an owned `String` or `Vec`",
+        ],
+    );
+}
+
+#[test]
+fn diagnostics_inferred_types_and_origin_notes() {
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let xs = vec.new()
+}
+"#,
+        &[
+            "cannot infer concrete type (inferred `Vec(_)`)",
+            "help: add an explicit type annotation",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let xs = vec.new()
+  let _ = vec.get(&xs, 0)
+}
+"#,
+        &[
+            "cannot infer element type here (inferred `_`)",
+            "note: unresolved type parameter `a` introduced by call to `vec.new`",
+            "help: give the container or binding an explicit element type",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let empty = map.new()
+}
+"#,
+        &[
+            "cannot infer `Map` key type here (inferred `_`)",
+            "add a type annotation",
+            "help: specify the `Map` key type",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let r = Ok("fine")
+}
+"#,
+        &[
+            "cannot infer concrete type (inferred `Result(String, _)`)",
+            "add a type annotation",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let o = None
+}
+"#,
+        &[
+            "cannot infer concrete type (inferred `Option(_)`)",
+            "add a type annotation",
+        ],
+    );
+}
+
+#[test]
+fn diagnostics_capability_chain_type_hints_and_typos() {
+    check_err_all(
+        r#"
+fn leaf(x: a) -> Int {
+  let mut m = map.new()
+  map.set(mut m, x, 1)
+  map.len(&m)
+}
+fn mid(x: a) -> Int {
+  leaf(x)
+}
+fn top(x: a) -> Int {
+  mid(x)
+}
+pub fn main() -> Nil {
+  let _ = top(1.5)
+}
+"#,
+        &[
+            "`Float` is not hashable; required by `top` for type parameter `a` because of `Map` key (via `mid`)",
+            "note: propagated through call to `mid` here",
+            "note: propagated through call to `leaf` here",
+            "note: capability required here",
+            "help: floating-point types are not hashable",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let x: Int = 1.5
+}
+"#,
+        &[
+            "type mismatch: expected `Int`, found `Float`",
+            "help: Elephant has no implicit numeric conversions; convert explicitly with `int(...)`",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let x: String = str.trim(&"hi")
+}
+"#,
+        &[
+            "type mismatch: expected `String`, found `StrView`",
+            "help: convert the `StrView` to an owned `String` with `str.to_string(...)`",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let o: Option(Int) = Some(1)
+  let n: Int = o
+}
+"#,
+        &[
+            "type mismatch: expected `Int`, found `Option(Int)`",
+            "help: unwrap the `Option`",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let count = 10
+  let _ = coutn + 1
+}
+"#,
+        &[
+            "undefined variable `coutn`",
+            "help: did you mean `count`?",
+        ],
+    );
+
+    check_err_all(
+        r#"
+fn helper_value() -> Int { 42 }
+pub fn main() -> Nil {
+  let _ = helper_valeu()
+}
+"#,
+        &[
+            "unknown function `helper_valeu`",
+            "help: did you mean `helper_value`?",
+        ],
+    );
+
+    check_err_all(
+        r#"
+pub fn main() -> Nil {
+  let mut xs: Vec(Int) = vec.new()
+  vec.psuh(mut xs, 1)
+}
+"#,
+        &[
+            "unknown function `vec.psuh`",
+            "help: did you mean `vec.push`?",
+        ],
+    );
+
+    check_err_all(
+        r#"
+type Point { Point(x: Int, y: Int) }
+pub fn main() -> Nil {
+  let p = Point(x: 1, y: 2)
+  let _ = p.z
+  let _q = Point(x: 1, y_bad: 2)
+}
+"#,
+        &[
+            "record `Point` has no field",
+        ],
+    );
+
+    check_err_all(
+        r#"
+type Config { Config(width: Int, height: Int) }
+pub fn main() -> Nil {
+  let c = Config(width: 10, height: 20)
+  let _ = c.wdth
+}
+"#,
+        &[
+            "record `Config` has no field `wdth`",
+            "help: did you mean `width`?",
+        ],
+    );
+
+    check_err_all(
+        r#"
+type Config { Config(width: Int, height: Int) }
+pub fn main() -> Nil {
+  let _c = Config(wdth: 10, height: 20)
+}
+"#,
+        &[
+            "constructor `Config` has no field `wdth`",
+            "help: did you mean `width`?",
+        ],
+    );
+}
+
+
+#[test]
+fn let_and_param_destructuring_asan() {
+    let src = r#"
+type Pair { Pair(Int, String) }
+type User { User(name: String, age: Int, role: String) }
+type Boxed { Boxed(inner: User, tag: Int) }
+
+fn greet_user(User(name:, age:, ..): &User) -> String {
+  "{name}:{age}"
+}
+
+fn sum_pair(Pair(a, b): Pair) -> String {
+  "{a}:{b}"
+}
+
+pub fn main() -> Nil {
+  let Pair(n, msg) = Pair(7, "hi")
+  assert_eq(n, 7)
+  assert_eq(&msg, &"hi")
+
+  let u = User(name: "Ada", age: 30, role: "admin")
+  assert_eq(&greet_user(&u), &"Ada:30")
+
+  let User(name:, ..) = u
+  assert_eq(&name, &"Ada")
+
+  let b = Boxed(inner: User(name: "Grace", age: 40, role: "eng"), tag: 9)
+  let Boxed(inner: User(age: a, name: uname, ..), tag:) = b
+  assert_eq(a, 40)
+  assert_eq(&uname, &"Grace")
+  assert_eq(tag, 9)
+
+  let u2 = User(name: "Linus", age: 50, role: "lead")
+  let User(name: rname, ..) = &u2
+  assert_eq(rname, &"Linus")
+  assert_eq(u2.age, 50)
+
+  let s = sum_pair(Pair(3, "ok"))
+  assert_eq(&s, &"3:ok")
+
+  let x = 10
+  let x = x + 5
+  assert_eq(x, 15)
+
+  io.println("destruct_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "destruct.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "destruct.elph");
+    assert_eq!(out, "destruct_ok\n");
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let Some(x) = Some(1)
+  io.println_int(x)
+}
+"#,
+        "refutable pattern in `let` destructuring",
+    );
+
+    assert_compile_error(
+        r#"
+type Pair { Pair(Int, Int) }
+fn bad(Pair(a, b): mut Pair) -> Int { a + b }
+pub fn main() -> Nil {
+  let _ = bad(Pair(1, 2))
+}
+"#,
+        "cannot destructure a `mut` parameter",
+    );
+}
+
+#[test]
+fn labeled_and_default_args_asan() {
+    let src = r#"
+fn connect(host: StrView, port: Int = 8080, tls: Bool = True) -> String {
+  if tls { "https://{host}:{port}" } else { "http://{host}:{port}" }
+}
+
+fn calc(base: Int, scale: Int = 2, offset: Int = 10) -> Int {
+  base * scale + offset
+}
+
+pub fn main() -> Nil {
+  let a = connect("localhost")
+  assert_eq(&a, &"https://localhost:8080")
+
+  let b = connect("example.com", tls: False)
+  assert_eq(&b, &"http://example.com:8080")
+
+  let c = connect(tls: False, port: 80, host: "api.local")
+  assert_eq(&c, &"http://api.local:80")
+
+  let port = 9000
+  let d = connect("svc", port:)
+  assert_eq(&d, &"https://svc:9000")
+
+  let piped = 5 |> calc(offset: 100)
+  assert_eq(piped, 110)
+
+  io.println("labeled_default_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "labeled_default.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "labeled_default.elph");
+    assert_eq!(out, "labeled_default_ok\n");
+
+    assert_compile_error(
+        r#"
+fn f(a: Int = 1, b: Int) -> Int { a + b }
+pub fn main() -> Nil { let _ = f(1, 2) }
+"#,
+        "required parameter `b` cannot follow a parameter with a default value",
+    );
+
+    assert_compile_error(
+        r#"
+fn f(x: mut Int = 5) -> Int { x }
+pub fn main() -> Nil { let _ = f() }
+"#,
+        "`mut` parameter `x` cannot have a default value",
+    );
+
+    assert_compile_error(
+        r#"
+fn f(a: Int, b: Int) -> Int { a + b }
+pub fn main() -> Nil { let _ = f(a: 1, a: 2) }
+"#,
+        "duplicate argument `a`",
+    );
+
+    assert_compile_error(
+        r#"
+fn f(a: Int, b: Int) -> Int { a + b }
+pub fn main() -> Nil { let _ = f(a: 1, z: 2) }
+"#,
+        "has no parameter `z`",
+    );
+
+    assert_compile_error(
+        r#"
+fn f(a: Int, b: Int = 2) -> Int { a + b }
+pub fn main() -> Nil { let _ = f(b: 3) }
+"#,
+        "missing required argument `a`",
+    );
+}
+
+#[test]
+fn ergonomic_spawn_captures_asan() {
+    let src = r#"
+fn worker(ch: Chan(Int), wg: WaitGroup, val: Int) -> Nil {
+  defer wg.done(&wg)
+  chan.send(&ch, val * 10)
+}
+
+pub fn main() -> Nil {
+  let ch: Chan(Int) = chan.unbounded()
+  let wg = wg.new()
+
+  wg.add(&wg, 1)
+  let t1 = spawn clone(ch, wg) {
+    defer wg.done(&wg)
+    chan.send(&ch, 10)
+  }
+
+  wg.add(&wg, 1)
+  let ch2 = clone(&ch)
+  let wg2 = clone(&wg)
+  let t2 = spawn worker(ch2, wg2, 2)
+
+  wg.add(&wg, 1)
+  let t3 = spawn clone(ch, wg) worker(ch, wg, 3)
+
+  let xs = [1, 2, 3]
+  let scope_sum = thread.scope {
+    let th = spawn {
+      let mut acc = 0
+      for i in 0..<3 {
+        acc = acc + xs[i]
+      }
+      acc
+    }
+    thread.join(th)
+  }
+  assert_eq(scope_sum, 6)
+
+  let src_s = "copied-text"
+  let scoped_clone = thread.scope {
+    let t_ref = spawn clone(&src_s)
+    thread.join(t_ref)
+  }
+  assert_eq(&scoped_clone, &"copied-text")
+  assert_eq(&src_s, &"copied-text")
+  let t4 = spawn clone(&src_s)
+  let out_s = thread.join(t4)
+  assert_eq(&out_s, &"copied-text")
+
+  thread.join(t1)
+  thread.join(t2)
+  thread.join(t3)
+  wg.wait(&wg)
+  chan.close(&ch)
+
+  let mut total = 0
+  while let Some(v) = chan.recv(&ch) {
+    total = total + v
+  }
+  assert_eq(total, 60)
+  io.println("spawn_ergonomics_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "spawn_ergonomics.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "spawn_ergonomics.elph");
+    assert_eq!(out, "spawn_ergonomics_ok\n");
+}
+
+#[test]
+fn checked_and_release_mode_bounds_and_overflow() {
+    let run_with_mode = |src: &str, mode: elephant::BuildMode| -> (String, std::process::Output) {
+        let c_src = elephant::compile_to_c_with_mode(src, "mode_test.elph", mode).unwrap();
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = env::temp_dir().join(format!("elephant_mode_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("main.c");
+        let bin_path = tmp_dir.join("prog");
+        fs::write(&c_path, &c_src).unwrap();
+        let status = Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O1")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-Wno-unused-parameter")
+            .arg("-Wno-unused-variable")
+            .arg("-pthread")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "C compilation failed in {:?} mode", mode);
+        let out = Command::new(&bin_path).output().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        (c_src, out)
+    };
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let x = 9223372036854775807
+  let y = x + 1
+  io.println_int(y)
+}
+"#,
+        "checked_overflow.elph",
+        "integer overflow",
+    );
+
+    assert_runtime_panics(
+        r#"
+pub fn main() -> Nil {
+  let d = 0
+  let y = 10 / d
+  io.println_int(y)
+}
+"#,
+        "checked_div0.elph",
+        "division by zero",
+    );
+
+    let elide_src = r#"
+pub fn safe_arith() -> Int {
+  let a = 10
+  let b = 20
+  let mut acc = a * b + 5
+  for i in 0..<5 {
+    let c = i + 1
+    acc = c + 10
+  }
+  acc
+}
+
+pub fn sum_safe(v: &Vec(Int)) -> Int {
+  let mut s = 0
+  for i in 0..<vec.len(v) {
+    s = s + v[i]
+  }
+  s
+}
+
+pub fn pick_arr(a: &[Int; 3]) -> Int {
+  a[0] + a[2]
+}
+
+pub fn unknown_idx(v: &Vec(Int), idx: Int) -> Int {
+  v[idx]
+}
+
+pub fn mutated_loop(v: mut Vec(Int)) -> Int {
+  let mut s = 0
+  for i in 0..<vec.len(&v) {
+    if i > 100 {
+      let _ = vec.pop(mut v)
+    }
+    s = s + v[i]
+  }
+  s
+}
+
+pub fn main() -> Nil {
+  let mut v: Vec(Int) = vec.new()
+  vec.push(mut v, 10)
+  vec.push(mut v, 20)
+  vec.push(mut v, 30)
+  let mut v2 = clone(&v)
+  let a = [1, 2, 3]
+  let total = sum_safe(&v) + pick_arr(&a) + unknown_idx(&v, 1) + safe_arith() + mutated_loop(mut v2)
+  assert_eq(total, 159)
+  io.println("mode_ok")
+}
+"#;
+
+    let (c_checked, out_checked) = run_with_mode(elide_src, elephant::BuildMode::Checked);
+    assert!(out_checked.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_checked.stdout), "mode_ok\n");
+
+    let (c_release, out_release) = run_with_mode(elide_src, elephant::BuildMode::Release);
+    assert!(out_release.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_release.stdout), "mode_ok\n");
+
+    let fn_slice = |c_src: &str, name: &str| -> String {
+        let marker = format!("el_fn_{}(", name);
+        let start = c_src.rfind(&marker).unwrap();
+        let rest = &c_src[start..];
+        let end = rest.find("\n}\n").unwrap();
+        rest[..end].to_string()
+    };
+
+    let arith_chk = fn_slice(&c_checked, "safe_arith");
+    assert!(arith_chk.contains("el_add_i64("), "expected checked el_add_i64 in safe_arith");
+    let arith_rel = fn_slice(&c_release, "safe_arith");
+    assert!(!arith_rel.contains("el_add_i64("), "expected safe_arith el_add_i64 elided:\n{}", arith_rel);
+    assert!(!arith_rel.contains("el_mul_i64("), "expected safe_arith el_mul_i64 elided:\n{}", arith_rel);
+
+    let sum_rel = fn_slice(&c_release, "sum_safe");
+    assert!(!sum_rel.contains("_ptr_const("), "expected sum_safe bounds elided:\n{}", sum_rel);
+    assert!(sum_rel.contains("el_add_i64("), "expected unknown element add still checked:\n{}", sum_rel);
+
+    let pick_rel = fn_slice(&c_release, "pick_arr");
+    assert!(!pick_rel.contains("_ptr_const("), "expected pick_arr bounds elided:\n{}", pick_rel);
+
+    let unk_rel = fn_slice(&c_release, "unknown_idx");
+    assert!(unk_rel.contains("_ptr_const("), "expected unknown_idx bounds retained:\n{}", unk_rel);
+
+    let mut_rel = fn_slice(&c_release, "mutated_loop");
+    assert!(mut_rel.contains("_ptr_const("), "expected mutated_loop bounds retained:\n{}", mut_rel);
+
+    let panic_mut = r#"
+pub fn main() -> Nil {
+  let mut v: Vec(Int) = vec.new()
+  vec.push(mut v, 10)
+  vec.push(mut v, 20)
+  let mut s = 0
+  for i in 0..<vec.len(&v) {
+    if i == 0 {
+      let _ = vec.pop(mut v)
+    }
+    s = s + v[i]
+  }
+  io.println_int(s)
+}
+"#;
+    let (_, mut_out) = run_with_mode(panic_mut, elephant::BuildMode::Release);
+    assert!(!mut_out.status.success());
+
+    let bin = env!("CARGO_BIN_EXE_elephant");
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let cli_dir = env::temp_dir().join(format!("elephant_cli_mode_{}_{}", std::process::id(), id));
+    fs::create_dir_all(&cli_dir).unwrap();
+    let el_path = cli_dir.join("prog.elph");
+    fs::write(&el_path, elide_src).unwrap();
+
+    let run_rel = Command::new(bin)
+        .args(["run", el_path.to_str().unwrap(), "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        run_rel.status.success(),
+        "cli --release failed: {}",
+        String::from_utf8_lossy(&run_rel.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_rel.stdout), "mode_ok\n");
+
+    let run_chk = Command::new(bin)
+        .args(["run", el_path.to_str().unwrap(), "--checked"])
+        .output()
+        .unwrap();
+    assert!(run_chk.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_chk.stdout), "mode_ok\n");
+    let _ = fs::remove_dir_all(&cli_dir);
+}
+
+#[test]
+fn escaping_owned_closures_asan() {
+    let src = r#"
+type App { App(cb: Fn(Int) -> Int, tag: Int) }
+
+fn make_adder(k: Int) -> Fn(Int) -> Int {
+  Fn(x: Int) -> Int { k + x }
+}
+
+fn make_counter(start: Int) -> Fn() -> Int {
+  let mut n = start
+  Fn() -> Int {
+    let cur = n
+    n = n + 1
+    cur
+  }
+}
+
+fn make_greeter(prefix: String) -> Fn(StrView) -> String {
+  Fn(name: StrView) -> String {
+    "{prefix}, {name}!"
+  }
+}
+
+fn run_owned(cb: Fn(Int) -> Int, x: Int) -> Int {
+  let mut f = cb
+  f(x)
+}
+
+fn run_mut(cb: mut Fn(Int) -> Int, x: Int) -> Int {
+  cb(x)
+}
+
+pub fn main() -> Nil {
+  let mut add5 = make_adder(5)
+  assert_eq(add5(10), 15)
+
+  let direct = make_adder(20)(22)
+  assert_eq(direct, 42)
+
+  let mut c1 = make_counter(100)
+  let mut c2 = clone(&c1)
+  assert_eq(c1(), 100)
+  assert_eq(c1(), 101)
+  assert_eq(c2(), 100)
+
+  let mut greeter = make_greeter("Hello")
+  assert_eq(&greeter("Ada"), &"Hello, Ada!")
+  assert_eq(&greeter("Grace"), &"Hello, Grace!")
+
+  let mut app = App(cb: make_adder(7), tag: 1)
+  assert_eq(app.cb(3), 10)
+  assert_eq(run_owned(make_adder(9), 1), 10)
+  assert_eq(run_mut(mut app.cb, 5), 12)
+
+  let mut cbs: Vec(Fn(Int) -> Int) = vec.new()
+  vec.push(mut cbs, make_adder(1))
+  vec.push(mut cbs, make_adder(2))
+  assert_eq(cbs[0](10) + cbs[1](10), 23)
+
+  let mut zero_alloc: Fn(Int) -> Int = Fn(x: Int) -> Int { x * 3 }
+  assert_eq(zero_alloc(4), 12)
+  let mut zero_clone = clone(&zero_alloc)
+  assert_eq(zero_clone(5), 15)
+
+  let mut th_cb = make_adder(33)
+  let th = spawn { th_cb(9) }
+  assert_eq(thread.join(th), 42)
+
+  let str = "shadowed-module"
+  assert_eq(str.len(&str), 15)
+
+  io.println("owned_fn_ok")
+}
+"#;
+    let c_src = elephant::compile_to_c(src, "owned_fn.elph").unwrap();
+    let out = run_c_with_optional_asan(&c_src, "owned_fn.elph");
+    assert_eq!(out, "owned_fn_ok\n");
+
+    assert_compile_error(
+        r#"
+fn bad(s: &String) -> Fn() -> Int {
+  Fn() -> Int { str.len(s) }
+}
+pub fn main() -> Nil {
+  let x = "hi"
+  let _f = bad(&x)
+}
+"#,
+        "cannot capture borrowed value `s`",
+    );
+
+    assert_compile_error(
+        r#"
+fn bad(v: StrView) -> Fn() -> Int {
+  Fn() -> Int { str.len(v) }
+}
+pub fn main() -> Nil {
+  let _f = bad("hi")
+}
+"#,
+        "cannot capture second-class",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let f = Fn(x: Int) -> Int { x + 1 }
+  io.println_int(f(2))
+}
+"#,
+        "cannot borrow immutable variable `f` as `mut`",
+    );
+
+    assert_compile_error(
+        r#"
+fn take(s: String) -> Nil { io.println(&s) }
+pub fn main() -> Nil {
+  let s = "abc"
+  let mut f = Fn() -> Nil { take(s) }
+  f()
+}
+"#,
+        "cannot move",
+    );
+
+    assert_compile_error(
+        r#"
+pub fn main() -> Nil {
+  let a = arena.new()
+  let mut f = Fn() -> Int { arena.bytes_used(&a) }
+  let _g = clone(&f)
+  let _ = f()
+}
+"#,
+        "captures a non-clonable",
+    );
+}

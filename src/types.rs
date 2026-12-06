@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, FloatSuffix, IntSuffix, ParamMode, UnaryOp};
-use crate::span::{Diagnostic, Span};
+use crate::span::{suggest_closest, Diagnostic, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VarId(pub u32);
@@ -42,6 +42,10 @@ pub enum Type {
         params: Vec<(ParamMode, Type)>,
         ret: Box<Type>,
     },
+    OwnedFn {
+        params: Vec<(ParamMode, Type)>,
+        ret: Box<Type>,
+    },
     WaitGroup,
     Adt { name: String, args: Vec<Type> },
     Param(String),
@@ -50,6 +54,14 @@ pub enum Type {
 
 impl Type {
     pub fn display(&self) -> String {
+        self.display_inner(false)
+    }
+
+    pub fn display_inferred(&self) -> String {
+        self.display_inner(true)
+    }
+
+    fn display_inner(&self, hide_vars: bool) -> String {
         match self {
             Type::Int => "Int".into(),
             Type::I8 => "I8".into(),
@@ -66,43 +78,59 @@ impl Type {
             Type::Never => "Never".into(),
             Type::String => "String".into(),
             Type::StrView => "StrView".into(),
-            Type::Vec(inner) => format!("Vec({})", inner.display()),
-            Type::Slice(inner) => format!("Slice({})", inner.display()),
-            Type::Array(inner, len) => format!("[{}; {}]", inner.display(), len),
-            Type::Box(inner) => format!("Box({})", inner.display()),
-            Type::Map(k, v) => format!("Map({}, {})", k.display(), v.display()),
-            Type::Pool(inner) => format!("Pool({})", inner.display()),
-            Type::Handle(inner) => format!("Handle({})", inner.display()),
+            Type::Vec(inner) => format!("Vec({})", inner.display_inner(hide_vars)),
+            Type::Slice(inner) => format!("Slice({})", inner.display_inner(hide_vars)),
+            Type::Array(inner, len) => format!("[{}; {}]", inner.display_inner(hide_vars), len),
+            Type::Box(inner) => format!("Box({})", inner.display_inner(hide_vars)),
+            Type::Map(k, v) => format!(
+                "Map({}, {})",
+                k.display_inner(hide_vars),
+                v.display_inner(hide_vars)
+            ),
+            Type::Pool(inner) => format!("Pool({})", inner.display_inner(hide_vars)),
+            Type::Handle(inner) => format!("Handle({})", inner.display_inner(hide_vars)),
             Type::Arena => "Arena".into(),
-            Type::ArenaRef(inner) => format!("ArenaRef({})", inner.display()),
-            Type::ArenaSlice(inner) => format!("ArenaSlice({})", inner.display()),
+            Type::ArenaRef(inner) => format!("ArenaRef({})", inner.display_inner(hide_vars)),
+            Type::ArenaSlice(inner) => format!("ArenaSlice({})", inner.display_inner(hide_vars)),
             Type::ArenaStr => "ArenaStr".into(),
             Type::ArenaMark => "ArenaMark".into(),
-            Type::Mutex(inner) => format!("Mutex({})", inner.display()),
-            Type::Thread(inner) => format!("Thread({})", inner.display()),
-            Type::Chan(inner) => format!("Chan({})", inner.display()),
-            Type::Fn { params, ret } => {
+            Type::Mutex(inner) => format!("Mutex({})", inner.display_inner(hide_vars)),
+            Type::Thread(inner) => format!("Thread({})", inner.display_inner(hide_vars)),
+            Type::Chan(inner) => format!("Chan({})", inner.display_inner(hide_vars)),
+            Type::Fn { params, ret } | Type::OwnedFn { params, ret } => {
                 let ps: Vec<String> = params
                     .iter()
                     .map(|(m, t)| match m {
-                        ParamMode::Owned => t.display(),
-                        ParamMode::Ref => format!("&{}", t.display()),
-                        ParamMode::Mut => format!("mut {}", t.display()),
+                        ParamMode::Owned => t.display_inner(hide_vars),
+                        ParamMode::Ref => format!("&{}", t.display_inner(hide_vars)),
+                        ParamMode::Mut => format!("mut {}", t.display_inner(hide_vars)),
                     })
                     .collect();
-                format!("fn({}) -> {}", ps.join(", "), ret.display())
+                let prefix = if matches!(self, Type::OwnedFn { .. }) {
+                    "Fn"
+                } else {
+                    "fn"
+                };
+                format!("{}({}) -> {}", prefix, ps.join(", "), ret.display_inner(hide_vars))
             }
             Type::WaitGroup => "WaitGroup".into(),
             Type::Adt { name, args } => {
                 if args.is_empty() {
                     name.clone()
                 } else {
-                    let parts: Vec<String> = args.iter().map(|a| a.display()).collect();
+                    let parts: Vec<String> =
+                        args.iter().map(|a| a.display_inner(hide_vars)).collect();
                     format!("{}({})", name, parts.join(", "))
                 }
             }
             Type::Param(p) => p.clone(),
-            Type::Var(id) => format!("?t{}", id),
+            Type::Var(id) => {
+                if hide_vars {
+                    "_".into()
+                } else {
+                    format!("?t{}", id)
+                }
+            }
         }
     }
 
@@ -178,6 +206,10 @@ impl Type {
         matches!(self, Type::Fn { .. })
     }
 
+    pub fn is_owned_fn(&self) -> bool {
+        matches!(self, Type::OwnedFn { .. })
+    }
+
     pub fn is_second_class(&self) -> bool {
         self.is_view() || self.is_fn()
     }
@@ -219,6 +251,7 @@ impl Type {
             | Type::ArenaStr
             | Type::ArenaMark
             | Type::WaitGroup
+            | Type::OwnedFn { .. }
             | Type::Param(_)
             | Type::Var(_) => false,
         }
@@ -261,6 +294,13 @@ impl Type {
             Type::Thread(inner) => Type::Thread(Box::new(inner.substitute(map))),
             Type::Chan(inner) => Type::Chan(Box::new(inner.substitute(map))),
             Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|(m, t)| (*m, t.substitute(map)))
+                    .collect(),
+                ret: Box::new(ret.substitute(map)),
+            },
+            Type::OwnedFn { params, ret } => Type::OwnedFn {
                 params: params
                     .iter()
                     .map(|(m, t)| (*m, t.substitute(map)))
@@ -430,7 +470,7 @@ impl TypeEnv {
             Type::Float | Type::F32 | Type::StrView => !require_hash,
             Type::Param(_) => allow_params,
             Type::Var(_) => allow_vars,
-            Type::Arena | Type::Thread(_) | Type::Chan(_) | Type::Mutex(_) | Type::WaitGroup | Type::Fn { .. } => false,
+            Type::Arena | Type::Thread(_) | Type::Chan(_) | Type::Mutex(_) | Type::WaitGroup | Type::Fn { .. } | Type::OwnedFn { .. } => false,
             Type::Slice(inner) => {
                 !require_hash
                     && self.supports_structural_inner(
@@ -612,10 +652,16 @@ impl TypeEnv {
             .iter()
             .position(|fnm| fnm.as_deref() == Some(field))
         else {
-            return Err(Diagnostic::new(
+            let mut diag = Diagnostic::new(
                 format!("record `{}` has no field `{}`", name, field),
                 span,
-            ));
+            );
+            if let Some(sug) =
+                suggest_closest(field, variant.field_names.iter().flatten().map(|s| s.as_str()))
+            {
+                diag = diag.with_help(format!("did you mean `{}`?", sug));
+            }
+            return Err(diag);
         };
         let sub: HashMap<String, Type> = sig
             .type_params
@@ -660,6 +706,7 @@ impl TypeEnv {
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::WaitGroup
+            | Type::OwnedFn { .. }
             | Type::Param(_)
             | Type::Var(_) => false,
             Type::Adt { name, args } => {
@@ -999,6 +1046,18 @@ pub struct TypedClosureCapture {
 }
 
 #[derive(Debug, Clone)]
+pub struct TypedOwnedClosureCapture {
+    pub outer_id: VarId,
+    pub inner_id: VarId,
+    pub name: String,
+    pub ty: Type,
+    pub outer_mode: ParamMode,
+    pub capture_mode: CaptureMode,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub enum Callee {
     User { name: String, type_args: Vec<Type> },
     Builtin { kind: BuiltinFn, type_args: Vec<Type> },
@@ -1254,6 +1313,17 @@ pub enum TypedExprKind {
         params: Vec<TypedParam>,
         ret_type: Type,
         body: TypedBlock,
+    },
+    OwnedClosure {
+        captures: Vec<TypedOwnedClosureCapture>,
+        params: Vec<TypedParam>,
+        ret_type: Type,
+        body: TypedBlock,
+    },
+    OwnedClosureCall {
+        callee: Box<TypedExpr>,
+        is_place: bool,
+        args: Vec<TypedCallArg>,
     },
     ThreadScope {
         body: TypedBlock,

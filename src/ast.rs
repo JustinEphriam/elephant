@@ -78,6 +78,7 @@ pub struct Param {
     pub name: String,
     pub mode: ParamMode,
     pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -152,6 +153,11 @@ pub enum Stmt {
         pattern: Pattern,
         value: Expr,
         else_body: Block,
+        span: Span,
+    },
+    LetPat {
+        pattern: Pattern,
+        value: Expr,
         span: Span,
     },
     Assign {
@@ -272,7 +278,7 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
     },
     FieldAccess {
         target: Box<Expr>,
@@ -300,9 +306,20 @@ pub enum ExprKind {
         ret_type: Option<TypeExpr>,
         body: Block,
     },
+    OwnedClosure {
+        params: Vec<ClosureParam>,
+        ret_type: Option<TypeExpr>,
+        body: Block,
+    },
     Break,
     Continue,
     Return(Option<Box<Expr>>),
+}
+
+#[derive(Debug, Clone)]
+pub struct CallArg {
+    pub label: Option<(String, Span)>,
+    pub value: Expr,
 }
 
 #[derive(Debug, Clone)]

@@ -141,6 +141,8 @@ Single-variant ADTs with named fields support direct `.field` access (including 
   let v = vec.new()
   let v = vec.with(v, 10)
   ```
+- **Destructuring in `let` and parameters**: Irrefutable ADT/record patterns can destructure directly in `let` bindings (`let Point(x:, y:) = p`, `let User(name:, ..) = u`, `let User(name:, ..) = &u`) and non-`mut` function/closure parameters (`fn norm(Point(x:, y:): &Point) -> Int`). Refutable multi-variant patterns in `let` are rejected at compile time (use `let <pat> = <expr> else { ... }` or `case`).
+- **Labeled & default arguments**: Functions and function signatures support default values after non-default `Owned`/`&` parameters (`fn connect(host: StrView, port: Int = 8080, tls: Bool = True)`). Callers can pass positional arguments, labeled arguments (`connect("api", tls: False)`), or label-punned arguments (`connect("svc", port:)`); all labels and defaults are resolved statically at compile time with pipe (`|>`) support.
 
 ### 3.2 Move Semantics
 - Assigning a Move value (`let b = a`) or passing it by value to a function (`consume(a)`) **moves** ownership out of `a`.
@@ -192,6 +194,12 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 - Reusable closures (e.g., `vec.sort_by` or user-defined higher-order functions) capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
 - At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`, `option.map`, `option.and_then`, `option.or_else`, `option.unwrap_or_else`, `option.ok_or_else`, `result.map`, `result.map_err`, `result.and_then`, `result.unwrap_or_else`, `map.update`) additionally permit moving owned outer Move variables directly into the closure body (with automatic `drop_uncalled` cleanup when a closure is not invoked, e.g., contended `mutex.try_with`, `option.map` on `None`, or `map.update` on a missing key).
 - Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed or moved outer variable with another argument in the same call.
+
+### 4.4 Escaping Owned Closures (`Fn`)
+First-class escaping closures have Move type `Fn(A, B) -> R` and expression syntax `Fn(x: Int) -> Int { k + x }`:
+- **Owned captures**: Captures `Copy` outer variables by copy and Move outer variables by move into a heap-allocated environment (zero heap allocation when capture-free). Capturing `&T`/`mut T` parameters, `StrView`, `Slice(a)`, `ArenaRef`/`ArenaSlice`/`ArenaStr`, or second-class `fn(...)` values is rejected at compile time.
+- **Calling (`mut`)**: Invoking a variable, field, or container element of type `Fn(...)` mutably borrows the closure place (`let mut f = make_counter(0); f()`), allowing stateful mutation of captured `let mut` bindings; temporary `Fn` rvalues can also be called directly (`make_adder(5)(10)`) and dropped afterward.
+- **Ownership & cloning**: `Fn` values can be bound in `let`, stored in structs/`Vec`/`Map`, returned from functions, captured by `spawn`, and automatically dropped via RAII. Calling `clone(&f)` deep-clones the captured environment unless the closure captures a non-clonable `Thread` or `Arena`.
 
 ---
 
@@ -459,6 +467,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `result.unwrap_or_else(res: Result(ok, err), f: fn(err) -> ok) -> ok`
 - **Concurrency (`spawn`, `thread`, `chan`, `mutex`, `wg`)**:
   - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
+  - `spawn clone(a, b) { ... }` / `spawn f(args)` / `spawn clone(a, b) f(args)`: ergonomic sugar that clones listed handles (`a`, `b`, ...) into local bindings before moving them into the thread and/or spawns a single function call (`spawn clone(&x)` disambiguates cleanly as a call expression).
   - `thread.scope { ... }`: structured concurrency block freezing outer variables against mutation/moves while allowing `spawn` inside it to borrow outer variables by shared `&T` reference without cloning; `Thread` handles cannot escape a `thread.scope`.
   - `thread.join(t: Thread(a)) -> a`
   - `thread.cpu_count() -> Int`
@@ -490,7 +499,9 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
    - `mut T` compiles to `T*`.
    - `Box(T)` compiles to `T*` (heap-allocated).
    - Multi-variant ADTs compile to tagged structs (`struct { int tag; union { ... } data; }`).
-3. **Standalone Binary**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -O2 -pthread`.
+3. **Standalone Binary & Build Modes**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -O2 -pthread`.
+   - `--checked` *(default)*: checks signed/unsigned integer overflow, division/modulo by zero, and all array/Vec/Slice/String/StrView bounds at runtime.
+   - `--release`: elides runtime bounds checks (`for i in 0..<vec.len(&v)`, provably in-bounds array indices) and integer arithmetic overflow checks wherever value ranges/bounds can be statically proven safe (e.g. non-mutated `Vec` loops and bounded constants), while keeping safety checks where static proof does not hold.
 
 ---
 
@@ -512,7 +523,7 @@ Elephant uses Odin's directory-as-package model:
 - **CLI modes**:
   - `elephant run file.elph` compiles a single standalone file.
   - `elephant run ./dir` compiles all `.elph` files in `./dir/` as the root package and resolves imported package directories.
-  - `elephant test [file.elph | dir] [--asan] [--all] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
+  - `elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
 
 ---
 

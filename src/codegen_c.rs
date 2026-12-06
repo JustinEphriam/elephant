@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::{BinaryOp, ParamMode, UnaryOp};
@@ -52,11 +52,25 @@ impl SourceLineMap {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    Checked,
+    Release,
+}
+
 pub fn generate_c(prog: &MonoProgram) -> String {
-    generate_c_with_sources(prog, &[])
+    generate_c_with_options(prog, &[], BuildMode::Checked)
 }
 
 pub fn generate_c_with_sources(prog: &MonoProgram, units: &[SourceUnit]) -> String {
+    generate_c_with_options(prog, units, BuildMode::Checked)
+}
+
+pub fn generate_c_with_options(
+    prog: &MonoProgram,
+    units: &[SourceUnit],
+    mode: BuildMode,
+) -> String {
     let mut g = Codegen {
         prog,
         out: String::new(),
@@ -65,6 +79,9 @@ pub fn generate_c_with_sources(prog: &MonoProgram, units: &[SourceUnit]) -> Stri
         active_temps: Vec::new(),
         source_map: SourceLineMap::new(units),
         last_line: None,
+        mode,
+        proven_ranges: HashMap::new(),
+        proven_len_bounds: HashMap::new(),
     };
     g.emit_program();
     g.out
@@ -78,6 +95,9 @@ struct Codegen<'a> {
     active_temps: Vec<(String, Type)>,
     source_map: SourceLineMap,
     last_line: Option<(String, usize)>,
+    mode: BuildMode,
+    proven_ranges: HashMap<VarId, (i128, i128)>,
+    proven_len_bounds: HashMap<VarId, VarId>,
 }
 
 impl<'a> Codegen<'a> {
@@ -155,6 +175,9 @@ impl<'a> Codegen<'a> {
         }
         for cl in &self.prog.closures {
             self.emit_closure_env_def(cl);
+        }
+        for oc in &self.prog.owned_closures {
+            self.emit_owned_closure_env_def(oc);
         }
         self.out.push('\n');
 
@@ -271,6 +294,25 @@ impl<'a> Codegen<'a> {
                 .unwrap();
             }
         }
+        for oc in &self.prog.owned_closures {
+            writeln!(self.out, "{};", self.owned_closure_fn_signature(oc)).unwrap();
+            if !oc.captures.is_empty() {
+                writeln!(
+                    self.out,
+                    "static void {}_drop_env(void* __raw_env);",
+                    oc.c_name
+                )
+                .unwrap();
+                if oc.clonable {
+                    writeln!(
+                        self.out,
+                        "static void* {}_clone_env(const void* __raw_env);",
+                        oc.c_name
+                    )
+                    .unwrap();
+                }
+            }
+        }
         self.out.push('\n');
 
         for ty in &self.prog.value_types {
@@ -342,6 +384,11 @@ impl<'a> Codegen<'a> {
         }
         for cl in &self.prog.closures {
             self.emit_closure_fn(cl);
+        }
+        for oc in &self.prog.owned_closures {
+            self.emit_owned_closure_drop_env(oc);
+            self.emit_owned_closure_clone_env(oc);
+            self.emit_owned_closure_fn(oc);
         }
         for f in &self.prog.functions {
             self.emit_fn(f);
@@ -473,6 +520,25 @@ impl<'a> Codegen<'a> {
                 )
                 .unwrap();
             }
+            Type::OwnedFn { params, ret } => {
+                let mut plist = vec!["void*".to_string()];
+                for (m, t) in params {
+                    let cty = c_type_name(t);
+                    plist.push(match m {
+                        ParamMode::Owned => cty,
+                        ParamMode::Ref => format!("const {}*", cty),
+                        ParamMode::Mut => format!("{}*", cty),
+                    });
+                }
+                writeln!(
+                    self.out,
+                    "struct {} {{ void* env; {} (*call)({}); void (*drop)(void*); void* (*clone_env)(const void*); }};",
+                    cname,
+                    c_type_name(ret),
+                    plist.join(", ")
+                )
+                .unwrap();
+            }
             Type::Adt { name, args } => {
                 let sig = self.prog.env.types.get(name).unwrap();
                 let sub = sig
@@ -545,6 +611,17 @@ impl<'a> Codegen<'a> {
             }
         }
         writeln!(self.out, "}} {}_env;", cl.c_name).unwrap();
+    }
+
+    fn emit_owned_closure_env_def(&mut self, oc: &crate::mono::MonoOwnedClosure) {
+        if oc.captures.is_empty() {
+            return;
+        }
+        writeln!(self.out, "typedef struct {{").unwrap();
+        for (i, cap) in oc.captures.iter().enumerate() {
+            writeln!(self.out, "    {} cap_{};", c_type_name(&cap.ty), i).unwrap();
+        }
+        writeln!(self.out, "}} {}_env;", oc.c_name).unwrap();
     }
 
     fn emit_chan_inner_def(&mut self, inner: &Type, cname: &str) {
@@ -1159,6 +1236,20 @@ impl<'a> Codegen<'a> {
                 writeln!(
                     self.out,
                     "static inline {} {}_clone(const {}* p) {{\n    (void)p;\n    el_panic(\"cannot clone Thread\");\n    return ({}){{ NULL }};\n}}",
+                    cname, cname, cname, cname
+                )
+                .unwrap();
+            }
+            Type::OwnedFn { .. } => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_drop({}* p) {{\n    if (p && p->env && p->drop) {{\n        p->drop(p->env);\n    }}\n    if (p) {{\n        p->env = NULL;\n    }}\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "static inline {} {}_clone(const {}* p) {{\n    {} out = *p;\n    if (p->env) {{\n        if (!p->clone_env) el_panic(\"cannot clone closure capturing non-clonable value\");\n        out.env = p->clone_env(p->env);\n    }}\n    return out;\n}}",
                     cname, cname, cname, cname
                 )
                 .unwrap();
@@ -3204,6 +3295,15 @@ impl<'a> Codegen<'a> {
                 .unwrap();
                 self.emit_debug_wrapper(&cname);
             }
+            Type::OwnedFn { .. } => {
+                writeln!(
+                    self.out,
+                    "static inline void {}_debug_into(ElString* out, const {}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Fn>\");\n}}",
+                    cname, cname
+                )
+                .unwrap();
+                self.emit_debug_wrapper(&cname);
+            }
             Type::Adt { name, args } => {
                 let sig = self.prog.env.types.get(name).unwrap().clone();
                 let sub: std::collections::HashMap<String, Type> = sig
@@ -3431,6 +3531,7 @@ impl<'a> Codegen<'a> {
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
+            | Type::OwnedFn { .. }
             | Type::Adt { .. } => {
                 format!("{}_drop({})", c_type_name(ty), ptr_expr)
             }
@@ -3470,6 +3571,7 @@ impl<'a> Codegen<'a> {
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
+            | Type::OwnedFn { .. }
             | Type::Adt { .. } => {
                 format!("{}_debug_into({}, {})", c_type_name(ty), out_ptr, val_ptr)
             }
@@ -3509,6 +3611,7 @@ impl<'a> Codegen<'a> {
             | Type::Thread(_)
             | Type::Chan(_)
             | Type::Fn { .. }
+            | Type::OwnedFn { .. }
             | Type::Adt { .. } => {
                 format!("{}_debug({})", c_type_name(ty), val_ptr)
             }
@@ -3550,6 +3653,7 @@ impl<'a> Codegen<'a> {
             | Type::Mutex(_)
             | Type::Thread(_)
             | Type::Chan(_)
+            | Type::OwnedFn { .. }
             | Type::Adt { .. } => {
                 format!("{}_clone({})", c_type_name(ty), ptr_expr)
             }
@@ -3775,6 +3879,153 @@ impl<'a> Codegen<'a> {
         self.out.push_str("}\n\n");
     }
 
+    fn owned_closure_fn_signature(&self, oc: &crate::mono::MonoOwnedClosure) -> String {
+        let ret = c_type_name(&oc.ret_type);
+        let mut params = vec!["void* __raw_env".to_string()];
+        for p in &oc.params {
+            let cty = c_type_name(&p.ty);
+            params.push(match p.mode {
+                ParamMode::Owned => format!("{} v_{}", cty, p.id.0),
+                ParamMode::Ref => format!("const {}* v_{}", cty, p.id.0),
+                ParamMode::Mut => format!("{}* v_{}", cty, p.id.0),
+            });
+        }
+        format!("static {} {}({})", ret, oc.c_name, params.join(", "))
+    }
+
+    fn emit_owned_closure_drop_env(&mut self, oc: &crate::mono::MonoOwnedClosure) {
+        if oc.captures.is_empty() {
+            return;
+        }
+        writeln!(
+            self.out,
+            "static void {}_drop_env(void* __raw_env) {{",
+            oc.c_name
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    {}_env* __env = ({}_env*)__raw_env;\n    (void)__env;",
+            oc.c_name, oc.c_name
+        )
+        .unwrap();
+        for (i, cap) in oc.captures.iter().enumerate().rev() {
+            let dstmt = self.c_drop_stmt(&cap.ty, &format!("&__env->cap_{}", i));
+            if !dstmt.is_empty() {
+                writeln!(self.out, "    {};", dstmt).unwrap();
+            }
+        }
+        writeln!(self.out, "    free(__env);\n}}\n").unwrap();
+    }
+
+    fn emit_owned_closure_clone_env(&mut self, oc: &crate::mono::MonoOwnedClosure) {
+        if oc.captures.is_empty() || !oc.clonable {
+            return;
+        }
+        writeln!(
+            self.out,
+            "static void* {}_clone_env(const void* __raw_env) {{",
+            oc.c_name
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    const {}_env* __src = (const {}_env*)__raw_env;\n    (void)__src;",
+            oc.c_name, oc.c_name
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "    {}_env* __dst = ({}_env*)malloc(sizeof({}_env));",
+            oc.c_name, oc.c_name, oc.c_name
+        )
+        .unwrap();
+        writeln!(self.out, "    if (!__dst) el_panic(\"out of memory\");").unwrap();
+        for (i, cap) in oc.captures.iter().enumerate() {
+            let cexpr = self.c_clone_expr(&cap.ty, &format!("&__src->cap_{}", i));
+            writeln!(self.out, "    __dst->cap_{} = {};", i, cexpr).unwrap();
+        }
+        writeln!(self.out, "    return __dst;\n}}\n").unwrap();
+    }
+
+    fn emit_owned_closure_fn(&mut self, oc: &crate::mono::MonoOwnedClosure) {
+        self.last_line = None;
+        let mut head = String::new();
+        self.emit_line_directive(oc.body.span, &mut head);
+        self.out.push_str(&head);
+        writeln!(self.out, "{} {{", self.owned_closure_fn_signature(oc)).unwrap();
+        let mut body_buf = String::new();
+
+        if oc.captures.is_empty() {
+            writeln!(body_buf, "    (void)__raw_env;").unwrap();
+        } else {
+            writeln!(
+                body_buf,
+                "    {}_env* __env = ({}_env*)__raw_env;",
+                oc.c_name, oc.c_name
+            )
+            .unwrap();
+            for (i, cap) in oc.captures.iter().enumerate() {
+                let cty = c_type_name(&cap.ty);
+                if cap.mutable {
+                    writeln!(
+                        body_buf,
+                        "    {}* v_{} = &__env->cap_{};",
+                        cty, cap.inner_id.0, i
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        body_buf,
+                        "    const {}* v_{} = &__env->cap_{};",
+                        cty, cap.inner_id.0, i
+                    )
+                    .unwrap();
+                }
+                writeln!(body_buf, "    (void)v_{};", cap.inner_id.0).unwrap();
+            }
+        }
+
+        for p in &oc.params {
+            if p.mode == ParamMode::Owned && oc.drop_flag_vars.contains(&p.id) {
+                writeln!(body_buf, "    bool v_{}__moved = false;", p.id.0).unwrap();
+            }
+        }
+
+        let tail_expr =
+            self.emit_block_contents(&oc.body, &oc.drop_flag_vars, None, &mut body_buf, 1);
+
+        if block_diverges(&oc.body) {
+            if oc.ret_type == Type::Nil || oc.ret_type == Type::Never {
+                writeln!(body_buf, "    return el_nil();").unwrap();
+            } else {
+                writeln!(
+                    body_buf,
+                    "    {} __fn_ret = {{0}};\n    return __fn_ret;",
+                    c_type_name(&oc.ret_type)
+                )
+                .unwrap();
+            }
+        } else if oc.ret_type != Type::Nil && oc.ret_type != Type::Never {
+            writeln!(
+                body_buf,
+                "    {} __fn_ret = {};",
+                c_type_name(&oc.ret_type),
+                tail_expr
+            )
+            .unwrap();
+            self.emit_drops(&oc.param_end_drops, &oc.drop_flag_vars, None, &mut body_buf, 1);
+            writeln!(body_buf, "    return __fn_ret;").unwrap();
+        } else {
+            let _ = tail_expr;
+            self.emit_drops(&oc.param_end_drops, &oc.drop_flag_vars, None, &mut body_buf, 1);
+            writeln!(body_buf, "    return el_nil();").unwrap();
+        }
+
+        self.out.push_str(&body_buf);
+        self.out.push_str("}\n\n");
+    }
+
     fn emit_fn(&mut self, f: &MonoFn) {
         self.last_line = None;
         let mut head = String::new();
@@ -3913,6 +4164,160 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn int_op_suffix(ty: &Type) -> Option<&'static str> {
+        match ty {
+            Type::I8 => Some("i8"),
+            Type::I16 => Some("i16"),
+            Type::I32 => Some("i32"),
+            Type::Int => Some("i64"),
+            Type::U8 => Some("u8"),
+            Type::U16 => Some("u16"),
+            Type::U32 => Some("u32"),
+            Type::U64 => Some("u64"),
+            _ => None,
+        }
+    }
+
+    fn expr_int_range(&self, expr: &CheckedExpr) -> Option<(i128, i128)> {
+        match &expr.kind {
+            CheckedExprKind::Int(v) => Some((*v, *v)),
+            CheckedExprKind::Var { id, .. } => self.proven_ranges.get(id).copied(),
+            CheckedExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => {
+                let (lo, hi) = self.expr_int_range(inner)?;
+                let nlo = hi.checked_neg()?;
+                let nhi = lo.checked_neg()?;
+                let (tmin, tmax) = expr.ty.int_range()?;
+                if nlo >= tmin && nhi <= tmax {
+                    Some((nlo, nhi))
+                } else {
+                    None
+                }
+            }
+            CheckedExprKind::Binary { op, lhs, rhs, .. } if expr.ty.is_int() => {
+                let (l_lo, l_hi) = self.expr_int_range(lhs)?;
+                let (r_lo, r_hi) = self.expr_int_range(rhs)?;
+                let (res_lo, res_hi) = match op {
+                    BinaryOp::Add => (l_lo.checked_add(r_lo)?, l_hi.checked_add(r_hi)?),
+                    BinaryOp::Sub => (l_lo.checked_sub(r_hi)?, l_hi.checked_sub(r_lo)?),
+                    BinaryOp::Mul => {
+                        let products = [
+                            l_lo.checked_mul(r_lo)?,
+                            l_lo.checked_mul(r_hi)?,
+                            l_hi.checked_mul(r_lo)?,
+                            l_hi.checked_mul(r_hi)?,
+                        ];
+                        (*products.iter().min()?, *products.iter().max()?)
+                    }
+                    _ => return None,
+                };
+                let (tmin, tmax) = expr.ty.int_range()?;
+                if res_lo >= tmin && res_hi <= tmax {
+                    Some((res_lo, res_hi))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_arith_provably_safe(
+        &self,
+        op: BinaryOp,
+        lhs: &CheckedExpr,
+        rhs: &CheckedExpr,
+        res_ty: &Type,
+    ) -> bool {
+        if self.mode != BuildMode::Release || !res_ty.is_int() {
+            return false;
+        }
+        let Some((tmin, tmax)) = res_ty.int_range() else {
+            return false;
+        };
+        let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) =
+            (self.expr_int_range(lhs), self.expr_int_range(rhs))
+        else {
+            return false;
+        };
+        match op {
+            BinaryOp::Add => l_lo
+                .checked_add(r_lo)
+                .zip(l_hi.checked_add(r_hi))
+                .is_some_and(|(lo, hi)| lo >= tmin && hi <= tmax),
+            BinaryOp::Sub => l_lo
+                .checked_sub(r_hi)
+                .zip(l_hi.checked_sub(r_lo))
+                .is_some_and(|(lo, hi)| lo >= tmin && hi <= tmax),
+            BinaryOp::Mul => {
+                let Some(p1) = l_lo.checked_mul(r_lo) else {
+                    return false;
+                };
+                let Some(p2) = l_lo.checked_mul(r_hi) else {
+                    return false;
+                };
+                let Some(p3) = l_hi.checked_mul(r_lo) else {
+                    return false;
+                };
+                let Some(p4) = l_hi.checked_mul(r_hi) else {
+                    return false;
+                };
+                let lo = p1.min(p2).min(p3).min(p4);
+                let hi = p1.max(p2).max(p3).max(p4);
+                lo >= tmin && hi <= tmax
+            }
+            BinaryOp::Div | BinaryOp::Mod => {
+                let no_zero = r_lo > 0 || r_hi < 0;
+                let no_min_neg1 = !(res_ty.is_signed_int() && l_lo <= tmin && r_lo <= -1 && r_hi >= -1);
+                no_zero && no_min_neg1
+            }
+            _ => false,
+        }
+    }
+
+    fn is_neg_provably_safe(&self, inner: &CheckedExpr, res_ty: &Type) -> bool {
+        if self.mode != BuildMode::Release || !res_ty.is_signed_int() {
+            return false;
+        }
+        let Some((tmin, _)) = res_ty.int_range() else {
+            return false;
+        };
+        self.expr_int_range(inner).is_some_and(|(lo, _)| lo > tmin)
+    }
+
+    fn is_index_provably_in_bounds(
+        &self,
+        target: &CheckedExpr,
+        index: &CheckedExpr,
+        kind: IndexKind,
+    ) -> bool {
+        if self.mode != BuildMode::Release {
+            return false;
+        }
+        match kind {
+            IndexKind::Array(n) => self
+                .expr_int_range(index)
+                .is_some_and(|(lo, hi)| lo >= 0 && hi < n as i128),
+            IndexKind::Vec
+            | IndexKind::Slice
+            | IndexKind::StringByte
+            | IndexKind::StrViewByte => {
+                if let (
+                    CheckedExprKind::Var { id: cont_id, .. },
+                    CheckedExprKind::Var { id: idx_id, .. },
+                ) = (&target.kind, &index.kind)
+                {
+                    self.proven_len_bounds.get(idx_id) == Some(cont_id)
+                } else {
+                    false
+                }
+            }
+            IndexKind::Map | IndexKind::Arena | IndexKind::Pool => false,
+        }
+    }
+
     fn emit_block_contents(
         &mut self,
         block: &CheckedBlock,
@@ -3921,6 +4326,7 @@ impl<'a> Codegen<'a> {
         buf: &mut String,
         depth: usize,
     ) -> String {
+        let saved_ranges = self.proven_ranges.clone();
         let mut diverged = false;
         for s in &block.stmts {
             if self.emit_stmt(s, drop_flags, ret_sink, buf, depth) {
@@ -3931,22 +4337,26 @@ impl<'a> Codegen<'a> {
         if diverged {
             Self::indent(buf, depth);
             writeln!(buf, "{} {} = {{0}};", c_type_name(&block.ty), res_var).unwrap();
+            self.proven_ranges = saved_ranges;
             return res_var;
         }
-        if let Some(tail) = &block.tail {
+        let out = if let Some(tail) = &block.tail {
             self.emit_line_directive(tail.span, buf);
             let val = self.emit_expr(tail, drop_flags, ret_sink, buf, depth);
             if expr_diverges(tail) {
-                return "el_nil()".to_string();
+                "el_nil()".to_string()
+            } else {
+                Self::indent(buf, depth);
+                writeln!(buf, "{} {} = {};", c_type_name(&block.ty), res_var, val).unwrap();
+                self.emit_drops(&block.end_drops, drop_flags, ret_sink, buf, depth);
+                res_var
             }
-            Self::indent(buf, depth);
-            writeln!(buf, "{} {} = {};", c_type_name(&block.ty), res_var, val).unwrap();
-            self.emit_drops(&block.end_drops, drop_flags, ret_sink, buf, depth);
-            res_var
         } else {
             self.emit_drops(&block.end_drops, drop_flags, ret_sink, buf, depth);
             "el_nil()".to_string()
-        }
+        };
+        self.proven_ranges = saved_ranges;
+        out
     }
 
     fn emit_stmt(
@@ -3967,7 +4377,13 @@ impl<'a> Codegen<'a> {
         };
         self.emit_line_directive(stmt_span, buf);
         match stmt {
-            CheckedStmt::Let { id, ty, value, .. } => {
+            CheckedStmt::Let {
+                id,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
                 let val = self.emit_expr(value, drop_flags, ret_sink, buf, depth);
                 if expr_diverges(value) {
                     Self::indent(buf, depth);
@@ -3977,6 +4393,11 @@ impl<'a> Codegen<'a> {
                         writeln!(buf, "bool v_{}__moved = false;", id.0).unwrap();
                     }
                     return true;
+                }
+                if !*mutable && ty.is_int() {
+                    if let Some(r) = self.expr_int_range(value) {
+                        self.proven_ranges.insert(*id, r);
+                    }
                 }
                 Self::indent(buf, depth);
                 writeln!(buf, "{} v_{} = {};", c_type_name(ty), id.0, val).unwrap();
@@ -4216,7 +4637,39 @@ impl<'a> Codegen<'a> {
                     )
                     .unwrap();
                 }
+                let saved_ranges = self.proven_ranges.clone();
+                let saved_len_bounds = self.proven_len_bounds.clone();
+                if let (Some((s_lo, s_hi)), Some((e_lo, e_hi))) =
+                    (self.expr_int_range(start), self.expr_int_range(end))
+                {
+                    let hi = if *inclusive { e_hi } else { e_hi - 1 };
+                    let lo = s_lo.min(s_hi).min(e_lo);
+                    if s_lo <= hi {
+                        self.proven_ranges.insert(*var_id, (s_lo.max(lo), hi));
+                    }
+                }
+                if !*inclusive && matches!(start.kind, CheckedExprKind::Int(0)) {
+                    if let CheckedExprKind::Call {
+                        callee:
+                            Callee::Builtin {
+                                kind: BuiltinFn::VecLen | BuiltinFn::SliceLen | BuiltinFn::StrLen,
+                                ..
+                            },
+                        args,
+                    } = &end.kind
+                    {
+                        if let Some(CheckedExprKind::Var { id: cont_id, .. }) =
+                            args.first().map(|a| &a.expr.kind)
+                        {
+                            if !block_mutates_var(body, *cont_id) {
+                                self.proven_len_bounds.insert(*var_id, *cont_id);
+                            }
+                        }
+                    }
+                }
                 let _ = self.emit_block_contents(body, drop_flags, ret_sink, buf, depth + 1);
+                self.proven_ranges = saved_ranges;
+                self.proven_len_bounds = saved_len_bounds;
                 Self::indent(buf, depth);
                 writeln!(buf, "}}").unwrap();
                 false
@@ -4473,7 +4926,16 @@ impl<'a> Codegen<'a> {
                     return "el_nil()".into();
                 }
                 match op {
-                    UnaryOp::Neg => format!("(({})(-({})))", c_type_name(&expr.ty), iv),
+                    UnaryOp::Neg => {
+                        if expr.ty.is_signed_int()
+                            && !self.is_neg_provably_safe(inner, &expr.ty)
+                        {
+                            let sfx = Self::int_op_suffix(&expr.ty).unwrap();
+                            format!("el_neg_{}({})", sfx, iv)
+                        } else {
+                            format!("(({})(-({})))", c_type_name(&expr.ty), iv)
+                        }
+                    }
                     UnaryOp::Not => format!("(!({}))", iv),
                 }
             }
@@ -4706,6 +5168,22 @@ impl<'a> Codegen<'a> {
                         | BinaryOp::GtEq
                 ) {
                     format!("(({}) {} ({}))", lv, cop, rv)
+                } else if matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                ) && expr.ty.is_int()
+                    && !self.is_arith_provably_safe(*op, lhs, rhs, &expr.ty)
+                {
+                    let op_name = match op {
+                        BinaryOp::Add => "add",
+                        BinaryOp::Sub => "sub",
+                        BinaryOp::Mul => "mul",
+                        BinaryOp::Div => "div",
+                        BinaryOp::Mod => "mod",
+                        _ => unreachable!(),
+                    };
+                    let sfx = Self::int_op_suffix(&expr.ty).unwrap();
+                    format!("el_{}_{}({}, {})", op_name, sfx, lv, rv)
                 } else {
                     format!("(({})(({}) {} ({})))", c_type_name(&expr.ty), lv, cop, rv)
                 }
@@ -4713,6 +5191,22 @@ impl<'a> Codegen<'a> {
             CheckedExprKind::Call { callee, args } => {
                 self.emit_call(callee, args, &expr.ty, expr.span, drop_flags, ret_sink, buf, depth)
             }
+            CheckedExprKind::OwnedClosureCall {
+                callee,
+                is_place,
+                drop_temp_callee,
+                args,
+            } => self.emit_owned_closure_call(
+                callee,
+                *is_place,
+                *drop_temp_callee,
+                args,
+                &expr.ty,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+            ),
             CheckedExprKind::FieldAccess {
                 target,
                 field_idx,
@@ -4968,6 +5462,9 @@ impl<'a> Codegen<'a> {
             CheckedExprKind::Closure {
                 mono_id, captures, ..
             } => self.emit_closure_expr(*mono_id, captures, &expr.ty, drop_flags, buf, depth),
+            CheckedExprKind::OwnedClosure {
+                mono_id, captures, ..
+            } => self.emit_owned_closure_expr(*mono_id, captures, &expr.ty, drop_flags, buf, depth),
             CheckedExprKind::ArrayLit { elems, .. } => {
                 self.emit_array_lit_expr(&expr.ty, elems, drop_flags, ret_sink, buf, depth)
             }
@@ -5113,6 +5610,72 @@ impl<'a> Codegen<'a> {
         res_var
     }
 
+    fn emit_owned_closure_expr(
+        &mut self,
+        mono_id: u32,
+        captures: &[CheckedOwnedClosureCapture],
+        fn_ty: &Type,
+        drop_flags: &HashSet<VarId>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let cname = format!("el_owned_closure_{}", mono_id);
+        let fn_cty = c_type_name(fn_ty);
+        let res_var = self.fresh_tmp();
+        if captures.is_empty() {
+            Self::indent(buf, depth);
+            writeln!(
+                buf,
+                "{} {} = {{ NULL, {}, NULL, NULL }};",
+                fn_cty, res_var, cname
+            )
+            .unwrap();
+            return res_var;
+        }
+        let env_var = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(
+            buf,
+            "{}_env* {} = ({}_env*)malloc(sizeof({}_env));",
+            cname, env_var, cname, cname
+        )
+        .unwrap();
+        Self::indent(buf, depth);
+        writeln!(buf, "if (!{}) el_panic(\"out of memory\");", env_var).unwrap();
+        for (i, cap) in captures.iter().enumerate() {
+            let val_expr = if cap.outer_mode == ParamMode::Owned {
+                format!("v_{}", cap.outer_id.0)
+            } else {
+                format!("(*v_{})", cap.outer_id.0)
+            };
+            Self::indent(buf, depth);
+            writeln!(buf, "{}->cap_{} = {};", env_var, i, val_expr).unwrap();
+            if cap.moves_outer && drop_flags.contains(&cap.outer_id) {
+                Self::indent(buf, depth);
+                writeln!(buf, "v_{}__moved = true;", cap.outer_id.0).unwrap();
+            }
+        }
+        let clonable = self
+            .prog
+            .owned_closures
+            .iter()
+            .find(|c| c.id == mono_id)
+            .is_some_and(|c| c.clonable);
+        let clone_fn = if clonable {
+            format!("{}_clone_env", cname)
+        } else {
+            "NULL".to_string()
+        };
+        Self::indent(buf, depth);
+        writeln!(
+            buf,
+            "{} {} = {{ {}, {}, {}_drop_env, {} }};",
+            fn_cty, res_var, env_var, cname, cname, clone_fn
+        )
+        .unwrap();
+        res_var
+    }
+
     fn emit_array_lit_expr(
         &mut self,
         ty: &Type,
@@ -5209,6 +5772,9 @@ impl<'a> Codegen<'a> {
             if expr_diverges(index) {
                 return "el_nil()".into();
             }
+            if self.is_index_provably_in_bounds(target, index, kind) {
+                return format!("((int64_t)((uint8_t)({}).data[{}]))", tval, ival);
+            }
             return format!("el_str_view_byte_at_checked({}, {})", tval, ival);
         }
         if kind != IndexKind::StringByte && !drop_temp_target {
@@ -5280,12 +5846,21 @@ impl<'a> Codegen<'a> {
                 return "el_nil()".into();
             }
             Self::indent(buf, depth);
-            writeln!(
-                buf,
-                "int64_t {} = el_string_byte_at_checked({}, {});",
-                res, tptr, ival
-            )
-            .unwrap();
+            if self.is_index_provably_in_bounds(target, index, kind) {
+                writeln!(
+                    buf,
+                    "int64_t {} = ((int64_t)((uint8_t)(({})->data[{}])));",
+                    res, tptr, ival
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    buf,
+                    "int64_t {} = el_string_byte_at_checked({}, {});",
+                    res, tptr, ival
+                )
+                .unwrap();
+            }
         } else {
             let idx_arg = if kind == IndexKind::Map {
                 let kptr = self.emit_borrowed_operand(
@@ -5420,13 +5995,17 @@ impl<'a> Codegen<'a> {
                     }
                     iv
                 };
-                let fn_prefix = if *kind == IndexKind::Arena {
-                    c_type_name(&index.ty)
+                if self.is_index_provably_in_bounds(target, index, *kind) {
+                    Some(format!("(&(({})->data[{}]))", base, idx_arg))
                 } else {
-                    c_type_name(&target.ty)
-                };
-                let suffix = if mutable { "ptr_mut" } else { "ptr_const" };
-                Some(format!("{}_{}({}, {})", fn_prefix, suffix, base, idx_arg))
+                    let fn_prefix = if *kind == IndexKind::Arena {
+                        c_type_name(&index.ty)
+                    } else {
+                        c_type_name(&target.ty)
+                    };
+                    let suffix = if mutable { "ptr_mut" } else { "ptr_const" };
+                    Some(format!("{}_{}({}, {})", fn_prefix, suffix, base, idx_arg))
+                }
             }
             _ => None,
         }
@@ -5531,19 +6110,16 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_call(
+    fn emit_call_args_c(
         &mut self,
-        callee: &Callee,
         args: &[CheckedCallArg],
-        ret_ty: &Type,
-        call_span: Span,
+        temp_mark: usize,
         drop_flags: &HashSet<VarId>,
         ret_sink: Option<&str>,
         buf: &mut String,
         depth: usize,
-    ) -> String {
-        let temp_mark = self.active_temps.len();
-        let mut post_drops: Vec<(String, Type)> = Vec::new();
+        post_drops: &mut Vec<(String, Type)>,
+    ) -> Option<Vec<String>> {
         let mut c_args: Vec<String> = Vec::with_capacity(args.len());
 
         for a in args {
@@ -5552,7 +6128,7 @@ impl<'a> Codegen<'a> {
                     let val = self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth);
                     if expr_diverges(&a.expr) {
                         self.active_temps.truncate(temp_mark);
-                        return "el_nil()".into();
+                        return None;
                     }
                     if !self.prog.env.is_copy(&a.expr.ty) {
                         let tmp = self.fresh_tmp();
@@ -5568,7 +6144,7 @@ impl<'a> Codegen<'a> {
                     let val = self.emit_expr(&a.expr, drop_flags, ret_sink, buf, depth);
                     if expr_diverges(&a.expr) {
                         self.active_temps.truncate(temp_mark);
-                        return "el_nil()".into();
+                        return None;
                     }
                     let tmp = self.fresh_tmp();
                     Self::indent(buf, depth);
@@ -5596,12 +6172,12 @@ impl<'a> Codegen<'a> {
                         ret_sink,
                         buf,
                         depth,
-                        &mut post_drops,
+                        post_drops,
                         &mut diverged,
                     );
                     if diverged {
                         self.active_temps.truncate(temp_mark);
-                        return "el_nil()".into();
+                        return None;
                     }
                     let ptr = ptr.expect("BorrowRef must be place");
                     if a.deref_box {
@@ -5622,12 +6198,12 @@ impl<'a> Codegen<'a> {
                         ret_sink,
                         buf,
                         depth,
-                        &mut post_drops,
+                        post_drops,
                         &mut diverged,
                     );
                     if diverged {
                         self.active_temps.truncate(temp_mark);
-                        return "el_nil()".into();
+                        return None;
                     }
                     let ptr = ptr.expect("BorrowMut must be place");
                     if a.deref_box {
@@ -5678,6 +6254,131 @@ impl<'a> Codegen<'a> {
             };
             c_args.push(carg);
         }
+        Some(c_args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_owned_closure_call(
+        &mut self,
+        callee: &CheckedExpr,
+        is_place: bool,
+        drop_temp_callee: bool,
+        args: &[CheckedCallArg],
+        ret_ty: &Type,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let temp_mark = self.active_temps.len();
+        let mut post_drops: Vec<(String, Type)> = Vec::new();
+        let fcty = c_type_name(&callee.ty);
+        let callee_access = if is_place {
+            let mut diverged = false;
+            let ptr = self.emit_place_ptr(
+                callee,
+                true,
+                drop_flags,
+                ret_sink,
+                buf,
+                depth,
+                &mut post_drops,
+                &mut diverged,
+            );
+            if diverged {
+                self.active_temps.truncate(temp_mark);
+                return "el_nil()".into();
+            }
+            let ptr = ptr.expect("owned closure call place");
+            let fp = self.fresh_tmp();
+            Self::indent(buf, depth);
+            writeln!(buf, "{}* {} = {};", fcty, fp, ptr).unwrap();
+            (fp, true)
+        } else {
+            let cal_val = self.emit_expr(callee, drop_flags, ret_sink, buf, depth);
+            if expr_diverges(callee) {
+                self.active_temps.truncate(temp_mark);
+                return "el_nil()".into();
+            }
+            let fv = self.fresh_tmp();
+            Self::indent(buf, depth);
+            writeln!(buf, "{} {} = {};", fcty, fv, cal_val).unwrap();
+            if drop_temp_callee && !self.prog.env.is_copy(&callee.ty) {
+                post_drops.push((fv.clone(), callee.ty.clone()));
+                self.active_temps.push((fv.clone(), callee.ty.clone()));
+            }
+            (fv, false)
+        };
+
+        let Some(c_args) = self.emit_call_args_c(
+            args,
+            temp_mark,
+            drop_flags,
+            ret_sink,
+            buf,
+            depth,
+            &mut post_drops,
+        ) else {
+            return "el_nil()".into();
+        };
+        self.active_temps.truncate(temp_mark);
+
+        let (cal_var, via_ptr) = callee_access;
+        let call_str = if via_ptr {
+            if c_args.is_empty() {
+                format!("{}->call({}->env)", cal_var, cal_var)
+            } else {
+                format!(
+                    "{}->call({}->env, {})",
+                    cal_var,
+                    cal_var,
+                    c_args.join(", ")
+                )
+            }
+        } else if c_args.is_empty() {
+            format!("{}.call({}.env)", cal_var, cal_var)
+        } else {
+            format!("{}.call({}.env, {})", cal_var, cal_var, c_args.join(", "))
+        };
+
+        let res = self.fresh_tmp();
+        Self::indent(buf, depth);
+        writeln!(buf, "{} {} = {};", c_type_name(ret_ty), res, call_str).unwrap();
+
+        for (tname, tty) in post_drops.into_iter().rev() {
+            let d = self.c_drop_stmt(&tty, &format!("&{}", tname));
+            if !d.is_empty() {
+                Self::indent(buf, depth);
+                writeln!(buf, "{};", d).unwrap();
+            }
+        }
+        res
+    }
+
+    fn emit_call(
+        &mut self,
+        callee: &Callee,
+        args: &[CheckedCallArg],
+        ret_ty: &Type,
+        call_span: Span,
+        drop_flags: &HashSet<VarId>,
+        ret_sink: Option<&str>,
+        buf: &mut String,
+        depth: usize,
+    ) -> String {
+        let temp_mark = self.active_temps.len();
+        let mut post_drops: Vec<(String, Type)> = Vec::new();
+        let Some(c_args) = self.emit_call_args_c(
+            args,
+            temp_mark,
+            drop_flags,
+            ret_sink,
+            buf,
+            depth,
+            &mut post_drops,
+        ) else {
+            return "el_nil()".into();
+        };
         self.active_temps.truncate(temp_mark);
 
         let call_str = match callee {
@@ -8098,6 +8799,141 @@ impl<'a> Codegen<'a> {
         } else {
             format!("(({}).f{})", val_expr, field_idx)
         }
+    }
+}
+
+fn checked_expr_root_var(mut expr: &CheckedExpr) -> Option<VarId> {
+    loop {
+        match &expr.kind {
+            CheckedExprKind::Var { id, .. } => return Some(*id),
+            CheckedExprKind::FieldAccess { target, .. }
+            | CheckedExprKind::Index { target, .. } => expr = target,
+            _ => return None,
+        }
+    }
+}
+
+fn block_mutates_var(block: &CheckedBlock, var_id: VarId) -> bool {
+    block.stmts.iter().any(|s| stmt_mutates_var(s, var_id))
+        || block
+            .tail
+            .as_ref()
+            .is_some_and(|e| expr_mutates_var(e, var_id))
+}
+
+fn stmt_mutates_var(stmt: &CheckedStmt, var_id: VarId) -> bool {
+    match stmt {
+        CheckedStmt::Let { value, .. } => expr_mutates_var(value, var_id),
+        CheckedStmt::Assign {
+            target_id,
+            steps,
+            value,
+            ..
+        } => {
+            *target_id == var_id
+                || steps.iter().any(|st| match st {
+                    CheckedPlaceStep::Field { .. } => false,
+                    CheckedPlaceStep::Index { index, .. } => expr_mutates_var(index, var_id),
+                })
+                || expr_mutates_var(value, var_id)
+        }
+        CheckedStmt::While { cond, body, .. } => {
+            expr_mutates_var(cond, var_id) || block_mutates_var(body, var_id)
+        }
+        CheckedStmt::ForRange {
+            start, end, body, ..
+        } => {
+            expr_mutates_var(start, var_id)
+                || expr_mutates_var(end, var_id)
+                || block_mutates_var(body, var_id)
+        }
+        CheckedStmt::ForVec { iter, body, .. } => {
+            expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
+        }
+        CheckedStmt::Expr { expr, .. } => expr_mutates_var(expr, var_id),
+    }
+}
+
+fn expr_mutates_var(expr: &CheckedExpr, var_id: VarId) -> bool {
+    match &expr.kind {
+        CheckedExprKind::Var { id, moves_var, .. } => *id == var_id && *moves_var,
+        CheckedExprKind::Unary { expr: inner, .. }
+        | CheckedExprKind::Try { expr: inner, .. }
+        | CheckedExprKind::FieldAccess { target: inner, .. }
+        | CheckedExprKind::ArrayRepeat { value: inner, .. } => expr_mutates_var(inner, var_id),
+        CheckedExprKind::Binary { lhs, rhs, .. } => {
+            expr_mutates_var(lhs, var_id) || expr_mutates_var(rhs, var_id)
+        }
+        CheckedExprKind::ArrayLit { elems, .. } | CheckedExprKind::Constructor { args: elems, .. } => {
+            elems.iter().any(|e| expr_mutates_var(e, var_id))
+        }
+        CheckedExprKind::Index { target, index, .. } => {
+            expr_mutates_var(target, var_id) || expr_mutates_var(index, var_id)
+        }
+        CheckedExprKind::Call { callee, args } => {
+            let cal_mut = matches!(callee, Callee::ClosureVar { id, .. } if *id == var_id);
+            cal_mut
+                || args.iter().any(|a| {
+                    (a.pass_mode == ArgPassMode::BorrowMut
+                        && checked_expr_root_var(&a.expr) == Some(var_id))
+                        || expr_mutates_var(&a.expr, var_id)
+                })
+        }
+        CheckedExprKind::Case { scrutinee, arms, .. } => {
+            expr_mutates_var(scrutinee, var_id)
+                || arms.iter().any(|a| expr_mutates_var(&a.body, var_id))
+        }
+        CheckedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mutates_var(cond, var_id)
+                || block_mutates_var(then_branch, var_id)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_mutates_var(e, var_id))
+        }
+        CheckedExprKind::Block(b) | CheckedExprKind::ThreadScope { body: b } => {
+            block_mutates_var(b, var_id)
+        }
+        CheckedExprKind::Spawn { captures, .. } => captures.iter().any(|c| {
+            c.outer_id == var_id && c.capture_mode == CaptureMode::Move
+        }),
+        CheckedExprKind::Closure { captures, .. } => captures.iter().any(|c| {
+            c.outer_id == var_id
+                && matches!(
+                    c.capture_mode,
+                    ClosureCaptureMode::Mut | ClosureCaptureMode::Move
+                )
+        }),
+        CheckedExprKind::OwnedClosure { captures, .. } => captures
+            .iter()
+            .any(|c| c.outer_id == var_id && c.moves_outer),
+        CheckedExprKind::OwnedClosureCall {
+            callee,
+            is_place,
+            args,
+            ..
+        } => {
+            (*is_place && checked_expr_root_var(callee) == Some(var_id))
+                || expr_mutates_var(callee, var_id)
+                || args.iter().any(|a| {
+                    (a.pass_mode == ArgPassMode::BorrowMut
+                        && checked_expr_root_var(&a.expr) == Some(var_id))
+                        || expr_mutates_var(&a.expr, var_id)
+                })
+        }
+        CheckedExprKind::Return { value: Some(v), .. } => expr_mutates_var(v, var_id),
+        CheckedExprKind::Int(_)
+        | CheckedExprKind::Float(_)
+        | CheckedExprKind::Bool(_)
+        | CheckedExprKind::Nil
+        | CheckedExprKind::String(_)
+        | CheckedExprKind::StrViewLit(_)
+        | CheckedExprKind::Break { .. }
+        | CheckedExprKind::Continue { .. }
+        | CheckedExprKind::Return { value: None, .. } => false,
     }
 }
 

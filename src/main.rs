@@ -3,14 +3,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+use elephant::BuildMode;
+
 fn print_usage() {
     eprintln!("Elephant (.elph) v0.1 compiler");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  elephant check <file.elph | dir>");
-    eprintln!("  elephant build <file.elph | dir> [-o <out>] [--emit-c]");
-    eprintln!("  elephant run <file.elph | dir> [-- <args>...]");
-    eprintln!("  elephant test [file.elph | dir] [--asan] [--all] [--filter <pattern>]");
+    eprintln!("  elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release]");
+    eprintln!("  elephant run <file.elph | dir> [--checked | --release] [-- <args>...]");
+    eprintln!("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]");
 }
 
 fn compile_c_to_binary(
@@ -54,12 +56,15 @@ fn run_test_cmd(args: &[String]) {
     let mut input_path: Option<PathBuf> = None;
     let mut asan = false;
     let mut include_imports = false;
+    let mut mode = BuildMode::Checked;
     let mut filter: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--asan" => asan = true,
             "--all" => include_imports = true,
+            "--checked" => mode = BuildMode::Checked,
+            "--release" => mode = BuildMode::Release,
             "--filter" => {
                 i += 1;
                 if i >= args.len() {
@@ -87,7 +92,7 @@ fn run_test_cmd(args: &[String]) {
         i += 1;
     }
     let target = input_path.unwrap_or_else(|| PathBuf::from("."));
-    let c_source = match elephant::compile_path_tests_to_c(&target, include_imports) {
+    let c_source = match elephant::compile_path_tests_to_c_with_mode(&target, include_imports, mode) {
         Ok(c) => c,
         Err(err) => {
             eprint!("{}", err);
@@ -153,6 +158,7 @@ fn main() {
         "build" => {
             let mut out_path: Option<PathBuf> = None;
             let mut emit_c = false;
+            let mut mode = BuildMode::Checked;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -167,6 +173,12 @@ fn main() {
                     "--emit-c" => {
                         emit_c = true;
                     }
+                    "--checked" => {
+                        mode = BuildMode::Checked;
+                    }
+                    "--release" => {
+                        mode = BuildMode::Release;
+                    }
                     other => {
                         eprintln!("error: unknown flag `{}`", other);
                         process::exit(1);
@@ -175,7 +187,7 @@ fn main() {
                 i += 1;
             }
 
-            let c_source = match elephant::compile_path_to_c(&input_path) {
+            let c_source = match elephant::compile_path_to_c_with_mode(&input_path, mode) {
                 Ok(c) => c,
                 Err(err) => {
                     eprint!("{}", err);
@@ -210,15 +222,27 @@ fn main() {
             println!("Built {}", bin_path.display());
         }
         "run" => {
-            let mut prog_args: &[String] = &[];
-            if args.len() > 3 {
-                if args[3] == "--" {
-                    prog_args = &args[4..];
-                } else {
-                    prog_args = &args[3..];
+            let mut mode = BuildMode::Checked;
+            let mut idx = 3;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--checked" => {
+                        mode = BuildMode::Checked;
+                        idx += 1;
+                    }
+                    "--release" => {
+                        mode = BuildMode::Release;
+                        idx += 1;
+                    }
+                    "--" => {
+                        idx += 1;
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            let c_source = match elephant::compile_path_to_c(&input_path) {
+            let prog_args: &[String] = &args[idx..];
+            let c_source = match elephant::compile_path_to_c_with_mode(&input_path, mode) {
                 Ok(c) => c,
                 Err(err) => {
                     eprint!("{}", err);

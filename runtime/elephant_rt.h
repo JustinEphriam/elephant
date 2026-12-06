@@ -1422,4 +1422,227 @@ static inline ElString el_arena_mark_debug(const ElArenaMark* m) {
     return out;
 }
 
+static inline int8_t el_add_i8(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
+    return (int8_t)r;
+}
+static inline int8_t el_sub_i8(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
+    return (int8_t)r;
+}
+static inline int8_t el_mul_i8(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
+    return (int8_t)r;
+}
+static inline int8_t el_div_i8(int8_t a, int8_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT8_MIN && b == -1) el_panic("integer overflow");
+    return (int8_t)(a / b);
+}
+static inline int8_t el_mod_i8(int8_t a, int8_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT8_MIN && b == -1) el_panic("integer overflow");
+    return (int8_t)(a % b);
+}
+static inline int8_t el_neg_i8(int8_t a) {
+    if (a == INT8_MIN) el_panic("integer overflow");
+    return (int8_t)(-a);
+}
+
+static inline int16_t el_add_i16(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
+    return (int16_t)r;
+}
+static inline int16_t el_sub_i16(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
+    return (int16_t)r;
+}
+static inline int16_t el_mul_i16(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
+    return (int16_t)r;
+}
+static inline int16_t el_div_i16(int16_t a, int16_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT16_MIN && b == -1) el_panic("integer overflow");
+    return (int16_t)(a / b);
+}
+static inline int16_t el_mod_i16(int16_t a, int16_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT16_MIN && b == -1) el_panic("integer overflow");
+    return (int16_t)(a % b);
+}
+static inline int16_t el_neg_i16(int16_t a) {
+    if (a == INT16_MIN) el_panic("integer overflow");
+    return (int16_t)(-a);
+}
+
+static inline int32_t el_add_i32(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
+    return (int32_t)r;
+}
+static inline int32_t el_sub_i32(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
+    return (int32_t)r;
+}
+static inline int32_t el_mul_i32(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
+    return (int32_t)r;
+}
+static inline int32_t el_div_i32(int32_t a, int32_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT32_MIN && b == -1) el_panic("integer overflow");
+    return a / b;
+}
+static inline int32_t el_mod_i32(int32_t a, int32_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT32_MIN && b == -1) el_panic("integer overflow");
+    return a % b;
+}
+static inline int32_t el_neg_i32(int32_t a) {
+    if (a == INT32_MIN) el_panic("integer overflow");
+    return -a;
+}
+
+static inline int64_t el_add_i64(int64_t a, int64_t b) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        el_panic("integer overflow");
+    }
+    return a + b;
+}
+static inline int64_t el_sub_i64(int64_t a, int64_t b) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+        el_panic("integer overflow");
+    }
+    return a - b;
+}
+static inline int64_t el_mul_i64(int64_t a, int64_t b) {
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) el_panic("integer overflow");
+        } else if (b < 0) {
+            if (b < INT64_MIN / a) el_panic("integer overflow");
+        }
+    } else if (a < 0) {
+        if (b > 0) {
+            if (a < INT64_MIN / b) el_panic("integer overflow");
+        } else if (b < 0) {
+            if (b < INT64_MAX / a) el_panic("integer overflow");
+        }
+    }
+    return a * b;
+}
+static inline int64_t el_div_i64(int64_t a, int64_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT64_MIN && b == -1) el_panic("integer overflow");
+    return a / b;
+}
+static inline int64_t el_mod_i64(int64_t a, int64_t b) {
+    if (b == 0) el_panic("division by zero");
+    if (a == INT64_MIN && b == -1) el_panic("integer overflow");
+    return a % b;
+}
+static inline int64_t el_neg_i64(int64_t a) {
+    if (a == INT64_MIN) el_panic("integer overflow");
+    return -a;
+}
+
+static inline uint8_t el_add_u8(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT8_MAX) el_panic("integer overflow");
+    return (uint8_t)r;
+}
+static inline uint8_t el_sub_u8(uint8_t a, uint8_t b) {
+    if (a < b) el_panic("integer overflow");
+    return (uint8_t)(a - b);
+}
+static inline uint8_t el_mul_u8(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT8_MAX) el_panic("integer overflow");
+    return (uint8_t)r;
+}
+static inline uint8_t el_div_u8(uint8_t a, uint8_t b) {
+    if (b == 0) el_panic("division by zero");
+    return (uint8_t)(a / b);
+}
+static inline uint8_t el_mod_u8(uint8_t a, uint8_t b) {
+    if (b == 0) el_panic("division by zero");
+    return (uint8_t)(a % b);
+}
+
+static inline uint16_t el_add_u16(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT16_MAX) el_panic("integer overflow");
+    return (uint16_t)r;
+}
+static inline uint16_t el_sub_u16(uint16_t a, uint16_t b) {
+    if (a < b) el_panic("integer overflow");
+    return (uint16_t)(a - b);
+}
+static inline uint16_t el_mul_u16(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT16_MAX) el_panic("integer overflow");
+    return (uint16_t)r;
+}
+static inline uint16_t el_div_u16(uint16_t a, uint16_t b) {
+    if (b == 0) el_panic("division by zero");
+    return (uint16_t)(a / b);
+}
+static inline uint16_t el_mod_u16(uint16_t a, uint16_t b) {
+    if (b == 0) el_panic("division by zero");
+    return (uint16_t)(a % b);
+}
+
+static inline uint32_t el_add_u32(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT32_MAX) el_panic("integer overflow");
+    return (uint32_t)r;
+}
+static inline uint32_t el_sub_u32(uint32_t a, uint32_t b) {
+    if (a < b) el_panic("integer overflow");
+    return (uint32_t)(a - b);
+}
+static inline uint32_t el_mul_u32(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT32_MAX) el_panic("integer overflow");
+    return (uint32_t)r;
+}
+static inline uint32_t el_div_u32(uint32_t a, uint32_t b) {
+    if (b == 0) el_panic("division by zero");
+    return a / b;
+}
+static inline uint32_t el_mod_u32(uint32_t a, uint32_t b) {
+    if (b == 0) el_panic("division by zero");
+    return a % b;
+}
+
+static inline uint64_t el_add_u64(uint64_t a, uint64_t b) {
+    if (b > UINT64_MAX - a) el_panic("integer overflow");
+    return a + b;
+}
+static inline uint64_t el_sub_u64(uint64_t a, uint64_t b) {
+    if (a < b) el_panic("integer overflow");
+    return a - b;
+}
+static inline uint64_t el_mul_u64(uint64_t a, uint64_t b) {
+    if (a != 0 && b > UINT64_MAX / a) el_panic("integer overflow");
+    return a * b;
+}
+static inline uint64_t el_div_u64(uint64_t a, uint64_t b) {
+    if (b == 0) el_panic("division by zero");
+    return a / b;
+}
+static inline uint64_t el_mod_u64(uint64_t a, uint64_t b) {
+    if (b == 0) el_panic("division by zero");
+    return a % b;
+}
+
 #endif
