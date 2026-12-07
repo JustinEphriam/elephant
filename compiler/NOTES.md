@@ -1,11 +1,12 @@
 # Self-Hosted Elephant Compiler — Session Handoff Notes
 
-## 1. Current Status (`master` after Stage 3)
+## 1. Current Status (`master` after Stage 4)
 - **Completed stages (`ROADMAP.md`)**:
   - **Stage 0 `[x]`**: Compile-time `embed_str` in Rust reference compiler.
   - **Stage 1 `[x]`**: Front-end (`compiler/span/`, `compiler/ast/`, `compiler/lexer/`, `compiler/parser/`, `compiler/pkg/`).
   - **Stage 2 `[x]`**: Type system & typechecker (`compiler/types/`, `compiler/typecheck/`).
   - **Stage 3 `[x]`**: Borrow checker & monomorphizer (`compiler/borrowcheck/`, `compiler/mono/`).
+  - **Stage 4 `[x]`**: C11 codegen & CLI (`compiler/codegen_c/`, `compiler/main.elph`).
 - **Files in `compiler/borrowcheck/`**:
   - `ast.elph`, `state.elph`, `checker.elph`, `exprs.elph`, `borrowcheck_test.elph`
 - **Files in `compiler/mono/`**:
@@ -38,15 +39,9 @@
 - **Moving out of `mut` / `Vec`**: Use `mem.replace(mut place, dummy)` and `option.take(mut vec[i])`.
 - **Exhaustiveness on nested `Option`**: After matching `Variant(Some(v))`, use `Variant(_)` instead of `Variant(None)`.
 - **Memoize recursive ADT type walks**: Mutually recursive ADTs (`CheckedExpr`/`CheckedBlock`/`CheckedStmt`/`DropTarget`) must memoize visited types across calls rather than removing from `visiting` on exit, or traversal becomes exponential.
+- **Avoid moving owned values inside short-circuit `&&` / `||` RHS**: Moving a local inside the RHS of `&&` when the LHS may short-circuit can skip initialization of the drop or leak on short-circuit; prepare/clone values into bindings before the `&&` expression.
+- **No `Option(StrView)` & `path.stem`/`path.basename` return `StrView`**: Use `""` sentinel `StrView` (or `Option(String)`), and convert `path.stem`/`path.basename` via `str.to_string(...)` when an owned `String` is needed.
 
 ## 4. Next Steps (Start Here Next Session)
-1. **Quick sanity check**:
-   ```bash
-   cargo run --manifest-path /home/justin/Projects/elephant/Cargo.toml -- test /home/justin/Projects/elephant/compiler/mono --all --asan
-   ```
-2. **Stage 4 — C11 codegen & CLI**:
-   - Port `src/codegen_c.rs` (9,425 lines) -> `compiler/codegen_c/` (embedding `runtime/elephant_rt.h` via `embed_str`), split cleanly into logical modules (types/decls, runtime helpers, expr/stmt, builtins, tests).
-   - Port `src/main.rs` (280 lines) -> `compiler/main.elph` (`check`, `build`, `run`, `test`, `--checked`/`--release`, `--asan`).
-   - Verify `--all --asan`, `--all` (`-O2`), and zero comments; mark Stage 4 `[x]` in `ROADMAP.md`; commit.
-3. **Stage 5 — 3-stage fixed-point bootstrap**:
+1. **Stage 5 — 3-stage fixed-point bootstrap**:
    - Compile `stage0` (Rust) -> `stage1` -> `stage2` -> `stage3`, confirm byte-for-byte identical C output between `stage2` and `stage3`, run the full integration and ASan suite, mark Stage 5 `[x]` in `ROADMAP.md`, and commit.

@@ -1,0 +1,435 @@
+import "./span"
+import "./pkg"
+import "./typecheck"
+import "./borrowcheck"
+import "./mono"
+import "./codegen_c"
+
+type CheckedLoaded {
+  CheckedLoaded(module: borrowcheck.CheckedModule, units: Vec(pkg.SourceUnit))
+}
+
+fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
+  let loaded = case pkg.load_package_from_path(input_path) {
+    Ok(l) -> l
+    Err(e) -> return Err(e)
+  }
+  let typed = case typecheck.typecheck_module(&loaded.module) {
+    Ok(t) -> t
+    Err(d) -> return Err(pkg.format_package_diagnostic(&loaded.units, &d))
+  }
+  let checked = case borrowcheck.borrowcheck_module(&typed) {
+    Ok(c) -> c
+    Err(d) -> return Err(pkg.format_package_diagnostic(&loaded.units, &d))
+  }
+  let pkg.LoadedPackageProgram(_, units) = loaded
+  Ok(CheckedLoaded(checked, units))
+}
+
+fn check_path(input_path: StrView) -> Result(Nil, String) {
+  let _ = check_loaded_path(input_path)?
+  Ok(Nil)
+}
+
+fn compile_path_to_c_with_mode(
+  input_path: StrView,
+  mode: codegen_c.BuildMode,
+) -> Result(String, String) {
+  let cl = check_loaded_path(input_path)?
+  let mp = case mono.monomorphize(&cl.module) {
+    Ok(m) -> m
+    Err(d) -> return Err(pkg.format_package_diagnostic(&cl.units, &d))
+  }
+  Ok(codegen_c.generate_c_with_options(&mp, &cl.units, mode))
+}
+
+fn compile_path_tests_to_c_with_mode(
+  input_path: StrView,
+  include_imports: Bool,
+  mode: codegen_c.BuildMode,
+) -> Result(String, String) {
+  let cl = check_loaded_path(input_path)?
+  let mp = case mono.monomorphize_tests(&cl.module, include_imports) {
+    Ok(m) -> m
+    Err(d) -> return Err(pkg.format_package_diagnostic(&cl.units, &d))
+  }
+  Ok(codegen_c.generate_c_with_options(&mp, &cl.units, mode))
+}
+
+fn print_usage() -> Nil {
+  io.eprintln("Elephant (.elph) v0.1 compiler")
+  io.eprintln("")
+  io.eprintln("Usage:")
+  io.eprintln("  elephant check <file.elph | dir>")
+  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release]")
+  io.eprintln("  elephant run <file.elph | dir> [--checked | --release] [-- <args>...]")
+  io.eprintln("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]")
+}
+
+fn compile_c_to_binary(
+  c_source: StrView,
+  c_path: StrView,
+  bin_path: StrView,
+  asan: Bool,
+) -> Result(Nil, String) {
+  case fs.write_file(c_path, c_source) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write C file {c_path}: {e}")
+  }
+
+  let mut cc = "cc"
+  case os.env_get("CC") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        cc = v
+      }
+    }
+    None -> {}
+  }
+
+  let mut cc_args: Vec(String) = vec.new()
+  vec.push(mut cc_args, "-std=c11")
+  if asan {
+    vec.push(mut cc_args, "-O1")
+  } else {
+    vec.push(mut cc_args, "-O2")
+  }
+  vec.push(mut cc_args, "-g")
+  vec.push(mut cc_args, "-Wall")
+  vec.push(mut cc_args, "-Wextra")
+  vec.push(mut cc_args, "-Werror")
+  vec.push(mut cc_args, "-Wno-unused-parameter")
+  vec.push(mut cc_args, "-Wno-unused-variable")
+  vec.push(mut cc_args, "-pthread")
+  if asan {
+    vec.push(mut cc_args, "-fsanitize=address")
+    vec.push(mut cc_args, "-fno-omit-frame-pointer")
+  }
+  vec.push(mut cc_args, str.to_string(c_path))
+  vec.push(mut cc_args, "-o")
+  vec.push(mut cc_args, str.to_string(bin_path))
+
+  case os.exec(&cc, vec.as_slice(&cc_args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("C compiler `{cc}` failed with status exit status: {code}")
+      }
+      Ok(Nil)
+    }
+    Err(e) -> Err("failed to invoke C compiler `{cc}`: {e}")
+  }
+}
+
+fn with_c_extension(p: StrView) -> String {
+  let n = str.len(p)
+  let mut dot_idx = -1
+  let mut i = n
+  while i > 0 {
+    i -= 1
+    let b = p[i]
+    if b == 47 {
+      break
+    }
+    if b == 46 {
+      if i > 0 && p[i - 1] != 47 {
+        dot_idx = i
+      }
+      break
+    }
+  }
+  if dot_idx >= 0 {
+    let prefix = str.view(p, 0, dot_idx)
+    "{prefix}.c"
+  } else {
+    "{p}.c"
+  }
+}
+
+fn stem_for_path(input_path: StrView) -> String {
+  let s = path.stem(input_path)
+  if str.len(s) > 0 {
+    return str.to_string(s)
+  }
+  let b = path.basename(input_path)
+  if str.len(b) > 0 {
+    return str.to_string(b)
+  }
+  "a.out"
+}
+
+fn run_test_cmd(args: &Vec(String)) -> Nil {
+  let mut input_path: Option(String) = None
+  let mut asan = False
+  let mut include_imports = False
+  let mut mode = codegen_c.BmChecked
+  let mut filter: Option(String) = None
+  let nargs = vec.len(args)
+  let mut i = 2
+  while i < nargs {
+    if str.eq(&args[i], "--asan") {
+      asan = True
+    } else if str.eq(&args[i], "--all") {
+      include_imports = True
+    } else if str.eq(&args[i], "--checked") {
+      mode = codegen_c.BmChecked
+    } else if str.eq(&args[i], "--release") {
+      mode = codegen_c.BmRelease
+    } else if str.eq(&args[i], "--no-capture") {
+      let _ = 0
+    } else if str.eq(&args[i], "--filter") {
+      i += 1
+      if i >= nargs {
+        io.eprintln("error: expected pattern after `--filter`")
+        os.exit(1)
+      }
+      filter = Some(clone(&args[i]))
+    } else if str.eq(&args[i], "-h") || str.eq(&args[i], "--help") {
+      print_usage()
+      return Nil
+    } else if str.starts_with(&args[i], "-") {
+      let mut msg = "error: unknown flag `"
+      str.push(mut msg, &args[i])
+      str.push(mut msg, "`")
+      io.eprintln(&msg)
+      os.exit(1)
+    } else {
+      if option.is_some(&input_path) {
+        let mut msg = "error: unexpected extra path argument `"
+        str.push(mut msg, &args[i])
+        str.push(mut msg, "`")
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+      input_path = Some(clone(&args[i]))
+    }
+    i += 1
+  }
+
+  let target = option.unwrap_or(input_path, ".")
+  let c_source = case compile_path_tests_to_c_with_mode(&target, include_imports, mode) {
+    Ok(c) -> c
+    Err(err) -> {
+      io.eprint(&err)
+      os.exit(1)
+      return Nil
+    }
+  }
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let tmp_dir = path.join(&td, "elephant_test_runner_{pid}")
+  case fs.mkdir_all(&tmp_dir) {
+    Ok(_) -> {}
+    Err(e) -> {
+      io.eprintln("error: failed to create temp dir: {e}")
+      os.exit(1)
+    }
+  }
+  let tmp_c = path.join(&tmp_dir, "tests.c")
+  let tmp_bin = path.join(&tmp_dir, "test_runner")
+  case compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, asan) {
+    Ok(_) -> {}
+    Err(e) -> {
+      let _ = fs.remove_all(&tmp_dir)
+      io.eprintln("error: {e}")
+      os.exit(1)
+    }
+  }
+  let mut run_args: Vec(String) = vec.new()
+  case filter {
+    Some(pat) -> {
+      vec.push(mut run_args, "--filter")
+      vec.push(mut run_args, pat)
+    }
+    None -> {}
+  }
+  let res = os.exec(&tmp_bin, vec.as_slice(&run_args))
+  let _ = fs.remove_all(&tmp_dir)
+  case res {
+    Ok(st) -> os.exit(st)
+    Err(e) -> {
+      io.eprintln("error: failed to execute test binary: {e}")
+      os.exit(1)
+    }
+  }
+}
+
+fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
+  let mut out_path: Option(String) = None
+  let mut emit_c = False
+  let mut asan = False
+  let mut mode = codegen_c.BmChecked
+  let nargs = vec.len(args)
+  let mut i = 3
+  while i < nargs {
+    if str.eq(&args[i], "-o") {
+      i += 1
+      if i >= nargs {
+        io.eprintln("error: expected output path after `-o`")
+        os.exit(1)
+      }
+      out_path = Some(clone(&args[i]))
+    } else if str.eq(&args[i], "--emit-c") {
+      emit_c = True
+    } else if str.eq(&args[i], "--asan") {
+      asan = True
+    } else if str.eq(&args[i], "--checked") {
+      mode = codegen_c.BmChecked
+    } else if str.eq(&args[i], "--release") {
+      mode = codegen_c.BmRelease
+    } else {
+      let mut msg = "error: unknown flag `"
+      str.push(mut msg, &args[i])
+      str.push(mut msg, "`")
+      io.eprintln(&msg)
+      os.exit(1)
+    }
+    i += 1
+  }
+
+  let c_source = case compile_path_to_c_with_mode(input_path, mode) {
+    Ok(c) -> c
+    Err(err) -> {
+      io.eprint(&err)
+      os.exit(1)
+      return Nil
+    }
+  }
+
+  let stem = stem_for_path(input_path)
+  let bin_path = case out_path {
+    Some(p) -> p
+    None -> clone(&stem)
+  }
+
+  if emit_c {
+    let c_out = with_c_extension(&bin_path)
+    case fs.write_file(&c_out, &c_source) {
+      Ok(_) -> {
+        io.println("Wrote {c_out}")
+        return Nil
+      }
+      Err(e) -> {
+        io.eprintln("error: failed to write {c_out}: {e}")
+        os.exit(1)
+      }
+    }
+  }
+
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let tmp_c = path.join(&td, "elephant_{stem}_{pid}.c")
+  case compile_c_to_binary(&c_source, &tmp_c, &bin_path, asan) {
+    Ok(_) -> {
+      let _ = fs.remove(&tmp_c)
+      io.println("Built {bin_path}")
+    }
+    Err(e) -> {
+      let _ = fs.remove(&tmp_c)
+      io.eprintln("error: {e}")
+      os.exit(1)
+    }
+  }
+}
+
+fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
+  let mut mode = codegen_c.BmChecked
+  let mut asan = False
+  let nargs = vec.len(args)
+  let mut idx = 3
+  while idx < nargs {
+    if str.eq(&args[idx], "--checked") {
+      mode = codegen_c.BmChecked
+      idx += 1
+    } else if str.eq(&args[idx], "--release") {
+      mode = codegen_c.BmRelease
+      idx += 1
+    } else if str.eq(&args[idx], "--asan") {
+      asan = True
+      idx += 1
+    } else if str.eq(&args[idx], "--") {
+      idx += 1
+      break
+    } else {
+      break
+    }
+  }
+  let mut prog_args: Vec(String) = vec.new()
+  while idx < nargs {
+    vec.push(mut prog_args, clone(&args[idx]))
+    idx += 1
+  }
+
+  let c_source = case compile_path_to_c_with_mode(input_path, mode) {
+    Ok(c) -> c
+    Err(err) -> {
+      io.eprint(&err)
+      os.exit(1)
+      return Nil
+    }
+  }
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let tmp_dir = path.join(&td, "elephant_run_{pid}")
+  case fs.mkdir_all(&tmp_dir) {
+    Ok(_) -> {}
+    Err(e) -> {
+      io.eprintln("error: failed to create temp dir: {e}")
+      os.exit(1)
+    }
+  }
+  let tmp_c = path.join(&tmp_dir, "main.c")
+  let tmp_bin = path.join(&tmp_dir, "prog")
+  case compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, asan) {
+    Ok(_) -> {}
+    Err(e) -> {
+      let _ = fs.remove_all(&tmp_dir)
+      io.eprintln("error: {e}")
+      os.exit(1)
+    }
+  }
+  let res = os.exec(&tmp_bin, vec.as_slice(&prog_args))
+  let _ = fs.remove_all(&tmp_dir)
+  case res {
+    Ok(st) -> os.exit(st)
+    Err(e) -> {
+      io.eprintln("error: failed to execute binary: {e}")
+      os.exit(1)
+    }
+  }
+}
+
+pub fn main() -> Nil {
+  let args = os.args()
+  let nargs = vec.len(&args)
+  if nargs < 2 {
+    print_usage()
+    os.exit(1)
+  }
+
+  if str.eq(&args[1], "test") {
+    run_test_cmd(&args)
+    return Nil
+  }
+  if nargs < 3 {
+    print_usage()
+    os.exit(1)
+  }
+
+  let input_path = clone(&args[2])
+  if str.eq(&args[1], "check") {
+    case check_path(&input_path) {
+      Ok(_) -> io.println("OK: {input_path}")
+      Err(err) -> {
+        io.eprint(&err)
+        os.exit(1)
+      }
+    }
+  } else if str.eq(&args[1], "build") {
+    run_build_cmd(&input_path, &args)
+  } else if str.eq(&args[1], "run") {
+    run_run_cmd(&input_path, &args)
+  } else {
+    print_usage()
+    os.exit(1)
+  }
+}

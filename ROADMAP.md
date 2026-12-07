@@ -29,7 +29,7 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 - [x] **Stage 1: Front-end (`span`, `ast`, `lexer`, `parser`, `package`)** — tokenizer, AST, recursive-descent + Pratt parser, and Odin-style multi-file package loader; parses every file in `examples/` and `compiler/`.
 - [x] **Stage 2: Type system & typechecker (`types`, `typecheck`)** — unification inference, generics + inferred capabilities, destructuring, labeled/default args, view coercions, exhaustiveness, const eval, and `embed_str`; matches Rust `check` on valid and negative test cases.
 - [x] **Stage 3: Borrow checker & monomorphizer (`borrowcheck`, `mono`)** — ownership/move states, aliasing, frozen `case &x`, view provenance, loop definite-reassignment, drop flags/schedules, and reachable monomorphization.
-- [ ] **Stage 4: C11 codegen & CLI (`codegen_c`, `main`)** — embeds `runtime/elephant_rt.h` via `embed_str`, emits strict ISO C11, and wires `check`, `build`, `run`, `test`, `--checked`/`--release`, and `--asan`.
+- [x] **Stage 4: C11 codegen & CLI (`codegen_c`, `main`)** — embeds `runtime/elephant_rt.h` via `embed_str`, emits strict ISO C11, and wires `check`, `build`, `run`, `test`, `--checked`/`--release`, and `--asan`.
 - [ ] **Stage 5: 3-stage fixed-point bootstrap** — `stage0` (Rust) compiles `compiler/` → `stage1`, `stage1` compiles `compiler/` → `stage2`, `stage2` compiles `compiler/` → `stage3`; `stage2` and `stage3` produce byte-for-byte identical C and pass the full integration/ASan suite.
 
 ### Post-Bootstrap Ergonomics (after Stage 5)
