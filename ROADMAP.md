@@ -35,9 +35,20 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 ### Post-Bootstrap Ergonomics (after Stage 5)
 
 - [x] **`Box(T)` auto-deref on field access (`b.field`)** — allow field reads and writes through `Box(T)` to auto-deref without helper wrappers.
-- [ ] **Scoped local `&` aliases (`let v = &vec[i]`, `let v = &m[&k]`)** — reuse existing view-freezing rules (`view_freeze_spans` + non-escaping block check) to allow short local `&` bindings without `'a` lifetimes, eliminating repeated indexing and most `map.get_clone` calls.
+- [x] **Scoped local `&` aliases (`let v = &vec[i]`, `let v = &m[&k]`)** — reuse existing view-freezing rules (`view_freeze_spans` + non-escaping block check) to allow short local `&` bindings without `'a` lifetimes, eliminating repeated indexing and most `map.get_clone` calls.
 - [x] **Zero-copy map access combinators (`map.with` / `map.with_mut`)** — scoped closure helpers mirroring `mutex.with` for borrowing or mutating map entries in place without `Option(&T)`.
-- [ ] **In-place mutable pattern matching (`case mut x`)** — mirror `case &x` by freezing `mut x` for the arm and binding payload fields as disjoint `mut` borrows.
+- [x] **In-place mutable pattern matching (`case mut x`)** — mirror `case &x` by freezing `mut x` for the arm and binding payload fields as disjoint `mut` borrows.
+
+### Compiler Polish & Agent Ergonomics
+
+- [ ] **Fix short-circuit `&&` / `||` move leak** — track conditional moves on the RHS of `&&` / `||` with drop flags (matching `if` / `else`) so short-circuiting never leaks or skips drops on non-`Copy` values.
+- [ ] **Scientific float literals (`1e15`, `1.5e-3`)** — parse `[eE][+-]?[0-9]+` exponent suffixes in the lexer.
+- [ ] **String literal patterns in `case` (`"foo" -> ...`, `"a" | "b" -> ...`)** — support matching `String` / `StrView` scrutinees against string literal patterns (requiring `_` for exhaustiveness).
+- [ ] **Nested multi-variant exhaustiveness (`Variant(Some(v))` + `Variant(None)`)** — recognize exhaustive inner ADT/`Option` coverage without forcing a `Variant(_)` wildcard.
+- [ ] **Allow moving scrutinee variable in wildcard `_ ->` arm** — in an owned `case x { Special(a) -> ..., _ -> x }`, permit moving/returning `x` in a wildcard arm that binds no fields instead of listing every remaining leaf variant.
+- [ ] **Allow optional `&` on `==` / `!=` operands (`&a == b`)** — accept explicit `&` borrows on equality operands alongside auto-borrowing.
+- [ ] **Fix `clone(&b)` on `Box(T)`** — skip `&Box(T)` → `&T` auto-deref when matching an unconstrained generic type parameter so `clone(&b)` clones `Box(T)` instead of `T` (while concrete `f(x: &T)` parameters still auto-deref).
+- [ ] **Better parser error hints** — emit targeted recovery hints for common cross-language slips (`++` → `<>`, trailing `;`, unescaped `{`/`}` in string interpolation, `thread.scope(...)` parentheses).
 
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 

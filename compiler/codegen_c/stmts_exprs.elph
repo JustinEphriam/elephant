@@ -494,7 +494,7 @@ pub fn emit_stmt(
   depth: Int,
 ) -> Bool {
   let stmt_span = case stmt {
-    borrowcheck.CsLet(_, _, _, _, _, sp) -> sp
+    borrowcheck.CsLet(_, _, _, _, _, _, sp) -> sp
     borrowcheck.CsAssign(_, _, _, _, _, _, _, _, sp) -> sp
     borrowcheck.CsWhile(_, _, sp) -> sp
     borrowcheck.CsForRange(_, _, _, _, _, _, sp) -> sp
@@ -503,9 +503,40 @@ pub fn emit_stmt(
   }
   emit_line_directive(mut g, stmt_span, mut buf)
   case stmt {
-    borrowcheck.CsLet(id, _, mutable, ty, value, _) -> {
-      let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
+    borrowcheck.CsLet(id, _, mutable, is_ref, ty, value, _) -> {
       let cty = mono.c_type_name(ty)
+      if is_ref {
+        let temp_mark = vec.len(&g.active_temps)
+        let mut post_drops: Vec(TempDrop) = vec.new()
+        let mut diverged = False
+        case emit_place_ptr(
+          mut g,
+          prog,
+          value,
+          False,
+          drop_flags,
+          ret_sink,
+          mut buf,
+          depth,
+          mut post_drops,
+          mut diverged,
+        ) {
+          Some(ptr) -> {
+            truncate_temps(mut g, temp_mark)
+            indent(mut buf, depth)
+            str.push(mut buf, "const {cty}* v_{id.id} = {ptr};\n")
+            emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+            return False
+          }
+          None -> {
+            truncate_temps(mut g, temp_mark)
+            indent(mut buf, depth)
+            str.push(mut buf, "const {cty}* v_{id.id} = NULL;\n")
+            return diverged
+          }
+        }
+      }
+      let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
       if borrowcheck.expr_diverges(value) {
         indent(mut buf, depth)
         str.push(mut buf, "{cty} v_{id.id} = {{0}};\n")
@@ -1209,12 +1240,12 @@ pub fn emit_expr(
         tmp
       }
     }
-    borrowcheck.CekCase(scrutinee, scrutinee_borrowed, _, arms) -> {
+    borrowcheck.CekCase(scrutinee, scrutinee_mode, _, arms) -> {
       emit_case(
         mut g,
         prog,
         scrutinee,
-        scrutinee_borrowed,
+        scrutinee_mode,
         arms,
         &expr.ty,
         drop_flags,
@@ -2573,7 +2604,7 @@ pub fn block_mutates_var(block: &borrowcheck.CheckedBlock, var_id: types.VarId) 
 
 pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
   case stmt {
-    borrowcheck.CsLet(_, _, _, _, value, _) -> expr_mutates_var(value, var_id)
+    borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_mutates_var(value, var_id)
     borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
       if target_id.id == var_id.id {
         return True
@@ -2636,7 +2667,17 @@ pub fn expr_mutates_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> 
       }
       args_mutate_var(args, var_id)
     }
-    borrowcheck.CekCase(scrutinee, _, _, arms) -> {
+    borrowcheck.CekCase(scrutinee, scrutinee_mode, _, arms) -> {
+      if scrutinee_mode == ast.ModeMut {
+        case checked_expr_root_var(scrutinee) {
+          Some(rid) -> {
+            if rid.id == var_id.id {
+              return True
+            }
+          }
+          None -> {}
+        }
+      }
       if expr_mutates_var(scrutinee, var_id) {
         return True
       }

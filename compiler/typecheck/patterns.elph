@@ -3,7 +3,7 @@ import "../ast"
 import "../types"
 
 pub type ScrutineeResult {
-  ScrutineeResult(scrutinee: types.TypedExpr, borrowed: Bool, var_id: Option(types.VarId))
+  ScrutineeResult(scrutinee: types.TypedExpr, mode: ast.ParamMode, var_id: Option(types.VarId))
 }
 
 pub fn check_case_scrutinee(
@@ -13,20 +13,36 @@ pub fn check_case_scrutinee(
 ) -> Result(ScrutineeResult, span.Diagnostic) {
   case &scrutinee.kind {
     ast.EkBorrow(mutable, inner) -> {
-      if mutable {
-        return Err(
-          span.diag_new(
-            "{ctx} scrutinee only supports shared borrow `&x` or owned value",
-            scrutinee.span,
-          ),
-        )
-      }
       let inner_t = check_expr(mut c, inner)?
-      let vid = case types.extract_typed_place(&inner_t) {
-        Some(pl) -> Some(pl.id)
-        None -> None
+      if mutable {
+        case types.extract_typed_place(&inner_t) {
+          Some(pl) -> {
+            if pl.mode == ast.ModeRef {
+              return Err(
+                span.diag_new(
+                  "cannot mutably match through shared `&` borrow `{pl.name}`",
+                  scrutinee.span,
+                ),
+              )
+            }
+            Ok(ScrutineeResult(inner_t, ast.ModeMut, Some(pl.id)))
+          }
+          None -> {
+            Err(
+              span.diag_new(
+                "{ctx} `mut` scrutinee must be a mutable variable, field, or container element",
+                scrutinee.span,
+              ),
+            )
+          }
+        }
+      } else {
+        let vid = case types.extract_typed_place(&inner_t) {
+          Some(pl) -> Some(pl.id)
+          None -> None
+        }
+        Ok(ScrutineeResult(inner_t, ast.ModeRef, vid))
       }
-      Ok(ScrutineeResult(inner_t, True, vid))
     }
     _ -> {
       let s = check_expr(mut c, scrutinee)?
@@ -41,8 +57,8 @@ pub fn check_case_scrutinee(
         None -> None
       }
       case borrowed_var {
-        Some(vid) -> Ok(ScrutineeResult(s, True, Some(vid)))
-        None -> Ok(ScrutineeResult(s, False, None))
+        Some(vid) -> Ok(ScrutineeResult(s, ast.ModeRef, Some(vid)))
+        None -> Ok(ScrutineeResult(s, ast.ModeOwned, None))
       }
     }
   }
@@ -57,7 +73,7 @@ pub fn check_case(
   if vec.is_empty(arms) {
     return Err(span.diag_new("`case` expression must have at least one arm", sp))
   }
-  let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+  let ScrutineeResult(scrut_t, scrut_mode, scrut_var) = check_case_scrutinee(
     mut c,
     scrutinee,
     "`case`",
@@ -66,7 +82,7 @@ pub fn check_case(
   let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(arms))
   for arm in arms {
     push_scope(mut c)
-    let typed_pat = check_pattern(mut c, &arm.pattern, &scrut_t.ty, scrut_borrowed)?
+    let typed_pat = check_pattern(mut c, &arm.pattern, &scrut_t.ty, scrut_mode)?
     let body_t = check_expr(mut c, &arm.body)?
     reject_raw_borrow_expr(mut c, &body_t)?
     pop_scope(mut c)
@@ -119,7 +135,7 @@ pub fn check_case(
   let final_ty = if all_div { types.TyNever } else { result_ty }
   Ok(
     types.TypedExpr(
-      types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, typed_arms),
+      types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, typed_arms),
       final_ty,
       sp,
     ),
@@ -137,7 +153,7 @@ pub fn check_pattern(
   c: mut Checker,
   pat: &ast.Pattern,
   expected_ty: &types.Type,
-  borrowed: Bool,
+  scrut_mode: ast.ParamMode,
 ) -> Result(types.TypedPattern, span.Diagnostic) {
   let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
   case &pat.kind {
@@ -146,15 +162,18 @@ pub fn check_pattern(
     }
     ast.PkVar(name) -> {
       let id = fresh_var_id(mut c)
-      let mode = if borrowed && !types.is_copy(&c.env, &resolved_exp) {
+      let mode = if scrut_mode == ast.ModeMut {
+        ast.ModeMut
+      } else if scrut_mode == ast.ModeRef && !types.is_copy(&c.env, &resolved_exp) {
         ast.ModeRef
       } else {
         ast.ModeOwned
       }
+      let is_mut = mode == ast.ModeMut
       insert_binding(
         mut c,
         clone(name),
-        BindingInfo(id, clone(&resolved_exp), mode, False),
+        BindingInfo(id, clone(&resolved_exp), mode, is_mut),
       )
       Ok(types.TypedPattern(types.TpkVar(id, clone(name), mode), resolved_exp, pat.span))
     }
@@ -193,8 +212,8 @@ pub fn check_pattern(
       check_const_pattern(mut c, name, &resolved_exp, pat.span)
     }
     ast.PkRange(start, end, inclusive) -> {
-      let start_t = check_pattern(mut c, start, &resolved_exp, borrowed)?
-      let end_t = check_pattern(mut c, end, &resolved_exp, borrowed)?
+      let start_t = check_pattern(mut c, start, &resolved_exp, scrut_mode)?
+      let end_t = check_pattern(mut c, end, &resolved_exp, scrut_mode)?
       let sv = case extract_pat_int(&start_t) {
         Some(v) -> v
         None -> {
@@ -235,7 +254,7 @@ pub fn check_pattern(
     }
     ast.PkOr(alts) -> {
       push_scope(mut c)
-      let first_pat = check_pattern(mut c, &alts[0], &resolved_exp, borrowed)?
+      let first_pat = check_pattern(mut c, &alts[0], &resolved_exp, scrut_mode)?
       let b0 = pop_scope_bindings(mut c)
       let n_alts = vec.len(alts)
       let mut typed_alts: Vec(types.TypedPattern) = vec.with_capacity(n_alts)
@@ -244,7 +263,7 @@ pub fn check_pattern(
       let b0_keys = map.keys(&b0)
       for idx in 1..<n_alts {
         push_scope(mut c)
-        let pi = check_pattern(mut c, &alts[idx], &resolved_exp, borrowed)?
+        let pi = check_pattern(mut c, &alts[idx], &resolved_exp, scrut_mode)?
         let bi = pop_scope_bindings(mut c)
 
         let mut missing: Vec(String) = vec.new()
@@ -365,7 +384,7 @@ pub fn check_pattern(
           Some(arg_idx) -> {
             vec.push(
               mut typed_args,
-              check_pattern(mut c, &args[arg_idx].pattern, &concrete_fty, borrowed)?,
+              check_pattern(mut c, &args[arg_idx].pattern, &concrete_fty, scrut_mode)?,
             )
           }
           None -> {
@@ -383,7 +402,14 @@ pub fn check_pattern(
 
       Ok(
         types.TypedPattern(
-          types.TpkConstructor(type_name, type_args, vidx, clone(name), typed_args, borrowed),
+          types.TpkConstructor(
+            type_name,
+            type_args,
+            vidx,
+            clone(name),
+            typed_args,
+            scrut_mode != ast.ModeOwned,
+          ),
           unifier_resolve(mut c.unifier, &adt_ty),
           pat.span,
         ),

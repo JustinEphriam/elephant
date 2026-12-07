@@ -169,11 +169,11 @@ let b = clone(&a) // `a` and `b` are independent owners
 
 ## 4. Second-Class Borrows (Zero `'a` Lifetimes)
 
-Elephant has **second-class borrows**: references can appear **only** as function parameters or as the scrutinee of `case &x`. They cannot be stored inside ADTs/structs, placed in `Vec`/`Box`, bound in `let` statements, or returned from functions.
+Elephant has **second-class borrows**: references can appear as function parameters, as scoped local read-only `&` aliases (`let v = &place`), or as the scrutinee of `case &x` / `case mut x`. They cannot be stored inside ADTs/structs, placed in `Vec`/`Box`, bound as `mut` in `let`, or returned from functions.
 
-Because a borrow can never outlive the function call or `case` expression that created it, **no lifetime annotations exist**.
+Because a borrow can never outlive the function call, local block, or `case` expression that created it, **no lifetime annotations exist**.
 
-### 4.1 Parameter Modes
+### 4.1 Parameter Modes & Scoped Local `&` Aliases
 ```gleam
 fn read_len(v: &Vec(Int)) -> Int { vec.len(v) }       // Shared read borrow
 fn append_one(v: mut Vec(Int)) -> Nil { vec.push(mut v, 1) } // Exclusive mutable borrow
@@ -184,6 +184,7 @@ At call sites:
 - Pass `mut x` (or reborrow a `mut T` parameter) for `mut T`.
 - Temporary rvalues (e.g., `io.println("hi")` or `io.println(int.to_string(42))`) are automatically materialized, borrowed as `&T`, and dropped right after the call.
 - `&Box(T)` / `mut Box(T)` automatically dereferences when passed where `&T` / `mut T` is expected, and field accesses/assignments (`b.field`, `b.field = val`, `&b.field`, `mut b.field`) automatically dereference through `Box(T)` (including nested `Box(Box(T))`).
+- **Scoped local `&` aliases (`let v = &place`)**: Read-only local aliases (`let v = &vec[i]`, `let v = &m[&k]`, `let r = &rec.field`) freeze the underlying source binding(s) against mutation or moves for the enclosing block, cannot alias a temporary value or declare `let mut`, and propagate provenance if converted into `StrView`/`Slice`.
 
 ### 4.2 Single-Writer Aliasing Rules
 Within a single call expression:
@@ -224,6 +225,9 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
   - `Copy` fields bind as owned copies.
   - Move fields bind as shared borrows (`&FieldType`).
   - While inside the arms of `case &x`, `x` is **frozen** (cannot be moved, mutated, or borrowed as `mut`).
+- **In-place mutable `case mut expr`**: matches a `let mut` / `mut` place without moving or cloning.
+  - All bound payload variables (`Copy` and `Move`) bind as disjoint `mut` borrows pointing directly into `expr`'s payload (allowing in-place mutation such as `n += 1`, `str.push(mut s, "!")`, or `mem.swap(mut a, mut b)`).
+  - While inside the arms of `case mut x`, `x` is **frozen** against direct moves, reassignment, or re-borrowing. Also supported in `let ... else` and `while let` (`let Some(v) = mut opt else { ... }`).
 
 - **`let ... else` pattern bindings**: `let pat = expr else { diverge }` binds `pat`'s variables in the remainder of the enclosing block or executes the diverging `else` block (`return`, `break`, `continue`, or diverging expression). Supports both owned and `&`-borrowed scrutinees (`let Some(s) = &opt else { return }` freezes `opt` for the rest of the scope).
 - **While-let loops (`while let pat = expr { ... }`)**: repeatedly evaluates `expr` (owned or `&`-borrowed) and runs the loop body while it matches `pat`, dropping any unmatched Move value before breaking.

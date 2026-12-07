@@ -102,10 +102,10 @@ pub fn resolve_stmt(
   stmt: types.TypedStmt,
 ) -> Result(types.TypedStmt, span.Diagnostic) {
   case stmt {
-    types.TsLet(id, name, mutable, ty, value, sp) -> {
+    types.TsLet(id, name, mutable, is_ref, ty, value, sp) -> {
       let rval = resolve_expr(mut c, value)?
       let rty = resolve_ty_strict(mut c, &ty, sp)?
-      Ok(types.TsLet(id, name, mutable, rty, rval, sp))
+      Ok(types.TsLet(id, name, mutable, is_ref, rty, rval, sp))
     }
     types.TsAssign(target_id, target_name, root_mode, steps, value, sp) -> {
       let mut out_steps: Vec(types.TypedPlaceStep) = vec.with_capacity(vec.len(&steps))
@@ -243,14 +243,14 @@ pub fn resolve_expr(
       let rtargs = resolve_type_vec(mut c, targs, sp)?
       types.TekConstructor(tname, rtargs, vidx, vname, rargs)
     }
-    types.TekCase(scrutinee, scrut_borrowed, scrut_var, arms) -> {
+    types.TekCase(scrutinee, scrut_mode, scrut_var, arms) -> {
       let rscrut = resolve_expr(mut c, box.unbox(scrutinee))?
       let mut out_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
         let types.TypedCaseArm(apat, abody, asp) = arm
         let mut rpat = resolve_pattern(mut c, apat)?
         let mut mbody = abody
-        if scrut_borrowed {
+        if scrut_mode == ast.ModeRef {
           let mut to_owned: Map(Int, Nil) = map.new()
           rpat = fix_copy_pattern_vars(rpat, &c.env, mut to_owned)
           if !map.is_empty(&to_owned) {
@@ -260,7 +260,7 @@ pub fn resolve_expr(
         let rbody = resolve_expr(mut c, mbody)?
         vec.push(mut out_arms, types.TypedCaseArm(rpat, rbody, asp))
       }
-      types.TekCase(box.new(rscrut), scrut_borrowed, scrut_var, out_arms)
+      types.TekCase(box.new(rscrut), scrut_mode, scrut_var, out_arms)
     }
     types.TekIf(cond, then_b, else_b) -> {
       let rcond = resolve_expr(mut c, box.unbox(cond))?
@@ -538,8 +538,8 @@ pub fn fix_owned_modes_in_block(
   let mut out_stmts: Vec(types.TypedStmt) = vec.with_capacity(vec.len(&stmts))
   for s in stmts {
     let ns = case s {
-      types.TsLet(id, name, mutable, ty, value, sp) -> {
-        types.TsLet(id, name, mutable, ty, fix_owned_modes_in_expr(value, to_owned), sp)
+      types.TsLet(id, name, mutable, is_ref, ty, value, sp) -> {
+        types.TsLet(id, name, mutable, is_ref, ty, fix_owned_modes_in_expr(value, to_owned), sp)
       }
       types.TsAssign(tid, tname, rmode, steps, value, sp) -> {
         let new_rmode = if map.has(to_owned, &tid.id) { ast.ModeOwned } else { rmode }
@@ -1198,7 +1198,7 @@ pub fn typed_expr_diverges(expr: &types.TypedExpr) -> Bool {
 
 pub fn typed_stmt_diverges(stmt: &types.TypedStmt) -> Bool {
   case stmt {
-    types.TsLet(_, _, _, _, value, _) | types.TsExpr(value) -> typed_expr_diverges(value)
+    types.TsLet(_, _, _, _, _, value, _) | types.TsExpr(value) -> typed_expr_diverges(value)
     types.TsAssign(_, _, _, steps, value, _) -> {
       if typed_expr_diverges(value) {
         return True

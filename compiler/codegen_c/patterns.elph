@@ -7,7 +7,7 @@ pub fn emit_case(
   g: mut Codegen,
   prog: &mono.MonoProgram,
   scrutinee: &borrowcheck.CheckedExpr,
-  scrutinee_borrowed: Bool,
+  scrutinee_mode: ast.ParamMode,
   arms: &Vec(borrowcheck.CheckedCaseArm),
   res_ty: &types.Type,
   drop_flags: &Map(Int, Nil),
@@ -15,16 +15,18 @@ pub fn emit_case(
   buf: mut String,
   depth: Int,
 ) -> String {
+  let is_ptr = scrutinee_mode != ast.ModeOwned
+  let is_mut = scrutinee_mode == ast.ModeMut
   let mut place_drops: Vec(TempDrop) = vec.new()
   let mut temp_scrut_drop: Option(TempDrop) = None
   let temp_mark = vec.len(&g.active_temps)
-  let scrut_expr = if scrutinee_borrowed {
+  let scrut_expr = if is_ptr {
     let mut diverged = False
     case emit_place_ptr(
       mut g,
       prog,
       scrutinee,
-      False,
+      is_mut,
       drop_flags,
       ret_sink,
       mut buf,
@@ -32,7 +34,17 @@ pub fn emit_case(
       mut place_drops,
       mut diverged,
     ) {
-      Some(ptr) -> ptr
+      Some(ptr) -> {
+        let sptr = fresh_tmp(mut g)
+        let scty = mono.c_type_name(&scrutinee.ty)
+        indent(mut buf, depth)
+        if is_mut {
+          str.push(mut buf, "{scty}* {sptr} = {ptr};\n")
+        } else {
+          str.push(mut buf, "const {scty}* {sptr} = {ptr};\n")
+        }
+        sptr
+      }
       None -> {
         if diverged {
           truncate_temps(mut g, temp_mark)
@@ -82,12 +94,12 @@ pub fn emit_case(
     if idx == 0 && n_arms == 1 {
       str.push(mut buf, "{{\n")
     } else if idx == 0 {
-      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, scrutinee_borrowed)
+      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
       str.push(mut buf, "if ({cond}) {{\n")
     } else if idx == last_idx {
       str.push(mut buf, "else {{\n")
     } else {
-      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, scrutinee_borrowed)
+      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
       str.push(mut buf, "else if ({cond}) {{\n")
     }
 
@@ -95,7 +107,8 @@ pub fn emit_case(
       prog,
       &arms[idx].pattern,
       &scrut_expr,
-      scrutinee_borrowed,
+      is_ptr,
+      is_mut,
       drop_flags,
       mut buf,
       depth + 1,
@@ -272,11 +285,12 @@ fn emit_pattern_binds(
   pat: &borrowcheck.CheckedPattern,
   val_expr: StrView,
   is_ptr: Bool,
+  is_mut: Bool,
   drop_flags: &Map(Int, Nil),
   buf: mut String,
   depth: Int,
 ) -> Nil {
-  emit_pattern_binds_inner(prog, pat, val_expr, is_ptr, drop_flags, mut buf, depth, False)
+  emit_pattern_binds_inner(prog, pat, val_expr, is_ptr, is_mut, drop_flags, mut buf, depth, False)
 }
 
 fn emit_pattern_binds_inner(
@@ -284,6 +298,7 @@ fn emit_pattern_binds_inner(
   pat: &borrowcheck.CheckedPattern,
   val_expr: StrView,
   is_ptr: Bool,
+  is_mut: Bool,
   drop_flags: &Map(Int, Nil),
   buf: mut String,
   depth: Int,
@@ -308,22 +323,22 @@ fn emit_pattern_binds_inner(
         None -> {}
       }
     }
-    borrowcheck.CpkVar(id, _, _) -> {
+    borrowcheck.CpkVar(id, _, mode) -> {
       let cty = mono.c_type_name(&pat.ty)
       let is_cp = types.is_copy(&prog.env, &pat.ty)
       indent(mut buf, depth)
       if assign_only {
-        if is_ptr && is_cp {
+        if is_ptr && mode == ast.ModeOwned && is_cp {
           str.push(mut buf, "v_{id.id} = *({val_expr});\n")
         } else {
           str.push(mut buf, "v_{id.id} = {val_expr};\n")
         }
-      } else if is_ptr {
-        if is_cp {
-          str.push(mut buf, "{cty} v_{id.id} = *({val_expr});\n")
-        } else {
-          str.push(mut buf, "const {cty}* v_{id.id} = {val_expr};\n")
-        }
+      } else if mode == ast.ModeMut {
+        str.push(mut buf, "{cty}* v_{id.id} = {val_expr};\n")
+      } else if mode == ast.ModeRef {
+        str.push(mut buf, "const {cty}* v_{id.id} = {val_expr};\n")
+      } else if is_ptr && is_cp {
+        str.push(mut buf, "{cty} v_{id.id} = *({val_expr});\n")
       } else {
         str.push(mut buf, "{cty} v_{id.id} = {val_expr};\n")
         if map.has(drop_flags, &id.id) {
@@ -355,7 +370,9 @@ fn emit_pattern_binds_inner(
           let cty = mono.c_type_name(&vars[vi].ty)
           let vid = ids[vi]
           indent(mut buf, depth)
-          if is_ptr && !types.is_copy(&prog.env, &vars[vi].ty) {
+          if is_mut {
+            str.push(mut buf, "{cty}* v_{vid} = NULL;\n")
+          } else if is_ptr && !types.is_copy(&prog.env, &vars[vi].ty) {
             str.push(mut buf, "const {cty}* v_{vid} = NULL;\n")
           } else {
             str.push(mut buf, "{cty} v_{vid} = {{0}};\n")
@@ -383,6 +400,7 @@ fn emit_pattern_binds_inner(
           &alts[i],
           val_expr,
           is_ptr,
+          is_mut,
           drop_flags,
           mut buf,
           depth + 1,
@@ -402,6 +420,7 @@ fn emit_pattern_binds_inner(
           &args[fi],
           &fexpr,
           is_ptr,
+          is_mut,
           drop_flags,
           mut buf,
           depth,

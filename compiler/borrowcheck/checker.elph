@@ -150,7 +150,25 @@ fn check_stmt_in_block(
   block_view_freezes: mut Vec(types.VarId),
 ) -> Result(CheckedStmt, span.Diagnostic) {
   case stmt {
-    types.TsLet(id, name, mutable, ty, value, sp) -> {
+    types.TsLet(id, name, mutable, is_ref, ty, value, sp) -> {
+      if is_ref {
+        let val = check_place_borrowed(mut bc, env, value, False)?
+        case types.extract_typed_place(value) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            let sources = resolve_place_view_sources(&bc, pid, &pname, &ppath)
+            for src in &sources {
+              if map.has(&bc.vars, &src.id.id) {
+                vec.push(mut bc.vars[src.id.id].view_freeze_spans, value.span)
+                vec.push(mut block_view_freezes, src.id)
+              }
+            }
+            map.set(mut bc.view_sources, id.id, sources)
+          }
+          None -> {}
+        }
+        add_var(mut bc, env, id, clone(name), clone(ty), False, ast.ModeRef, sp)
+        return Ok(CsLet(id, clone(name), False, True, clone(ty), val, sp))
+      }
       let val = check_expr_move(mut bc, env, value)?
       if types.is_view(&value.ty) {
         let sources = collect_view_sources(bc, value)
@@ -163,7 +181,7 @@ fn check_stmt_in_block(
         map.set(mut bc.view_sources, id.id, sources)
       }
       add_var(mut bc, env, id, clone(name), clone(ty), mutable, ast.ModeOwned, sp)
-      Ok(CsLet(id, clone(name), mutable, clone(ty), val, sp))
+      Ok(CsLet(id, clone(name), mutable, False, clone(ty), val, sp))
     }
     types.TsAssign(target_id, target_name, root_mode, steps, value, sp) -> {
       let val = check_expr_move(mut bc, env, value)?

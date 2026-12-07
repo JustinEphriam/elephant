@@ -64,8 +64,8 @@ pub fn check_expr_move(
     types.TekConstructor(type_name, type_args, variant_idx, variant_name, args) -> {
       check_constructor_move(mut bc, env, type_name, type_args, variant_idx, variant_name, args)?
     }
-    types.TekCase(scrutinee, scrutinee_borrowed, scrutinee_var, arms) -> {
-      check_case(mut bc, env, scrutinee, scrutinee_borrowed, scrutinee_var, arms)?
+    types.TekCase(scrutinee, scrutinee_mode, scrutinee_var, arms) -> {
+      check_case(mut bc, env, scrutinee, scrutinee_mode, scrutinee_var, arms)?
     }
     types.TekIf(cond, then_branch, else_branch) -> {
       check_if(mut bc, env, cond, then_branch, else_branch)?
@@ -988,14 +988,16 @@ fn check_case(
   bc: mut BorrowChecker,
   env: &types.TypeEnv,
   scrutinee: &types.TypedExpr,
-  scrutinee_borrowed: Bool,
+  scrutinee_mode: ast.ParamMode,
   scrutinee_var: Option(types.VarId),
   arms: &Vec(types.TypedCaseArm),
 ) -> Result(CheckedExprKind, span.Diagnostic) {
+  let is_borrowed = scrutinee_mode != ast.ModeOwned
+  let is_mut = scrutinee_mode == ast.ModeMut
   let mut scrutinee_moves_var: Option(types.VarId) = None
-  let scrut_c = if scrutinee_borrowed {
+  let scrut_c = if is_borrowed {
     if option.is_some(&types.extract_typed_place(scrutinee)) {
-      check_place_borrowed(mut bc, env, scrutinee, False)?
+      check_place_borrowed(mut bc, env, scrutinee, is_mut)?
     } else {
       check_expr_move(mut bc, env, scrutinee)?
     }
@@ -1011,7 +1013,7 @@ fn check_case(
     check_expr_move(mut bc, env, scrutinee)?
   }
 
-  if scrutinee_borrowed {
+  if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
@@ -1031,7 +1033,7 @@ fn check_case(
     push_scope(mut bc)
     bc.current_depth += 1
     let arm_depth = bc.current_depth
-    let res = check_case_arm_inner(mut bc, env, arm, scrutinee_borrowed, arm_depth)
+    let res = check_case_arm_inner(mut bc, env, arm, is_borrowed, arm_depth)
     bc.current_depth -= 1
     case res {
       Ok(CaseArmResult(cpat, cbody, diverged)) -> {
@@ -1054,7 +1056,7 @@ fn check_case(
 
   merge_branch_states(mut bc, base_vars, &post_states)
 
-  if scrutinee_borrowed {
+  if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
@@ -1067,7 +1069,7 @@ fn check_case(
 
   Ok(CekCase(
     box.new(scrut_c),
-    scrutinee_borrowed,
+    scrutinee_mode,
     scrutinee_moves_var,
     arm_results,
   ))

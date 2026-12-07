@@ -96,10 +96,10 @@ pub fn check_block_slice(
   for idx in start_idx..<n_stmts {
     case &stmts[idx] {
       ast.StmtLetPat(pat, value, sp) -> {
-        let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_let_pat_scrut(mut c, value)?
+        let ScrutineeResult(scrut_t, scrut_mode, scrut_var) = check_let_pat_scrut(mut c, value)?
         let scrut_ty = clone(&scrut_t.ty)
         push_scope(mut c)
-        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_mode)?
         let check_arm = types.TypedCaseArm(
           clone(&typed_pat),
           types.TypedExpr(types.TekNil, types.TyNil, sp),
@@ -142,7 +142,7 @@ pub fn check_block_slice(
           ),
         )
         let case_expr = types.TypedExpr(
-          types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+          types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, arms),
           case_ty,
           block_span,
         )
@@ -159,7 +159,7 @@ pub fn check_block_slice(
         return Ok(types.TypedBlock(typed_stmts, Some(box.new(case_expr)), final_ty, block_span))
       }
       ast.StmtLetElse(pat, value, else_body, sp) -> {
-        let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+        let ScrutineeResult(scrut_t, scrut_mode, scrut_var) = check_case_scrutinee(
           mut c,
           value,
           "`let ... else`",
@@ -177,7 +177,7 @@ pub fn check_block_slice(
           )
         }
         push_scope(mut c)
-        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+        let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_mode)?
         let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
         pop_scope(mut c)
         reject_block_tail_raw_borrow(mut c, &rest_block)?
@@ -209,7 +209,7 @@ pub fn check_block_slice(
           ),
         )
         let case_expr = types.TypedExpr(
-          types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+          types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, arms),
           case_ty,
           block_span,
         )
@@ -304,6 +304,58 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         }
         None -> None
       }
+      case &value.kind {
+        ast.EkBorrow(is_mut, inner) -> {
+          if is_mut {
+            return Err(
+              span.diag_new(
+                "cannot bind a `mut` borrow in `let`; pass `mut ...` to a function or use `case mut`",
+                sp,
+              ),
+            )
+          }
+          if mutable {
+            return Err(
+              span.diag_new("cannot declare mutable `&` alias `{name}`; remove `mut`", sp),
+            )
+          }
+          let mut val = check_expr_expected(mut c, inner, &ann_opt)?
+          case &ann_opt {
+            Some(ann) -> unifier_unify(mut c.unifier, ann, &val.ty, sp)?
+            None -> {}
+          }
+          val.ty = unifier_resolve(mut c.unifier, &val.ty)
+          if types.is_fn(&val.ty) {
+            return Err(
+              span.diag_new(
+                "closures are second-class and can only be passed directly as function call arguments",
+                sp,
+              ),
+            )
+          }
+          case types.extract_typed_place(&val) {
+            Some(_) -> {}
+            None -> {
+              return Err(
+                span.diag_new(
+                  "cannot create `&` alias to a temporary value; bind it to a variable first",
+                  value.span,
+                ),
+              )
+            }
+          }
+          check_no_chan_of_thread(&val.ty, &c.env, sp)?
+          let id = fresh_var_id(mut c)
+          insert_binding(
+            mut c,
+            clone(name),
+            BindingInfo(id, clone(&val.ty), ast.ModeRef, False),
+          )
+          let stored_ty = clone(&val.ty)
+          return Ok(types.TsLet(id, clone(name), False, True, stored_ty, val, sp))
+        }
+        _ -> {}
+      }
       let mut val = check_expr_expected(mut c, value, &ann_opt)?
       let is_plain_str_lit = case &val.kind {
         types.TekString(_) -> True
@@ -357,7 +409,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         BindingInfo(id, clone(&val.ty), ast.ModeOwned, mutable),
       )
       let stored_ty = clone(&val.ty)
-      Ok(types.TsLet(id, clone(name), mutable, stored_ty, val, sp))
+      Ok(types.TsLet(id, clone(name), mutable, False, stored_ty, val, sp))
     }
     ast.StmtAssign(target, value, sp) -> {
       let info = case lookup_or_capture_binding(mut c, &target.root, target.span) {
@@ -446,7 +498,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       Ok(types.TsWhile(cond_t, body_t, sp))
     }
     ast.StmtWhileLet(pat, scrutinee, body, sp) -> {
-      let ScrutineeResult(scrut_t, scrut_borrowed, scrut_var) = check_case_scrutinee(
+      let ScrutineeResult(scrut_t, scrut_mode, scrut_var) = check_case_scrutinee(
         mut c,
         scrutinee,
         "`while let`",
@@ -454,7 +506,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       let scrut_ty = clone(&scrut_t.ty)
       let scrut_span = scrutinee.span
       push_scope(mut c)
-      let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_borrowed)?
+      let typed_pat = check_pattern(mut c, pat, &scrut_ty, scrut_mode)?
       c.loop_depth += 1
       let nil_exp: Option(types.Type) = Some(types.TyNil)
       let body_res = check_block(mut c, body, &nil_exp)
@@ -485,7 +537,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         ),
       )
       let case_expr = types.TypedExpr(
-        types.TekCase(box.new(scrut_t), scrut_borrowed, scrut_var, arms),
+        types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, arms),
         types.TyNil,
         sp,
       )

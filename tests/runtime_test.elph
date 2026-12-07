@@ -27,6 +27,22 @@ fn rt_box_holder_count(b: &Box(RtBoxHolder)) -> Int {
   b.count
 }
 
+type RtMutPair {
+  RtMutPair(first: String, second: String)
+}
+
+type RtMutChoice {
+  RtChoiceNum(val: Int)
+  RtChoicePair(pair: RtMutPair)
+}
+
+fn rt_mutate_opt_str(opt: mut Option(String)) -> Nil {
+  case mut opt {
+    Some(s) -> str.push(mut s, "!")
+    None -> {}
+  }
+}
+
 fn rt_consume_str(s: String) -> Int {
   str.len(&s)
 }
@@ -476,4 +492,111 @@ test "map with and map with_mut zero copy combinators" {
     str.join(vec.as_slice(v), ",")
   })
   assert_eq(joined, Some(str.to_string("a,b")))
+}
+
+test "scoped local ref aliases" {
+  let mut xs: Vec(String) = vec.new()
+  vec.push(mut xs, str.to_string("alpha"))
+  vec.push(mut xs, str.to_string("beta"))
+  {
+    let a = &xs[0]
+    let b = &xs[1]
+    assert_eq(str.len(a), 5)
+    assert_eq(str.len(b), 4)
+    assert(a != b)
+    let sv = str.as_view(a)
+    assert_eq(sv, "alpha")
+    let cloned = clone(b)
+    assert_eq(str.as_view(&cloned), "beta")
+  }
+  vec.push(mut xs, str.to_string("gamma"))
+  assert_eq(vec.len(&xs), 3)
+
+  let mut mp: Map(String, RtUser) = map.new()
+  map.set(mut mp, str.to_string("ada"), RtUser(str.to_string("Ada"), 30, True))
+  {
+    let u = &mp[&"ada"]
+    assert_eq(u.age, 30)
+    let uname = &u.name
+    assert_eq(str.len(uname), 3)
+  }
+
+  let bx = box.new(RtBoxHolder(str.to_string("boxed"), 77, vec.new(), None))
+  let lbl = &bx.label
+  assert_eq(str.len(lbl), 5)
+
+  let nums = [10, 20, 30]
+  let n = &nums[1]
+  assert_eq(n + 5, 25)
+}
+
+test "in place mutable pattern matching case mut" {
+  let mut opt_int: Option(Int) = Some(5)
+  case mut opt_int {
+    Some(n) -> n += 10
+    None -> {}
+  }
+  assert_eq(opt_int, Some(15))
+
+  let mut opt_str: Option(String) = Some(str.to_string("hello"))
+  case mut opt_str {
+    Some(s) -> str.push(mut s, " world")
+    None -> {}
+  }
+  assert_eq(opt_str, Some(str.to_string("hello world")))
+  rt_mutate_opt_str(mut opt_str)
+  assert_eq(opt_str, Some(str.to_string("hello world!")))
+
+  case mut opt_str {
+    Some(s) -> s = str.to_string("replaced")
+    None -> {}
+  }
+  assert_eq(opt_str, Some(str.to_string("replaced")))
+
+  let mut nested: Option(RtMutPair) = Some(RtMutPair(str.to_string("left"), str.to_string("right")))
+  case mut nested {
+    Some(RtMutPair(a, b)) -> mem.swap(mut a, mut b)
+    None -> {}
+  }
+  assert_eq(nested, Some(RtMutPair(str.to_string("right"), str.to_string("left"))))
+
+  let mut vec_opts: Vec(Option(String)) = vec.new()
+  vec.push(mut vec_opts, Some(str.to_string("v0")))
+  case mut vec_opts[0] {
+    Some(s) -> str.push(mut s, "-edited")
+    None -> {}
+  }
+  assert_eq(vec_opts[0], Some(str.to_string("v0-edited")))
+
+  let mut map_opts: Map(String, Option(Int)) = map.new()
+  map.set(mut map_opts, str.to_string("k"), Some(1))
+  case mut map_opts[&"k"] {
+    Some(v) -> v += 41
+    None -> {}
+  }
+  assert_eq(map_opts[&"k"], Some(42))
+
+  let mut res_val: Result(Int, Int) = Err(3)
+  case mut res_val {
+    Ok(v) | Err(v) -> v += 7
+  }
+  assert_eq(res_val, Err(10))
+
+  let mut let_else_opt: Option(String) = Some(str.to_string("ok"))
+  let Some(ls) = mut let_else_opt else {
+    assert(False, "expected Some")
+    return Nil
+  }
+  str.push(mut ls, "!")
+  assert_eq(let_else_opt, Some(str.to_string("ok!")))
+
+  let mut choice = RtChoicePair(RtMutPair(str.to_string("x"), str.to_string("y")))
+  case mut choice {
+    RtChoiceNum(n) -> n += 1
+    RtChoicePair(RtMutPair(a, b)) -> {
+      str.push(mut a, "1")
+      str.push(mut b, "2")
+    }
+  }
+  assert_eq(choice, RtChoicePair(RtMutPair(str.to_string("x1"), str.to_string("y2"))))
 }

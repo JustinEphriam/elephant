@@ -30,7 +30,7 @@
 - **No `case` on strings**: Pattern matching has no string literal patterns; use `if str.eq(...) else if ...`.
 - **String concat is `<>`**, not `++`.
 - **Cannot return `StrView`** from functions; return `String` or `Option(String)`.
-- **No borrows in `let` or `==`**: `&` and `mut` borrows may only appear directly as function call arguments or `case` scrutinees (`let x = &arr[i]` and `&a == b` are invalid).
+- **Local borrows & `==`**: Read-only scoped local `&` aliases (`let v = &place`) freeze their source until block end; `let v = mut x` and `&a == b` remain invalid (`case mut x` binds disjoint `mut` payload borrows in place).
 - **No partial field moves out of records**: Never move a Move field (`x.field`) out of a binding; destructure (`let Foo(a, b) = x`) or `clone(&x.field)`.
 - **No moving a scrutinee while borrowed by `case &x`**: Call `clone(&x)` inside the arm or match by value.
 - **No moving scrutinee variable in wildcard `_ ->` arms**: Match remaining leaf variants individually when transforming by value.
@@ -46,9 +46,8 @@
 - **No `Option(StrView)` & `path.stem`/`path.basename` return `StrView`**: Use `""` sentinel `StrView` (or `Option(String)`), and convert `path.stem`/`path.basename` via `str.to_string(...)` when an owned `String` is needed.
 - **Float literals in C codegen**: `float.to_string` uses `%g` (6 sig digits); codegen uses full 16/15-digit `float.format` + scientific scaling so `nbody.elph` matches IEEE-754 double precision. Also remember the Elephant lexer rejects `1e15`/`e308` float suffixes without workarounds — use decimal literals (`1000000000000000.0`) and `v - v != 0.0` for `Inf`.
 
-## 4. Next Steps (Start Here Next Session)
-1. **Post-Bootstrap Ergonomics (`ROADMAP.md`)**:
-   - `Box(T)` auto-deref on field access (`b.field`)
-   - Scoped local `&` aliases (`let v = &vec[i]`, `let v = &m[&k]`)
-   - Zero-copy map access combinators (`map.with` / `map.with_mut`)
-   - In-place mutable pattern matching (`case mut x`)
+## 4. Post-Bootstrap Ergonomics Completed
+- **`Box(T)` auto-deref on field access** (`b.field`, `b.field = val`, `&b.field`, `mut b.field`)
+- **Scoped local `&` aliases** (`let v = &vec[i]`, `let v = &m[&k]`, `let f = &rec.field`)
+- **Zero-copy map access combinators** (`map.with`, `map.with_mut`)
+- **In-place mutable pattern matching** (`case mut x`)
