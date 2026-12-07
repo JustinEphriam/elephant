@@ -12,12 +12,14 @@
   - `./elephant` is the standalone self-hosted compiler binary (`./elephant1` preserved as initial Rust-seeded bootstrap history).
   - `compiler/borrowcheck/`: `ast.elph`, `state.elph`, `checker.elph`, `exprs.elph`, `borrowcheck_test.elph`
   - `compiler/mono/`: `types.elph`, `subst.elph`, `collect.elph`, `mono.elph`, `mono_test.elph`
-  - `compiler/codegen_c/`: `state.elph`, `program.elph`, `types_defs.elph`, `containers.elph`, `traits_fns.elph`, `stmts_exprs.elph`, `patterns.elph`, `builtins_a.elph`, `builtins_b.elph`, `codegen_test.elph`
+  - `compiler/codegen_c/`: `state.elph`, `needed.elph`, `program.elph`, `types_defs.elph`, `containers.elph`, `traits_fns.elph`, `stmts_exprs.elph`, `patterns.elph`, `builtins_a.elph`, `builtins_b.elph`, `codegen_test.elph`
   - `tests/`: native `.elph` integration suite (`runtime_test.elph`, `cli_test.elph`)
-- **Verified baseline**:
-  - 3-stage bootstrap (`stage0` → `stage1` → `stage2` → `stage3` → `stage4.c`): `stage2.c`, `stage3.c`, and `stage4.c` are byte-for-byte identical (`10,144,569` bytes, SHA-256 `b06c41156f8d3e7ee5734584f4e68281b67b650c47329a9dfb3f037ecba56d49`).
-  - `./elephant test tests --asan`: **10 passed, 0 failed** (0 ASan/LSan errors).
-  - `./elephant test compiler/codegen_c --all --asan`: **30 passed, 0 failed** (0 ASan/LSan errors).
+- **Verified baseline (`8d5511a`)**:
+  - `./elephant` binary size: `3.6 MB`; `./elephant check`: `0.52 s`; `--emit-c`: `0.69 s`; cold dev (`-O0`) build: `1.94 s`; cold `--release`: `8.64 s`; warm `--release`: `0.76 s`.
+  - `./elephant test tests --asan` / `tests` / `tests --release`: **15 passed, 0 failed** in all 3 modes (0 ASan/LSan errors).
+  - `./elephant test compiler/codegen_c --all`: **32 passed, 0 failed**.
+- **Next Session Goal**:
+  - Plan a new self-hosted native backend in `.elph` to remove the external `gcc`/`cc` dependency (tracked in `ROADMAP.md` under *Next Session: Native Backend (Divorce `cc`/`gcc`)*).
 
 ## 2. Project Rules & User Directives
 - **Strict zero-comments policy (`AGENTS.md`)**: NEVER write comments (`//`, `///`, `//!`, `/* */`) in any `.elph`, `.h`, or `.c` file. Always audit new directories with `rg '(//|/\*)' <dir>` before committing.

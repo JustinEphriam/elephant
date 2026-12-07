@@ -69,7 +69,11 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 - [ ] **Whole-binary cache for unchanged `run` / `test`** — hash loaded source units, flags, and compiler version so unchanged re-runs (e.g., `elephant test --filter ...`) skip frontend and linking completely.
 - [ ] **Type interning (`TypeId`) & parallel frontend (later, for 50k–100k+ LoC)** — intern `Type` into integer `TypeId`s to remove ~2.2M `Type_clone`/`Type_drop` calls, and parallelize per-file lex/parse/check when single-threaded frontend time becomes noticeable.
 
-Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
+### Next Session: Native Backend (Divorce `cc`/`gcc`)
+
+- [ ] **Plan native backend architecture (Next Session)** — design a self-hosted native backend in `.elph` to remove the external `gcc`/`cc` dependency (evaluate Flat Basic-Block SSA IR + x86_64 codegen + ELF/linker strategy, runtime ABI/syscalls/libc boundary, and staged bring-up milestones while keeping C11 as a reference/bootstrap oracle until parity).
+
+Deferred: async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
 Evidence-gated: **second-class borrow-carrying structs** (a struct holding a `StrView`/`Slice`/`&` that can be passed down but never returned, stored, or put in a container; transitive, no lifetimes). Not scheduled. Revisit only after the self-hosted compiler (or a comparable large program) shows repeated friction from the existing patterns:
 - cloning an input only to satisfy ownership (for example `run(clone(src))` on large inputs),
@@ -184,8 +188,8 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Compile Odin-style packages incrementally to `.o` object files to keep large-codebase build times fast.
 - [x] **Self-hosted Elephant compiler in `.elph`**
   - Rewrite lexer, parser, AST, typechecker, borrowchecker, monomorphizer, and C11 backend in `.elph` using Odin-style packages (tracked stage-by-stage under *Self-Hosting Stages* above).
-- [ ] **Future native backend (Flat Basic-Block SSA vs. Sea of Nodes)**
-  - Replace reliance on an external C compiler (`cc`) with a direct native backend (instruction selection + register allocation for fast builds).
+- [ ] **Native backend (Promoted to Next Session — Flat Basic-Block SSA vs. Sea of Nodes)**
+  - Replace reliance on an external C compiler (`cc`/`gcc`) with a direct native backend (instruction selection + register allocation for fast builds); tracked under *Next Session: Native Backend (Divorce `cc`/`gcc`)* above.
   - **Recommended: Flat Basic-Block SSA with block parameters** (QBE / Cranelift / V8 Turboshaft style) stored in flat `Vec` arrays—fast compilation, simple memory semantics, easy to inspect/debug, avoids complex global code motion scheduling, and fits single-owner self-hosting in `.elph` naturally.
   - **Alternative exploration: Sea of Nodes IR** (unified control/data dependency graph for peepholes and GVN)—worth exploring if deliberately building a Cliff Click / *Simple*-style graph compiler, trading away IR simplicity and adding scheduling/memory-edge complexity.
 - [ ] **`elephant fmt` formatter**
