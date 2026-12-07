@@ -350,3 +350,86 @@ test "cli negative compile diagnostics" {
     "alias",
   )
 }
+
+test "cli sharded build populates and reuses object cache" {
+  let base = cli_repo_base()
+  let elph = path.join(&base, "elephant")
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_cache_test_{pid}")
+  let cache_dir = path.join(&work_dir, "obj_cache")
+  let src_path = path.join(&work_dir, "many.elph")
+  let bin1 = path.join(&work_dir, "prog1")
+  let bin2 = path.join(&work_dir, "prog2")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+
+  let mut src = ""
+  let mut call_sum = "0"
+  for i in 0..<20 {
+    str.push(mut src, "fn f{i}(x: Int) -> Int {{ x + {i} }}\n")
+    call_sum = "{call_sum} + f{i}(1)"
+  }
+  str.push(mut src, "pub fn main() -> Nil {{\n  let total = {call_sum}\n  io.println(\"total={{total}}\")\n}}\n")
+  assert(result.is_ok(&fs.write_file(&src_path, &src)))
+
+  let cmd1 = "ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' build '{src_path}' -o '{bin1}'"
+  let mut sh_args1: Vec(String) = vec.new()
+  vec.push(mut sh_args1, str.to_string("-c"))
+  vec.push(mut sh_args1, cmd1)
+  let res1 = case os.exec_capture("sh", vec.as_slice(&sh_args1)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed cold cache build: {e}")
+      return Nil
+    }
+  }
+  assert(res1.status == 0, "cold build failed:\n{res1.stderr}")
+
+  let cached = case fs.list_dir(&cache_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir cache failed: {e}")
+      return Nil
+    }
+  }
+  let mut obj_count = 0
+  for entry in &cached {
+    if str.ends_with(entry, ".o") {
+      obj_count += 1
+    }
+  }
+  assert(obj_count >= 2, "expected multiple cached .o shards, got {obj_count}")
+
+  let cmd2 = "ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' build '{src_path}' -o '{bin2}'"
+  let mut sh_args2: Vec(String) = vec.new()
+  vec.push(mut sh_args2, str.to_string("-c"))
+  vec.push(mut sh_args2, cmd2)
+  let res2 = case os.exec_capture("sh", vec.as_slice(&sh_args2)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed warm cache build: {e}")
+      return Nil
+    }
+  }
+  assert(res2.status == 0, "warm build failed:\n{res2.stderr}")
+
+  let empty_args: Vec(String) = vec.new()
+  let run1 = os.exec_capture(&bin1, vec.as_slice(&empty_args))
+  let run2 = os.exec_capture(&bin2, vec.as_slice(&empty_args))
+  assert(result.is_ok(&run1) && result.is_ok(&run2))
+  let out1 = case run1 {
+    Ok(o) -> o
+    Err(_) -> CmdOutput(-1, str.to_string(""), str.to_string(""))
+  }
+  let out2 = case run2 {
+    Ok(o) -> o
+    Err(_) -> CmdOutput(-1, str.to_string(""), str.to_string(""))
+  }
+  assert_eq(out1.status, 0)
+  assert_eq(out2.status, 0)
+  assert_eq(str.as_view(&out1.stdout), "total=210\n")
+  assert_eq(str.as_view(&out2.stdout), str.as_view(&out1.stdout))
+}

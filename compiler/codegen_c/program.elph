@@ -13,6 +13,10 @@ pub fn generate_c_with_sources(
   generate_c_with_options(prog, units, BmChecked)
 }
 
+pub type ShardedC {
+  ShardedC(header: String, shards: Vec(String))
+}
+
 pub fn generate_c_with_options(
   prog: &mono.MonoProgram,
   units: &Vec(pkg.SourceUnit),
@@ -24,7 +28,106 @@ pub fn generate_c_with_options(
   out
 }
 
-fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
+fn shard_bucket(name: StrView, num_shards: Int) -> Int {
+  let n = str.len(name)
+  let mut h: U64 = 0x9E3779B97F4A7C15u64
+  for i in 0..<n {
+    h = bit.xor(h, u64(name[i] + 1))
+    h = bit.xor(h, bit.shl(h, 13))
+    h = bit.xor(h, bit.shr(h, 7))
+    h = bit.xor(h, bit.shl(h, 17))
+  }
+  let masked = int(bit.and(h, 0x7FFFFFFFu64))
+  masked % num_shards
+}
+
+pub fn generate_sharded_c_with_options(
+  prog: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+  mode: BuildMode,
+  num_shards: Int,
+) -> ShardedC {
+  let mut g = codegen_new(prog, units, mode)
+  let k = if num_shards < 1 { 1 } else { num_shards }
+  emit_program_header(mut g, prog, True)
+  let mut header_out = mem.replace(mut g.out, str.with_capacity(4096))
+
+  let prefix = "#include \"el_decls.h\"\n\n"
+  let prefix_len = str.len(prefix)
+  let mut shard_bodies: Vec(String) = vec.with_capacity(k)
+  for _ in 0..<k {
+    vec.push(mut shard_bodies, str.to_string(prefix))
+  }
+
+  for sp in &prog.spawns {
+    let b = shard_bucket(&sp.c_name, k)
+    emit_spawn_fn_with_linkage(mut g, prog, sp, "")
+    str.push(mut shard_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+  for cl in &prog.closures {
+    let b = shard_bucket(&cl.c_name, k)
+    emit_closure_fn_with_linkage(mut g, prog, cl, "")
+    str.push(mut shard_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+  for oc in &prog.owned_closures {
+    let b = shard_bucket(&oc.c_name, k)
+    emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "")
+    emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "")
+    emit_owned_closure_fn_with_linkage(mut g, prog, oc, "")
+    str.push(mut shard_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+  for f in &prog.functions {
+    let b = shard_bucket(&f.c_name, k)
+    emit_fn_with_linkage(mut g, prog, f, "")
+    str.push(mut shard_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+
+  if !vec.is_empty(&g.str_blobs) {
+    emit_str_blob_decls(&g, mut header_out)
+    str.push_byte(mut header_out, 10)
+  }
+
+  str.push(mut g.out, prefix)
+  str.push(
+    mut g.out,
+    "int el_argc = 0;\nchar** el_argv = NULL;\npthread_mutex_t el_arena_id_mu = PTHREAD_MUTEX_INITIALIZER;\nuint64_t el_arena_id_counter = 0;\n\n",
+  )
+  if !vec.is_empty(&g.str_blobs) {
+    let mut blob_buf = ""
+    emit_str_blobs_with_linkage(&g, "", mut blob_buf)
+    str.push(mut g.out, &blob_buf)
+    str.push_byte(mut g.out, 10)
+  }
+  if prog.test_mode {
+    emit_test_main(mut g, prog)
+  } else {
+    str.push(
+      mut g.out,
+      "int main(int argc, char** argv) {{\n    el_argc = argc;\n    el_argv = argv;\n    el_fn_main();\n    return 0;\n}}\n",
+    )
+  }
+
+  let Codegen(main_shard, _, _, _, _, _, _, _, _, _, _, _) = g
+  let mut final_shards: Vec(String) = vec.with_capacity(k + 1)
+  for sb in shard_bodies {
+    if str.len(&sb) > prefix_len {
+      vec.push(mut final_shards, sb)
+    }
+  }
+  vec.push(mut final_shards, main_shard)
+  ShardedC(header_out, final_shards)
+}
+
+fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -> Nil {
+  if sharded {
+    str.push(mut g.out, "#define EL_SHARD_HEADER 1\n")
+  }
+  let linkage_str = if sharded { "" } else { "static " }
+  let linkage = str.as_view(&linkage_str)
   str.push(mut g.out, RUNTIME_H)
   str.push_byte(mut g.out, 10)
 
@@ -116,14 +219,14 @@ fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
     str.push(mut g.out, "static inline {iname} {bname}_unbox({bname} b);\n")
   }
   for f in &prog.functions {
-    let sig = fn_signature(f)
+    let sig = fn_signature_with_linkage(f, linkage)
     str.push(mut g.out, "{sig};\n")
   }
   for sp in &prog.spawns {
-    str.push(mut g.out, "static void* {sp.c_name}_entry(void* raw);\n")
+    str.push(mut g.out, "{linkage}void* {sp.c_name}_entry(void* raw);\n")
   }
   for cl in &prog.closures {
-    let csig = closure_fn_signature(cl)
+    let csig = closure_fn_signature_with_linkage(cl, linkage)
     str.push(mut g.out, "{csig};\n")
     let mut has_move = False
     for c in &cl.captures {
@@ -137,12 +240,12 @@ fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
     }
   }
   for oc in &prog.owned_closures {
-    let ocsig = owned_closure_fn_signature(oc)
+    let ocsig = owned_closure_fn_signature_with_linkage(oc, linkage)
     str.push(mut g.out, "{ocsig};\n")
     if !vec.is_empty(&oc.captures) {
-      str.push(mut g.out, "static void {oc.c_name}_drop_env(void* __raw_env);\n")
+      str.push(mut g.out, "{linkage}void {oc.c_name}_drop_env(void* __raw_env);\n")
       if oc.clonable {
-        str.push(mut g.out, "static void* {oc.c_name}_clone_env(const void* __raw_env);\n")
+        str.push(mut g.out, "{linkage}void* {oc.c_name}_clone_env(const void* __raw_env);\n")
       }
     }
   }
@@ -194,6 +297,10 @@ fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
   for cl in &prog.closures {
     emit_closure_drop_uncalled(mut g, prog, cl)
   }
+}
+
+fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
+  emit_program_header(mut g, prog, False)
 
   let mut header_out = mem.replace(mut g.out, str.with_capacity(32768))
 

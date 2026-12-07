@@ -9,6 +9,22 @@ type CheckedLoaded {
   CheckedLoaded(module: borrowcheck.CheckedModule, units: Vec(pkg.SourceUnit))
 }
 
+type MonomorphizedLoaded {
+  MonomorphizedLoaded(prog: mono.MonoProgram, units: Vec(pkg.SourceUnit))
+}
+
+type Hash128 {
+  Hash128(lo: U64, hi: U64)
+}
+
+type ShardMiss {
+  ShardMiss(idx: Int, tmp_o: String, final_o: String, use_rename: Bool)
+}
+
+type ShardJob {
+  ShardJob(cc: String, args: Vec(String), tmp_o: String, final_o: String, use_rename: Bool)
+}
+
 fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
   let loaded = case pkg.load_package_from_path(input_path) {
     Ok(l) -> l
@@ -31,29 +47,27 @@ fn check_path(input_path: StrView) -> Result(Nil, String) {
   Ok(Nil)
 }
 
-fn compile_path_to_c_with_mode(
-  input_path: StrView,
-  mode: codegen_c.BuildMode,
-) -> Result(String, String) {
+fn monomorphize_path(input_path: StrView) -> Result(MonomorphizedLoaded, String) {
   let cl = check_loaded_path(input_path)?
-  let mp = case mono.monomorphize(&cl.module) {
+  let CheckedLoaded(module, units) = cl
+  let mp = case mono.monomorphize(&module) {
     Ok(m) -> m
-    Err(d) -> return Err(pkg.format_package_diagnostic(&cl.units, &d))
+    Err(d) -> return Err(pkg.format_package_diagnostic(&units, &d))
   }
-  Ok(codegen_c.generate_c_with_options(&mp, &cl.units, mode))
+  Ok(MonomorphizedLoaded(mp, units))
 }
 
-fn compile_path_tests_to_c_with_mode(
+fn monomorphize_path_tests(
   input_path: StrView,
   include_imports: Bool,
-  mode: codegen_c.BuildMode,
-) -> Result(String, String) {
+) -> Result(MonomorphizedLoaded, String) {
   let cl = check_loaded_path(input_path)?
-  let mp = case mono.monomorphize_tests(&cl.module, include_imports) {
+  let CheckedLoaded(module, units) = cl
+  let mp = case mono.monomorphize_tests(&module, include_imports) {
     Ok(m) -> m
-    Err(d) -> return Err(pkg.format_package_diagnostic(&cl.units, &d))
+    Err(d) -> return Err(pkg.format_package_diagnostic(&units, &d))
   }
-  Ok(codegen_c.generate_c_with_options(&mp, &cl.units, mode))
+  Ok(MonomorphizedLoaded(mp, units))
 }
 
 fn print_usage() -> Nil {
@@ -66,29 +80,86 @@ fn print_usage() -> Nil {
   io.eprintln("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]")
 }
 
-fn compile_c_to_binary(
-  c_source: StrView,
-  c_path: StrView,
-  bin_path: StrView,
-  mode: codegen_c.BuildMode,
-  asan: Bool,
-) -> Result(Nil, String) {
-  case fs.write_file(c_path, c_source) {
-    Ok(_) -> {}
-    Err(e) -> return Err("failed to write C file {c_path}: {e}")
-  }
+fn rotl64(x: U64, k: Int) -> U64 {
+  bit.or(bit.shl(x, k), bit.shr(x, 64 - k))
+}
 
-  let mut cc = "cc"
+fn hash128_init() -> Hash128 {
+  Hash128(0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64)
+}
+
+fn hash128_mix(lo: U64, hi: U64) -> Hash128 {
+  let mut a = bit.xor(lo, bit.shr(hi, 17))
+  let mut b = bit.xor(hi, rotl64(a, 29))
+  a = bit.xor(a, bit.shl(b, 13))
+  a = bit.xor(a, bit.shr(a, 7))
+  b = bit.xor(b, rotl64(a, 43))
+  b = bit.xor(b, bit.shr(b, 19))
+  a = bit.xor(a, bit.shl(b, 11))
+  Hash128(a, b)
+}
+
+fn hash128_update(h: Hash128, s: StrView) -> Hash128 {
+  let n = str.len(s)
+  let mut lo = h.lo
+  let mut hi = h.hi
+  for i in 0..<n {
+    lo = bit.xor(lo, u64(s[i] + 1))
+    lo = bit.xor(rotl64(lo, 11), bit.shr(lo, 7))
+    hi = bit.xor(rotl64(hi, 19), lo)
+  }
+  lo = bit.xor(lo, u64(n))
+  hi = bit.xor(hi, rotl64(lo, 31))
+  hash128_mix(lo, hi)
+}
+
+fn hash128_finalize(h: Hash128) -> Hash128 {
+  let mut cur = h
+  for _ in 0..<4 {
+    cur = hash128_mix(cur.lo, cur.hi)
+  }
+  cur
+}
+
+fn hash128_key(h: Hash128) -> String {
+  let s1 = u64.to_string(h.lo)
+  let s2 = u64.to_string(h.hi)
+  "{s1}_{s2}"
+}
+
+fn resolve_cc() -> String {
   case os.env_get("CC") {
     Some(v) -> {
       if str.len(&v) > 0 {
-        cc = v
+        return v
       }
     }
     None -> {}
   }
+  str.to_string("cc")
+}
 
-  let mut cc_args: Vec(String) = vec.new()
+fn resolve_cache_dir() -> Option(String) {
+  case os.env_get("ELEPHANT_NO_CACHE") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        return None
+      }
+    }
+    None -> {}
+  }
+  case os.env_get("ELEPHANT_CACHE_DIR") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        return Some(v)
+      }
+    }
+    None -> {}
+  }
+  Some(path.join(&os.temp_dir(), "elephant_obj_cache"))
+}
+
+fn append_base_c_flags(cc_args: mut Vec(String), mode: codegen_c.BuildMode, asan: Bool) -> Nil {
   vec.push(mut cc_args, "-std=c11")
   if asan {
     vec.push(mut cc_args, "-O1")
@@ -108,6 +179,23 @@ fn compile_c_to_binary(
     vec.push(mut cc_args, "-fsanitize=address")
     vec.push(mut cc_args, "-fno-omit-frame-pointer")
   }
+}
+
+fn compile_c_to_binary(
+  c_source: StrView,
+  c_path: StrView,
+  bin_path: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+) -> Result(Nil, String) {
+  case fs.write_file(c_path, c_source) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write C file {c_path}: {e}")
+  }
+
+  let cc = resolve_cc()
+  let mut cc_args: Vec(String) = vec.new()
+  append_base_c_flags(mut cc_args, mode, asan)
   vec.push(mut cc_args, str.to_string(c_path))
   vec.push(mut cc_args, "-o")
   vec.push(mut cc_args, str.to_string(bin_path))
@@ -122,6 +210,196 @@ fn compile_c_to_binary(
     }
     Err(e) -> Err("failed to invoke C compiler `{cc}`: {e}")
   }
+}
+
+fn run_shard_job(job: &ShardJob) -> Result(Nil, String) {
+  case os.exec(&job.cc, vec.as_slice(&job.args)) {
+    Ok(code) -> {
+      if code != 0 {
+        let _ = fs.remove(&job.tmp_o)
+        return Err("C compiler `{job.cc}` failed with status exit status: {code}")
+      }
+    }
+    Err(e) -> {
+      let _ = fs.remove(&job.tmp_o)
+      return Err("failed to invoke C compiler `{job.cc}`: {e}")
+    }
+  }
+  if job.use_rename {
+    case fs.rename(&job.tmp_o, &job.final_o) {
+      Ok(_) -> {}
+      Err(e) -> {
+        let _ = fs.remove(&job.tmp_o)
+        if !fs.exists(&job.final_o) {
+          return Err("failed to store cached object `{job.final_o}`: {e}")
+        }
+      }
+    }
+  }
+  Ok(Nil)
+}
+
+fn compile_sharded_c_to_binary(
+  sharded: &codegen_c.ShardedC,
+  bin_path: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+) -> Result(Nil, String) {
+  let cc = resolve_cc()
+  let opt_flag = if asan {
+    "-O1"
+  } else if mode == codegen_c.BmRelease {
+    "-O2"
+  } else {
+    "-O0"
+  }
+  let asan_flag = if asan { "asan" } else { "noasan" }
+  let flags_sig = "elph-obj-v1|{cc}|{opt_flag}|{asan_flag}"
+  let mut hh = hash128_init()
+  hh = hash128_update(hh, &flags_sig)
+  hh = hash128_update(hh, &sharded.header)
+  let header_key = hash128_key(hash128_finalize(hh))
+
+  let mut cache_dir_opt = resolve_cache_dir()
+  let cache_ok = case &cache_dir_opt {
+    Some(cdir) -> result.is_ok(&fs.mkdir_all(cdir))
+    None -> False
+  }
+  if !cache_ok {
+    cache_dir_opt = None
+  }
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elephant_shards_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+
+  let nshards = vec.len(&sharded.shards)
+  let mut link_objs: Vec(String) = vec.with_capacity(nshards)
+  let mut misses: Vec(ShardMiss) = vec.new()
+
+  for i in 0..<nshards {
+    let mut sh = hash128_init()
+    sh = hash128_update(sh, &header_key)
+    sh = hash128_update(sh, &sharded.shards[i])
+    let skey = hash128_key(hash128_finalize(sh))
+    let final_o = case &cache_dir_opt {
+      Some(cdir) -> path.join(cdir, "{skey}.o")
+      None -> path.join(&work_dir, "shard_{i}.o")
+    }
+    let tmp_o = case &cache_dir_opt {
+      Some(cdir) -> path.join(cdir, "{skey}.o.tmp.{pid}.{i}")
+      None -> clone(&final_o)
+    }
+    let use_rename = option.is_some(&cache_dir_opt)
+    let hit = use_rename && fs.exists(&final_o)
+    vec.push(mut link_objs, clone(&final_o))
+    if !hit {
+      vec.push(mut misses, ShardMiss(i, tmp_o, final_o, use_rename))
+    }
+  }
+
+  if !vec.is_empty(&misses) {
+    case fs.mkdir_all(&work_dir) {
+      Ok(_) -> {}
+      Err(e) -> return Err("failed to create shard work dir `{work_dir}`: {e}")
+    }
+    let decls_path = path.join(&work_dir, "el_decls.h")
+    case fs.write_file(&decls_path, &sharded.header) {
+      Ok(_) -> {}
+      Err(e) -> return Err("failed to write C header `{decls_path}`: {e}")
+    }
+    let mut jobs: Vec(ShardJob) = vec.with_capacity(vec.len(&misses))
+    for m in misses {
+      let ShardMiss(m_idx, tmp_o, final_o, use_rename) = m
+      let c_path = path.join(&work_dir, "shard_{m_idx}.c")
+      case fs.write_file(&c_path, &sharded.shards[m_idx]) {
+        Ok(_) -> {}
+        Err(e) -> return Err("failed to write C shard `{c_path}`: {e}")
+      }
+      let mut c_args: Vec(String) = vec.new()
+      append_base_c_flags(mut c_args, mode, asan)
+      vec.push(mut c_args, "-I")
+      vec.push(mut c_args, clone(&work_dir))
+      vec.push(mut c_args, "-c")
+      vec.push(mut c_args, c_path)
+      vec.push(mut c_args, "-o")
+      vec.push(mut c_args, clone(&tmp_o))
+      vec.push(mut jobs, ShardJob(clone(&cc), c_args, tmp_o, final_o, use_rename))
+    }
+    let njobs = vec.len(&jobs)
+    if njobs == 1 {
+      run_shard_job(&jobs[0])?
+    } else {
+      let results = thread.scope {
+        let mut handles: Vec(Thread(Result(Nil, String))) = vec.with_capacity(njobs)
+        for ji in 0..<njobs {
+          let h = spawn {
+            run_shard_job(&jobs[ji])
+          }
+          vec.push(mut handles, h)
+        }
+        let mut out: Vec(Result(Nil, String)) = vec.with_capacity(njobs)
+        for h in handles {
+          vec.push(mut out, thread.join(h))
+        }
+        out
+      }
+      for r in results {
+        r?
+      }
+    }
+  }
+
+  let mut link_args: Vec(String) = vec.new()
+  vec.push(mut link_args, "-pthread")
+  if asan {
+    vec.push(mut link_args, "-fsanitize=address")
+  }
+  for obj in link_objs {
+    vec.push(mut link_args, obj)
+  }
+  vec.push(mut link_args, "-o")
+  vec.push(mut link_args, str.to_string(bin_path))
+  vec.push(mut link_args, "-lm")
+
+  case os.exec(&cc, vec.as_slice(&link_args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("C linker `{cc}` failed with status exit status: {code}")
+      }
+      Ok(Nil)
+    }
+    Err(e) -> Err("failed to invoke C linker `{cc}`: {e}")
+  }
+}
+
+fn compile_program_to_binary(
+  mp: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+  bin_path: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+) -> Result(Nil, String) {
+  if vec.len(&mp.functions) < 16 {
+    let c_source = codegen_c.generate_c_with_options(mp, units, mode)
+    let tmp_c = path.join(&os.temp_dir(), "elephant_c_{os.pid()}.c")
+    defer {
+      let _ = fs.remove(&tmp_c)
+    }
+    return compile_c_to_binary(&c_source, &tmp_c, bin_path, mode, asan)
+  }
+  let cpus = thread.cpu_count()
+  let num_shards = if cpus < 2 {
+    2
+  } else if cpus > 8 {
+    8
+  } else {
+    cpus
+  }
+  let sharded = codegen_c.generate_sharded_c_with_options(mp, units, mode, num_shards)
+  compile_sharded_c_to_binary(&sharded, bin_path, mode, asan)
 }
 
 fn with_c_extension(p: StrView) -> String {
@@ -210,8 +488,8 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   }
 
   let target = option.unwrap_or(input_path, ".")
-  let c_source = case compile_path_tests_to_c_with_mode(&target, include_imports, mode) {
-    Ok(c) -> c
+  let ml = case monomorphize_path_tests(&target, include_imports) {
+    Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
       os.exit(1)
@@ -228,9 +506,8 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
       os.exit(1)
     }
   }
-  let tmp_c = path.join(&tmp_dir, "tests.c")
   let tmp_bin = path.join(&tmp_dir, "test_runner")
-  case compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, mode, asan) {
+  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan) {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)
@@ -290,8 +567,8 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     i += 1
   }
 
-  let c_source = case compile_path_to_c_with_mode(input_path, mode) {
-    Ok(c) -> c
+  let ml = case monomorphize_path(input_path) {
+    Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
       os.exit(1)
@@ -306,6 +583,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 
   if emit_c {
+    let c_source = codegen_c.generate_c_with_options(&ml.prog, &ml.units, mode)
     let c_out = with_c_extension(&bin_path)
     case fs.write_file(&c_out, &c_source) {
       Ok(_) -> {
@@ -319,16 +597,9 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
 
-  let pid = os.pid()
-  let td = os.temp_dir()
-  let tmp_c = path.join(&td, "elephant_{stem}_{pid}.c")
-  case compile_c_to_binary(&c_source, &tmp_c, &bin_path, mode, asan) {
-    Ok(_) -> {
-      let _ = fs.remove(&tmp_c)
-      io.println("Built {bin_path}")
-    }
+  case compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan) {
+    Ok(_) -> io.println("Built {bin_path}")
     Err(e) -> {
-      let _ = fs.remove(&tmp_c)
       io.eprintln("error: {e}")
       os.exit(1)
     }
@@ -363,8 +634,8 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     idx += 1
   }
 
-  let c_source = case compile_path_to_c_with_mode(input_path, mode) {
-    Ok(c) -> c
+  let ml = case monomorphize_path(input_path) {
+    Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
       os.exit(1)
@@ -381,9 +652,8 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
       os.exit(1)
     }
   }
-  let tmp_c = path.join(&tmp_dir, "main.c")
   let tmp_bin = path.join(&tmp_dir, "prog")
-  case compile_c_to_binary(&c_source, &tmp_c, &tmp_bin, mode, asan) {
+  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan) {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)

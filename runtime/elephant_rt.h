@@ -26,8 +26,13 @@
 #include <limits.h>
 #include <math.h>
 
+#ifdef EL_SHARD_HEADER
+extern int el_argc;
+extern char** el_argv;
+#else
 static int el_argc = 0;
 static char** el_argv = NULL;
+#endif
 
 typedef struct {
     uint8_t _unused;
@@ -1369,8 +1374,13 @@ typedef struct {
     uint32_t depth;
 } ElArenaMark;
 
+#ifdef EL_SHARD_HEADER
+extern pthread_mutex_t el_arena_id_mu;
+extern uint64_t el_arena_id_counter;
+#else
 static pthread_mutex_t el_arena_id_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t el_arena_id_counter = 0;
+#endif
 
 static inline uint64_t el_arena_next_id(void) {
     pthread_mutex_lock(&el_arena_id_mu);

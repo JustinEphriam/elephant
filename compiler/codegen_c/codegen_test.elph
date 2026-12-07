@@ -497,3 +497,163 @@ pub fn main() -> Nil {{
     assert(str.contains(&body, "El_Vec__Int_ptr_const("), "missing bounds check in {fname}:\n{body}")
   }
 }
+
+fn sharded_cc_and_run(tag: StrView, sharded: &ShardedC, run_args: &Vec(String)) -> String {
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "el_cg_sh_{tag}_{pid}")
+  let bin_path = path.join(&work_dir, "prog")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  case fs.mkdir_all(&work_dir) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "mkdir_all `{work_dir}` failed: {e}")
+  }
+  let hdr_path = path.join(&work_dir, "el_decls.h")
+  case fs.write_file(&hdr_path, &sharded.header) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write header failed: {e}")
+  }
+
+  let mut compiler = "cc"
+  case os.env_get("CC") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        compiler = v
+      }
+    }
+    None -> {}
+  }
+
+  let mut objs: Vec(String) = vec.new()
+  let nshards = vec.len(&sharded.shards)
+  for i in 0..<nshards {
+    let c_path = path.join(&work_dir, "shard_{i}.c")
+    let o_path = path.join(&work_dir, "shard_{i}.o")
+    case fs.write_file(&c_path, &sharded.shards[i]) {
+      Ok(_) -> {}
+      Err(e) -> assert(False, "write shard {i} failed: {e}")
+    }
+    let mut c_args: Vec(String) = vec.new()
+    vec.push(mut c_args, "-std=c11")
+    vec.push(mut c_args, "-O2")
+    vec.push(mut c_args, "-Wall")
+    vec.push(mut c_args, "-Wextra")
+    vec.push(mut c_args, "-Werror")
+    vec.push(mut c_args, "-Wno-unused-parameter")
+    vec.push(mut c_args, "-Wno-unused-variable")
+    vec.push(mut c_args, "-pthread")
+    vec.push(mut c_args, "-I")
+    vec.push(mut c_args, clone(&work_dir))
+    vec.push(mut c_args, "-c")
+    vec.push(mut c_args, c_path)
+    vec.push(mut c_args, "-o")
+    vec.push(mut c_args, clone(&o_path))
+    let res = case os.exec_capture(&compiler, vec.as_slice(&c_args)) {
+      Ok(r) -> r
+      Err(e) -> {
+        assert(False, "failed running `{compiler}` shard {i}: {e}")
+        return ""
+      }
+    }
+    assert(res.status == 0, "cc shard {i} failed:\n{res.stderr}")
+    vec.push(mut objs, o_path)
+  }
+
+  let mut link_args: Vec(String) = vec.new()
+  vec.push(mut link_args, "-pthread")
+  for o in objs {
+    vec.push(mut link_args, o)
+  }
+  vec.push(mut link_args, "-o")
+  vec.push(mut link_args, clone(&bin_path))
+  vec.push(mut link_args, "-lm")
+  let lres = case os.exec_capture(&compiler, vec.as_slice(&link_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed linking `{tag}`: {e}")
+      return ""
+    }
+  }
+  assert(lres.status == 0, "link failed for `{tag}`:\n{lres.stderr}")
+
+  let mut args_slice: Vec(String) = vec.new()
+  for a in run_args {
+    vec.push(mut args_slice, clone(a))
+  }
+  let run_res = case os.exec_capture(&bin_path, vec.as_slice(&args_slice)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed running `{bin_path}`: {e}")
+      return ""
+    }
+  }
+  assert(run_res.status == 0, "sharded `{tag}` exited {run_res.status}:\n{run_res.stderr}")
+  let CmdOutput(_, out, _) = run_res
+  out
+}
+
+test "codegen sharded C compiles and matches single-file output" {
+  let long_chunk = str.repeat("x", 300)
+  let src = "
+fn add_two(x: Int) -> Int {{ x + 2 }}
+
+fn make_adder(base: Int) -> Fn(Int) -> Int {{
+  Fn(y: Int) -> Int {{ base + y }}
+}}
+
+pub fn main() -> Nil {{
+  let xs = [1, 2, 3]
+  let ys = vec.map(&xs, fn(v: &Int) -> Int {{ add_two(v) }})
+  let mut adder = make_adder(10)
+  let ov = adder(ys[1])
+  let mut ar = arena.new()
+  let r = arena.alloc(mut ar, str.to_string(\"ok\"))
+  let par = thread.scope {{
+    let t = spawn {{ 5 + 6 }}
+    thread.join(t)
+  }}
+  let args = os.args()
+  let blob = \"{long_chunk}\"
+  io.println(\"{{ov}},{{ar[r]}},{{par}},{{vec.len(&args) > 0}},{{str.len(&blob)}}\")
+}}
+"
+  let m = case parser.parse_source(&src) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "parse failed: {d.message}")
+      return Nil
+    }
+  }
+  let tm = case typecheck.typecheck_module(&m) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono failed: {d.message}")
+      return Nil
+    }
+  }
+  let mut units: Vec(pkg.SourceUnit) = vec.with_capacity(1)
+  vec.push(mut units, pkg.SourceUnit("<test>", clone(&src), 0))
+  let flat_c = generate_c_with_options(&mp, &units, BmRelease)
+  let sharded = generate_sharded_c_with_options(&mp, &units, BmRelease, 4)
+  assert(vec.len(&sharded.shards) >= 2, "expected multiple shards")
+
+  let out_flat = cc_and_run("shard_flat", &flat_c, &vec.new())
+  let out_sharded = sharded_cc_and_run("shard_multi", &sharded, &vec.new())
+  assert_eq(str.as_view(&out_sharded), str.as_view(&out_flat))
+}

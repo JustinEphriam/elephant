@@ -763,30 +763,53 @@ fn format_c_params(params: &Vec(types.TypedParam), include_env: Bool) -> String 
   }
 }
 
-pub fn fn_signature(f: &mono.MonoFn) -> String {
+pub fn fn_signature_with_linkage(f: &mono.MonoFn, linkage: StrView) -> String {
   let ret = mono.c_type_name(&f.ret_type)
   let ps = format_c_params(&f.params, False)
-  "static {ret} {f.c_name}({ps})"
+  "{linkage}{ret} {f.c_name}({ps})"
+}
+
+pub fn fn_signature(f: &mono.MonoFn) -> String {
+  fn_signature_with_linkage(f, "static ")
+}
+
+pub fn closure_fn_signature_with_linkage(cl: &mono.MonoClosure, linkage: StrView) -> String {
+  let ret = mono.c_type_name(&cl.ret_type)
+  let ps = format_c_params(&cl.params, True)
+  "{linkage}{ret} {cl.c_name}({ps})"
 }
 
 pub fn closure_fn_signature(cl: &mono.MonoClosure) -> String {
-  let ret = mono.c_type_name(&cl.ret_type)
-  let ps = format_c_params(&cl.params, True)
-  "static {ret} {cl.c_name}({ps})"
+  closure_fn_signature_with_linkage(cl, "static ")
+}
+
+pub fn owned_closure_fn_signature_with_linkage(
+  oc: &mono.MonoOwnedClosure,
+  linkage: StrView,
+) -> String {
+  let ret = mono.c_type_name(&oc.ret_type)
+  let ps = format_c_params(&oc.params, True)
+  "{linkage}{ret} {oc.c_name}({ps})"
 }
 
 pub fn owned_closure_fn_signature(oc: &mono.MonoOwnedClosure) -> String {
-  let ret = mono.c_type_name(&oc.ret_type)
-  let ps = format_c_params(&oc.params, True)
-  "static {ret} {oc.c_name}({ps})"
+  owned_closure_fn_signature_with_linkage(oc, "static ")
 }
 
-pub fn emit_spawn_fn(g: mut Codegen, prog: &mono.MonoProgram, sp: &mono.MonoSpawn) -> Nil {
+pub fn emit_spawn_fn_with_linkage(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  sp: &mono.MonoSpawn,
+  linkage: StrView,
+) -> Nil {
   g.last_line = None
+  if str.is_empty(linkage) {
+    g.tmp_counter = 0
+  }
   let mut head = ""
   emit_line_directive(mut g, sp.body.span, mut head)
   str.push(mut g.out, &head)
-  str.push(mut g.out, "static void* {sp.c_name}_entry(void* raw) {{\n")
+  str.push(mut g.out, "{linkage}void* {sp.c_name}_entry(void* raw) {{\n")
   let mut body_buf = str.with_capacity(512)
   let thread_ty = types.TyThread(box.new(clone(&sp.ret_type)))
   let tname = mono.c_type_name(&thread_ty)
@@ -837,6 +860,10 @@ pub fn emit_spawn_fn(g: mut Codegen, prog: &mono.MonoProgram, sp: &mono.MonoSpaw
   }
   str.push(mut body_buf, "    return NULL;\n}}\n\n")
   str.push(mut g.out, &body_buf)
+}
+
+pub fn emit_spawn_fn(g: mut Codegen, prog: &mono.MonoProgram, sp: &mono.MonoSpawn) -> Nil {
+  emit_spawn_fn_with_linkage(mut g, prog, sp, "static ")
 }
 
 pub fn emit_closure_drop_uncalled(
@@ -897,12 +924,20 @@ fn emit_fn_body_tail(
   }
 }
 
-pub fn emit_closure_fn(g: mut Codegen, prog: &mono.MonoProgram, cl: &mono.MonoClosure) -> Nil {
+pub fn emit_closure_fn_with_linkage(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  cl: &mono.MonoClosure,
+  linkage: StrView,
+) -> Nil {
   g.last_line = None
+  if str.is_empty(linkage) {
+    g.tmp_counter = 0
+  }
   let mut head = ""
   emit_line_directive(mut g, cl.body.span, mut head)
   str.push(mut g.out, &head)
-  let sig = closure_fn_signature(cl)
+  let sig = closure_fn_signature_with_linkage(cl, linkage)
   str.push(mut g.out, "{sig} {{\n")
   let mut body_buf = str.with_capacity(512)
 
@@ -950,15 +985,20 @@ pub fn emit_closure_fn(g: mut Codegen, prog: &mono.MonoProgram, cl: &mono.MonoCl
   str.push(mut g.out, &body_buf)
 }
 
-pub fn emit_owned_closure_drop_env(
+pub fn emit_closure_fn(g: mut Codegen, prog: &mono.MonoProgram, cl: &mono.MonoClosure) -> Nil {
+  emit_closure_fn_with_linkage(mut g, prog, cl, "static ")
+}
+
+pub fn emit_owned_closure_drop_env_with_linkage(
   g: mut Codegen,
   prog: &mono.MonoProgram,
   oc: &mono.MonoOwnedClosure,
+  linkage: StrView,
 ) -> Nil {
   if vec.is_empty(&oc.captures) {
     return Nil
   }
-  str.push(mut g.out, "static void {oc.c_name}_drop_env(void* __raw_env) {{\n")
+  str.push(mut g.out, "{linkage}void {oc.c_name}_drop_env(void* __raw_env) {{\n")
   str.push(mut g.out, "    {oc.c_name}_env* __env = ({oc.c_name}_env*)__raw_env;\n    (void)__env;\n")
   let mut i = vec.len(&oc.captures)
   while i > 0 {
@@ -971,15 +1011,24 @@ pub fn emit_owned_closure_drop_env(
   str.push(mut g.out, "    free(__env);\n}}\n\n")
 }
 
-pub fn emit_owned_closure_clone_env(
+pub fn emit_owned_closure_drop_env(
   g: mut Codegen,
   prog: &mono.MonoProgram,
   oc: &mono.MonoOwnedClosure,
 ) -> Nil {
+  emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "static ")
+}
+
+pub fn emit_owned_closure_clone_env_with_linkage(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  oc: &mono.MonoOwnedClosure,
+  linkage: StrView,
+) -> Nil {
   if vec.is_empty(&oc.captures) || !oc.clonable {
     return Nil
   }
-  str.push(mut g.out, "static void* {oc.c_name}_clone_env(const void* __raw_env) {{\n")
+  str.push(mut g.out, "{linkage}void* {oc.c_name}_clone_env(const void* __raw_env) {{\n")
   str.push(mut g.out, "    const {oc.c_name}_env* __src = (const {oc.c_name}_env*)__raw_env;\n    (void)__src;\n")
   str.push(
     mut g.out,
@@ -993,16 +1042,28 @@ pub fn emit_owned_closure_clone_env(
   str.push(mut g.out, "    return __dst;\n}}\n\n")
 }
 
-pub fn emit_owned_closure_fn(
+pub fn emit_owned_closure_clone_env(
   g: mut Codegen,
   prog: &mono.MonoProgram,
   oc: &mono.MonoOwnedClosure,
 ) -> Nil {
+  emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "static ")
+}
+
+pub fn emit_owned_closure_fn_with_linkage(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  oc: &mono.MonoOwnedClosure,
+  linkage: StrView,
+) -> Nil {
   g.last_line = None
+  if str.is_empty(linkage) {
+    g.tmp_counter = 0
+  }
   let mut head = ""
   emit_line_directive(mut g, oc.body.span, mut head)
   str.push(mut g.out, &head)
-  let sig = owned_closure_fn_signature(oc)
+  let sig = owned_closure_fn_signature_with_linkage(oc, linkage)
   str.push(mut g.out, "{sig} {{\n")
   let mut body_buf = str.with_capacity(512)
 
@@ -1042,15 +1103,31 @@ pub fn emit_owned_closure_fn(
   str.push(mut g.out, &body_buf)
 }
 
-pub fn emit_fn(g: mut Codegen, prog: &mono.MonoProgram, f: &mono.MonoFn) -> Nil {
+pub fn emit_owned_closure_fn(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  oc: &mono.MonoOwnedClosure,
+) -> Nil {
+  emit_owned_closure_fn_with_linkage(mut g, prog, oc, "static ")
+}
+
+pub fn emit_fn_with_linkage(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  f: &mono.MonoFn,
+  linkage: StrView,
+) -> Nil {
   g.last_line = None
+  if str.is_empty(linkage) {
+    g.tmp_counter = 0
+  }
   map.clear(mut g.proven_ranges)
   map.clear(mut g.proven_len_bounds)
   map.clear(mut g.proven_len_vars)
   let mut head = ""
   emit_line_directive(mut g, f.span, mut head)
   str.push(mut g.out, &head)
-  let sig = fn_signature(f)
+  let sig = fn_signature_with_linkage(f, linkage)
   str.push(mut g.out, "{sig} {{\n")
   let mut body_buf = str.with_capacity(512)
 
@@ -1071,4 +1148,8 @@ pub fn emit_fn(g: mut Codegen, prog: &mono.MonoProgram, f: &mono.MonoFn) -> Nil 
   )
   str.push(mut body_buf, "}}\n\n")
   str.push(mut g.out, &body_buf)
+}
+
+pub fn emit_fn(g: mut Codegen, prog: &mono.MonoProgram, f: &mono.MonoFn) -> Nil {
+  emit_fn_with_linkage(mut g, prog, f, "static ")
 }
