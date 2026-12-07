@@ -329,3 +329,171 @@ test "codegen compiles and runs real examples" {
   let ckw_out = cc_and_run("ex_ckw", &ckw_c, &ckw_args)
   assert(str.contains(&ckw_out, "return"), "unexpected ckw output:\n{ckw_out}")
 }
+
+fn extract_c_fn_body(c_src: StrView, decl_prefix: StrView) -> String {
+  let mut search_from = 0
+  let mut body_start = -1
+  while True {
+    case str.find_sub(c_src, decl_prefix, search_from) {
+      Some(pos) -> {
+        let semi = str.find_sub(c_src, ");\n", pos)
+        let brace = str.find_sub(c_src, ") {{\n", pos)
+        case brace {
+          Some(bp) -> {
+            let is_def = case semi {
+              Some(sp) -> bp < sp
+              None -> True
+            }
+            if is_def {
+              body_start = bp
+              break
+            }
+          }
+          None -> {}
+        }
+        search_from = pos + 1
+      }
+      None -> break
+    }
+  }
+  assert(body_start >= 0, "missing C function definition for {decl_prefix}")
+  let end_pos = case str.find_sub(c_src, "\n}}\n\n", body_start) {
+    Some(ep) -> ep + 2
+    None -> str.len(c_src)
+  }
+  str.to_string(str.view(c_src, body_start, end_pos))
+}
+
+test "codegen release bounds check elimination and soundness" {
+  let pos_src = "
+fn update(xs: mut Vec(Int)) -> Nil {{
+  let n = vec.len(&xs)
+  for i in 0..<n {{
+    for j in (i + 1)..<n {{
+      xs[i] += xs[j]
+      xs[j] -= xs[i]
+    }}
+  }}
+  for i in 0..<n {{
+    xs[i] += 1
+  }}
+}}
+
+pub fn main() -> Nil {{
+  let mut xs = vec.new()
+  vec.push(mut xs, 1)
+  vec.push(mut xs, 2)
+  vec.push(mut xs, 3)
+  vec.push(mut xs, 4)
+  update(mut xs)
+  io.println(\"{{xs[0]}},{{xs[1]}},{{xs[2]}},{{xs[3]}}\")
+}}
+"
+  let pos_chk = compile_source_to_c_mode(pos_src, BmChecked)
+  let pos_rel = compile_source_to_c_mode(pos_src, BmRelease)
+  let chk_body = extract_c_fn_body(&pos_chk, "static ElNil el_fn_update(")
+  let rel_body = extract_c_fn_body(&pos_rel, "static ElNil el_fn_update(")
+  assert(str.contains(&chk_body, "El_Vec__Int_ptr_const("), "expected checked read in BmChecked")
+  assert(str.contains(&chk_body, "El_Vec__Int_ptr_mut("), "expected checked write in BmChecked")
+  assert(!str.contains(&rel_body, "El_Vec__Int_ptr_const("), "unexpected checked read in release:\n{rel_body}")
+  assert(!str.contains(&rel_body, "El_Vec__Int_ptr_mut("), "unexpected checked write in release:\n{rel_body}")
+  let out_chk = cc_and_run("bce_pos_chk", &pos_chk, &vec.new())
+  let out_rel = cc_and_run("bce_pos_rel", &pos_rel, &vec.new())
+  assert_eq(str.as_view(&out_rel), str.as_view(&out_chk))
+
+  let neg_src = "
+fn bad_pop_before_loop(xs: mut Vec(Int)) -> Int {{
+  let mut acc = 0
+  let n = vec.len(&xs)
+  let _ = vec.pop(mut xs)
+  for i in 0..<n {{
+    acc += xs[i]
+  }}
+  acc
+}}
+
+fn bad_branch_clear(xs: mut Vec(Int), flag: Bool) -> Int {{
+  let mut acc = 0
+  let n = vec.len(&xs)
+  if flag {{
+    vec.clear(mut xs)
+  }}
+  for i in 0..<n {{
+    acc += xs[i]
+  }}
+  acc
+}}
+
+fn bad_while_clear(xs: mut Vec(Int)) -> Int {{
+  let mut acc = 0
+  let n = vec.len(&xs)
+  let mut k = 0
+  while k < 2 {{
+    for i in 0..<n {{
+      acc += xs[i]
+    }}
+    vec.clear(mut xs)
+    k += 1
+  }}
+  acc
+}}
+
+fn bad_pop_in_loop(xs: mut Vec(Int)) -> Int {{
+  let mut acc = 0
+  let n = vec.len(&xs)
+  for i in 0..<n {{
+    acc += xs[i]
+    let _ = vec.pop(mut xs)
+  }}
+  acc
+}}
+
+fn bad_inclusive(xs: &Vec(Int)) -> Int {{
+  let mut acc = 0
+  let n = vec.len(xs)
+  for i in 0..=n {{
+    acc += xs[i]
+  }}
+  acc
+}}
+
+fn bad_neg_start(xs: &Vec(Int), start: Int) -> Int {{
+  let mut acc = 0
+  let n = vec.len(xs)
+  for i in (start - 1)..<n {{
+    acc += xs[i]
+  }}
+  acc
+}}
+
+pub fn main() -> Nil {{
+  let mut a = vec.new()
+  vec.push(mut a, 1)
+  vec.push(mut a, 2)
+  let b = bad_pop_before_loop(mut a)
+  let mut c_v = vec.new()
+  vec.push(mut c_v, 1)
+  let c = bad_branch_clear(mut c_v, False)
+  let mut d_v = vec.new()
+  let d = bad_while_clear(mut d_v)
+  let mut e_v = vec.new()
+  let e = bad_pop_in_loop(mut e_v)
+  let f = bad_inclusive(&a)
+  let g = bad_neg_start(&a, 1)
+  io.println(\"{{b}},{{c}},{{d}},{{e}},{{f}},{{g}}\")
+}}
+"
+  let neg_rel = compile_source_to_c_mode(neg_src, BmRelease)
+  let bad_fns = [
+    "bad_pop_before_loop",
+    "bad_branch_clear",
+    "bad_while_clear",
+    "bad_pop_in_loop",
+    "bad_inclusive",
+    "bad_neg_start",
+  ]
+  for fname in &bad_fns {
+    let body = extract_c_fn_body(&neg_rel, "static int64_t el_fn_{fname}(")
+    assert(str.contains(&body, "El_Vec__Int_ptr_const("), "missing bounds check in {fname}:\n{body}")
+  }
+}
