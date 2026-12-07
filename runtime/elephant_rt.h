@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <limits.h>
+#include <math.h>
 
 static int el_argc = 0;
 static char** el_argv = NULL;
@@ -1280,6 +1281,10 @@ static inline double el_float_clamp(double x, double lo, double hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
+}
+
+static inline double el_float_sqrt(double x) {
+    return sqrt(x);
 }
 
 static inline void el_str_view_debug_into(ElString* out, const ElStrView* v) {

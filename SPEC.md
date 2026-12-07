@@ -462,7 +462,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `int.min(a: Int, b: Int) -> Int`, `int.max(a: Int, b: Int) -> Int`, `int.abs(n: Int) -> Int`, `int.clamp(x: Int, lo: Int, hi: Int) -> Int`
   - `float.to_string(f: Float) -> String`
   - `float.format(f: Float, decimals: Int) -> String`
-  - `float.min(a: Float, b: Float) -> Float`, `float.max(a: Float, b: Float) -> Float`, `float.abs(x: Float) -> Float`, `float.clamp(x: Float, lo: Float, hi: Float) -> Float`
+  - `float.min(a: Float, b: Float) -> Float`, `float.max(a: Float, b: Float) -> Float`, `float.abs(x: Float) -> Float`, `float.clamp(x: Float, lo: Float, hi: Float) -> Float`, `float.sqrt(x: Float) -> Float`
   - `bool.to_string(b: Bool) -> String`
   - `int.parse(s: StrView) -> Result(Int, String)`
   - `int.parse_hex(s: StrView) -> Result(Int, String)`
