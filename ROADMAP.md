@@ -153,6 +153,8 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Unified all read-only string operations under `str.*` on `StrView` with automatic `&String`/literal coercion, `Option(Int)` returns for `str.find_byte` / `str.find_sub`, `str.starts_with` / `str.ends_with`, `str.push` accepting `StrView`, `StrView`-aware `io.*` / `int.parse` / `float.parse`, `&Vec(a)`/`&[T; N]` coercion to `Slice(a)`, and `vec.with_capacity(n)`.
 - [ ] **First-class C FFI (`extern fn`)**
   - `extern fn` bindings with C header includes and linker flags (`-lsqlite3`, `-lraylib`, `-lz`, etc.) to tap the C library ecosystem directly.
+- [ ] **Odin-style `std:*` standard library packages**
+  - Support `import "std:<pkg>"` collection imports (`std:io`, `std:json`, `std:net`, etc., plus optional `vendor:*`/custom collection roots) resolved from `std/` relative to the `elephant` binary or `$ELEPHANT_ROOT` so any project works from `PATH`. Keep core types/primitives built-in while compiling only the imported `std:*` `.elph` packages.
 
 - [x] **Explicit `Arena` / bump allocator**
   - Unified bump, stack (`arena.mark` / `arena.rewind` / `arena.scope`), and fixed-budget (`arena.fixed` + `try_alloc*`) `Arena` allocator with `Copy` generation-checked `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` handles, `a[r]` place indexing, zero-copy `arena.str`/`arena.slice` views, automatic `Move` drops, and reusable container buffers (`vec.clear`/`reserve`/`capacity`, `str.clear`/`reserve`/`capacity`, `map.with_capacity`/`clear`).
