@@ -50,6 +50,14 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 - [ ] **Fix `clone(&b)` on `Box(T)`** — skip `&Box(T)` → `&T` auto-deref when matching an unconstrained generic type parameter so `clone(&b)` clones `Box(T)` instead of `T` (while concrete `f(x: &T)` parameters still auto-deref).
 - [ ] **Better parser error hints** — emit targeted recovery hints for common cross-language slips (`++` → `<>`, trailing `;`, unescaped `{`/`}` in string interpolation, `thread.scope(...)` parentheses).
 
+### Performance & Codegen Optimization
+
+- [ ] **Multi-workload benchmark & asm audit** — compare Elephant `--release` vs C (`gcc -O2`) and Go with `hyperfine` and `objdump` across tight integer/sorting/sieve loops, matrix multiply/dot product, `Map`/string processing, `Box` vs `Arena` vs `Pool` ADT/tree workloads, and float/math workloads to find codegen bottlenecks.
+- [ ] **Emit C `restrict` on `mut` parameters** — leverage Elephant's single-writer borrow checker to annotate `mut` pointer parameters with `restrict`, enabling stronger load hoisting and auto-vectorization in GCC/Clang.
+- [ ] **Cold/noreturn panic annotations** — mark `el_panic` with `__attribute__((cold, noreturn))` in `runtime/elephant_rt.h` so bounds/overflow panic stubs stay out of hot instruction cache lines.
+- [ ] **Extended BCE & loop-induction overflow elimination** — extend `--release` range/bounds analysis to `while i < n`, stencil loops (`for i in 1..<(n - 1)` accessing `i - 1`/`i + 1`), nested/2D indexing, and loop-induction arithmetic (`i + 1`, `i - 1`).
+- [ ] **Redundant temporary copy elimination & `float.*` math intrinsics** — audit emitted C temporaries (`T __t = val;`) that hinder SROA/register allocation, and add hardware-backed `<math.h>` intrinsics (`float.abs`, `floor`, `ceil`, `sin`, `cos`, `pow`, etc.) plus evaluate `-fno-math-errno`.
+
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
 Evidence-gated: **second-class borrow-carrying structs** (a struct holding a `StrView`/`Slice`/`&` that can be passed down but never returned, stored, or put in a container; transitive, no lifetimes). Not scheduled. Revisit only after the self-hosted compiler (or a comparable large program) shows repeated friction from the existing patterns:
