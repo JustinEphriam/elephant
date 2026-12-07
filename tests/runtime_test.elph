@@ -1,0 +1,401 @@
+const RT_CONST_N = 4
+const RT_CONST_FLAG = True
+const RT_EMBED_HELLO = embed_str("../examples/hello.elph")
+
+type RtBoxedExpr {
+  RtNum(val: Int)
+  RtAdd(left: Box(RtBoxedExpr), right: Box(RtBoxedExpr))
+}
+
+type RtUser {
+  RtUser(name: String, age: Int, active: Bool)
+}
+
+type RtSingleWrap {
+  RtSingleWrap(tag: String, count: Int)
+}
+
+type RtKey {
+  RtKey(group: String, id: Int)
+}
+
+fn rt_consume_str(s: String) -> Int {
+  str.len(&s)
+}
+
+fn rt_eval_expr(e: &RtBoxedExpr) -> Int {
+  case e {
+    RtNum(v) -> v
+    RtAdd(l, r) -> rt_eval_expr(l) + rt_eval_expr(r)
+  }
+}
+
+fn rt_early_return(flag: Bool) -> String {
+  let a = str.to_string("alpha")
+  let b = str.to_string("beta")
+  if flag {
+    return a
+  }
+  b
+}
+
+fn rt_cond_move(flag: Bool) -> Int {
+  let s = str.to_string("owned")
+  let n = if flag { rt_consume_str(s) } else { 0 }
+  n
+}
+
+fn rt_defer_early_return(log: mut String, flag: Bool) -> Int {
+  defer str.push(mut log, "1")
+  defer str.push(mut log, "2")
+  if flag {
+    defer str.push(mut log, "inner")
+    return 10
+  }
+  20
+}
+
+fn rt_defer_try_helper(fail: Bool) -> Result(Int, String) {
+  if fail { Err(str.to_string("boom")) } else { Ok(7) }
+}
+
+fn rt_defer_try(log: mut String, fail: Bool) -> Result(Int, String) {
+  defer str.push(mut log, "A")
+  let x = rt_defer_try_helper(fail)?
+  defer str.push(mut log, "B")
+  Ok(x + 1)
+}
+
+fn rt_greet(name: StrView, prefix: String = "Hi", punct: String = "!") -> String {
+  "{prefix}, {name}{punct}"
+}
+
+fn rt_sum_pair(RtKey(g, id): RtKey) -> Int {
+  str.len(&g) + id
+}
+
+fn rt_wrap_text(s: StrView) -> String {
+  "[{s}]"
+}
+
+fn rt_unwrap_single(opt: Option(RtSingleWrap)) -> Int {
+  case opt {
+    Some(RtSingleWrap(t, c)) -> str.len(&t) + c
+    None -> -1
+  }
+}
+
+fn rt_swap_ints(a: mut Int, b: mut Int) -> Nil {
+  let tmp = a
+  a = b
+  b = tmp
+}
+
+fn rt_append_ok(v: mut Vec(String), s: String) -> Bool {
+  vec.push(mut v, s)
+  True
+}
+
+test "ownership drop flags loop moves mem and defer" {
+  assert_eq(rt_cond_move(True), 5)
+  assert_eq(rt_cond_move(False), 0)
+  assert_eq(rt_early_return(True), str.to_string("alpha"))
+  assert_eq(rt_early_return(False), str.to_string("beta"))
+
+  let mut loop_sum = 0
+  for i in 0..<6 {
+    let owned = "item-{i}"
+    if i == 2 {
+      continue
+    }
+    if i == 5 {
+      break
+    }
+    loop_sum += str.len(&owned)
+  }
+  assert_eq(loop_sum, 24)
+
+  let mut expr = RtNum(1)
+  for k in 2..=4 {
+    expr = RtAdd(box.new(expr), box.new(RtNum(k)))
+  }
+  assert_eq(rt_eval_expr(&expr), 10)
+
+  let mut s1 = str.to_string("first")
+  let mut s2 = str.to_string("second")
+  mem.swap(mut s1, mut s2)
+  assert_eq(str.as_view(&s1), "second")
+  assert_eq(str.as_view(&s2), "first")
+  let old = mem.replace(mut s1, str.to_string("third"))
+  assert_eq(str.as_view(&old), "second")
+  assert_eq(str.as_view(&s1), "third")
+
+  let mut log1 = str.to_string("")
+  assert_eq(rt_defer_early_return(mut log1, True), 10)
+  assert_eq(str.as_view(&log1), "inner21")
+
+  let mut log2 = str.to_string("")
+  assert_eq(rt_defer_early_return(mut log2, False), 20)
+  assert_eq(str.as_view(&log2), "21")
+
+  let mut log3 = str.to_string("")
+  assert_eq(rt_defer_try(mut log3, False), Ok(8))
+  assert_eq(str.as_view(&log3), "BA")
+
+  let mut log4 = str.to_string("")
+  assert_eq(rt_defer_try(mut log4, True), Err(str.to_string("boom")))
+  assert_eq(str.as_view(&log4), "A")
+}
+
+test "records patterns destructuring labels and defaults" {
+  let name = str.to_string("Ada")
+  let u = RtUser(active: True, name:, age: 30)
+  let RtUser(age:, name: uname, ..) = u
+  assert_eq(age, 30)
+  assert_eq(str.as_view(&uname), "Ada")
+
+  assert_eq(rt_sum_pair(RtKey(str.to_string("grp"), 9)), 12)
+  assert_eq(rt_greet("Bob"), str.to_string("Hi, Bob!"))
+  assert_eq(rt_greet(punct: "?", name: "Eve"), str.to_string("Hi, Eve?"))
+
+  assert_eq(rt_unwrap_single(Some(RtSingleWrap(str.to_string("ok"), 5))), 7)
+  assert_eq(rt_unwrap_single(None), -1)
+}
+
+test "control flow bare assignment arms and discardable bool" {
+  let mut items: Vec(String) = vec.new()
+  rt_append_ok(mut items, str.to_string("a"))
+  rt_append_ok(mut items, str.to_string("bb"))
+  rt_append_ok(mut items, str.to_string("ccc"))
+
+  let mut total = 0
+  for item in &items {
+    total += str.len(item)
+  }
+  assert_eq(total, 6)
+
+  let mut popped_count = 0
+  while let Some(s) = vec.pop(mut items) {
+    popped_count += str.len(&s)
+  }
+  assert_eq(popped_count, 6)
+
+  let Some(must_v) = Some(42) else {
+    assert(False, "unreachable else")
+    return Nil
+  }
+  assert_eq(must_v, 42)
+
+  let mut acc = 0
+  let mut idx = 0
+  while idx < 4 {
+    idx += 1
+    let opt = if idx == 2 { None } else { Some(idx) }
+    case opt {
+      None -> continue
+      Some(n) -> acc += n
+    }
+  }
+  assert_eq(acc, 8)
+
+  let mut owned_vec: Vec(String) = vec.new()
+  vec.push(mut owned_vec, str.to_string("x"))
+  vec.push(mut owned_vec, str.to_string("yy"))
+  let mut owned_chars = 0
+  for s in owned_vec {
+    owned_chars += str.len(&s)
+  }
+  assert_eq(owned_chars, 3)
+}
+
+test "views stack arrays indexing and place borrows" {
+  let lit = "hello"
+  assert_eq(str.len(lit), 5)
+  let v: StrView = "world"
+  assert(str.eq(v, "world"))
+
+  let mut arr: [Int; RT_CONST_N] = [10, 20, 30, 40]
+  assert_eq(arr[2], 30)
+  arr[1] = 25
+  let mut extra = 99
+  rt_swap_ints(mut arr[0], mut extra)
+  assert_eq(arr[0], 99)
+  assert_eq(extra, 10)
+  assert_eq(arr[1], 25)
+  assert_eq(arr[3], 40)
+
+  let sl: Slice(Int) = arr.as_slice(&arr)
+  assert_eq(slice.len(sl), 4)
+  assert_eq(slice.get(sl, 1), Some(25))
+
+  let mut strs: Vec(String) = vec.new()
+  vec.push(mut strs, str.to_string("one"))
+  vec.push(mut strs, str.to_string("two"))
+  str.push(mut strs[0], "!")
+  assert_eq(str.as_view(&strs[0]), "one!")
+
+  let mut mp: Map(String, String) = map.new()
+  map.set(mut mp, str.to_string("k"), str.to_string("val"))
+  let opt_ref: Option(String) = Some(clone(&mp[&"k"]))
+  case &opt_ref {
+    Some(s) -> assert_eq(str.as_view(s), "val")
+    None -> assert(False, "expected map entry")
+  }
+  str.push(mut mp[&"k"], "ue")
+  assert_eq(str.as_view(&mp[&"k"]), "value")
+}
+
+test "closures combinators and map update" {
+  let mut nums: Vec(Int) = vec.new()
+  vec.push(mut nums, 5)
+  vec.push(mut nums, 1)
+  vec.push(mut nums, 4)
+  vec.push(mut nums, 2)
+  vec.sort_by(mut nums, fn(a: &Int, b: &Int) -> Int {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+  })
+  assert_eq(nums[0], 1)
+  assert_eq(nums[3], 5)
+
+  let doubled = vec.map(&nums, fn(x: &Int) -> Int { x * 2 })
+  let big = vec.filter(&doubled, fn(x: &Int) -> Bool { x >= 8 })
+  assert_eq(vec.len(&big), 2)
+  let sum = vec.fold(&nums, 0, fn(acc: Int, x: &Int) -> Int { acc + x })
+  assert_eq(sum, 12)
+  assert(vec.any(&nums, fn(x: &Int) -> Bool { x == 4 }))
+  assert(vec.all(&nums, fn(x: &Int) -> Bool { x > 0 }))
+  assert_eq(vec.find_index(&nums, fn(x: &Int) -> Bool { x == 4 }), Some(2))
+
+  let factor = 3
+  let mut f: Fn(Int) -> Int = Fn(x: Int) -> Int { x * factor }
+  assert_eq(f(7), 21)
+
+  let o1 = option.map(Some(4), fn(x: Int) -> Int { x + 1 })
+  let o2 = option.and_then(o1, fn(x: Int) -> Option(Int) { Some(x * 2) })
+  assert_eq(option.unwrap_or(o2, 0), 10)
+
+  let r1: Result(Int, String) = Ok(5)
+  let r2 = result.map(r1, fn(x: Int) -> Int { x + 3 })
+  assert_eq(result.unwrap_or(r2, 0), 8)
+
+  let mut counts: Map(String, Int) = map.new()
+  map.update(mut counts, str.to_string("a"), 1, fn(c: Int) -> Int { c + 1 })
+  map.update(mut counts, str.to_string("a"), 1, fn(c: Int) -> Int { c + 1 })
+  assert_eq(map.get(&counts, &"a"), Some(2))
+
+  let mut joined_parts = str.to_string("")
+  str.each_split("x,y,z", ",", fn(part: StrView) -> Nil {
+    str.push(mut joined_parts, part)
+  })
+  assert_eq(str.as_view(&joined_parts), "xyz")
+}
+
+test "structural eq hashing debug interp numerics bit and embed" {
+  let k1 = RtKey(str.to_string("g"), 1)
+  let k2 = RtKey(str.to_string("g"), 1)
+  let k3 = RtKey(str.to_string("g"), 2)
+  assert_eq(k1, k2)
+  assert_ne(k1, k3)
+
+  let mut km: Map(RtKey, Int) = map.new()
+  map.set(mut km, k1, 99)
+  assert_eq(map.get(&km, &k2), Some(99))
+  assert(str.contains(&debug(&k2), "RtKey"))
+
+  let nested = "pre-{rt_wrap_text("mid")}-post"
+  assert_eq(str.as_view(&nested), "pre-[mid]-post")
+
+  let a: U8 = 0xAAu8
+  let b: U8 = 0x0Fu8
+  let masked = a |> bit.and(b) |> bit.shl(4)
+  assert_eq(int(masked), 0xA0)
+  let x64: U64 = 100u64
+  assert_eq(u64.to_string(x64), "100")
+  let f32v: F32 = f32(2.5)
+  assert(f64(f32v) > 2.0)
+
+  assert(RT_CONST_FLAG)
+  assert(str.contains(RT_EMBED_HELLO, "Target still owned: "))
+}
+
+test "arena pool mutex chan waitgroup and thread scope" {
+  let mut a = arena.new()
+  let r1 = arena.alloc(mut a, 123)
+  assert_eq(a[r1], 123)
+  let sr = arena.alloc_str(mut a, "arena-str")
+  assert_eq(arena.str(&a, sr), "arena-str")
+  let aslice = arena.alloc_slice(mut a, [1, 2, 3])
+  assert_eq(arena.slice_len(&a, aslice), 3)
+
+  arena.scope(mut a, fn(sc: mut Arena) -> Nil {
+    let tmp = arena.alloc(mut sc, 777)
+    assert_eq(sc[tmp], 777)
+  })
+
+  let mut fixed_a = arena.fixed(64)
+  assert(option.is_some(&arena.try_alloc(mut fixed_a, 1)))
+  assert(option.is_none(&arena.try_alloc_repeat(mut fixed_a, 1, 100)))
+
+  let mut p: Pool(String) = pool.new()
+  let h = pool.insert(mut p, str.to_string("node"))
+  assert(pool.contains(&p, h))
+  assert_eq(pool.get_clone(&p, h), Some(str.to_string("node")))
+  let _ = pool.remove(mut p, h)
+  assert(!pool.contains(&p, h))
+
+  let mu = mutex.new(10)
+  let ch: Chan(Int) = chan.unbounded()
+  let w = wg.new()
+  wg.add(&w, 1)
+  let t_res = thread.scope {
+    let t = spawn {
+      defer wg.done(&w)
+      mutex.with(&mu, fn(v: mut Int) -> Nil { v += 5 })
+      chan.send(&ch, 42)
+      8
+    }
+    wg.wait(&w)
+    let got = option.unwrap_or(chan.recv(&ch), 0)
+    got + thread.join(t) + mutex.get(&mu)
+  }
+  assert_eq(t_res, 65)
+}
+
+test "stdlib str char int u64 float path fs os time" {
+  assert_eq(str.cmp("abc", "abd"), -1)
+  assert_eq(str.trim("  hi \n"), "hi")
+  let parts = str.split("a:b:c", ":")
+  assert_eq(vec.len(&parts), 3)
+  let lines = str.lines("l1\nl2")
+  assert_eq(vec.len(&lines), 2)
+  assert_eq(str.rfind_byte("a/b/c", 47), Some(3))
+  assert_eq(str.rfind_sub("ababa", "ba"), Some(3))
+
+  assert(char.is_alpha(65))
+  assert(char.is_digit(48))
+  assert_eq(int.parse("123"), Ok(123))
+  assert_eq(int.parse_hex("ff"), Ok(255))
+  assert_eq(int.parse_radix("101", 2), Ok(5))
+  assert_eq(u64.parse("99"), Ok(99u64))
+  assert_eq(u64.parse_hex("10"), Ok(16u64))
+  assert_eq(u64.parse_radix("77", 8), Ok(63u64))
+  assert(result.is_ok(&float.parse("3.5")))
+
+  let joined = path.join("dir", "file.elph")
+  assert_eq(path.basename(&joined), "file.elph")
+  assert_eq(path.stem(&joined), "file")
+  assert_eq(path.ext(&joined), "elph")
+
+  let t0 = time.now_secs()
+  time.sleep_ms(1)
+  assert(time.now_secs() >= t0)
+
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let tmp_file = path.join(&td, "elph_rt_std_{pid}.txt")
+  defer {
+    let _ = fs.remove(&tmp_file)
+  }
+  assert(result.is_ok(&fs.write_file(&tmp_file, "payload")))
+  assert_eq(fs.read_file(&tmp_file), Ok(str.to_string("payload")))
+}

@@ -150,7 +150,7 @@ If these are rare, the owning-struct, per-call-borrow, `Handle`/`Arena`, and com
   - Emit C `#line <line> "<file>"` directives in generated C11 so `gdb`/`lldb` breakpoints, backtraces, and ASan diagnostics map straight back to `.elph` files and lines.
 - [ ] **Separate per-package compilation (`.o` caching)**
   - Compile Odin-style packages incrementally to `.o` object files to keep large-codebase build times fast.
-- [ ] **Self-hosted Elephant compiler in `.elph`**
+- [x] **Self-hosted Elephant compiler in `.elph`**
   - Rewrite lexer, parser, AST, typechecker, borrowchecker, monomorphizer, and C11 backend in `.elph` using Odin-style packages (tracked stage-by-stage under *Self-Hosting Stages* above).
 - [ ] **Future native backend (Flat Basic-Block SSA vs. Sea of Nodes)**
   - Replace reliance on an external C compiler (`cc`) with a direct native backend (instruction selection + register allocation for fast builds).

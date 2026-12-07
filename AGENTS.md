@@ -4,7 +4,7 @@ Guidelines for coding agents working in the Elephant (`.elph`) repository.
 
 ## 1. No Comments Policy (Strict Rule)
 
-- **Do NOT write comments in any code file** (`.rs`, `.elph`, `.h`, `.c`, `.lua`, `.vim`) or in generated C output.
+- **Do NOT write comments in any code file** (`.elph`, `.h`, `.c`, `.lua`, `.vim`) or in generated C output.
   - Forbidden: `//`, `///`, `//!`, `/* ... */`, `--` (Lua comments), and Vimscript `"` comment lines.
   - Rationale: comments drift out of sync with code, misdirect readers and agents, and consume context window tokens without adding executable truth.
 - Express intent through clear symbol names, small single-purpose functions, `SPEC.md`, and tests.
@@ -13,26 +13,26 @@ Guidelines for coding agents working in the Elephant (`.elph`) repository.
 
 - **Language**: Elephant (`.elph`) — a Gleam-inspired native language with zero-GC single-owner move semantics, implicit RAII `drop`, and second-class borrows (no `'a` lifetimes, no references stored in ADTs or returned from functions).
 - **Dependencies**:
-  - Rust compiler crate (`Cargo.toml`): pure `std` only — do not add external Cargo dependencies.
+  - Self-hosted Elephant compiler (`compiler/`, built by `./elephant`): pure `.elph` with zero external dependencies.
   - C11 runtime (`runtime/elephant_rt.h`): standard C11 + libc only.
 - **Documentation**: Language semantics live in `SPEC.md`. Keep `SPEC.md` aligned whenever syntax, type rules, or built-ins change.
 
 ## 3. Repository Layout
 
-- `src/span.rs` — `Span`, `Diagnostic`, and source-snippet error formatting
-- `src/lexer.rs` — tokenizer with `newline_before` tracking
-- `src/ast.rs` — untyped AST definitions
-- `src/parser.rs` — recursive-descent + Pratt expression parser
-- `src/types.rs` — `Type`, `TypeEnv`, `is_copy`, cycle checks, typed AST
-- `src/typecheck.rs` — unification type inference, coercions, exhaustiveness checking
-- `src/borrowcheck.rs` — ownership states, aliasing checks, frozen `case &x`, drop-flag & drop-schedule analysis
-- `src/mono.rs` — reachable monomorphization and topological struct ordering
-- `src/package.rs` — Odin-style multi-file directory package loader and visibility/import rewriter
-- `src/codegen_c.rs` — standard C11 code generator
-- `src/lib.rs` / `src/main.rs` — library entrypoints and CLI (`check`, `build`, `run`)
-- `runtime/elephant_rt.h` — inline C11 + POSIX runtime (`ElNil`, `ElString`, `ElWaitGroup`, `fs`/`os`/`time` helpers)
+- `compiler/span/` — `Span`, `Diagnostic`, and source-snippet error formatting
+- `compiler/lexer/` — tokenizer with `newline_before` tracking
+- `compiler/ast/` — untyped AST definitions
+- `compiler/parser/` — recursive-descent + Pratt expression parser
+- `compiler/types/` — `Type`, `TypeEnv`, `is_copy`, cycle checks, typed AST
+- `compiler/typecheck/` — unification type inference, coercions, exhaustiveness checking
+- `compiler/borrowcheck/` — ownership states, aliasing checks, frozen `case &x`, drop-flag & drop-schedule analysis
+- `compiler/mono/` — reachable monomorphization and topological struct ordering
+- `compiler/pkg/` — Odin-style multi-file directory package loader and visibility/import rewriter
+- `compiler/codegen_c/` — standard C11 code generator
+- `compiler/main.elph` — CLI entrypoint (`check`, `build`, `run`, `test`)
+- `runtime/elephant_rt.h` — inline C11 + POSIX runtime (`ElNil`, `ElString`, `ElWaitGroup`, `fs`/`os`/`time` helpers), embedded via `embed_str`
 - `examples/*.elph` & `examples/ckw/` — runnable example programs and multi-threaded C keyword analyzer
-- `tests/integration.rs` — end-to-end compile/run, ASan, and negative compile-error tests
+- `tests/` — native Elephant integration suite (`runtime_test.elph`, `cli_test.elph`)
 - `editors/nvim/` — Neovim filetype, syntax, ftplugin, and indent support
 - `ROADMAP.md` — planned ergonomics, runtime, and tooling improvements
 
@@ -48,9 +48,9 @@ Guidelines for coding agents working in the Elephant (`.elph`) repository.
 Run from `/home/justin/Projects/elephant`:
 
 ```bash
-cargo test
-cargo run -- check examples/adt_tree.elph
-cargo run -- run examples/hello.elph
-cargo run -- run examples/vec_demo.elph
-cargo run -- run examples/adt_tree.elph
+./elephant test tests --asan
+./elephant test compiler/codegen_c --all --asan
+./elephant check examples/adt_tree.elph
+./elephant run examples/hello.elph
+./elephant build compiler/main.elph -o ./elephant.new
 ```

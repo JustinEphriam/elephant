@@ -1,31 +1,29 @@
 # Self-Hosted Elephant Compiler — Session Handoff Notes
 
-## 1. Current Status (`master` after Stage 5)
+## 1. Current Status (`master` — Pure Self-Hosted Elephant)
 - **Completed stages (`ROADMAP.md`)**:
-  - **Stage 0 `[x]`**: Compile-time `embed_str` in Rust reference compiler.
+  - **Stage 0 `[x]`**: Compile-time `embed_str` support.
   - **Stage 1 `[x]`**: Front-end (`compiler/span/`, `compiler/ast/`, `compiler/lexer/`, `compiler/parser/`, `compiler/pkg/`).
   - **Stage 2 `[x]`**: Type system & typechecker (`compiler/types/`, `compiler/typecheck/`).
   - **Stage 3 `[x]`**: Borrow checker & monomorphizer (`compiler/borrowcheck/`, `compiler/mono/`).
   - **Stage 4 `[x]`**: C11 codegen & CLI (`compiler/codegen_c/`, `compiler/main.elph`).
-  - **Stage 5 `[x]`**: 3-stage fixed-point self-hosted bootstrap verified.
-- **Files in `compiler/borrowcheck/`**:
-  - `ast.elph`, `state.elph`, `checker.elph`, `exprs.elph`, `borrowcheck_test.elph`
-- **Files in `compiler/mono/`**:
-  - `types.elph`, `subst.elph`, `collect.elph`, `mono.elph`, `mono_test.elph`
-- **Files in `compiler/codegen_c/`**:
-  - `state.elph`, `program.elph`, `types_defs.elph`, `containers.elph`, `traits_fns.elph`, `stmts_exprs.elph`, `patterns.elph`, `builtins_a.elph`, `builtins_b.elph`, `codegen_test.elph`
+  - **Stage 5 `[x]`**: 3-stage fixed-point self-hosted bootstrap verified; Rust `src/`, `Cargo.toml`, `Cargo.lock`, and `tests/integration.rs` retired.
+- **Compiler & test layout**:
+  - `./elephant` is the standalone self-hosted compiler binary (`./elephant1` preserved as initial Rust-seeded bootstrap history).
+  - `compiler/borrowcheck/`: `ast.elph`, `state.elph`, `checker.elph`, `exprs.elph`, `borrowcheck_test.elph`
+  - `compiler/mono/`: `types.elph`, `subst.elph`, `collect.elph`, `mono.elph`, `mono_test.elph`
+  - `compiler/codegen_c/`: `state.elph`, `program.elph`, `types_defs.elph`, `containers.elph`, `traits_fns.elph`, `stmts_exprs.elph`, `patterns.elph`, `builtins_a.elph`, `builtins_b.elph`, `codegen_test.elph`
+  - `tests/`: native `.elph` integration suite (`runtime_test.elph`, `cli_test.elph`)
 - **Verified baseline**:
   - 3-stage bootstrap (`stage0` → `stage1` → `stage2` → `stage3` → `stage4.c`): `stage2.c`, `stage3.c`, and `stage4.c` are byte-for-byte identical (`10,144,569` bytes, SHA-256 `b06c41156f8d3e7ee5734584f4e68281b67b650c47329a9dfb3f037ecba56d49`).
-  - `stage3 test compiler/codegen_c --all --asan`: **30 passed, 0 failed** (0 ASan/LSan errors).
-  - `stage3 test compiler/codegen_c --all --release`: **30 passed, 0 failed**.
-  - `stage3` vs `stage0` parity: **12/12 examples** matched byte-for-byte (`hello`, `adt_tree`, `calc`, `generics`, `graph`, `nbody`, `records`, `stack_vm`, `vec_demo`, `wordfreq`, `workers`, `ckw`).
-  - `cargo test`: **183/183** passing on `src/` (Rust reference compiler completely intact).
+  - `./elephant test tests --asan`: **10 passed, 0 failed** (0 ASan/LSan errors).
+  - `./elephant test compiler/codegen_c --all --asan`: **30 passed, 0 failed** (0 ASan/LSan errors).
 
 ## 2. Project Rules & User Directives
-- **Strict zero-comments policy (`AGENTS.md`)**: NEVER write comments (`//`, `///`, `//!`, `/* */`) in any `.elph`, `.rs`, `.h`, or `.c` file. Always audit new directories with `rg '(//|/\*)' <dir>` before committing.
+- **Strict zero-comments policy (`AGENTS.md`)**: NEVER write comments (`//`, `///`, `//!`, `/* */`) in any `.elph`, `.h`, or `.c` file. Always audit new directories with `rg '(//|/\*)' <dir>` before committing.
 - **Commit after every passing milestone**: Only commit after both `--all --asan` and `--all` (`-O2`) pass cleanly.
-- **Keep Rust `src/` intact**: Do NOT delete any Rust compiler code in `src/` until Stage 5 proves full equivalence and fixed-point bootstrap (`stage2` C == `stage3` C byte-for-byte + full integration/ASan suite).
-- **100% standalone executables**: Zero external runtime files (`runtime/elephant_rt.h` will be embedded at compile time via `embed_str` in Stage 4).
+- **Pure Elephant codebase**: Rust `src/` has been retired; `./elephant` builds `compiler/main.elph` directly, and `tests/` holds the native `.elph` integration suite.
+- **100% standalone executables**: Zero external runtime files (`runtime/elephant_rt.h` is embedded at compile time via `embed_str`).
 
 ## 3. Elephant Idioms & Gotchas Learned
 - **Per-file imports**: Odin-style directory packages share one flat top-level namespace across files, but `import` declarations are per-file.

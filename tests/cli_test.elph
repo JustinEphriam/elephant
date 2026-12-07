@@ -1,0 +1,226 @@
+fn cli_repo_base() -> String {
+  if fs.is_dir("examples/ckw") {
+    str.to_string(".")
+  } else {
+    str.to_string("elephant")
+  }
+}
+
+fn cli_exec_elephant(base: StrView, args: &Vec(String)) -> CmdOutput {
+  let bin = path.join(base, "elephant")
+  case os.exec_capture(&bin, vec.as_slice(args)) {
+    Ok(out) -> out
+    Err(e) -> {
+      assert(False, "failed to run `{bin}`: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+}
+
+fn cli_run_example(base: StrView, rel_path: StrView, extra_flags: &Vec(String), prog_args: &Vec(String), expected_substr: StrView) -> Nil {
+  let target = path.join(base, rel_path)
+  let mut args: Vec(String) = vec.new()
+  vec.push(mut args, str.to_string("run"))
+  vec.push(mut args, target)
+  for fl in extra_flags {
+    vec.push(mut args, clone(fl))
+  }
+  if vec.len(prog_args) > 0 {
+    vec.push(mut args, str.to_string("--"))
+    for a in prog_args {
+      vec.push(mut args, clone(a))
+    }
+  }
+  let res = cli_exec_elephant(base, &args)
+  assert(
+    res.status == 0,
+    "`elephant run {rel_path}` exited {res.status}:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+  )
+  assert(
+    str.contains(&res.stdout, expected_substr),
+    "`elephant run {rel_path}` stdout missing `{expected_substr}`:\n{res.stdout}",
+  )
+}
+
+fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let tmp_file = path.join(&td, "elph_neg_{tag}_{pid}.elph")
+  defer {
+    let _ = fs.remove(&tmp_file)
+  }
+  case fs.write_file(&tmp_file, src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write_file `{tmp_file}` failed: {e}")
+  }
+  let mut args: Vec(String) = vec.new()
+  vec.push(mut args, str.to_string("check"))
+  vec.push(mut args, clone(&tmp_file))
+  let res = cli_exec_elephant(base, &args)
+  assert(
+    res.status != 0,
+    "expected `{tag}` check failure containing `{expected_substr}`, but check succeeded",
+  )
+  let combined = "{res.stderr}\n{res.stdout}"
+  let low_comb = str.to_lower(&combined)
+  let low_needle = str.to_lower(expected_substr)
+  assert(
+    str.contains(&low_comb, &low_needle),
+    "check error for `{tag}` missing `{expected_substr}`, got:\n{combined}",
+  )
+}
+
+test "cli runs all 12 examples and release mode" {
+  let base = cli_repo_base()
+  let empty: Vec(String) = vec.new()
+
+  cli_run_example(&base, "examples/hello.elph", &empty, &empty, "Target still owned: Elephant")
+  cli_run_example(&base, "examples/vec_demo.elph", &empty, &empty, "word0=ALPHA")
+  cli_run_example(&base, "examples/adt_tree.elph", &empty, &empty, "borrowed_sum=33")
+  cli_run_example(&base, "examples/records.elph", &empty, &empty, "pair=1,1")
+  cli_run_example(&base, "examples/calc.elph", &empty, &empty, "(1 + 2) * 3 = 9")
+  cli_run_example(&base, "examples/generics.elph", &empty, &empty, "dedup=[1, 2, 3]")
+  cli_run_example(&base, "examples/graph.elph", &empty, &empty, "e: 3")
+  cli_run_example(&base, "examples/nbody.elph", &empty, &empty, "-0.169087605")
+  cli_run_example(&base, "examples/stack_vm.elph", &empty, &empty, "steps=27")
+  cli_run_example(&base, "examples/wordfreq.elph", &empty, &empty, "distinct=11")
+  cli_run_example(&base, "examples/workers.elph", &empty, &empty, "job 10: 50005000")
+
+  let mut rel_flags: Vec(String) = vec.new()
+  vec.push(mut rel_flags, str.to_string("--release"))
+  cli_run_example(&base, "examples/nbody.elph", &rel_flags, &empty, "-0.169087605")
+
+  let mut ckw_args: Vec(String) = vec.new()
+  vec.push(mut ckw_args, path.join(&base, "runtime/elephant_rt.h"))
+  cli_run_example(&base, "examples/ckw", &empty, &ckw_args, "C Keyword Analyzer")
+}
+
+test "cli negative compile diagnostics" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "use_after_move",
+    "fn take(s: String) -> Nil {{ let _ = s }}\nfn main() -> Nil {{\n  let s = \"hi\"\n  take(s)\n  take(s)\n}}\n",
+    "use of moved value",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "mutate_immutable",
+    "fn main() -> Nil {{\n  let x = 1\n  x = 2\n}}\n",
+    "immutable",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "aliasing_mut_mut",
+    "fn swap(a: mut Vec(Int), b: mut Vec(Int)) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.new()\n  swap(mut v, mut v)\n}}\n",
+    "alias",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "aliasing_mut_ref",
+    "fn f(a: mut Vec(Int), b: &Vec(Int)) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.new()\n  f(mut v, &v)\n}}\n",
+    "alias",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "move_out_of_borrow",
+    "fn bad(s: &String) -> String {{ s }}\n",
+    "cannot move owned value",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "mutate_frozen_case",
+    "type BoxS {{ BoxS(s: String) }}\nfn main() -> Nil {{\n  let mut b = BoxS(\"a\")\n  case &b {{\n    BoxS(_) -> b = BoxS(\"c\")\n  }}\n}}\n",
+    "frozen",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "mutate_frozen_for",
+    "fn main() -> Nil {{\n  let mut xs: Vec(Int) = vec.new()\n  vec.push(mut xs, 1)\n  for x in &xs {{\n    let _ = x\n    vec.push(mut xs, 2)\n  }}\n}}\n",
+    "frozen",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "move_outer_in_while",
+    "fn take(s: String) -> Nil {{ let _ = s }}\nfn main() -> Nil {{\n  let mut s = \"a\"\n  let mut i = 0\n  while i < 1 {{\n    take(s)\n    i += 1\n  }}\n}}\n",
+    "moved inside a loop",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "non_exhaustive_case",
+    "type Choice {{ A\n  B }}\nfn main() -> Nil {{\n  let c = A\n  let _ = case c {{ A -> 1 }}\n}}\n",
+    "non-exhaustive",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "recursive_adt_without_box",
+    "type BadNode {{ BadNode(next: BadNode) }}\n",
+    "infinite size",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "partial_move_field",
+    "type Holder {{ Holder(a: String, b: String) }}\nfn take(s: String) -> Nil {{ let _ = s }}\nfn main() -> Nil {{\n  let h = Holder(\"x\", \"y\")\n  take(h.a)\n}}\n",
+    "cannot move owned field",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "return_strview",
+    "fn bad() -> StrView {{ \"hi\" }}\n",
+    "second-class view type",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "store_strview_in_struct",
+    "type Bad {{ Bad(s: StrView) }}\n",
+    "view type",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "non_escaping_fn_in_let",
+    "fn main() -> Nil {{\n  let f: fn(Int) -> Int = fn(x: Int) -> Int {{ x }}\n  let _ = f(1)\n}}\n",
+    "closure",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "generic_capability_float_key",
+    "fn make_map(k: a, v: Int) -> Map(a, Int) {{\n  let mut m = map.new()\n  map.set(mut m, k, v)\n  m\n}}\nfn main() -> Nil {{\n  let _ = make_map(1.5, 1)\n}}\n",
+    "hashable",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "return_inside_defer",
+    "fn main() -> Nil {{\n  defer {{ return Nil }}\n}}\n",
+    "inside `defer`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "try_mismatched_return",
+    "fn f() -> Option(Int) {{\n  let r: Result(Int, String) = Ok(1)\n  let v = r?\n  Some(v)\n}}\n",
+    "?",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "unscoped_spawn_ref",
+    "fn bad_spawn(s: &String) -> Int {{\n  let t = spawn {{ str.len(&s) }}\n  thread.join(t)\n}}\nfn main() -> Nil {{ Nil }}\n",
+    "spawn",
+  )
+}
