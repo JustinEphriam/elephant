@@ -369,49 +369,60 @@ pub fn emit_type_drop_and_clone(
   prog: &mono.MonoProgram,
   ty: &types.Type,
   hl: StrView,
+  need_drop: Bool,
+  need_clone: Bool,
 ) -> Nil {
+  if !need_drop && !need_clone {
+    return Nil
+  }
   let cname = mono.c_type_name(ty)
   case ty {
     types.TyVec(inner) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
       let c_inner = mono.c_type_name(inner)
-      str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&p->data[i]")
-        str.push(mut g.out, "    for (size_t i = 0; i < p->len; i++) {{\n        {ds};\n    }}\n")
-      }
-      str.push(
-        mut g.out,
-        "    free(p->data);\n    p->data = NULL;\n    p->len = 0;\n    p->cap = 0;\n}}\n",
-      )
-
-      let cl = c_clone_expr(prog, inner, "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, p->len, p->len }};\n    if (p->len > 0) {{\n        out.data = ({c_inner}*)malloc(sizeof({c_inner}) * p->len);\n        if (!out.data) el_panic(\"out of memory\");\n        for (size_t i = 0; i < p->len; i++) {{\n            out.data[i] = {cl};\n        }}\n    }}\n    return out;\n}}\n",
-      )
-    }
-    types.TyArray(inner, len) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
-      str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    (void)p;\n")
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&p->data[i]")
+      if need_drop {
+        let inner_copy = types.is_copy(&prog.env, inner)
+        str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&p->data[i]")
+          str.push(mut g.out, "    for (size_t i = 0; i < p->len; i++) {{\n        {ds};\n    }}\n")
+        }
         str.push(
           mut g.out,
-          "    if (!p) return;\n    for (size_t i = 0; i < {len}; i++) {{\n        {ds};\n    }}\n",
+          "    free(p->data);\n    p->data = NULL;\n    p->len = 0;\n    p->cap = 0;\n}}\n",
         )
       }
-      str.push(mut g.out, "}}\n")
-
-      str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
-      if inner_copy {
-        str.push(mut g.out, "    return *p;\n}}\n")
-      } else {
+      if need_clone {
         let cl = c_clone_expr(prog, inner, "&p->data[i]")
         str.push(
           mut g.out,
-          "    {cname} out;\n    for (size_t i = 0; i < {len}; i++) {{\n        out.data[i] = {cl};\n    }}\n    return out;\n}}\n",
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, p->len, p->len }};\n    if (p->len > 0) {{\n        out.data = ({c_inner}*)malloc(sizeof({c_inner}) * p->len);\n        if (!out.data) el_panic(\"out of memory\");\n        for (size_t i = 0; i < p->len; i++) {{\n            out.data[i] = {cl};\n        }}\n    }}\n    return out;\n}}\n",
         )
+      }
+    }
+    types.TyArray(inner, len) -> {
+      let inner_copy = types.is_copy(&prog.env, inner)
+      if need_drop {
+        str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    (void)p;\n")
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&p->data[i]")
+          str.push(
+            mut g.out,
+            "    if (!p) return;\n    for (size_t i = 0; i < {len}; i++) {{\n        {ds};\n    }}\n",
+          )
+        }
+        str.push(mut g.out, "}}\n")
+      }
+      if need_clone {
+        str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
+        if inner_copy {
+          str.push(mut g.out, "    return *p;\n}}\n")
+        } else {
+          let cl = c_clone_expr(prog, inner, "&p->data[i]")
+          str.push(
+            mut g.out,
+            "    {cname} out;\n    for (size_t i = 0; i < {len}; i++) {{\n        out.data[i] = {cl};\n    }}\n    return out;\n}}\n",
+          )
+        }
       }
     }
     types.TySlice(_)
@@ -419,203 +430,232 @@ pub fn emit_type_drop_and_clone(
     | types.TyArenaRef(_)
     | types.TyArenaSlice(_)
     | types.TyFn(_, _) -> {
-      str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    (void)p;\n}}\n")
-      str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    return *p;\n}}\n")
+      if need_drop {
+        str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    (void)p;\n}}\n")
+      }
+      if need_clone {
+        str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    return *p;\n}}\n")
+      }
     }
     types.TyPool(inner) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
       let c_inner = mono.c_type_name(inner)
-      str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&p->data[i]")
+      if need_drop {
+        let inner_copy = types.is_copy(&prog.env, inner)
+        str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&p->data[i]")
+          str.push(
+            mut g.out,
+            "    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            {ds};\n        }}\n    }}\n",
+          )
+        }
         str.push(
           mut g.out,
-          "    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            {ds};\n        }}\n    }}\n",
+          "    free(p->data);\n    free(p->generations);\n    free(p->occupied);\n    free(p->free_list);\n    p->data = NULL;\n    p->generations = NULL;\n    p->occupied = NULL;\n    p->free_list = NULL;\n    p->slot_len = 0;\n    p->slot_cap = 0;\n    p->free_len = 0;\n    p->free_cap = 0;\n    p->live_len = 0;\n}}\n",
         )
       }
-      str.push(
-        mut g.out,
-        "    free(p->data);\n    free(p->generations);\n    free(p->occupied);\n    free(p->free_list);\n    p->data = NULL;\n    p->generations = NULL;\n    p->occupied = NULL;\n    p->free_list = NULL;\n    p->slot_len = 0;\n    p->slot_cap = 0;\n    p->free_len = 0;\n    p->free_cap = 0;\n    p->live_len = 0;\n}}\n",
-      )
-
-      let cl = c_clone_expr(prog, inner, "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, NULL, NULL, NULL, p->slot_len, p->slot_cap, p->free_len, p->free_cap, p->live_len }};\n    if (p->slot_cap > 0) {{\n        out.data = ({c_inner}*)malloc(sizeof({c_inner}) * p->slot_cap);\n        out.generations = (uint32_t*)calloc(p->slot_cap, sizeof(uint32_t));\n        out.occupied = (uint8_t*)calloc(p->slot_cap, 1);\n        if (!out.data || !out.generations || !out.occupied) el_panic(\"out of memory\");\n        if (p->slot_len > 0) {{\n            memcpy(out.generations, p->generations, sizeof(uint32_t) * p->slot_len);\n            memcpy(out.occupied, p->occupied, p->slot_len);\n            for (size_t i = 0; i < p->slot_len; i++) {{\n                if (p->occupied[i]) {{\n                    out.data[i] = {cl};\n                }}\n            }}\n        }}\n    }}\n    if (p->free_cap > 0) {{\n        out.free_list = (uint32_t*)malloc(sizeof(uint32_t) * p->free_cap);\n        if (!out.free_list) el_panic(\"out of memory\");\n        if (p->free_len > 0) {{\n            memcpy(out.free_list, p->free_list, sizeof(uint32_t) * p->free_len);\n        }}\n    }}\n    return out;\n}}\n",
-      )
+      if need_clone {
+        let cl = c_clone_expr(prog, inner, "&p->data[i]")
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, NULL, NULL, NULL, p->slot_len, p->slot_cap, p->free_len, p->free_cap, p->live_len }};\n    if (p->slot_cap > 0) {{\n        out.data = ({c_inner}*)malloc(sizeof({c_inner}) * p->slot_cap);\n        out.generations = (uint32_t*)calloc(p->slot_cap, sizeof(uint32_t));\n        out.occupied = (uint8_t*)calloc(p->slot_cap, 1);\n        if (!out.data || !out.generations || !out.occupied) el_panic(\"out of memory\");\n        if (p->slot_len > 0) {{\n            memcpy(out.generations, p->generations, sizeof(uint32_t) * p->slot_len);\n            memcpy(out.occupied, p->occupied, p->slot_len);\n            for (size_t i = 0; i < p->slot_len; i++) {{\n                if (p->occupied[i]) {{\n                    out.data[i] = {cl};\n                }}\n            }}\n        }}\n    }}\n    if (p->free_cap > 0) {{\n        out.free_list = (uint32_t*)malloc(sizeof(uint32_t) * p->free_cap);\n        if (!out.free_list) el_panic(\"out of memory\");\n        if (p->free_len > 0) {{\n            memcpy(out.free_list, p->free_list, sizeof(uint32_t) * p->free_len);\n        }}\n    }}\n    return out;\n}}\n",
+        )
+      }
     }
     types.TyMap(k, v) -> {
-      let ck = mono.c_type_name(k)
-      let cv = mono.c_type_name(v)
-      let key_copy = types.is_copy(&prog.env, k)
-      let val_copy = types.is_copy(&prog.env, v)
-      str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
-      if !key_copy || !val_copy {
+      if need_drop {
+        let key_copy = types.is_copy(&prog.env, k)
+        let val_copy = types.is_copy(&prog.env, v)
+        str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
+        if !key_copy || !val_copy {
+          str.push(
+            mut g.out,
+            "    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n",
+          )
+          if !key_copy {
+            let kd = c_drop_stmt(prog, k, "&p->keys[i]")
+            str.push(mut g.out, "            {kd};\n")
+          }
+          if !val_copy {
+            let vd = c_drop_stmt(prog, v, "&p->vals[i]")
+            str.push(mut g.out, "            {vd};\n")
+          }
+          str.push(mut g.out, "        }}\n    }}\n")
+        }
         str.push(
           mut g.out,
-          "    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n",
+          "    free(p->states);\n    free(p->keys);\n    free(p->vals);\n    p->states = NULL;\n    p->keys = NULL;\n    p->vals = NULL;\n    p->len = 0;\n    p->filled = 0;\n    p->cap = 0;\n}}\n",
         )
-        if !key_copy {
-          let kd = c_drop_stmt(prog, k, "&p->keys[i]")
-          str.push(mut g.out, "            {kd};\n")
-        }
-        if !val_copy {
-          let vd = c_drop_stmt(prog, v, "&p->vals[i]")
-          str.push(mut g.out, "            {vd};\n")
-        }
-        str.push(mut g.out, "        }}\n    }}\n")
       }
-      str.push(
-        mut g.out,
-        "    free(p->states);\n    free(p->keys);\n    free(p->vals);\n    p->states = NULL;\n    p->keys = NULL;\n    p->vals = NULL;\n    p->len = 0;\n    p->filled = 0;\n    p->cap = 0;\n}}\n",
-      )
-
-      let kc = c_clone_expr(prog, k, "&p->keys[i]")
-      let vc = c_clone_expr(prog, v, "&p->vals[i]")
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, NULL, NULL, p->len, p->len, p->cap }};\n    if (p->cap > 0) {{\n        out.states = (uint8_t*)calloc(p->cap, 1);\n        out.keys = ({ck}*)malloc(sizeof({ck}) * p->cap);\n        out.vals = ({cv}*)malloc(sizeof({cv}) * p->cap);\n        if (!out.states || !out.keys || !out.vals) el_panic(\"out of memory\");\n        for (size_t i = 0; i < p->cap; i++) {{\n            if (p->states[i] == 1) {{\n                out.states[i] = 1;\n                out.keys[i] = {kc};\n                out.vals[i] = {vc};\n            }}\n        }}\n    }}\n    return out;\n}}\n",
-      )
+      if need_clone {
+        let ck = mono.c_type_name(k)
+        let cv = mono.c_type_name(v)
+        let kc = c_clone_expr(prog, k, "&p->keys[i]")
+        let vc = c_clone_expr(prog, v, "&p->vals[i]")
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = {{ NULL, NULL, NULL, p->len, p->len, p->cap }};\n    if (p->cap > 0) {{\n        out.states = (uint8_t*)calloc(p->cap, 1);\n        out.keys = ({ck}*)malloc(sizeof({ck}) * p->cap);\n        out.vals = ({cv}*)malloc(sizeof({cv}) * p->cap);\n        if (!out.states || !out.keys || !out.vals) el_panic(\"out of memory\");\n        for (size_t i = 0; i < p->cap; i++) {{\n            if (p->states[i] == 1) {{\n                out.states[i] = 1;\n                out.keys[i] = {kc};\n                out.vals[i] = {vc};\n            }}\n        }}\n    }}\n    return out;\n}}\n",
+        )
+      }
     }
     types.TyChan(inner) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->inner) return;\n    {cname}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{\n",
-      )
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&inner->buf[idx]")
+      if need_drop {
+        let inner_copy = types.is_copy(&prog.env, inner)
         str.push(
           mut g.out,
-          "        for (size_t i = 0; i < inner->count; i++) {{\n            size_t idx = (inner->head + i) % inner->cap;\n            {ds};\n        }}\n",
+          "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->inner) return;\n    {cname}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{\n",
+        )
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&inner->buf[idx]")
+          str.push(
+            mut g.out,
+            "        for (size_t i = 0; i < inner->count; i++) {{\n            size_t idx = (inner->head + i) % inner->cap;\n            {ds};\n        }}\n",
+          )
+        }
+        str.push(
+          mut g.out,
+          "        free(inner->buf);\n        pthread_cond_destroy(&inner->not_empty);\n        pthread_cond_destroy(&inner->not_full);\n        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}\n",
         )
       }
-      str.push(
-        mut g.out,
-        "        free(inner->buf);\n        pthread_cond_destroy(&inner->not_empty);\n        pthread_cond_destroy(&inner->not_full);\n        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}\n",
-      )
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({cname}){{ inner }};\n}}\n",
-      )
+      if need_clone {
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({cname}){{ inner }};\n}}\n",
+        )
+      }
     }
     types.TyMutex(inner) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->inner) return;\n    {cname}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{\n",
-      )
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&inner->value")
-        str.push(mut g.out, "        {ds};\n")
+      if need_drop {
+        let inner_copy = types.is_copy(&prog.env, inner)
+        str.push(
+          mut g.out,
+          "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->inner) return;\n    {cname}_Inner* inner = p->inner;\n    p->inner = NULL;\n    pthread_mutex_lock(&inner->mu);\n    inner->refcount--;\n    size_t rc = inner->refcount;\n    pthread_mutex_unlock(&inner->mu);\n    if (rc == 0) {{\n",
+        )
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&inner->value")
+          str.push(mut g.out, "        {ds};\n")
+        }
+        str.push(
+          mut g.out,
+          "        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}\n",
+        )
       }
-      str.push(
-        mut g.out,
-        "        pthread_mutex_destroy(&inner->mu);\n        free(inner);\n    }}\n}}\n",
-      )
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({cname}){{ inner }};\n}}\n",
-      )
+      if need_clone {
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname}_Inner* inner = p->inner;\n    if (inner) {{\n        pthread_mutex_lock(&inner->mu);\n        inner->refcount++;\n        pthread_mutex_unlock(&inner->mu);\n    }}\n    return ({cname}){{ inner }};\n}}\n",
+        )
+      }
     }
     types.TyThread(inner) -> {
-      let inner_copy = types.is_copy(&prog.env, inner)
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->state) return;\n    {cname}_State* st = p->state;\n    p->state = NULL;\n    pthread_join(st->handle, NULL);\n",
-      )
-      if !inner_copy {
-        let ds = c_drop_stmt(prog, inner, "&st->result")
-        str.push(mut g.out, "    {ds};\n")
+      if need_drop {
+        let inner_copy = types.is_copy(&prog.env, inner)
+        str.push(
+          mut g.out,
+          "{hl}void {cname}_drop({cname}* p) {{\n    if (!p || !p->state) return;\n    {cname}_State* st = p->state;\n    p->state = NULL;\n    pthread_join(st->handle, NULL);\n",
+        )
+        if !inner_copy {
+          let ds = c_drop_stmt(prog, inner, "&st->result")
+          str.push(mut g.out, "    {ds};\n")
+        }
+        str.push(mut g.out, "    free(st);\n}}\n")
       }
-      str.push(mut g.out, "    free(st);\n}}\n")
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    (void)p;\n    el_panic(\"cannot clone Thread\");\n    return ({cname}){{ NULL }};\n}}\n",
-      )
+      if need_clone {
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    (void)p;\n    el_panic(\"cannot clone Thread\");\n    return ({cname}){{ NULL }};\n}}\n",
+        )
+      }
     }
     types.TyOwnedFn(_, _) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_drop({cname}* p) {{\n    if (p && p->env && p->drop) {{\n        p->drop(p->env);\n    }}\n    if (p) {{\n        p->env = NULL;\n    }}\n}}\n",
-      )
-      str.push(
-        mut g.out,
-        "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = *p;\n    if (p->env) {{\n        if (!p->clone_env) el_panic(\"cannot clone closure capturing non-clonable value\");\n        out.env = p->clone_env(p->env);\n    }}\n    return out;\n}}\n",
-      )
+      if need_drop {
+        str.push(
+          mut g.out,
+          "{hl}void {cname}_drop({cname}* p) {{\n    if (p && p->env && p->drop) {{\n        p->drop(p->env);\n    }}\n    if (p) {{\n        p->env = NULL;\n    }}\n}}\n",
+        )
+      }
+      if need_clone {
+        str.push(
+          mut g.out,
+          "{hl}{cname} {cname}_clone(const {cname}* p) {{\n    {cname} out = *p;\n    if (p->env) {{\n        if (!p->clone_env) el_panic(\"cannot clone closure capturing non-clonable value\");\n        out.env = p->clone_env(p->env);\n    }}\n    return out;\n}}\n",
+        )
+      }
     }
     types.TyAdt(name, args) -> {
       case map.get_clone(&prog.env.types, name) {
         Some(sig) -> {
           let sub = build_adt_sub(&sig, args)
           let vlen = vec.len(&sig.variants)
-          str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
-          if vlen == 1 {
-            let flen = vec.len(&sig.variants[0].fields)
-            for fi in 0..<flen {
-              let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-              if !types.is_copy(&prog.env, &cf) {
-                let ds = c_drop_stmt(prog, &cf, "&p->f{fi}")
-                str.push(mut g.out, "    {ds};\n")
-              }
-            }
-          } else {
-            str.push(mut g.out, "    switch (p->tag) {{\n")
-            for vi in 0..<vlen {
-              let flen = vec.len(&sig.variants[vi].fields)
-              let mut any_move = False
+          if need_drop {
+            str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
+            if vlen == 1 {
+              let flen = vec.len(&sig.variants[0].fields)
               for fi in 0..<flen {
-                let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
                 if !types.is_copy(&prog.env, &cf) {
-                  any_move = True
-                  break
+                  let ds = c_drop_stmt(prog, &cf, "&p->f{fi}")
+                  str.push(mut g.out, "    {ds};\n")
                 }
               }
-              if any_move {
-                str.push(mut g.out, "        case {vi}: {{\n")
+            } else {
+              str.push(mut g.out, "    switch (p->tag) {{\n")
+              for vi in 0..<vlen {
+                let flen = vec.len(&sig.variants[vi].fields)
+                let mut any_move = False
                 for fi in 0..<flen {
                   let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
                   if !types.is_copy(&prog.env, &cf) {
-                    let ds = c_drop_stmt(prog, &cf, "&p->data.v{vi}.f{fi}")
-                    str.push(mut g.out, "            {ds};\n")
+                    any_move = True
+                    break
                   }
                 }
-                str.push(mut g.out, "            break;\n        }}\n")
-              }
-            }
-            str.push(mut g.out, "        default: break;\n    }}\n")
-          }
-          str.push(mut g.out, "}}\n")
-
-          str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
-          if vlen == 1 {
-            let flen = vec.len(&sig.variants[0].fields)
-            if flen == 0 {
-              str.push(mut g.out, "    return *p;\n}}\n")
-            } else {
-              str.push(mut g.out, "    {cname} out;\n")
-              for fi in 0..<flen {
-                let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-                let cl = c_clone_expr(prog, &cf, "&p->f{fi}")
-                str.push(mut g.out, "    out.f{fi} = {cl};\n")
-              }
-              str.push(mut g.out, "    return out;\n}}\n")
-            }
-          } else {
-            str.push(mut g.out, "    {cname} out = {{0}};\n    out.tag = p->tag;\n    switch (p->tag) {{\n")
-            for vi in 0..<vlen {
-              let flen = vec.len(&sig.variants[vi].fields)
-              if flen > 0 {
-                str.push(mut g.out, "        case {vi}: {{\n")
-                for fi in 0..<flen {
-                  let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-                  let cl = c_clone_expr(prog, &cf, "&p->data.v{vi}.f{fi}")
-                  str.push(mut g.out, "            out.data.v{vi}.f{fi} = {cl};\n")
+                if any_move {
+                  str.push(mut g.out, "        case {vi}: {{\n")
+                  for fi in 0..<flen {
+                    let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                    if !types.is_copy(&prog.env, &cf) {
+                      let ds = c_drop_stmt(prog, &cf, "&p->data.v{vi}.f{fi}")
+                      str.push(mut g.out, "            {ds};\n")
+                    }
+                  }
+                  str.push(mut g.out, "            break;\n        }}\n")
                 }
-                str.push(mut g.out, "            break;\n        }}\n")
               }
+              str.push(mut g.out, "        default: break;\n    }}\n")
             }
-            str.push(mut g.out, "        default: break;\n    }}\n    return out;\n}}\n")
+            str.push(mut g.out, "}}\n")
+          }
+          if need_clone {
+            str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
+            if vlen == 1 {
+              let flen = vec.len(&sig.variants[0].fields)
+              if flen == 0 {
+                str.push(mut g.out, "    return *p;\n}}\n")
+              } else {
+                str.push(mut g.out, "    {cname} out;\n")
+                for fi in 0..<flen {
+                  let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+                  let cl = c_clone_expr(prog, &cf, "&p->f{fi}")
+                  str.push(mut g.out, "    out.f{fi} = {cl};\n")
+                }
+                str.push(mut g.out, "    return out;\n}}\n")
+              }
+            } else {
+              str.push(mut g.out, "    {cname} out = {{0}};\n    out.tag = p->tag;\n    switch (p->tag) {{\n")
+              for vi in 0..<vlen {
+                let flen = vec.len(&sig.variants[vi].fields)
+                if flen > 0 {
+                  str.push(mut g.out, "        case {vi}: {{\n")
+                  for fi in 0..<flen {
+                    let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                    let cl = c_clone_expr(prog, &cf, "&p->data.v{vi}.f{fi}")
+                    str.push(mut g.out, "            out.data.v{vi}.f{fi} = {cl};\n")
+                  }
+                  str.push(mut g.out, "            break;\n        }}\n")
+                }
+              }
+              str.push(mut g.out, "        default: break;\n    }}\n    return out;\n}}\n")
+            }
           }
         }
         None -> {}

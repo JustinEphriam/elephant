@@ -1,0 +1,742 @@
+import "../ast"
+import "../types"
+import "../borrowcheck"
+import "../mono"
+
+pub const VEC_OP_WITH_CAPACITY = 1
+pub const VEC_OP_PUSH = 2
+pub const VEC_OP_WITH = 4
+pub const VEC_OP_CLEAR = 8
+pub const VEC_OP_RESERVE = 16
+pub const VEC_OP_APPEND = 32
+pub const VEC_OP_REVERSE = 64
+pub const VEC_OP_TRUNCATE = 128
+pub const VEC_OP_REMOVE = 256
+pub const VEC_OP_SWAP_REMOVE = 512
+pub const VEC_OP_INSERT = 1024
+pub const VEC_OP_SET = 2048
+pub const VEC_OP_POP = 4096
+pub const VEC_OP_GET = 8192
+pub const VEC_OP_GET_CLONE = 16384
+pub const VEC_OP_SORT_BY = 32768
+
+pub const MAP_OP_NEW = 1
+pub const MAP_OP_WITH_CAPACITY = 2
+pub const MAP_OP_REHASH = 4
+pub const MAP_OP_SET = 8
+pub const MAP_OP_HAS = 16
+pub const MAP_OP_LEN = 32
+pub const MAP_OP_IS_EMPTY = 64
+pub const MAP_OP_CLEAR = 128
+pub const MAP_OP_TRY_GET_PTR = 256
+pub const MAP_OP_TRY_GET_PTR_MUT = 512
+pub const MAP_OP_PTR_MUT = 1024
+pub const MAP_OP_PTR_CONST = 2048
+pub const MAP_OP_GET = 4096
+pub const MAP_OP_GET_CLONE = 8192
+pub const MAP_OP_REMOVE = 16384
+pub const MAP_OP_KEYS = 32768
+pub const MAP_OP_VALUES = 65536
+
+pub type NeededHelpers {
+  NeededHelpers(
+    debug_types: Map(types.Type, Nil),
+    eq_types: Map(types.Type, Nil),
+    hash_types: Map(types.Type, Nil),
+    clone_types: Map(types.Type, Nil),
+    vec_ops: Map(types.Type, Int),
+    map_ops: Map(types.Type, Int),
+  )
+}
+
+type NeededBuilder {
+  NeededBuilder(
+    debug_types: Map(types.Type, Nil),
+    eq_types: Map(types.Type, Nil),
+    hash_types: Map(types.Type, Nil),
+    clone_types: Map(types.Type, Nil),
+    vec_ops: Map(types.Type, Int),
+    map_ops: Map(types.Type, Int),
+    debug_q: Vec(types.Type),
+    eq_q: Vec(types.Type),
+    hash_q: Vec(types.Type),
+    clone_q: Vec(types.Type),
+  )
+}
+
+pub fn has_bit(mask: Int, flag: Int) -> Bool {
+  bit.and(mask, flag) != 0
+}
+
+pub fn needs_debug(nh: &NeededHelpers, ty: &types.Type) -> Bool {
+  map.has(&nh.debug_types, ty)
+}
+
+pub fn needs_eq(nh: &NeededHelpers, ty: &types.Type) -> Bool {
+  map.has(&nh.eq_types, ty)
+}
+
+pub fn needs_hash(nh: &NeededHelpers, ty: &types.Type) -> Bool {
+  map.has(&nh.hash_types, ty)
+}
+
+pub fn needs_clone(nh: &NeededHelpers, ty: &types.Type) -> Bool {
+  map.has(&nh.clone_types, ty)
+}
+
+pub fn needs_drop(ty: &types.Type) -> Bool {
+  case ty {
+    types.TySlice(_)
+    | types.TyHandle(_)
+    | types.TyArenaRef(_)
+    | types.TyArenaSlice(_)
+    | types.TyFn(_, _) -> False
+    _ -> True
+  }
+}
+
+pub fn vec_op_mask(nh: &NeededHelpers, elem: &types.Type) -> Int {
+  option.unwrap_or(map.get(&nh.vec_ops, elem), 0)
+}
+
+pub fn map_op_mask(nh: &NeededHelpers, map_ty: &types.Type) -> Int {
+  option.unwrap_or(map.get(&nh.map_ops, map_ty), 0)
+}
+
+fn needed_builder_new() -> NeededBuilder {
+  NeededBuilder(
+    map.new(),
+    map.new(),
+    map.new(),
+    map.new(),
+    map.new(),
+    map.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+    vec.new(),
+  )
+}
+
+fn mark_debug(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
+  if !map.has(&nb.debug_types, ty) {
+    let c = clone(ty)
+    map.set(mut nb.debug_types, clone(&c), Nil)
+    vec.push(mut nb.debug_q, c)
+  }
+}
+
+fn mark_eq(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
+  if !map.has(&nb.eq_types, ty) {
+    let c = clone(ty)
+    map.set(mut nb.eq_types, clone(&c), Nil)
+    vec.push(mut nb.eq_q, c)
+  }
+}
+
+fn mark_hash(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
+  if !map.has(&nb.hash_types, ty) {
+    let c = clone(ty)
+    map.set(mut nb.hash_types, clone(&c), Nil)
+    vec.push(mut nb.hash_q, c)
+  }
+}
+
+fn mark_clone(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
+  if !map.has(&nb.clone_types, ty) {
+    let c = clone(ty)
+    map.set(mut nb.clone_types, clone(&c), Nil)
+    vec.push(mut nb.clone_q, c)
+  }
+}
+
+fn mark_vec_op(nb: mut NeededBuilder, elem: &types.Type, flags: Int) -> Nil {
+  let mut full = flags
+  if has_bit(full, VEC_OP_WITH) {
+    full = bit.or(full, VEC_OP_PUSH)
+  }
+  if has_bit(full, VEC_OP_APPEND) || has_bit(full, VEC_OP_INSERT) {
+    full = bit.or(full, VEC_OP_RESERVE)
+  }
+  let prev = option.unwrap_or(map.get(&nb.vec_ops, elem), 0)
+  let next = bit.or(prev, full)
+  if next != prev {
+    map.set(mut nb.vec_ops, clone(elem), next)
+  }
+  if has_bit(full, VEC_OP_GET_CLONE) {
+    mark_clone(mut nb, elem)
+  }
+}
+
+fn mark_map_op(nb: mut NeededBuilder, map_ty: &types.Type, flags: Int) -> Nil {
+  let mut full = flags
+  if has_bit(full, MAP_OP_WITH_CAPACITY) {
+    full = bit.or(full, MAP_OP_NEW)
+  }
+  if has_bit(full, MAP_OP_SET) {
+    full = bit.or(full, MAP_OP_REHASH)
+  }
+  let prev = option.unwrap_or(map.get(&nb.map_ops, map_ty), 0)
+  let next = bit.or(prev, full)
+  if next != prev {
+    map.set(mut nb.map_ops, clone(map_ty), next)
+  }
+  case map_ty {
+    types.TyMap(k, v) -> {
+      if has_bit(full, MAP_OP_REHASH) {
+        mark_hash(mut nb, k)
+      }
+      let probe_flags = bit.or(
+        bit.or(MAP_OP_SET, bit.or(MAP_OP_HAS, MAP_OP_TRY_GET_PTR)),
+        bit.or(
+          bit.or(MAP_OP_TRY_GET_PTR_MUT, bit.or(MAP_OP_PTR_MUT, MAP_OP_PTR_CONST)),
+          bit.or(MAP_OP_GET, bit.or(MAP_OP_GET_CLONE, MAP_OP_REMOVE)),
+        ),
+      )
+      if bit.and(full, probe_flags) != 0 {
+        mark_hash(mut nb, k)
+        mark_eq(mut nb, k)
+      }
+      if has_bit(full, MAP_OP_GET_CLONE) {
+        mark_clone(mut nb, v)
+      }
+      if has_bit(full, MAP_OP_KEYS) {
+        mark_vec_op(mut nb, k, VEC_OP_PUSH)
+        mark_clone(mut nb, k)
+      }
+      if has_bit(full, MAP_OP_VALUES) {
+        mark_vec_op(mut nb, v, VEC_OP_PUSH)
+        mark_clone(mut nb, v)
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn walk_drops(nb: mut NeededBuilder, drops: &Vec(borrowcheck.DropTarget)) -> Nil {
+  for d in drops {
+    case &d.kind {
+      borrowcheck.DkDefer(expr, _) -> walk_expr(mut nb, expr)
+      _ -> {}
+    }
+  }
+}
+
+fn walk_block(nb: mut NeededBuilder, block: &borrowcheck.CheckedBlock) -> Nil {
+  for s in &block.stmts {
+    walk_stmt(mut nb, s)
+  }
+  case &block.tail {
+    Some(t) -> walk_expr(mut nb, t)
+    None -> {}
+  }
+  walk_drops(mut nb, &block.end_drops)
+}
+
+fn walk_stmt(nb: mut NeededBuilder, stmt: &borrowcheck.CheckedStmt) -> Nil {
+  case stmt {
+    borrowcheck.CsLet(_, _, _, _, _, value, _) -> walk_expr(mut nb, value)
+    borrowcheck.CsAssign(_, _, _, steps, value, _, _, map_assign, _) -> {
+      let nsteps = vec.len(steps)
+      for i in 0..<nsteps {
+        case &steps[i] {
+          borrowcheck.CpsIndex(index, _, _, kind, container_ty, _) -> {
+            walk_expr(mut nb, index)
+            if kind == types.IdxMap {
+              if map_assign && i == nsteps - 1 {
+                mark_map_op(mut nb, container_ty, MAP_OP_SET)
+                case container_ty {
+                  types.TyMap(k, _) -> mark_clone(mut nb, k)
+                  _ -> {}
+                }
+              } else {
+                mark_map_op(mut nb, container_ty, bit.or(MAP_OP_PTR_MUT, MAP_OP_PTR_CONST))
+              }
+            }
+          }
+          borrowcheck.CpsField(_, _, _, _) -> {}
+        }
+      }
+      walk_expr(mut nb, value)
+    }
+    borrowcheck.CsWhile(cond, body, _) -> {
+      walk_expr(mut nb, cond)
+      walk_block(mut nb, body)
+    }
+    borrowcheck.CsForRange(_, _, start, end, _, body, _) -> {
+      walk_expr(mut nb, start)
+      walk_expr(mut nb, end)
+      walk_block(mut nb, body)
+    }
+    borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, body, item_end_drops, outer_drops, _) -> {
+      walk_expr(mut nb, iter)
+      walk_block(mut nb, body)
+      walk_drops(mut nb, item_end_drops)
+      walk_drops(mut nb, outer_drops)
+    }
+    borrowcheck.CsExpr(expr, _) -> walk_expr(mut nb, expr)
+  }
+}
+
+fn walk_builtin(
+  nb: mut NeededBuilder,
+  kind: types.BuiltinFn,
+  type_args: &Vec(types.Type),
+) -> Nil {
+  let talen = vec.len(type_args)
+  case kind {
+    types.BfDebug | types.BfEcho -> {
+      if talen > 0 {
+        mark_debug(mut nb, &type_args[0])
+      }
+    }
+    types.BfDisplay -> {
+      if talen > 0 && type_args[0] != types.TyString && type_args[0] != types.TyStrView {
+        mark_debug(mut nb, &type_args[0])
+      }
+    }
+    types.BfAssertEq | types.BfAssertNe -> {
+      if talen > 0 {
+        mark_eq(mut nb, &type_args[0])
+        mark_debug(mut nb, &type_args[0])
+      }
+    }
+    types.BfClone -> {
+      if talen > 0 {
+        mark_clone(mut nb, &type_args[0])
+      }
+    }
+    types.BfVecWithCapacity -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_WITH_CAPACITY)
+      }
+    }
+    types.BfVecPush -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_PUSH)
+      }
+    }
+    types.BfVecWith -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_WITH)
+      }
+    }
+    types.BfVecPop -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_POP)
+      }
+    }
+    types.BfVecGet -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_GET)
+      }
+    }
+    types.BfVecGetClone -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_GET_CLONE)
+      }
+    }
+    types.BfVecSet -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_SET)
+      }
+    }
+    types.BfVecClear -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_CLEAR)
+      }
+    }
+    types.BfVecReserve -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_RESERVE)
+      }
+    }
+    types.BfVecExtendSlice -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], bit.or(VEC_OP_RESERVE, VEC_OP_PUSH))
+        mark_clone(mut nb, &type_args[0])
+      }
+    }
+    types.BfVecAppend -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_APPEND)
+      }
+    }
+    types.BfVecReverse -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_REVERSE)
+      }
+    }
+    types.BfVecTruncate -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_TRUNCATE)
+      }
+    }
+    types.BfVecRemove -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_REMOVE)
+      }
+    }
+    types.BfVecSwapRemove -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_SWAP_REMOVE)
+      }
+    }
+    types.BfVecInsert -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_INSERT)
+      }
+    }
+    types.BfVecContains -> {
+      if talen > 0 {
+        mark_eq(mut nb, &type_args[0])
+      }
+    }
+    types.BfVecSortBy -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_SORT_BY)
+      }
+    }
+    types.BfVecMap -> {
+      if talen >= 2 {
+        mark_vec_op(mut nb, &type_args[1], bit.or(VEC_OP_WITH_CAPACITY, VEC_OP_PUSH))
+      }
+    }
+    types.BfVecFilter -> {
+      if talen > 0 {
+        mark_vec_op(mut nb, &type_args[0], VEC_OP_PUSH)
+        mark_clone(mut nb, &type_args[0])
+      }
+    }
+    types.BfVecFind -> {
+      if talen > 0 {
+        mark_clone(mut nb, &type_args[0])
+      }
+    }
+    types.BfSliceGetClone
+    | types.BfSliceToVec
+    | types.BfPoolGetClone
+    | types.BfArenaGetClone
+    | types.BfArenaSliceGetClone
+    | types.BfArenaAllocSlice
+    | types.BfArenaTryAllocSlice
+    | types.BfMutexGetClone -> {
+      if talen > 0 {
+        mark_clone(mut nb, &type_args[0])
+      }
+    }
+    types.BfMapNew
+    | types.BfMapWithCapacity
+    | types.BfMapSet
+    | types.BfMapHas
+    | types.BfMapGet
+    | types.BfMapGetClone
+    | types.BfMapRemove
+    | types.BfMapClear
+    | types.BfMapLen
+    | types.BfMapIsEmpty
+    | types.BfMapKeys
+    | types.BfMapValues
+    | types.BfMapUpdate
+    | types.BfMapWith
+    | types.BfMapWithMut -> {
+      if talen >= 2 {
+        let mty = types.TyMap(
+          box.new(clone(&type_args[0])),
+          box.new(clone(&type_args[1])),
+        )
+        case kind {
+          types.BfMapNew -> mark_map_op(mut nb, &mty, MAP_OP_NEW)
+          types.BfMapWithCapacity -> mark_map_op(mut nb, &mty, MAP_OP_WITH_CAPACITY)
+          types.BfMapSet -> mark_map_op(mut nb, &mty, MAP_OP_SET)
+          types.BfMapHas -> mark_map_op(mut nb, &mty, MAP_OP_HAS)
+          types.BfMapGet -> mark_map_op(mut nb, &mty, MAP_OP_GET)
+          types.BfMapGetClone -> mark_map_op(mut nb, &mty, MAP_OP_GET_CLONE)
+          types.BfMapRemove -> mark_map_op(mut nb, &mty, MAP_OP_REMOVE)
+          types.BfMapClear -> mark_map_op(mut nb, &mty, MAP_OP_CLEAR)
+          types.BfMapLen -> mark_map_op(mut nb, &mty, MAP_OP_LEN)
+          types.BfMapIsEmpty -> mark_map_op(mut nb, &mty, MAP_OP_IS_EMPTY)
+          types.BfMapKeys -> mark_map_op(mut nb, &mty, MAP_OP_KEYS)
+          types.BfMapValues -> mark_map_op(mut nb, &mty, MAP_OP_VALUES)
+          types.BfMapUpdate -> {
+            mark_map_op(mut nb, &mty, MAP_OP_REHASH)
+            mark_hash(mut nb, &type_args[0])
+            mark_eq(mut nb, &type_args[0])
+          }
+          types.BfMapWith -> mark_map_op(mut nb, &mty, MAP_OP_TRY_GET_PTR)
+          types.BfMapWithMut -> mark_map_op(mut nb, &mty, MAP_OP_TRY_GET_PTR_MUT)
+          _ -> {}
+        }
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn walk_expr(nb: mut NeededBuilder, expr: &borrowcheck.CheckedExpr) -> Nil {
+  case &expr.kind {
+    borrowcheck.CekArrayLit(_, elems) -> {
+      for e in elems {
+        walk_expr(mut nb, e)
+      }
+    }
+    borrowcheck.CekArrayRepeat(_, value, _) -> walk_expr(mut nb, value)
+    borrowcheck.CekIndex(target, index, _, _, kind, _) -> {
+      walk_expr(mut nb, target)
+      walk_expr(mut nb, index)
+      if kind == types.IdxMap {
+        mark_map_op(mut nb, &target.ty, bit.or(MAP_OP_PTR_CONST, MAP_OP_PTR_MUT))
+      }
+    }
+    borrowcheck.CekUnary(_, inner) | borrowcheck.CekFieldAccess(inner, _, _, _) -> {
+      walk_expr(mut nb, inner)
+    }
+    borrowcheck.CekTry(inner, _, _, early_drops) -> {
+      walk_expr(mut nb, inner)
+      walk_drops(mut nb, early_drops)
+    }
+    borrowcheck.CekBinary(op, lhs, rhs, _, _, _, _) -> {
+      if op == ast.BinEq || op == ast.BinNotEq {
+        mark_eq(mut nb, &lhs.ty)
+      }
+      walk_expr(mut nb, lhs)
+      walk_expr(mut nb, rhs)
+    }
+    borrowcheck.CekCall(callee, args) -> {
+      case callee {
+        types.CalleeBuiltin(kind, type_args) -> walk_builtin(mut nb, kind, type_args)
+        _ -> {}
+      }
+      for a in args {
+        walk_expr(mut nb, &a.expr)
+      }
+    }
+    borrowcheck.CekConstructor(_, _, _, _, args) -> {
+      for a in args {
+        walk_expr(mut nb, a)
+      }
+    }
+    borrowcheck.CekCase(scrutinee, _, _, arms) -> {
+      walk_expr(mut nb, scrutinee)
+      for arm in arms {
+        walk_expr(mut nb, &arm.body)
+        walk_drops(mut nb, &arm.end_drops)
+      }
+    }
+    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+      walk_expr(mut nb, cond)
+      walk_block(mut nb, then_branch)
+      case else_branch {
+        Some(eb) -> walk_expr(mut nb, eb)
+        None -> {}
+      }
+    }
+    borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> walk_block(mut nb, b)
+    borrowcheck.CekOwnedClosureCall(callee, _, _, args) -> {
+      walk_expr(mut nb, callee)
+      for a in args {
+        walk_expr(mut nb, &a.expr)
+      }
+    }
+    borrowcheck.CekBreak(drops) | borrowcheck.CekContinue(drops) -> walk_drops(mut nb, drops)
+    borrowcheck.CekReturn(val_opt, drops) -> {
+      case val_opt {
+        Some(v) -> walk_expr(mut nb, v)
+        None -> {}
+      }
+      walk_drops(mut nb, drops)
+    }
+    _ -> {}
+  }
+}
+
+fn propagate_adt_fields(
+  nb: mut NeededBuilder,
+  env: &types.TypeEnv,
+  name: &String,
+  args: &Vec(types.Type),
+  kind: Int,
+) -> Nil {
+  let _ = map.with(
+    &env.types,
+    name,
+    fn(sig: &types.TypeSig) -> Nil {
+      if vec.is_empty(&sig.type_params) {
+        for v in &sig.variants {
+          for f in &v.fields {
+            if kind == 0 {
+              mark_debug(mut nb, f)
+            } else if kind == 1 {
+              mark_eq(mut nb, f)
+            } else if kind == 2 {
+              mark_hash(mut nb, f)
+            } else {
+              mark_clone(mut nb, f)
+            }
+          }
+        }
+      } else {
+        let sub = build_adt_sub(sig, args)
+        for v in &sig.variants {
+          for f in &v.fields {
+            let cf = types.substitute_type(f, &sub)
+            if kind == 0 {
+              mark_debug(mut nb, &cf)
+            } else if kind == 1 {
+              mark_eq(mut nb, &cf)
+            } else if kind == 2 {
+              mark_hash(mut nb, &cf)
+            } else {
+              mark_clone(mut nb, &cf)
+            }
+          }
+        }
+      }
+    },
+  )
+}
+
+fn expand_debug_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+  case ty {
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner) -> mark_debug(mut nb, inner)
+    types.TyMap(k, v) -> {
+      mark_debug(mut nb, k)
+      mark_debug(mut nb, v)
+    }
+    types.TyAdt(name, args) -> propagate_adt_fields(mut nb, env, name, args, 0)
+    _ -> {}
+  }
+}
+
+fn expand_eq_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+  case ty {
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner) -> mark_eq(mut nb, inner)
+    types.TyMap(_, v) -> {
+      mark_map_op(mut nb, ty, MAP_OP_TRY_GET_PTR)
+      mark_eq(mut nb, v)
+    }
+    types.TyAdt(name, args) -> propagate_adt_fields(mut nb, env, name, args, 1)
+    _ -> {}
+  }
+}
+
+fn expand_hash_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+  case ty {
+    types.TyVec(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner) -> mark_hash(mut nb, inner)
+    types.TyMap(k, v) -> {
+      mark_hash(mut nb, k)
+      mark_hash(mut nb, v)
+    }
+    types.TyAdt(name, args) -> propagate_adt_fields(mut nb, env, name, args, 2)
+    _ -> {}
+  }
+}
+
+fn expand_clone_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+  case ty {
+    types.TyVec(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner) -> mark_clone(mut nb, inner)
+    types.TyMap(k, v) -> {
+      mark_clone(mut nb, k)
+      mark_clone(mut nb, v)
+    }
+    types.TyAdt(name, args) -> propagate_adt_fields(mut nb, env, name, args, 3)
+    _ -> {}
+  }
+}
+
+fn is_stdlib_vec_elem(ty: &types.Type) -> Bool {
+  case ty {
+    types.TyString -> True
+    types.TyAdt(name, args) -> str.eq(name, "DirEntry") && vec.is_empty(args)
+    _ -> False
+  }
+}
+
+pub fn compute_needed_helpers(prog: &mono.MonoProgram) -> NeededHelpers {
+  let mut nb = needed_builder_new()
+  for f in &prog.functions {
+    walk_block(mut nb, &f.body)
+    walk_drops(mut nb, &f.param_end_drops)
+  }
+  for sp in &prog.spawns {
+    walk_block(mut nb, &sp.body)
+    walk_drops(mut nb, &sp.capture_end_drops)
+  }
+  for cl in &prog.closures {
+    walk_block(mut nb, &cl.body)
+    walk_drops(mut nb, &cl.param_end_drops)
+  }
+  for oc in &prog.owned_closures {
+    walk_block(mut nb, &oc.body)
+    walk_drops(mut nb, &oc.param_end_drops)
+    if oc.clonable && !vec.is_empty(&oc.captures) {
+      for c in &oc.captures {
+        mark_clone(mut nb, &c.ty)
+      }
+    }
+  }
+
+  for ty in &prog.value_types {
+    case ty {
+      types.TyVec(inner) -> {
+        if is_stdlib_vec_elem(inner) {
+          mark_vec_op(mut nb, inner, VEC_OP_PUSH)
+        }
+      }
+      types.TySlice(inner)
+      | types.TyPool(inner)
+      | types.TyArenaRef(inner)
+      | types.TyArenaSlice(inner)
+      | types.TyMutex(inner) -> mark_clone(mut nb, inner)
+      _ -> {}
+    }
+  }
+
+  let mut d_head = 0
+  let mut e_head = 0
+  let mut h_head = 0
+  let mut c_head = 0
+  while d_head < vec.len(&nb.debug_q)
+    || e_head < vec.len(&nb.eq_q)
+    || h_head < vec.len(&nb.hash_q)
+    || c_head < vec.len(&nb.clone_q)
+  {
+    while d_head < vec.len(&nb.debug_q) {
+      let ty = clone(&nb.debug_q[d_head])
+      d_head += 1
+      expand_debug_type(mut nb, &prog.env, &ty)
+    }
+    while e_head < vec.len(&nb.eq_q) {
+      let ty = clone(&nb.eq_q[e_head])
+      e_head += 1
+      expand_eq_type(mut nb, &prog.env, &ty)
+    }
+    while h_head < vec.len(&nb.hash_q) {
+      let ty = clone(&nb.hash_q[h_head])
+      h_head += 1
+      expand_hash_type(mut nb, &prog.env, &ty)
+    }
+    while c_head < vec.len(&nb.clone_q) {
+      let ty = clone(&nb.clone_q[c_head])
+      c_head += 1
+      expand_clone_type(mut nb, &prog.env, &ty)
+    }
+  }
+
+  let NeededBuilder(debug_types, eq_types, hash_types, clone_types, vec_ops, map_ops, _, _, _, _) = nb
+  NeededHelpers(debug_types, eq_types, hash_types, clone_types, vec_ops, map_ops)
+}
