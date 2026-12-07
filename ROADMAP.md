@@ -32,6 +32,13 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 - [ ] **Stage 4: C11 codegen & CLI (`codegen_c`, `main`)** — embeds `runtime/elephant_rt.h` via `embed_str`, emits strict ISO C11, and wires `check`, `build`, `run`, `test`, `--checked`/`--release`, and `--asan`.
 - [ ] **Stage 5: 3-stage fixed-point bootstrap** — `stage0` (Rust) compiles `compiler/` → `stage1`, `stage1` compiles `compiler/` → `stage2`, `stage2` compiles `compiler/` → `stage3`; `stage2` and `stage3` produce byte-for-byte identical C and pass the full integration/ASan suite.
 
+### Post-Bootstrap Ergonomics (after Stage 5)
+
+- [ ] **`Box(T)` auto-deref on field access (`b.field`)** — allow field reads and writes through `Box(T)` to auto-deref without helper wrappers.
+- [ ] **Scoped local `&` aliases (`let v = &vec[i]`, `let v = &m[&k]`)** — reuse existing view-freezing rules (`view_freeze_spans` + non-escaping block check) to allow short local `&` bindings without `'a` lifetimes, eliminating repeated indexing and most `map.get_clone` calls.
+- [ ] **Zero-copy map access combinators (`map.with` / `map.with_mut`)** — scoped closure helpers mirroring `mutex.with` for borrowing or mutating map entries in place without `Option(&T)`.
+- [ ] **In-place mutable pattern matching (`case mut x`)** — mirror `case &x` by freezing `mut x` for the arm and binding payload fields as disjoint `mut` borrows.
+
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
 Evidence-gated: **second-class borrow-carrying structs** (a struct holding a `StrView`/`Slice`/`&` that can be passed down but never returned, stored, or put in a container; transitive, no lifetimes). Not scheduled. Revisit only after the self-hosted compiler (or a comparable large program) shows repeated friction from the existing patterns:
