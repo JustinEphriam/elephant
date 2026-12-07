@@ -1063,7 +1063,7 @@ pub fn type_env_new() -> TypeEnv {
   env
 }
 
-fn build_type_sub(type_params: &Vec(String), args: &Vec(Type)) -> Map(String, Type) {
+pub fn build_type_sub(type_params: &Vec(String), args: &Vec(Type)) -> Map(String, Type) {
   let mut sub: Map(String, Type) = map.new()
   let n = int.min(vec.len(type_params), vec.len(args))
   for i in 0..<n {
@@ -1073,11 +1073,11 @@ fn build_type_sub(type_params: &Vec(String), args: &Vec(Type)) -> Map(String, Ty
 }
 
 pub fn is_copy(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(String, Nil) = map.new()
+  let mut visiting: Map(Type, Bool) = map.new()
   is_copy_inner(env, ty, mut visiting)
 }
 
-fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)) -> Bool {
+fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Bool {
   case ty {
     TyInt
     | TyI8
@@ -1102,31 +1102,50 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)) -> Bo
     | TyFn(_, _) -> True
     TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting)
     TyAdt(name, args) -> {
-      if map.has(&visiting, name) {
-        return False
+      case map.get(&visiting, ty) {
+        Some(cached) -> return cached
+        None -> {}
       }
-      map.set(mut visiting, clone(name), Nil)
-      let res = case map.get_clone(&env.types, name) {
-        Some(sig) -> {
-          let sub = build_type_sub(&sig.type_params, args)
+      map.set(mut visiting, clone(ty), False)
+      let res_opt = map.with(
+        &env.types,
+        name,
+        fn(sig: &TypeSig) -> Bool {
           let mut all_ok = True
-          for v in &sig.variants {
-            for f in &v.fields {
-              let concrete = substitute_type(f, &sub)
-              if !is_copy_inner(env, &concrete, mut visiting) {
-                all_ok = False
+          if vec.is_empty(&sig.type_params) {
+            for v in &sig.variants {
+              for f in &v.fields {
+                if !is_copy_inner(env, f, mut visiting) {
+                  all_ok = False
+                  break
+                }
+              }
+              if !all_ok {
                 break
               }
             }
-            if !all_ok {
-              break
+          } else {
+            let sub = build_type_sub(&sig.type_params, args)
+            for v in &sig.variants {
+              for f in &v.fields {
+                let concrete = substitute_type(f, &sub)
+                if !is_copy_inner(env, &concrete, mut visiting) {
+                  all_ok = False
+                  break
+                }
+              }
+              if !all_ok {
+                break
+              }
             }
           }
           all_ok
-        }
-        None -> False
+        },
+      )
+      let res = option.unwrap_or(res_opt, False)
+      if res {
+        map.set(mut visiting, clone(ty), True)
       }
-      let _ = map.remove(mut visiting, name)
       res
     }
     _ -> False
@@ -1215,45 +1234,66 @@ fn supports_structural_inner(
         return True
       }
       map.set(mut visiting, clone(ty), Nil)
-      let res = case map.get_clone(&env.types, name) {
-        Some(sig) -> {
-          let sub = build_type_sub(&sig.type_params, args)
+      let res_opt = map.with(
+        &env.types,
+        name,
+        fn(sig: &TypeSig) -> Bool {
           let mut all_ok = True
-          for v in &sig.variants {
-            for f in &v.fields {
-              let cf = substitute_type(f, &sub)
-              if !supports_structural_inner(
-                env,
-                &cf,
-                require_hash,
-                allow_params,
-                allow_vars,
-                mut visiting,
-              ) {
-                all_ok = False
+          if vec.is_empty(&sig.type_params) {
+            for v in &sig.variants {
+              for f in &v.fields {
+                if !supports_structural_inner(
+                  env,
+                  f,
+                  require_hash,
+                  allow_params,
+                  allow_vars,
+                  mut visiting,
+                ) {
+                  all_ok = False
+                  break
+                }
+              }
+              if !all_ok {
                 break
               }
             }
-            if !all_ok {
-              break
+          } else {
+            let sub = build_type_sub(&sig.type_params, args)
+            for v in &sig.variants {
+              for f in &v.fields {
+                let cf = substitute_type(f, &sub)
+                if !supports_structural_inner(
+                  env,
+                  &cf,
+                  require_hash,
+                  allow_params,
+                  allow_vars,
+                  mut visiting,
+                ) {
+                  all_ok = False
+                  break
+                }
+              }
+              if !all_ok {
+                break
+              }
             }
           }
           all_ok
-        }
-        None -> False
-      }
-      let _ = map.remove(mut visiting, ty)
-      res
+        },
+      )
+      option.unwrap_or(res_opt, False)
     }
   }
 }
 
 pub fn contains_thread(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(String, Nil) = map.new()
+  let mut visiting: Map(Type, Nil) = map.new()
   contains_thread_inner(env, ty, mut visiting)
 }
 
-fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)) -> Bool {
+fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
   case ty {
     TyThread(_) -> True
     TyVec(inner)
@@ -1267,10 +1307,10 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil
       contains_thread_inner(env, k, mut visiting) || contains_thread_inner(env, v, mut visiting)
     }
     TyAdt(name, args) -> {
-      if map.has(&visiting, name) {
+      if map.has(&visiting, ty) {
         return False
       }
-      map.set(mut visiting, clone(name), Nil)
+      map.set(mut visiting, clone(ty), Nil)
       let mut found = False
       for a in args {
         if contains_thread_inner(env, a, mut visiting) {
@@ -1279,26 +1319,43 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil
         }
       }
       if !found {
-        case map.get_clone(&env.types, name) {
-          Some(sig) -> {
-            let sub = build_type_sub(&sig.type_params, args)
-            for v in &sig.variants {
-              for f in &v.fields {
-                let concrete = substitute_type(f, &sub)
-                if contains_thread_inner(env, &concrete, mut visiting) {
-                  found = True
+        let inner_found = map.with(
+          &env.types,
+          name,
+          fn(sig: &TypeSig) -> Bool {
+            let mut hit = False
+            if vec.is_empty(&sig.type_params) {
+              for v in &sig.variants {
+                for f in &v.fields {
+                  if contains_thread_inner(env, f, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
                   break
                 }
               }
-              if found {
-                break
+            } else {
+              let sub = build_type_sub(&sig.type_params, args)
+              for v in &sig.variants {
+                for f in &v.fields {
+                  let concrete = substitute_type(f, &sub)
+                  if contains_thread_inner(env, &concrete, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
+                  break
+                }
               }
             }
-          }
-          None -> {}
-        }
+            hit
+          },
+        )
+        found = option.unwrap_or(inner_found, False)
       }
-      let _ = map.remove(mut visiting, name)
       found
     }
     _ -> False
@@ -1306,11 +1363,11 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil
 }
 
 pub fn contains_arena(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(String, Nil) = map.new()
+  let mut visiting: Map(Type, Nil) = map.new()
   contains_arena_inner(env, ty, mut visiting)
 }
 
-fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)) -> Bool {
+fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
   case ty {
     TyArena -> True
     TyVec(inner)
@@ -1325,10 +1382,10 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)
       contains_arena_inner(env, k, mut visiting) || contains_arena_inner(env, v, mut visiting)
     }
     TyAdt(name, args) -> {
-      if map.has(&visiting, name) {
+      if map.has(&visiting, ty) {
         return False
       }
-      map.set(mut visiting, clone(name), Nil)
+      map.set(mut visiting, clone(ty), Nil)
       let mut found = False
       for a in args {
         if contains_arena_inner(env, a, mut visiting) {
@@ -1337,26 +1394,43 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)
         }
       }
       if !found {
-        case map.get_clone(&env.types, name) {
-          Some(sig) -> {
-            let sub = build_type_sub(&sig.type_params, args)
-            for v in &sig.variants {
-              for f in &v.fields {
-                let concrete = substitute_type(f, &sub)
-                if contains_arena_inner(env, &concrete, mut visiting) {
-                  found = True
+        let inner_found = map.with(
+          &env.types,
+          name,
+          fn(sig: &TypeSig) -> Bool {
+            let mut hit = False
+            if vec.is_empty(&sig.type_params) {
+              for v in &sig.variants {
+                for f in &v.fields {
+                  if contains_arena_inner(env, f, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
                   break
                 }
               }
-              if found {
-                break
+            } else {
+              let sub = build_type_sub(&sig.type_params, args)
+              for v in &sig.variants {
+                for f in &v.fields {
+                  let concrete = substitute_type(f, &sub)
+                  if contains_arena_inner(env, &concrete, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
+                  break
+                }
               }
             }
-          }
-          None -> {}
-        }
+            hit
+          },
+        )
+        found = option.unwrap_or(inner_found, False)
       }
-      let _ = map.remove(mut visiting, name)
       found
     }
     _ -> False
@@ -1641,6 +1715,27 @@ test "types env display copy eq hash cycles and place extraction" {
   assert(contains_thread(&env, &TyAdt("Option", opt_thr_args)))
   assert(!contains_arena(&env, &tree_int))
   assert(contains_arena(&env, &TyVec(box.new(TyArena))))
+
+  let mut cp_fn: Vec(Option(String)) = vec.new()
+  vec.push(mut cp_fn, Some("a"))
+  vec.push(mut cp_fn, Some("b"))
+  let mut cp_ft: Vec(Type) = vec.new()
+  vec.push(mut cp_ft, clone(&pt_ty))
+  vec.push(mut cp_ft, clone(&pt_ty))
+  let mut cp_vars: Vec(VariantSig) = vec.new()
+  vec.push(mut cp_vars, VariantSig("CopyPair", cp_fn, cp_ft, span.Span(20, 30)))
+  register_sig(mut env, TypeSig("CopyPair", vec.new(), cp_vars, span.Span(20, 31)))
+  assert(is_copy(&env, &TyAdt("CopyPair", vec.new())))
+
+  let mut cyc_env = type_env_new()
+  let mut cyc_fn: Vec(Option(String)) = vec.new()
+  vec.push(mut cyc_fn, Some("next"))
+  let mut cyc_ft: Vec(Type) = vec.new()
+  vec.push(mut cyc_ft, TyAdt("BadCyc", vec.new()))
+  let mut cyc_vars: Vec(VariantSig) = vec.new()
+  vec.push(mut cyc_vars, VariantSig("BadCyc", cyc_fn, cyc_ft, span.Span(21, 30)))
+  register_sig(mut cyc_env, TypeSig("BadCyc", vec.new(), cyc_vars, span.Span(21, 31)))
+  assert(!is_copy(&cyc_env, &TyAdt("BadCyc", vec.new())))
 
   let cmd_ty = TyAdt("CmdOutput", vec.new())
   case lookup_record_field(&env, &cmd_ty, "stdout", span.Span(0, 5)) {

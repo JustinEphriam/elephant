@@ -427,7 +427,7 @@ pub fn check_no_chan_of_thread(
   env: &types.TypeEnv,
   sp: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
-  let mut visiting: Map(String, Nil) = map.new()
+  let mut visiting: Map(types.Type, Nil) = map.new()
   check_no_chan_of_thread_inner(ty, env, sp, mut visiting)
 }
 
@@ -435,7 +435,7 @@ fn check_no_chan_of_thread_inner(
   ty: &types.Type,
   env: &types.TypeEnv,
   sp: span.Span,
-  visiting: mut Map(String, Nil),
+  visiting: mut Map(types.Type, Nil),
 ) -> Result(Nil, span.Diagnostic) {
   case ty {
     types.TyChan(inner) -> {
@@ -467,31 +467,39 @@ fn check_no_chan_of_thread_inner(
       check_no_chan_of_thread_inner(v, env, sp, mut visiting)
     }
     types.TyAdt(name, args) -> {
+      if map.has(&visiting, ty) {
+        return Ok(Nil)
+      }
+      map.set(mut visiting, clone(ty), Nil)
       for a in args {
         check_no_chan_of_thread_inner(a, env, sp, mut visiting)?
       }
-      if map.has(&visiting, name) {
-        return Ok(Nil)
-      }
-      map.set(mut visiting, clone(name), Nil)
-      case map.get_clone(&env.types, name) {
-        Some(sig) -> {
-          let mut sub: Map(String, types.Type) = map.new()
-          let n = int.min(vec.len(&sig.type_params), vec.len(args))
-          for i in 0..<n {
-            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
-          }
-          for v in &sig.variants {
-            for f in &v.fields {
-              let cf = types.substitute_type(f, &sub)
-              check_no_chan_of_thread_inner(&cf, env, sp, mut visiting)?
+      let res_opt = map.with(
+        &env.types,
+        name,
+        fn(sig: &types.TypeSig) -> Result(Nil, span.Diagnostic) {
+          if vec.is_empty(&sig.type_params) {
+            for v in &sig.variants {
+              for f in &v.fields {
+                check_no_chan_of_thread_inner(f, env, sp, mut visiting)?
+              }
+            }
+          } else {
+            let sub = types.build_type_sub(&sig.type_params, args)
+            for v in &sig.variants {
+              for f in &v.fields {
+                let cf = types.substitute_type(f, &sub)
+                check_no_chan_of_thread_inner(&cf, env, sp, mut visiting)?
+              }
             }
           }
-        }
-        None -> {}
+          Ok(Nil)
+        },
+      )
+      case res_opt {
+        Some(r) -> r
+        None -> Ok(Nil)
       }
-      let _ = map.remove(mut visiting, name)
-      Ok(Nil)
     }
     _ -> Ok(Nil)
   }
