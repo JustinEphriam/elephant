@@ -1,0 +1,330 @@
+import "../span"
+import "../parser"
+import "../pkg"
+import "../typecheck"
+import "../borrowcheck"
+import "../mono"
+
+fn compile_source_to_c_mode(src: StrView, mode: BuildMode) -> String {
+  let m = case parser.parse_source(src) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "parse failed: {d.message}")
+      return ""
+    }
+  }
+  let tm = case typecheck.typecheck_module(&m) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck failed: {d.message}")
+      return ""
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck failed: {d.message}")
+      return ""
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono failed: {d.message}")
+      return ""
+    }
+  }
+  let mut units: Vec(pkg.SourceUnit) = vec.with_capacity(1)
+  vec.push(mut units, pkg.SourceUnit("<test>", str.to_string(src), 0))
+  generate_c_with_options(&mp, &units, mode)
+}
+
+fn compile_tests_source_to_c(src: StrView) -> String {
+  let m = case parser.parse_source(src) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "parse failed: {d.message}")
+      return ""
+    }
+  }
+  let tm = case typecheck.typecheck_module(&m) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck failed: {d.message}")
+      return ""
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck failed: {d.message}")
+      return ""
+    }
+  }
+  let mp = case mono.monomorphize_tests(&cm, True) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono_tests failed: {d.message}")
+      return ""
+    }
+  }
+  generate_c(&mp)
+}
+
+fn compile_path_to_c_test(input_path: StrView) -> String {
+  let loaded = case pkg.load_package_from_path(input_path) {
+    Ok(v) -> v
+    Err(msg) -> {
+      assert(False, "load failed for `{input_path}`: {msg}")
+      return ""
+    }
+  }
+  let tm = case typecheck.typecheck_module(&loaded.module) {
+    Ok(v) -> v
+    Err(d) -> {
+      let msg = pkg.format_package_diagnostic(&loaded.units, &d)
+      assert(False, "typecheck failed for `{input_path}`:\n{msg}")
+      return ""
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      let msg = pkg.format_package_diagnostic(&loaded.units, &d)
+      assert(False, "borrowcheck failed for `{input_path}`:\n{msg}")
+      return ""
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      let msg = pkg.format_package_diagnostic(&loaded.units, &d)
+      assert(False, "mono failed for `{input_path}`:\n{msg}")
+      return ""
+    }
+  }
+  generate_c_with_options(&mp, &loaded.units, BmChecked)
+}
+
+fn cc_and_run(tag: StrView, c_code: StrView, run_args: &Vec(String)) -> String {
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let c_path = path.join(&td, "el_cg_{tag}_{pid}.c")
+  let bin_path = path.join(&td, "el_cg_{tag}_{pid}")
+  defer {
+    let _ = fs.remove(&c_path)
+    let _ = fs.remove(&bin_path)
+  }
+  case fs.write_file(&c_path, c_code) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write_file `{c_path}` failed: {e}")
+  }
+
+  let mut cc_args: Vec(String) = vec.new()
+  vec.push(mut cc_args, "-std=c11")
+  vec.push(mut cc_args, "-O2")
+  vec.push(mut cc_args, "-Wall")
+  vec.push(mut cc_args, "-Wextra")
+  vec.push(mut cc_args, "-Werror")
+  vec.push(mut cc_args, "-Wno-unused-parameter")
+  vec.push(mut cc_args, "-Wno-unused-variable")
+  vec.push(mut cc_args, "-pthread")
+  vec.push(mut cc_args, clone(&c_path))
+  vec.push(mut cc_args, "-o")
+  vec.push(mut cc_args, clone(&bin_path))
+
+  let mut compiler = "cc"
+  case os.env_get("CC") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        compiler = v
+      }
+    }
+    None -> {}
+  }
+
+  let cc_res = case os.exec_capture(&compiler, vec.as_slice(&cc_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed running `{compiler}` for `{tag}`: {e}")
+      return ""
+    }
+  }
+  assert(
+    cc_res.status == 0,
+    "cc failed for `{tag}` (status {cc_res.status}):\n{cc_res.stderr}",
+  )
+
+  let mut args_slice: Vec(String) = vec.new()
+  for a in run_args {
+    vec.push(mut args_slice, clone(a))
+  }
+  let run_res = case os.exec_capture(&bin_path, vec.as_slice(&args_slice)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "failed running `{bin_path}` for `{tag}`: {e}")
+      return ""
+    }
+  }
+  assert(
+    run_res.status == 0,
+    "binary `{tag}` exited {run_res.status}:\n{run_res.stderr}",
+  )
+  clone(&run_res.stdout)
+}
+
+test "codegen core language features checked and release" {
+  let src = "
+type Expr {{
+  Num(val: Int)
+  Add(left: Box(Expr), right: Box(Expr))
+}}
+
+fn eval(e: &Expr) -> Int {{
+  case e {{
+    Num(v) -> v
+    Add(l, r) -> eval(l) + eval(r)
+  }}
+}}
+
+fn classify(n: Int) -> Int {{
+  case n {{
+    0 | 1 -> 10
+    2..=5 -> 20
+    6..<10 -> 30
+    _ -> 40
+  }}
+}}
+
+fn safe_div(a: Int, b: Int) -> Result(Int, String) {{
+  if b == 0 {{ Err(\"div0\") }} else {{ Ok(a / b) }}
+}}
+
+fn use_try(a: Int, b: Int) -> Result(Int, String) {{
+  let q = safe_div(a, b)?
+  Ok(q + 5)
+}}
+
+fn apply_owned(cb: Fn(Int) -> Int, x: Int) -> Int {{
+  let mut f = cb
+  f(x)
+}}
+
+fn apply_stack(x: Int, f: fn(Int) -> Int) -> Int {{
+  f(x)
+}}
+
+fn main() -> Nil {{
+  let tree = Add(box.new(Num(10)), box.new(Add(box.new(Num(20)), box.new(Num(12)))))
+  let sum = eval(&tree)
+  let c = classify(1) + classify(4) + classify(8) + classify(99)
+  let r1 = use_try(20, 4)
+  let r2 = use_try(20, 0)
+  let mut k = 10
+  let inc_res = apply_stack(5, fn(x: Int) -> Int {{
+    k += x
+    k
+  }})
+  let mult = 3
+  let owned_fn = Fn(x: Int) -> Int {{ x * mult }}
+  let owned_res = apply_owned(owned_fn, 7)
+
+  let mut xs: Vec(Int) = vec.new()
+  for i in 0..<5 {{
+    vec.push(mut xs, i * 2)
+  }}
+  let mut vec_sum = 0
+  for i in 0..<vec.len(&xs) {{
+    vec_sum += xs[i]
+  }}
+
+  let mut mp: Map(String, Int) = map.new()
+  map.set(mut mp, \"alpha\", 11)
+  map.set(mut mp, \"beta\", 22)
+  let mv = option.unwrap_or(map.get_clone(&mp, \"alpha\"), 0)
+
+  let mut pl: Pool(String) = pool.new()
+  let h = pool.insert(mut pl, \"slot\")
+  let pv = option.unwrap_or(pool.get_clone(&pl, h), \"none\")
+
+  let mut ar = arena.new()
+  let aref = arena.alloc(mut ar, 99)
+  let av = arena.get(&ar, aref)
+
+  let ch: Chan(Int) = chan.unbounded()
+  let mu = mutex.new(100)
+  let par = thread.scope {{
+    let t = spawn {{
+      let _ = chan.send(&ch, 33)
+      mutex.with(&mu, fn(v: mut Int) -> Nil {{ v += 7 }})
+      42
+    }}
+    let got = option.unwrap_or(chan.recv(&ch), 0)
+    let j = thread.join(t)
+    got + j + mutex.get(&mu)
+  }}
+
+  let dr1 = debug(&r1)
+  let dr2 = debug(&r2)
+  let dpv = debug(&pv)
+  let s = \"sum={{sum}} c={{c}} inc={{inc_res}} own={{owned_res}} vs={{vec_sum}} mv={{mv}} av={{av}} par={{par}} pv={{dpv}} r1={{dr1}} r2={{dr2}}\"
+  io.println(&s)
+}}
+"
+  let c_checked = compile_source_to_c_mode(src, BmChecked)
+  let out_checked = cc_and_run("core_chk", &c_checked, &vec.new())
+  let expected = "sum=42 c=100 inc=15 own=21 vs=20 mv=11 av=Some(99) par=182 pv=\"slot\" r1=Ok(10) r2=Err(\"div0\")\n"
+  assert_eq(str.as_view(&out_checked), expected)
+
+  let c_rel = compile_source_to_c_mode(src, BmRelease)
+  let out_rel = cc_and_run("core_rel", &c_rel, &vec.new())
+  assert_eq(str.as_view(&out_rel), expected)
+}
+
+test "codegen test runner binary output" {
+  let src = "
+test \"first passes\" {{
+  assert_eq(2 + 3, 5)
+}}
+
+test \"second passes\" {{
+  let xs = [1, 2, 3]
+  assert_eq(xs[1], 2)
+}}
+"
+  let c_tests = compile_tests_source_to_c(src)
+  let out = cc_and_run("test_runner", &c_tests, &vec.new())
+  assert(str.contains(&out, "2 passed, 0 failed"), "unexpected test output:\n{out}")
+}
+
+test "codegen compiles and runs real examples" {
+  let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
+
+  let hello_c = compile_path_to_c_test(&path.join(&base, "examples/hello.elph"))
+  let hello_out = cc_and_run("ex_hello", &hello_c, &vec.new())
+  assert(str.contains(&hello_out, "Hello, Elephant!"), "unexpected hello output:\n{hello_out}")
+
+  let tree_c = compile_path_to_c_test(&path.join(&base, "examples/adt_tree.elph"))
+  let tree_out = cc_and_run("ex_tree", &tree_c, &vec.new())
+  assert(str.contains(&tree_out, "borrowed_sum=33"), "unexpected tree output:\n{tree_out}")
+
+  let calc_c = compile_path_to_c_test(&path.join(&base, "examples/calc.elph"))
+  let calc_out = cc_and_run("ex_calc", &calc_c, &vec.new())
+  assert(str.contains(&calc_out, "(1 + 2) * 3 = 9"), "unexpected calc output:\n{calc_out}")
+
+  let ckw_c = compile_path_to_c_test(&path.join(&base, "examples/ckw"))
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let sample_c = path.join(&td, "el_ckw_in_{pid}.c")
+  defer {
+    let _ = fs.remove(&sample_c)
+  }
+  case fs.write_file(&sample_c, "int main(void) {{ if (1) return 0; return 1; }}\n") {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write sample_c failed: {e}")
+  }
+  let mut ckw_args: Vec(String) = vec.new()
+  vec.push(mut ckw_args, clone(&sample_c))
+  let ckw_out = cc_and_run("ex_ckw", &ckw_c, &ckw_args)
+  assert(str.contains(&ckw_out, "return"), "unexpected ckw output:\n{ckw_out}")
+}

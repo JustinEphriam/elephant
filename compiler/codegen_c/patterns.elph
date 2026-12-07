@@ -1,0 +1,434 @@
+import "../ast"
+import "../types"
+import "../borrowcheck"
+import "../mono"
+
+pub fn emit_case(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  scrutinee: &borrowcheck.CheckedExpr,
+  scrutinee_borrowed: Bool,
+  arms: &Vec(borrowcheck.CheckedCaseArm),
+  res_ty: &types.Type,
+  drop_flags: &Map(Int, Nil),
+  ret_sink: StrView,
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mut place_drops: Vec(TempDrop) = vec.new()
+  let mut temp_scrut_drop: Option(TempDrop) = None
+  let temp_mark = vec.len(&g.active_temps)
+  let scrut_expr = if scrutinee_borrowed {
+    let mut diverged = False
+    case emit_place_ptr(
+      mut g,
+      prog,
+      scrutinee,
+      False,
+      drop_flags,
+      ret_sink,
+      mut buf,
+      depth,
+      mut place_drops,
+      mut diverged,
+    ) {
+      Some(ptr) -> ptr
+      None -> {
+        if diverged {
+          truncate_temps(mut g, temp_mark)
+          return "el_nil()"
+        }
+        let val = emit_expr(mut g, prog, scrutinee, drop_flags, ret_sink, mut buf, depth)
+        if borrowcheck.expr_diverges(scrutinee) {
+          truncate_temps(mut g, temp_mark)
+          return "el_nil()"
+        }
+        let tmp = fresh_tmp(mut g)
+        let scty = mono.c_type_name(&scrutinee.ty)
+        indent(mut buf, depth)
+        str.push(mut buf, "{scty} {tmp} = {val};\n")
+        if !types.is_copy(&prog.env, &scrutinee.ty) {
+          temp_scrut_drop = Some(TempDrop(clone(&tmp), clone(&scrutinee.ty)))
+        }
+        "&{tmp}"
+      }
+    }
+  } else {
+    let val = emit_expr(mut g, prog, scrutinee, drop_flags, ret_sink, mut buf, depth)
+    if borrowcheck.expr_diverges(scrutinee) {
+      return "el_nil()"
+    }
+    let tmp = fresh_tmp(mut g)
+    let scty = mono.c_type_name(&scrutinee.ty)
+    indent(mut buf, depth)
+    str.push(mut buf, "{scty} {tmp} = {val};\n")
+    tmp
+  }
+
+  case &temp_scrut_drop {
+    Some(td) -> vec.push(mut g.active_temps, clone(td))
+    None -> {}
+  }
+
+  let res = fresh_tmp(mut g)
+  let rcty = mono.c_type_name(res_ty)
+  indent(mut buf, depth)
+  str.push(mut buf, "{rcty} {res} = {{0}};\n")
+
+  let n_arms = vec.len(arms)
+  let last_idx = n_arms - 1
+  for idx in 0..<n_arms {
+    indent(mut buf, depth)
+    if idx == 0 && n_arms == 1 {
+      str.push(mut buf, "{{\n")
+    } else if idx == 0 {
+      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, scrutinee_borrowed)
+      str.push(mut buf, "if ({cond}) {{\n")
+    } else if idx == last_idx {
+      str.push(mut buf, "else {{\n")
+    } else {
+      let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, scrutinee_borrowed)
+      str.push(mut buf, "else if ({cond}) {{\n")
+    }
+
+    emit_pattern_binds(
+      prog,
+      &arms[idx].pattern,
+      &scrut_expr,
+      scrutinee_borrowed,
+      drop_flags,
+      mut buf,
+      depth + 1,
+    )
+    let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
+    if !borrowcheck.expr_diverges(&arms[idx].body) {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "{res} = {body_val};\n")
+      emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+    }
+
+    indent(mut buf, depth)
+    str.push(mut buf, "}}\n")
+  }
+  truncate_temps(mut g, temp_mark)
+
+  case &temp_scrut_drop {
+    Some(td) -> {
+      let d = c_drop_stmt(prog, &td.ty, "&{td.name}")
+      if str.len(&d) > 0 {
+        indent(mut buf, depth)
+        str.push(mut buf, "{d};\n")
+      }
+    }
+    None -> {}
+  }
+  emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+  res
+}
+
+fn type_is_multi_variant(prog: &mono.MonoProgram, type_name: &String) -> Bool {
+  case map.get_clone(&prog.env.types, type_name) {
+    Some(sig) -> vec.len(&sig.variants) > 1
+    None -> False
+  }
+}
+
+fn pattern_cond(
+  prog: &mono.MonoProgram,
+  pat: &borrowcheck.CheckedPattern,
+  val_expr: StrView,
+  is_ptr: Bool,
+) -> String {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(_) | borrowcheck.CpkVar(_, _, _) | borrowcheck.CpkNil -> "true"
+    borrowcheck.CpkInt(v) -> {
+      let lhs = if is_ptr { "(*({val_expr}))" } else { "{val_expr}" }
+      let lit = emit_int_literal(v, &pat.ty)
+      "({lhs} == {lit})"
+    }
+    borrowcheck.CpkIntRange(start, end, inclusive) -> {
+      let lhs = if is_ptr { "(*({val_expr}))" } else { "{val_expr}" }
+      let tb = case types.int_range(&pat.ty) {
+        Some(b) -> b
+        None -> types.IntBounds(ast.signed_neg(9223372036854775808u64), ast.signed_pos(9223372036854775807u64))
+      }
+      let mut parts: Vec(String) = vec.new()
+      if types.signed_cmp(start, tb.lo) > 0 {
+        let slit = emit_int_literal(start, &pat.ty)
+        vec.push(mut parts, "({lhs} >= {slit})")
+      }
+      if !inclusive || types.signed_cmp(end, tb.hi) < 0 {
+        let op = if inclusive { "<=" } else { "<" }
+        let elit = emit_int_literal(end, &pat.ty)
+        vec.push(mut parts, "({lhs} {op} {elit})")
+      }
+      if vec.is_empty(&parts) {
+        "true"
+      } else {
+        let joined = str.join(&parts, " && ")
+        "({joined})"
+      }
+    }
+    borrowcheck.CpkBool(v) -> {
+      let lhs = if is_ptr { "(*({val_expr}))" } else { "{val_expr}" }
+      let bs = if v { "true" } else { "false" }
+      "({lhs} == {bs})"
+    }
+    borrowcheck.CpkOr(alts) -> {
+      let mut parts: Vec(String) = vec.with_capacity(vec.len(alts))
+      for alt in alts {
+        let c = pattern_cond(prog, alt, val_expr, is_ptr)
+        if str.eq(&c, "true") {
+          return "true"
+        }
+        vec.push(mut parts, c)
+      }
+      let joined = str.join(&parts, " || ")
+      "({joined})"
+    }
+    borrowcheck.CpkConstructor(type_name, _, variant_idx, _, args, _) -> {
+      let multi = type_is_multi_variant(prog, type_name)
+      let mut conds: Vec(String) = vec.new()
+      if multi {
+        if is_ptr {
+          vec.push(mut conds, "(({val_expr})->tag == {variant_idx})")
+        } else {
+          vec.push(mut conds, "(({val_expr}).tag == {variant_idx})")
+        }
+      }
+      let na = vec.len(args)
+      for fi in 0..<na {
+        let fexpr = pattern_field_expr(val_expr, is_ptr, multi, variant_idx, fi)
+        let sub_cond = pattern_cond(prog, &args[fi], &fexpr, is_ptr)
+        if !str.eq(&sub_cond, "true") {
+          vec.push(mut conds, sub_cond)
+        }
+      }
+      if vec.is_empty(&conds) {
+        "true"
+      } else {
+        str.join(&conds, " && ")
+      }
+    }
+  }
+}
+
+fn pattern_needs_binds(prog: &mono.MonoProgram, pat: &borrowcheck.CheckedPattern) -> Bool {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(drop_temp_id) -> {
+      option.is_some(&drop_temp_id) && !types.is_copy(&prog.env, &pat.ty)
+    }
+    borrowcheck.CpkVar(_, _, _) -> True
+    borrowcheck.CpkInt(_) | borrowcheck.CpkIntRange(_, _, _) | borrowcheck.CpkBool(_) | borrowcheck.CpkNil -> False
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      for a in args {
+        if pattern_needs_binds(prog, a) {
+          return True
+        }
+      }
+      False
+    }
+    borrowcheck.CpkOr(alts) -> {
+      for a in alts {
+        if pattern_needs_binds(prog, a) {
+          return True
+        }
+      }
+      False
+    }
+  }
+}
+
+fn collect_pattern_vars(
+  pat: &borrowcheck.CheckedPattern,
+  vars: mut Vec(TempDrop),
+  ids: mut Vec(Int),
+  seen: mut Map(Int, Nil),
+) -> Nil {
+  case &pat.kind {
+    borrowcheck.CpkVar(id, _, _) -> {
+      if !map.has(&seen, &id.id) {
+        map.set(mut seen, id.id, Nil)
+        vec.push(mut ids, id.id)
+        vec.push(mut vars, TempDrop("v_{id.id}", clone(&pat.ty)))
+      }
+    }
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      for a in args {
+        collect_pattern_vars(a, mut vars, mut ids, mut seen)
+      }
+    }
+    borrowcheck.CpkOr(alts) -> {
+      if vec.len(alts) > 0 {
+        collect_pattern_vars(&alts[0], mut vars, mut ids, mut seen)
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn emit_pattern_binds(
+  prog: &mono.MonoProgram,
+  pat: &borrowcheck.CheckedPattern,
+  val_expr: StrView,
+  is_ptr: Bool,
+  drop_flags: &Map(Int, Nil),
+  buf: mut String,
+  depth: Int,
+) -> Nil {
+  emit_pattern_binds_inner(prog, pat, val_expr, is_ptr, drop_flags, mut buf, depth, False)
+}
+
+fn emit_pattern_binds_inner(
+  prog: &mono.MonoProgram,
+  pat: &borrowcheck.CheckedPattern,
+  val_expr: StrView,
+  is_ptr: Bool,
+  drop_flags: &Map(Int, Nil),
+  buf: mut String,
+  depth: Int,
+  assign_only: Bool,
+) -> Nil {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(drop_temp_id) -> {
+      case drop_temp_id {
+        Some(tid) -> {
+          if !types.is_copy(&prog.env, &pat.ty) {
+            let wname = "__w_{tid.id}"
+            let cty = mono.c_type_name(&pat.ty)
+            indent(mut buf, depth)
+            str.push(mut buf, "{cty} {wname} = {val_expr};\n")
+            let d = c_drop_stmt(prog, &pat.ty, "&{wname}")
+            if str.len(&d) > 0 {
+              indent(mut buf, depth)
+              str.push(mut buf, "{d};\n")
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    borrowcheck.CpkVar(id, _, _) -> {
+      let cty = mono.c_type_name(&pat.ty)
+      let is_cp = types.is_copy(&prog.env, &pat.ty)
+      indent(mut buf, depth)
+      if assign_only {
+        if is_ptr && is_cp {
+          str.push(mut buf, "v_{id.id} = *({val_expr});\n")
+        } else {
+          str.push(mut buf, "v_{id.id} = {val_expr};\n")
+        }
+      } else if is_ptr {
+        if is_cp {
+          str.push(mut buf, "{cty} v_{id.id} = *({val_expr});\n")
+        } else {
+          str.push(mut buf, "const {cty}* v_{id.id} = {val_expr};\n")
+        }
+      } else {
+        str.push(mut buf, "{cty} v_{id.id} = {val_expr};\n")
+        if map.has(drop_flags, &id.id) {
+          indent(mut buf, depth)
+          str.push(mut buf, "bool v_{id.id}__moved = false;\n")
+        }
+      }
+    }
+    borrowcheck.CpkOr(alts) -> {
+      let mut any_binds = False
+      for a in alts {
+        if pattern_needs_binds(prog, a) {
+          any_binds = True
+          break
+        }
+      }
+      if !any_binds {
+        return Nil
+      }
+      if !assign_only {
+        let mut vars: Vec(TempDrop) = vec.new()
+        let mut ids: Vec(Int) = vec.new()
+        let mut seen: Map(Int, Nil) = map.new()
+        if vec.len(alts) > 0 {
+          collect_pattern_vars(&alts[0], mut vars, mut ids, mut seen)
+        }
+        let nv = vec.len(&vars)
+        for vi in 0..<nv {
+          let cty = mono.c_type_name(&vars[vi].ty)
+          let vid = ids[vi]
+          indent(mut buf, depth)
+          if is_ptr && !types.is_copy(&prog.env, &vars[vi].ty) {
+            str.push(mut buf, "const {cty}* v_{vid} = NULL;\n")
+          } else {
+            str.push(mut buf, "{cty} v_{vid} = {{0}};\n")
+            if !is_ptr && map.has(drop_flags, &vid) {
+              indent(mut buf, depth)
+              str.push(mut buf, "bool v_{vid}__moved = false;\n")
+            }
+          }
+        }
+      }
+      let na = vec.len(alts)
+      for i in 0..<na {
+        indent(mut buf, depth)
+        if i == 0 {
+          let cond = pattern_cond(prog, &alts[i], val_expr, is_ptr)
+          str.push(mut buf, "if ({cond}) {{\n")
+        } else if i == na - 1 {
+          str.push(mut buf, "else {{\n")
+        } else {
+          let cond = pattern_cond(prog, &alts[i], val_expr, is_ptr)
+          str.push(mut buf, "else if ({cond}) {{\n")
+        }
+        emit_pattern_binds_inner(
+          prog,
+          &alts[i],
+          val_expr,
+          is_ptr,
+          drop_flags,
+          mut buf,
+          depth + 1,
+          True,
+        )
+        indent(mut buf, depth)
+        str.push(mut buf, "}}\n")
+      }
+    }
+    borrowcheck.CpkConstructor(type_name, _, variant_idx, _, args, _) -> {
+      let multi = type_is_multi_variant(prog, type_name)
+      let na = vec.len(args)
+      for fi in 0..<na {
+        let fexpr = pattern_field_expr(val_expr, is_ptr, multi, variant_idx, fi)
+        emit_pattern_binds_inner(
+          prog,
+          &args[fi],
+          &fexpr,
+          is_ptr,
+          drop_flags,
+          mut buf,
+          depth,
+          assign_only,
+        )
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn pattern_field_expr(
+  val_expr: StrView,
+  is_ptr: Bool,
+  multi_variant: Bool,
+  variant_idx: Int,
+  field_idx: Int,
+) -> String {
+  if is_ptr {
+    if multi_variant {
+      "(&(({val_expr})->data.v{variant_idx}.f{field_idx}))"
+    } else {
+      "(&(({val_expr})->f{field_idx}))"
+    }
+  } else if multi_variant {
+    "(({val_expr}).data.v{variant_idx}.f{field_idx})"
+  } else {
+    "(({val_expr}).f{field_idx})"
+  }
+}

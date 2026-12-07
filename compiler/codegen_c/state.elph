@@ -1,0 +1,264 @@
+import "../span"
+import "../ast"
+import "../pkg"
+import "../types"
+import "../mono"
+
+const RUNTIME_H = embed_str("../../runtime/elephant_rt.h")
+
+pub type BuildMode {
+  BmChecked
+  BmRelease
+}
+
+pub type SourceUnitLines {
+  SourceUnitLines(filename: String, base_offset: Int, line_starts: Vec(Int))
+}
+
+pub type SourceLineMap {
+  SourceLineMap(units: Vec(SourceUnitLines))
+}
+
+pub type TempDrop {
+  TempDrop(name: String, ty: types.Type)
+}
+
+pub type LastLine {
+  LastLine(file: String, line: Int)
+}
+
+pub type IntRange {
+  IntRange(lo: ast.SignedInt, hi: ast.SignedInt)
+}
+
+pub type Codegen {
+  Codegen(
+    out: String,
+    tmp_counter: Int,
+    value_type_set: Map(types.Type, Nil),
+    active_temps: Vec(TempDrop),
+    source_map: SourceLineMap,
+    last_line: Option(LastLine),
+    mode: BuildMode,
+    proven_ranges: Map(Int, IntRange),
+    proven_len_bounds: Map(Int, types.VarId),
+    str_blobs: Vec(String),
+    str_blob_map: Map(String, Int),
+  )
+}
+
+pub fn source_line_map_new(raw_units: &Vec(pkg.SourceUnit)) -> SourceLineMap {
+  let mut units: Vec(SourceUnitLines) = vec.with_capacity(vec.len(raw_units))
+  for u in raw_units {
+    let mut line_starts: Vec(Int) = vec.new()
+    vec.push(mut line_starts, 0)
+    let slen = str.len(&u.source)
+    for idx in 0..<slen {
+      if u.source[idx] == 10 {
+        vec.push(mut line_starts, idx + 1)
+      }
+    }
+    vec.push(mut units, SourceUnitLines(clone(&u.filename), u.base_offset, line_starts))
+  }
+  SourceLineMap(units)
+}
+
+pub fn source_line_map_lookup(sm: &SourceLineMap, offset: Int) -> Option(LastLine) {
+  let n = vec.len(&sm.units)
+  let mut found_idx = -1
+  let mut i = n
+  while i > 0 {
+    i -= 1
+    if sm.units[i].base_offset <= offset {
+      found_idx = i
+      break
+    }
+  }
+  if found_idx < 0 {
+    return None
+  }
+  let local = if offset > sm.units[found_idx].base_offset {
+    offset - sm.units[found_idx].base_offset
+  } else {
+    0
+  }
+  let mut lo = 0
+  let mut hi = vec.len(&sm.units[found_idx].line_starts)
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if sm.units[found_idx].line_starts[mid] <= local {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  let line = if lo > 1 { lo } else { 1 }
+  Some(LastLine(clone(&sm.units[found_idx].filename), line))
+}
+
+pub fn codegen_new(
+  prog: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+  mode: BuildMode,
+) -> Codegen {
+  let mut vset: Map(types.Type, Nil) = map.new()
+  for ty in &prog.value_types {
+    map.set(mut vset, clone(ty), Nil)
+  }
+  Codegen(
+    str.with_capacity(65536),
+    0,
+    vset,
+    vec.new(),
+    source_line_map_new(units),
+    None,
+    mode,
+    map.new(),
+    map.new(),
+    vec.new(),
+    map.new(),
+  )
+}
+
+pub fn emit_line_directive(g: mut Codegen, sp: span.Span, buf: mut String) -> Nil {
+  case source_line_map_lookup(&g.source_map, sp.start) {
+    Some(LastLine(file, line)) -> {
+      case &g.last_line {
+        Some(LastLine(lf, ll)) -> {
+          if str.eq(lf, &file) && ll == line {
+            return Nil
+          }
+        }
+        None -> {}
+      }
+      let clit = c_string_literal(&file)
+      str.push(mut buf, "#line ")
+      str.push_int(mut buf, line)
+      str.push_byte(mut buf, 32)
+      str.push(mut buf, &clit)
+      str.push_byte(mut buf, 10)
+      g.last_line = Some(LastLine(file, line))
+    }
+    None -> {}
+  }
+}
+
+pub fn fresh_tmp(g: mut Codegen) -> String {
+  let id = g.tmp_counter
+  g.tmp_counter += 1
+  "__t{id}"
+}
+
+pub fn intern_str_blob(g: mut Codegen, s: StrView) -> String {
+  let owned = str.to_string(s)
+  case map.get_clone(&g.str_blob_map, &owned) {
+    Some(id) -> "el_str_blob_{id}"
+    None -> {
+      let id = vec.len(&g.str_blobs)
+      map.set(mut g.str_blob_map, clone(&owned), id)
+      vec.push(mut g.str_blobs, owned)
+      "el_str_blob_{id}"
+    }
+  }
+}
+
+pub fn emit_str_blobs(g: &Codegen, out: mut String) -> Nil {
+  let n = vec.len(&g.str_blobs)
+  for id in 0..<n {
+    let blen = str.len(&g.str_blobs[id])
+    str.push(mut out, "static const unsigned char el_str_blob_")
+    str.push_int(mut out, id)
+    str.push_byte(mut out, 91)
+    str.push_int(mut out, blen + 1)
+    str.push(mut out, "] = {{\n")
+    let mut i = 0
+    while i < blen {
+      str.push(mut out, "    ")
+      let end = if i + 24 < blen { i + 24 } else { blen }
+      while i < end {
+        str.push_int(mut out, g.str_blobs[id][i])
+        str.push_byte(mut out, 44)
+        i += 1
+      }
+      str.push_byte(mut out, 10)
+    }
+    str.push(mut out, "    0\n}};\n")
+  }
+}
+
+pub fn has_option(g: &Codegen, inner: &types.Type) -> Bool {
+  let mut args: Vec(types.Type) = vec.with_capacity(1)
+  vec.push(mut args, clone(inner))
+  map.has(&g.value_type_set, &types.TyAdt("Option", args))
+}
+
+pub fn has_result(g: &Codegen, ok: &types.Type, err: &types.Type) -> Bool {
+  let mut args: Vec(types.Type) = vec.with_capacity(2)
+  vec.push(mut args, clone(ok))
+  vec.push(mut args, clone(err))
+  map.has(&g.value_type_set, &types.TyAdt("Result", args))
+}
+
+pub fn has_vec(g: &Codegen, inner: &types.Type) -> Bool {
+  map.has(&g.value_type_set, &types.TyVec(box.new(clone(inner))))
+}
+
+pub fn indent(buf: mut String, depth: Int) -> Nil {
+  str.push_repeat(mut buf, 32, depth * 4)
+}
+
+pub fn push_ln(buf: mut String, line: StrView) -> Nil {
+  str.push(mut buf, line)
+  str.push_byte(mut buf, 10)
+}
+
+fn hex_nibble(n: Int) -> Int {
+  if n < 10 { 48 + n } else { 97 + (n - 10) }
+}
+
+pub fn c_string_literal(s: StrView) -> String {
+  let n = str.len(s)
+  let mut out = str.with_capacity(n + 2)
+  str.push_byte(mut out, 34)
+  for i in 0..<n {
+    let b = s[i]
+    if b == 34 {
+      str.push(mut out, "\\\"")
+    } else if b == 92 {
+      str.push(mut out, "\\\\")
+    } else if b == 10 {
+      str.push(mut out, "\\n")
+    } else if b == 13 {
+      str.push(mut out, "\\r")
+    } else if b == 9 {
+      str.push(mut out, "\\t")
+    } else if b >= 32 && b <= 126 {
+      str.push_byte(mut out, b)
+    } else {
+      str.push(mut out, "\\x")
+      str.push_byte(mut out, hex_nibble(b / 16))
+      str.push_byte(mut out, hex_nibble(b % 16))
+    }
+  }
+  str.push_byte(mut out, 34)
+  out
+}
+
+pub fn str_has_zero_byte(s: StrView) -> Bool {
+  let n = str.len(s)
+  for i in 0..<n {
+    if s[i] == 0 {
+      return True
+    }
+  }
+  False
+}
+
+pub fn format_float_lit(v: Float) -> String {
+  let s = float.to_string(v)
+  if !str.contains(&s, ".") && !str.contains(&s, "e") && !str.contains(&s, "E") {
+    "{s}.0"
+  } else {
+    s
+  }
+}

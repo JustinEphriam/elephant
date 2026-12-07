@@ -1,0 +1,956 @@
+import "../span"
+import "../ast"
+import "../types"
+import "../borrowcheck"
+import "../mono"
+
+fn map_c_name(k: &types.Type, v: &types.Type) -> String {
+  mono.c_type_name(&types.TyMap(box.new(clone(k)), box.new(clone(v))))
+}
+
+fn pool_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyPool(box.new(clone(elem))))
+}
+
+fn aref_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyArenaRef(box.new(clone(elem))))
+}
+
+fn aslice_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyArenaSlice(box.new(clone(elem))))
+}
+
+fn mutex_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyMutex(box.new(clone(elem))))
+}
+
+fn chan_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyChan(box.new(clone(elem))))
+}
+
+fn thread_c_name(elem: &types.Type) -> String {
+  mono.c_type_name(&types.TyThread(box.new(clone(elem))))
+}
+
+pub fn emit_builtin_b(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  kind: types.BuiltinFn,
+  type_args: &Vec(types.Type),
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  ret_ty: &types.Type,
+  call_span: span.Span,
+  buf: mut String,
+  depth: Int,
+) -> String {
+  case kind {
+    types.BfResultOk -> {
+      emit_result_ok(mut g, prog, &type_args[0], &type_args[1], c_args, mut buf, depth)
+    }
+    types.BfResultErr -> {
+      emit_result_err(mut g, prog, &type_args[0], &type_args[1], c_args, mut buf, depth)
+    }
+    types.BfResultMap -> {
+      emit_result_map(mut g, &type_args[0], &type_args[1], &type_args[2], args, c_args, mut buf, depth)
+    }
+    types.BfResultMapErr -> {
+      emit_result_map_err(
+        mut g,
+        &type_args[0],
+        &type_args[1],
+        &type_args[2],
+        args,
+        c_args,
+        mut buf,
+        depth,
+      )
+    }
+    types.BfResultAndThen -> {
+      emit_result_and_then(
+        mut g,
+        &type_args[0],
+        &type_args[1],
+        &type_args[2],
+        args,
+        c_args,
+        mut buf,
+        depth,
+      )
+    }
+    types.BfResultUnwrapOrElse -> {
+      emit_result_unwrap_or_else(mut g, &type_args[0], &type_args[1], args, c_args, mut buf, depth)
+    }
+    types.BfMapNew -> c_call_0("{map_c_name(&type_args[0], &type_args[1])}_new")
+    types.BfMapWithCapacity -> {
+      c_call_1("{map_c_name(&type_args[0], &type_args[1])}_with_capacity", &c_args[0])
+    }
+    types.BfMapSet -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_set", c_args)
+    types.BfMapHas -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_has", c_args)
+    types.BfMapGet -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_get", c_args)
+    types.BfMapGetClone -> {
+      c_call_all("{map_c_name(&type_args[0], &type_args[1])}_get_clone", c_args)
+    }
+    types.BfMapRemove -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_remove", c_args)
+    types.BfMapClear -> c_call_1("{map_c_name(&type_args[0], &type_args[1])}_clear", &c_args[0])
+    types.BfMapLen -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_len", c_args)
+    types.BfMapIsEmpty -> c_call_1("{map_c_name(&type_args[0], &type_args[1])}_is_empty", &c_args[0])
+    types.BfMapKeys -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_keys", c_args)
+    types.BfMapValues -> c_call_all("{map_c_name(&type_args[0], &type_args[1])}_values", c_args)
+    types.BfMapEach -> emit_map_each(mut g, &type_args[0], &type_args[1], c_args, mut buf, depth)
+    types.BfMapUpdate -> {
+      emit_map_update(mut g, prog, &type_args[0], &type_args[1], args, c_args, mut buf, depth)
+    }
+    types.BfPoolNew -> c_call_0("{pool_c_name(&type_args[0])}_new")
+    types.BfPoolWithCapacity -> c_call_1("{pool_c_name(&type_args[0])}_with_capacity", &c_args[0])
+    types.BfPoolInsert -> c_call_all("{pool_c_name(&type_args[0])}_insert", c_args)
+    types.BfPoolRemove -> c_call_all("{pool_c_name(&type_args[0])}_remove", c_args)
+    types.BfPoolContains -> c_call_all("{pool_c_name(&type_args[0])}_contains", c_args)
+    types.BfPoolGet -> c_call_all("{pool_c_name(&type_args[0])}_get", c_args)
+    types.BfPoolGetClone -> c_call_all("{pool_c_name(&type_args[0])}_get_clone", c_args)
+    types.BfPoolSet -> c_call_all("{pool_c_name(&type_args[0])}_set", c_args)
+    types.BfPoolLen -> c_call_1("{pool_c_name(&type_args[0])}_len", &c_args[0])
+    types.BfPoolIsEmpty -> c_call_1("{pool_c_name(&type_args[0])}_is_empty", &c_args[0])
+    types.BfPoolHandles -> c_call_1("{pool_c_name(&type_args[0])}_handles", &c_args[0])
+    types.BfPoolClear -> c_call_1("{pool_c_name(&type_args[0])}_clear", &c_args[0])
+    types.BfArenaNew -> "el_arena_new()"
+    types.BfArenaWithCapacity -> c_call_1("el_arena_with_capacity", &c_args[0])
+    types.BfArenaFixed -> c_call_1("el_arena_fixed", &c_args[0])
+    types.BfArenaAlloc -> c_call_all("{aref_c_name(&type_args[0])}_alloc", c_args)
+    types.BfArenaTryAlloc -> c_call_all("{aref_c_name(&type_args[0])}_try_alloc", c_args)
+    types.BfArenaGet -> c_call_all("{aref_c_name(&type_args[0])}_get", c_args)
+    types.BfArenaGetClone -> c_call_all("{aref_c_name(&type_args[0])}_get_clone", c_args)
+    types.BfArenaSet -> c_call_all("{aref_c_name(&type_args[0])}_set", c_args)
+    types.BfArenaContains -> c_call_all("{aref_c_name(&type_args[0])}_contains", c_args)
+    types.BfArenaAllocSlice -> c_call_all("{aslice_c_name(&type_args[0])}_alloc_slice", c_args)
+    types.BfArenaTryAllocSlice -> {
+      c_call_all("{aslice_c_name(&type_args[0])}_try_alloc_slice", c_args)
+    }
+    types.BfArenaAllocRepeat -> c_call_all("{aslice_c_name(&type_args[0])}_alloc_repeat", c_args)
+    types.BfArenaTryAllocRepeat -> {
+      c_call_all("{aslice_c_name(&type_args[0])}_try_alloc_repeat", c_args)
+    }
+    types.BfArenaSlice -> c_call_all("{aslice_c_name(&type_args[0])}_view", c_args)
+    types.BfArenaSliceLen -> c_call_all("{aslice_c_name(&type_args[0])}_len", c_args)
+    types.BfArenaSliceGet -> c_call_all("{aslice_c_name(&type_args[0])}_get", c_args)
+    types.BfArenaSliceGetClone -> c_call_all("{aslice_c_name(&type_args[0])}_get_clone", c_args)
+    types.BfArenaSliceSet -> c_call_all("{aslice_c_name(&type_args[0])}_set", c_args)
+    types.BfArenaAllocStr -> c_call_2("el_arena_alloc_str", &c_args[0], &c_args[1])
+    types.BfArenaTryAllocStr -> emit_arena_try_alloc_str(mut g, c_args, mut buf, depth)
+    types.BfArenaConcatStr -> {
+      c_call_3("el_arena_concat_str", &c_args[0], &c_args[1], &c_args[2])
+    }
+    types.BfArenaStr -> c_call_2("el_arena_str_view", &c_args[0], &c_args[1])
+    types.BfArenaMark -> c_call_1("el_arena_mark", &c_args[0])
+    types.BfArenaRewind -> c_call_2("el_arena_rewind", &c_args[0], &c_args[1])
+    types.BfArenaScope -> emit_arena_scope(mut g, &type_args[0], c_args, mut buf, depth)
+    types.BfArenaReset -> c_call_1("el_arena_reset", &c_args[0])
+    types.BfArenaClear -> c_call_1("el_arena_clear", &c_args[0])
+    types.BfArenaBytesUsed -> c_call_1("el_arena_bytes_used", &c_args[0])
+    types.BfArenaBytesAllocated -> c_call_1("el_arena_bytes_allocated", &c_args[0])
+    types.BfArenaChunkCount -> c_call_1("el_arena_chunk_count", &c_args[0])
+    types.BfMutexNew -> c_call_1("{mutex_c_name(&type_args[0])}_new", &c_args[0])
+    types.BfMutexWith -> emit_mutex_with(mut g, &type_args[0], &type_args[1], c_args, mut buf, depth)
+    types.BfMutexTryWith -> {
+      emit_mutex_try_with(mut g, &type_args[0], &type_args[1], args, c_args, mut buf, depth)
+    }
+    types.BfMutexGet -> c_call_1("{mutex_c_name(&type_args[0])}_get", &c_args[0])
+    types.BfMutexGetClone -> c_call_1("{mutex_c_name(&type_args[0])}_get_clone", &c_args[0])
+    types.BfMutexSet -> c_call_2("{mutex_c_name(&type_args[0])}_set", &c_args[0], &c_args[1])
+    types.BfMutexReplace -> {
+      c_call_2("{mutex_c_name(&type_args[0])}_replace", &c_args[0], &c_args[1])
+    }
+    types.BfThreadJoin -> c_call_1("{thread_c_name(&type_args[0])}_join", &c_args[0])
+    types.BfThreadCpuCount -> "el_thread_cpu_count()"
+    types.BfChanNew -> c_call_1("{chan_c_name(&type_args[0])}_new", &c_args[0])
+    types.BfChanUnbounded -> c_call_0("{chan_c_name(&type_args[0])}_unbounded")
+    types.BfChanSend -> c_call_2("{chan_c_name(&type_args[0])}_send", &c_args[0], &c_args[1])
+    types.BfChanRecv -> c_call_1("{chan_c_name(&type_args[0])}_recv", &c_args[0])
+    types.BfChanClose -> c_call_1("{chan_c_name(&type_args[0])}_close", &c_args[0])
+    types.BfWgNew -> "el_wg_new()"
+    types.BfWgAdd -> c_call_2("el_wg_add", &c_args[0], &c_args[1])
+    types.BfWgDone -> c_call_1("el_wg_done", &c_args[0])
+    types.BfWgWait -> c_call_1("el_wg_wait", &c_args[0])
+    types.BfDebug -> c_debug_expr(&type_args[0], &c_args[0])
+    types.BfEcho -> c_call_1("el_echo_finish", &c_debug_expr(&type_args[0], &c_args[0]))
+    types.BfDisplay -> {
+      if type_args[0] == types.TyString {
+        c_call_1("el_string_clone", &c_args[0])
+      } else if type_args[0] == types.TyStrView {
+        let mut out = "el_str_view_to_string(*("
+        str.push(mut out, &c_args[0])
+        str.push(mut out, "))")
+        out
+      } else {
+        c_debug_expr(&type_args[0], &c_args[0])
+      }
+    }
+    types.BfMemSwap -> emit_mem_swap(mut g, &type_args[0], c_args, mut buf, depth)
+    types.BfMemReplace -> emit_mem_replace(mut g, &type_args[0], c_args, mut buf, depth)
+    types.BfNumCast -> {
+      let cty = mono.c_type_name(&type_args[0])
+      let mut out = "(({cty})("
+      str.push(mut out, &c_args[0])
+      str.push(mut out, "))")
+      out
+    }
+    types.BfBitNot -> {
+      let cty = mono.c_type_name(ret_ty)
+      let mut out = "(({cty})(~("
+      str.push(mut out, &c_args[0])
+      str.push(mut out, ")))")
+      out
+    }
+    types.BfBitAnd -> emit_bit_bin(ret_ty, "&", c_args)
+    types.BfBitOr -> emit_bit_bin(ret_ty, "|", c_args)
+    types.BfBitXor -> emit_bit_bin(ret_ty, "^", c_args)
+    types.BfBitShl | types.BfBitShr -> emit_bit_shift(kind == types.BfBitShl, ret_ty, args, c_args)
+    types.BfAssert -> emit_assert(g, c_args, call_span, mut buf, depth)
+    types.BfAssertEq | types.BfAssertNe -> {
+      emit_assert_eq(mut g, kind == types.BfAssertEq, &type_args[0], c_args, call_span, mut buf, depth)
+    }
+    _ -> "el_nil()"
+  }
+}
+
+fn emit_bit_bin(ret_ty: &types.Type, op: StrView, c_args: &Vec(String)) -> String {
+  let cty = mono.c_type_name(ret_ty)
+  let mut out = "(({cty})(("
+  str.push(mut out, &c_args[0])
+  str.push(mut out, ") {op} (")
+  str.push(mut out, &c_args[1])
+  str.push(mut out, ")))")
+  out
+}
+
+fn emit_bit_shift(
+  is_shl: Bool,
+  ret_ty: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+) -> String {
+  let width = case types.int_bit_width(ret_ty) {
+    Some(w) -> w
+    None -> 64
+  }
+  let mut shift_check = if types.is_unsigned_int(&args[1].expr.ty) {
+    "el_check_shift_u((uint64_t)("
+  } else {
+    "el_check_shift_s((int64_t)("
+  }
+  str.push(mut shift_check, &c_args[1])
+  str.push(mut shift_check, "), {width}ULL)")
+  let cty = mono.c_type_name(ret_ty)
+  if is_shl {
+    let u_cast = if ret_ty == types.TyInt || ret_ty == types.TyU64 {
+      "uint64_t"
+    } else {
+      "uint32_t"
+    }
+    let mut out = "(({cty})((({u_cast})("
+    str.push(mut out, &c_args[0])
+    str.push(mut out, ")) << ({shift_check})))")
+    out
+  } else {
+    let mut out = "(({cty})(("
+    str.push(mut out, &c_args[0])
+    str.push(mut out, ") >> ({shift_check})))")
+    out
+  }
+}
+
+fn emit_result_ok(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  t0: &types.Type,
+  t1: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let res_name = res_c_name(t0, t1)
+  let opt_name = opt_c_name(t0)
+  let rv = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_name} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 0) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {rv}.data.v0.f0 }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  if !types.is_copy(&prog.env, t1) {
+    let de = c_drop_stmt(prog, t1, "&{rv}.data.v1.f0")
+    if str.len(&de) > 0 {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "{de};\n")
+    }
+  }
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_result_err(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  t0: &types.Type,
+  t1: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let res_name = res_c_name(t0, t1)
+  let opt_name = opt_c_name(t1)
+  let rv = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_name} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 1) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {rv}.data.v1.f0 }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  if !types.is_copy(&prog.env, t0) {
+    let dok = c_drop_stmt(prog, t0, "&{rv}.data.v0.f0")
+    if str.len(&dok) > 0 {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "{dok};\n")
+    }
+  }
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_result_map(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  t2: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let rv = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  let r = fresh_tmp(mut g)
+  let res_in = res_c_name(t0, t1)
+  let res_out = res_c_name(t2, t1)
+  let bname = mono.c_type_name(t2)
+  let fname = fn1_c_name(ast.ModeOwned, t0, t2)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_in} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_out} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 0) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{bname} {r} = {fp}.call({fp}.env, {rv}.data.v0.f0);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({res_out}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {r} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[1], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({res_out}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {rv}.data.v1.f0 }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_result_map_err(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  t2: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let rv = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  let er = fresh_tmp(mut g)
+  let res_in = res_c_name(t0, t1)
+  let res_out = res_c_name(t0, t2)
+  let e2name = mono.c_type_name(t2)
+  let fname = fn1_c_name(ast.ModeOwned, t1, t2)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_in} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_out} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 0) {{\n")
+  emit_drop_uncalled_closure(&args[1], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({res_out}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {rv}.data.v0.f0 }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{e2name} {er} = {fp}.call({fp}.env, {rv}.data.v1.f0);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({res_out}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {er} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_result_and_then(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  t2: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let rv = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  let res_in = res_c_name(t0, t1)
+  let res_out_ty = adt2_ty("Result", t2, t1)
+  let res_out = mono.c_type_name(&res_out_ty)
+  let fname = fn1_c_name(ast.ModeOwned, t0, &res_out_ty)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_in} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_out} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 0) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = {fp}.call({fp}.env, {rv}.data.v0.f0);\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[1], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = ({res_out}){{ .tag = 1, .data = {{ .v1 = {{ .f0 = {rv}.data.v1.f0 }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_result_unwrap_or_else(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let rv = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  let res_name = res_c_name(t0, t1)
+  let ok_name = mono.c_type_name(t0)
+  let fname = fn1_c_name(ast.ModeOwned, t1, t0)
+  indent(mut buf, depth)
+  str.push(mut buf, "{res_name} {rv} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{ok_name} {out};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({rv}.tag == 0) {{\n")
+  emit_drop_uncalled_closure(&args[1], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = {rv}.data.v0.f0;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{out} = {fp}.call({fp}.env, {rv}.data.v1.f0);\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_map_each(
+  g: mut Codegen,
+  kty: &types.Type,
+  vty: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mname = map_c_name(kty, vty)
+  let fname = fn2_c_name(ast.ModeRef, kty, ast.ModeRef, vty, &types.TyNil)
+  let mp = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let idx = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "const {mname}* {mp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "for (size_t {idx} = 0; {idx} < {mp}->cap; {idx}++) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({mp}->states[{idx}] == 1) {{\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{fp}.call({fp}.env, &{mp}->keys[{idx}], &{mp}->vals[{idx}]);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  "el_nil()"
+}
+
+fn emit_map_update(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  kty: &types.Type,
+  vty: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mname = map_c_name(kty, vty)
+  let ck = mono.c_type_name(kty)
+  let cv = mono.c_type_name(vty)
+  let fname = fn1_c_name(ast.ModeOwned, vty, vty)
+  let mp = fresh_tmp(mut g)
+  let kv = fresh_tmp(mut g)
+  let defv = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let ncap = fresh_tmp(mut g)
+  let mask = fresh_tmp(mut g)
+  let idx = fresh_tmp(mut g)
+  let first_tomb = fresh_tmp(mut g)
+  let found = fresh_tmp(mut g)
+  let oldv = fresh_tmp(mut g)
+  let slot = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{mname}* {mp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{ck} {kv} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{cv} {defv} = ")
+  str.push(mut buf, &c_args[2])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[3])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({mp}->cap == 0 || ({mp}->filled + 1) * 4 >= {mp}->cap * 3) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(
+    mut buf,
+    "size_t {ncap} = {mp}->cap == 0 ? 8 : (({mp}->len + 1) * 4 >= {mp}->cap * 3 ? {mp}->cap * 2 : {mp}->cap);\n",
+  )
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{mname}_rehash({mp}, {ncap});\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "size_t {mask} = {mp}->cap - 1;\n")
+  let he = c_hash_expr(kty, "&{kv}")
+  indent(mut buf, depth)
+  str.push(mut buf, "size_t {idx} = (size_t)({he} & {mask});\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "size_t {first_tomb} = (size_t)-1;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "bool {found} = false;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "while ({mp}->states[{idx}] != 0) {{\n")
+  let eqe = c_eq_expr(kty, "&{mp}->keys[{idx}]", "&{kv}")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({mp}->states[{idx}] == 1 && {eqe}) {{\n")
+  if !types.is_copy(&prog.env, kty) {
+    let dk = c_drop_stmt(prog, kty, "&{kv}")
+    if str.len(&dk) > 0 {
+      indent(mut buf, depth + 2)
+      str.push(mut buf, "{dk};\n")
+    }
+  }
+  if !types.is_copy(&prog.env, vty) {
+    let dd = c_drop_stmt(prog, vty, "&{defv}")
+    if str.len(&dd) > 0 {
+      indent(mut buf, depth + 2)
+      str.push(mut buf, "{dd};\n")
+    }
+  }
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{cv} {oldv} = {mp}->vals[{idx}];\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{mp}->vals[{idx}] = {fp}.call({fp}.env, {oldv});\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{found} = true;\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "break;\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({mp}->states[{idx}] == 2 && {first_tomb} == (size_t)-1) {first_tomb} = {idx};\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{idx} = ({idx} + 1) & {mask};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if (!{found}) {{\n")
+  emit_drop_uncalled_closure(&args[3], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "size_t {slot} = {first_tomb} != (size_t)-1 ? {first_tomb} : {idx};\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({mp}->states[{slot}] == 0) {mp}->filled++;\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{mp}->states[{slot}] = 1;\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{mp}->keys[{slot}] = {kv};\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{mp}->vals[{slot}] = {defv};\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{mp}->len++;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  "el_nil()"
+}
+
+fn emit_arena_try_alloc_str(
+  g: mut Codegen,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let opt_name = opt_c_name(&types.TyArenaStr)
+  let ap = fresh_tmp(mut g)
+  let sv = fresh_tmp(mut g)
+  let raw = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "ElArena* {ap} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "ElStrView {sv} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "ElArenaStr {raw};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {res};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if (el_arena_try_alloc_str_raw({ap}, {sv}, &{raw})) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {raw} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  res
+}
+
+fn emit_arena_scope(
+  g: mut Codegen,
+  ret: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let fname = fn1_c_name(ast.ModeMut, &types.TyArena, ret)
+  let rname = mono.c_type_name(ret)
+  let ap = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let mk = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "ElArena* {ap} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "ElArenaMark {mk} = el_arena_mark({ap});\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{rname} {res} = {fp}.call({fp}.env, {ap});\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "el_arena_rewind({ap}, {mk});\n")
+  res
+}
+
+fn emit_mutex_with(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mname = mutex_c_name(t0)
+  let fname = fn1_c_name(ast.ModeMut, t0, t1)
+  let rname = mono.c_type_name(t1)
+  let mp = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "const {mname}* {mp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "pthread_mutex_lock(&{mp}->inner->mu);\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{rname} {res} = {fp}.call({fp}.env, &{mp}->inner->value);\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "pthread_mutex_unlock(&{mp}->inner->mu);\n")
+  res
+}
+
+fn emit_mutex_try_with(
+  g: mut Codegen,
+  t0: &types.Type,
+  t1: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mname = mutex_c_name(t0)
+  let fname = fn1_c_name(ast.ModeMut, t0, t1)
+  let rname = mono.c_type_name(t1)
+  let opt_name = opt_c_name(t1)
+  let mp = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "const {mname}* {mp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {res};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if (pthread_mutex_trylock(&{mp}->inner->mu) == 0) {{\n")
+  let inner_res = fresh_tmp(mut g)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{rname} {inner_res} = {fp}.call({fp}.env, &{mp}->inner->value);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "pthread_mutex_unlock(&{mp}->inner->mu);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {inner_res} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[1], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  res
+}
+
+fn emit_mem_swap(
+  g: mut Codegen,
+  t0: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let cty = mono.c_type_name(t0)
+  let p0 = fresh_tmp(mut g)
+  let p1 = fresh_tmp(mut g)
+  let sw = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty}* {p0} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty}* {p1} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty} {sw} = *{p0};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "*{p0} = *{p1};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "*{p1} = {sw};\n")
+  "el_nil()"
+}
+
+fn emit_mem_replace(
+  g: mut Codegen,
+  t0: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let cty = mono.c_type_name(t0)
+  let p0 = fresh_tmp(mut g)
+  let old = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty}* {p0} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty} {old} = *{p0};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "*{p0} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  old
+}
+
+fn lookup_call_site(g: &Codegen, call_span: span.Span) -> LastLine {
+  case source_line_map_lookup(&g.source_map, call_span.start) {
+    Some(ll) -> ll
+    None -> LastLine("<unknown>", 0)
+  }
+}
+
+fn emit_assert(
+  g: &Codegen,
+  c_args: &Vec(String),
+  call_span: span.Span,
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let loc = lookup_call_site(g, call_span)
+  let file_lit = c_string_literal(&loc.file)
+  indent(mut buf, depth)
+  str.push(mut buf, "if (!(")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ")) el_assert_fail({file_lit}, (int64_t){loc.line}, ")
+  if vec.len(c_args) == 2 {
+    str.push(mut buf, &c_args[1])
+  } else {
+    str.push(mut buf, "((ElStrView){{ .data = NULL, .len = 0 }})")
+  }
+  str.push(mut buf, ");\n")
+  "el_nil()"
+}
+
+fn emit_assert_eq(
+  g: mut Codegen,
+  expect_eq: Bool,
+  eq_ty: &types.Type,
+  c_args: &Vec(String),
+  call_span: span.Span,
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let loc = lookup_call_site(g, call_span)
+  let file_lit = c_string_literal(&loc.file)
+  let exp_s = if expect_eq { "true" } else { "false" }
+  if eq_ty == types.TyStrView {
+    let al = fresh_tmp(mut g)
+    let ar = fresh_tmp(mut g)
+    indent(mut buf, depth)
+    str.push(mut buf, "ElStrView {al} = ")
+    str.push(mut buf, &c_args[0])
+    str.push(mut buf, ";\n")
+    indent(mut buf, depth)
+    str.push(mut buf, "ElStrView {ar} = ")
+    str.push(mut buf, &c_args[1])
+    str.push(mut buf, ";\n")
+    let cond = if expect_eq {
+      "!el_str_view_eq({al}, {ar})"
+    } else {
+      "el_str_view_eq({al}, {ar})"
+    }
+    indent(mut buf, depth)
+    str.push(mut buf, "if ({cond}) {{\n")
+    let dl = fresh_tmp(mut g)
+    let dr = fresh_tmp(mut g)
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "ElString {dl} = el_str_view_debug(&{al});\n")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "ElString {dr} = el_str_view_debug(&{ar});\n")
+    indent(mut buf, depth + 1)
+    str.push(
+      mut buf,
+      "el_assert_eq_fail({file_lit}, (int64_t){loc.line}, {exp_s}, el_str_as_view(&{dl}), el_str_as_view(&{dr}));\n",
+    )
+    indent(mut buf, depth)
+    str.push(mut buf, "}}\n")
+  } else {
+    let cty = mono.c_type_name(eq_ty)
+    let al = fresh_tmp(mut g)
+    let ar = fresh_tmp(mut g)
+    indent(mut buf, depth)
+    str.push(mut buf, "const {cty}* {al} = ")
+    str.push(mut buf, &c_args[0])
+    str.push(mut buf, ";\n")
+    indent(mut buf, depth)
+    str.push(mut buf, "const {cty}* {ar} = ")
+    str.push(mut buf, &c_args[1])
+    str.push(mut buf, ";\n")
+    let eq_expr = c_eq_expr(eq_ty, &al, &ar)
+    let cond = if expect_eq { "!({eq_expr})" } else { eq_expr }
+    indent(mut buf, depth)
+    str.push(mut buf, "if ({cond}) {{\n")
+    let dl = fresh_tmp(mut g)
+    let dr = fresh_tmp(mut g)
+    let dg_l = c_debug_expr(eq_ty, &al)
+    let dg_r = c_debug_expr(eq_ty, &ar)
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "ElString {dl} = {dg_l};\n")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "ElString {dr} = {dg_r};\n")
+    indent(mut buf, depth + 1)
+    str.push(
+      mut buf,
+      "el_assert_eq_fail({file_lit}, (int64_t){loc.line}, {exp_s}, el_str_as_view(&{dl}), el_str_as_view(&{dr}));\n",
+    )
+    indent(mut buf, depth)
+    str.push(mut buf, "}}\n")
+  }
+  "el_nil()"
+}

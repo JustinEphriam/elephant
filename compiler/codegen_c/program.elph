@@ -1,0 +1,250 @@
+import "../pkg"
+import "../types"
+import "../mono"
+
+pub fn generate_c(prog: &mono.MonoProgram) -> String {
+  generate_c_with_options(prog, &vec.new(), BmChecked)
+}
+
+pub fn generate_c_with_sources(
+  prog: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+) -> String {
+  generate_c_with_options(prog, units, BmChecked)
+}
+
+pub fn generate_c_with_options(
+  prog: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+  mode: BuildMode,
+) -> String {
+  let mut g = codegen_new(prog, units, mode)
+  emit_program(mut g, prog)
+  let Codegen(out, _, _, _, _, _, _, _, _, _, _) = g
+  out
+}
+
+fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
+  str.push(mut g.out, RUNTIME_H)
+  str.push_byte(mut g.out, 10)
+
+  for ty in &prog.value_types {
+    let cname = mono.c_type_name(ty)
+    str.push(mut g.out, "typedef struct {cname} {cname};\n")
+    case ty {
+      types.TyChan(_) | types.TyMutex(_) -> {
+        str.push(mut g.out, "typedef struct {cname}_Inner {cname}_Inner;\n")
+      }
+      types.TyThread(_) -> {
+        str.push(mut g.out, "typedef struct {cname}_State {cname}_State;\n")
+      }
+      _ -> {}
+    }
+  }
+  for inner in &prog.box_types {
+    let m = mono.mangle_type(inner)
+    let iname = mono.c_type_name(inner)
+    str.push(mut g.out, "typedef {iname}* El_Box__{m};\n")
+  }
+  str.push_byte(mut g.out, 10)
+
+  for ty in &prog.value_types {
+    emit_type_def(mut g, prog, ty)
+  }
+  for ty in &prog.value_types {
+    let cname = mono.c_type_name(ty)
+    case ty {
+      types.TyChan(inner) -> emit_chan_inner_def(mut g, inner, &cname)
+      types.TyMutex(inner) -> emit_mutex_inner_def(mut g, inner, &cname)
+      types.TyThread(inner) -> emit_thread_state_def(mut g, inner, &cname)
+      _ -> {}
+    }
+  }
+  for sp in &prog.spawns {
+    emit_spawn_arg_def(mut g, sp)
+  }
+  for cl in &prog.closures {
+    emit_closure_env_def(mut g, cl)
+  }
+  for oc in &prog.owned_closures {
+    emit_owned_closure_env_def(mut g, oc)
+  }
+  str.push_byte(mut g.out, 10)
+
+  for ty in &prog.value_types {
+    let cname = mono.c_type_name(ty)
+    str.push(mut g.out, "static inline void {cname}_drop({cname}* p);\n")
+    str.push(mut g.out, "static inline {cname} {cname}_clone(const {cname}* p);\n")
+    if types.is_eq_type(&prog.env, ty) {
+      str.push(mut g.out, "static inline bool {cname}_eq(const {cname}* a, const {cname}* b);\n")
+    }
+    if types.is_hashable_type(&prog.env, ty) {
+      str.push(mut g.out, "static inline uint64_t {cname}_hash(const {cname}* p);\n")
+    }
+    str.push(mut g.out, "static inline void {cname}_debug_into(ElString* out, const {cname}* p);\n")
+    str.push(mut g.out, "static inline ElString {cname}_debug(const {cname}* p);\n")
+    case ty {
+      types.TyVec(inner) -> emit_vec_decls(mut g, inner, &cname)
+      types.TySlice(inner) -> emit_slice_decls(mut g, inner, &cname)
+      types.TyArray(inner, len) -> emit_array_decls(mut g, inner, len, &cname)
+      types.TyMap(k, v) -> emit_map_decls(mut g, k, v, &cname)
+      types.TyPool(inner) -> emit_pool_decls(mut g, inner, &cname)
+      types.TyArenaRef(inner) -> emit_arena_ref_decls(mut g, prog, inner, &cname)
+      types.TyArenaSlice(inner) -> emit_arena_slice_decls(mut g, prog, inner, &cname)
+      types.TyChan(inner) -> emit_chan_decls(mut g, inner, &cname)
+      types.TyMutex(inner) -> emit_mutex_decls(mut g, prog, inner, &cname)
+      types.TyThread(inner) -> emit_thread_decls(mut g, inner, &cname)
+      _ -> {}
+    }
+  }
+  for inner in &prog.box_types {
+    let m = mono.mangle_type(inner)
+    let bname = "El_Box__{m}"
+    let iname = mono.c_type_name(inner)
+    let box_ty = types.TyBox(box.new(clone(inner)))
+    str.push(mut g.out, "static inline void {bname}_drop({bname}* p);\n")
+    str.push(mut g.out, "static inline {bname} {bname}_clone(const {bname}* p);\n")
+    if types.is_eq_type(&prog.env, &box_ty) {
+      str.push(mut g.out, "static inline bool {bname}_eq(const {bname}* a, const {bname}* b);\n")
+    }
+    if types.is_hashable_type(&prog.env, &box_ty) {
+      str.push(mut g.out, "static inline uint64_t {bname}_hash(const {bname}* p);\n")
+    }
+    str.push(mut g.out, "static inline void {bname}_debug_into(ElString* out, const {bname}* p);\n")
+    str.push(mut g.out, "static inline ElString {bname}_debug(const {bname}* p);\n")
+    str.push(mut g.out, "static inline {bname} {bname}_new({iname} val);\n")
+    str.push(mut g.out, "static inline {iname} {bname}_unbox({bname} b);\n")
+  }
+  for f in &prog.functions {
+    let sig = fn_signature(f)
+    str.push(mut g.out, "{sig};\n")
+  }
+  for sp in &prog.spawns {
+    str.push(mut g.out, "static void* {sp.c_name}_entry(void* raw);\n")
+  }
+  for cl in &prog.closures {
+    let csig = closure_fn_signature(cl)
+    str.push(mut g.out, "{csig};\n")
+    let mut has_move = False
+    for c in &cl.captures {
+      if c.capture_mode == types.ClCapMove {
+        has_move = True
+        break
+      }
+    }
+    if has_move {
+      str.push(mut g.out, "static inline void {cl.c_name}_drop_uncalled(void* __raw_env);\n")
+    }
+  }
+  for oc in &prog.owned_closures {
+    let ocsig = owned_closure_fn_signature(oc)
+    str.push(mut g.out, "{ocsig};\n")
+    if !vec.is_empty(&oc.captures) {
+      str.push(mut g.out, "static void {oc.c_name}_drop_env(void* __raw_env);\n")
+      if oc.clonable {
+        str.push(mut g.out, "static void* {oc.c_name}_clone_env(const void* __raw_env);\n")
+      }
+    }
+  }
+  str.push_byte(mut g.out, 10)
+
+  for ty in &prog.value_types {
+    emit_type_drop_and_clone(mut g, prog, ty)
+    case ty {
+      types.TyVec(inner) -> emit_vec_impls(mut g, prog, inner)
+      types.TySlice(inner) -> emit_slice_impls(mut g, prog, inner, &mono.c_type_name(ty))
+      types.TyArray(inner, len) -> emit_array_impls(mut g, prog, inner, len, &mono.c_type_name(ty))
+      types.TyMap(k, v) -> emit_map_impls(mut g, prog, k, v)
+      types.TyPool(inner) -> emit_pool_impls(mut g, prog, inner)
+      types.TyArenaRef(inner) -> emit_arena_ref_impls(mut g, prog, inner)
+      types.TyArenaSlice(inner) -> emit_arena_slice_impls(mut g, prog, inner)
+      types.TyChan(inner) -> emit_chan_impls(mut g, prog, inner)
+      types.TyMutex(inner) -> emit_mutex_impls(mut g, prog, inner)
+      types.TyThread(inner) -> emit_thread_impls(mut g, inner)
+      _ -> {}
+    }
+  }
+  for inner in &prog.box_types {
+    emit_box_impls(mut g, prog, inner)
+  }
+  for ty in &prog.value_types {
+    if types.is_eq_type(&prog.env, ty) {
+      emit_type_eq(mut g, prog, ty)
+    }
+    if types.is_hashable_type(&prog.env, ty) {
+      emit_type_hash(mut g, prog, ty)
+    }
+  }
+  for inner in &prog.box_types {
+    let box_ty = types.TyBox(box.new(clone(inner)))
+    if types.is_eq_type(&prog.env, &box_ty) {
+      emit_box_eq(mut g, inner)
+    }
+    if types.is_hashable_type(&prog.env, &box_ty) {
+      emit_box_hash(mut g, inner)
+    }
+  }
+  for ty in &prog.value_types {
+    emit_type_debug(mut g, prog, ty)
+  }
+  for inner in &prog.box_types {
+    emit_box_debug(mut g, inner)
+  }
+  emit_stdlib_wrappers(mut g, prog)
+  for cl in &prog.closures {
+    emit_closure_drop_uncalled(mut g, prog, cl)
+  }
+
+  let mut header_out = mem.replace(mut g.out, str.with_capacity(32768))
+
+  for sp in &prog.spawns {
+    emit_spawn_fn(mut g, prog, sp)
+  }
+  for cl in &prog.closures {
+    emit_closure_fn(mut g, prog, cl)
+  }
+  for oc in &prog.owned_closures {
+    emit_owned_closure_drop_env(mut g, prog, oc)
+    emit_owned_closure_clone_env(mut g, prog, oc)
+    emit_owned_closure_fn(mut g, prog, oc)
+  }
+  for f in &prog.functions {
+    emit_fn(mut g, prog, f)
+  }
+
+  if !vec.is_empty(&g.str_blobs) {
+    emit_str_blobs(&g, mut header_out)
+    str.push_byte(mut header_out, 10)
+  }
+  str.push(mut header_out, &g.out)
+  g.out = header_out
+
+  if prog.test_mode {
+    emit_test_main(mut g, prog)
+  } else {
+    str.push(
+      mut g.out,
+      "int main(int argc, char** argv) {{\n    el_argc = argc;\n    el_argv = argv;\n    el_fn_main();\n    return 0;\n}}\n",
+    )
+  }
+}
+
+fn emit_test_main(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
+  if vec.is_empty(&prog.tests) {
+    str.push(
+      mut g.out,
+      "int main(int argc, char** argv) {{\n    el_argc = argc;\n    el_argv = argv;\n    const char* filter = NULL;\n    for (int i = 1; i + 1 < argc; i++) {{\n        if (strcmp(argv[i], \"--filter\") == 0) {{\n            filter = argv[i + 1];\n            i++;\n        }}\n    }}\n    (void)filter;\n    printf(\"running 0 tests\\n\\nTest result: 0 passed, 0 failed\\n\");\n    return 0;\n}}\n",
+    )
+    return Nil
+  }
+  str.push(mut g.out, "typedef struct {{\n    const char* name;\n    ElNil (*run)(void);\n}} ElTestEntry;\n\n")
+  str.push(mut g.out, "int main(int argc, char** argv) {{\n    el_argc = argc;\n    el_argv = argv;\n    const char* filter = NULL;\n    for (int i = 1; i + 1 < argc; i++) {{\n        if (strcmp(argv[i], \"--filter\") == 0) {{\n            filter = argv[i + 1];\n            i++;\n        }}\n    }}\n    ElTestEntry tests[] = {{\n")
+  for t in &prog.tests {
+    let tname = c_string_literal(&t.name)
+    str.push(mut g.out, "        {{ {tname}, {t.c_name} }},\n")
+  }
+  str.push(
+    mut g.out,
+    "    }};\n    size_t total = sizeof(tests) / sizeof(tests[0]);\n    size_t matched = 0;\n    for (size_t i = 0; i < total; i++) {{\n        if (!filter || strstr(tests[i].name, filter) != NULL) matched++;\n    }}\n    size_t filtered = total - matched;\n    printf(\"running %zu test%s\\n\", matched, matched == 1 ? \"\" : \"s\");\n    size_t passed = 0;\n    size_t failed = 0;\n    for (size_t i = 0; i < total; i++) {{\n        if (filter && strstr(tests[i].name, filter) == NULL) continue;\n        fflush(stdout);\n        fflush(stderr);\n        pid_t pid = fork();\n        if (pid < 0) {{\n            fprintf(stderr, \"failed to fork for test %s: %s\\n\", tests[i].name, strerror(errno));\n            failed++;\n            continue;\n        }}\n        if (pid == 0) {{\n            (void)tests[i].run();\n            exit(0);\n        }}\n        int status = 0;\n        if (waitpid(pid, &status, 0) < 0) {{\n            printf(\"  FAIL  %s (waitpid error)\\n\", tests[i].name);\n            failed++;\n        }} else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {{\n            printf(\"  PASS  %s\\n\", tests[i].name);\n            passed++;\n        }} else if (WIFEXITED(status)) {{\n            printf(\"  FAIL  %s (exit %d)\\n\", tests[i].name, WEXITSTATUS(status));\n            failed++;\n        }} else if (WIFSIGNALED(status)) {{\n            printf(\"  FAIL  %s (signal %d)\\n\", tests[i].name, WTERMSIG(status));\n            failed++;\n        }} else {{\n            printf(\"  FAIL  %s\\n\", tests[i].name);\n            failed++;\n        }}\n    }}\n    if (filtered > 0) {{\n        printf(\"\\nTest result: %zu passed, %zu failed, %zu filtered\\n\", passed, failed, filtered);\n    }} else {{\n        printf(\"\\nTest result: %zu passed, %zu failed\\n\", passed, failed);\n    }}\n    return failed == 0 ? 0 : 1;\n}}\n",
+  )
+}
