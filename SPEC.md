@@ -195,7 +195,7 @@ Within a single call expression:
 ### 4.3 Second-Class Closures
 Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(a: &Int) -> Int { ... }`) are permitted strictly as function-call arguments where a `fn(...) -> ...` parameter type is expected:
 - Reusable closures (e.g., `vec.sort_by` or user-defined higher-order functions) capture outer locals by borrow (`&` when read-only, `mut` when mutated or re-borrowed as `mut`) into a stack-allocated environment frame with zero heap allocation and no `'a` lifetimes.
-- At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`, `option.map`, `option.and_then`, `option.or_else`, `option.unwrap_or_else`, `option.ok_or_else`, `result.map`, `result.map_err`, `result.and_then`, `result.unwrap_or_else`, `map.update`) additionally permit moving owned outer Move variables directly into the closure body (with automatic `drop_uncalled` cleanup when a closure is not invoked, e.g., contended `mutex.try_with`, `option.map` on `None`, or `map.update` on a missing key).
+- At-most-once scoped closures (`mutex.with`, `mutex.try_with`, `arena.scope`, `option.map`, `option.and_then`, `option.or_else`, `option.unwrap_or_else`, `option.ok_or_else`, `result.map`, `result.map_err`, `result.and_then`, `result.unwrap_or_else`, `map.update`, `map.with`, `map.with_mut`) additionally permit moving owned outer Move variables directly into the closure body (with automatic `drop_uncalled` cleanup when a closure is not invoked, e.g., contended `mutex.try_with`, `option.map` on `None`, or `map.update` / `map.with` / `map.with_mut` on a missing key).
 - Closures cannot be bound with `let`, returned from functions or closures, stored in types or containers, captured in `spawn`, or alias a `mut`-borrowed or moved outer variable with another argument in the same call.
 
 ### 4.4 Escaping Owned Closures (`Fn`)
@@ -349,6 +349,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `map.values(m: &Map(k, v)) -> Vec(v)` *(requires `v` to be `Clone`)*
   - `map.each(m: &Map(k, v), f: fn(&k, &v) -> Nil) -> Nil`
   - `map.update(m: mut Map(k, v), key: k, default: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `default` if absent, otherwise updates existing value via `f` without double hashing)*
+  - `map.with(m: &Map(k, v), key: &k, f: fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
+  - `map.with_mut(m: mut Map(k, v), key: &k, f: fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
   - `pool.with_capacity(cap: Int) -> Pool(a)`

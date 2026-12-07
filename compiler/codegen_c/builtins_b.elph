@@ -101,6 +101,12 @@ pub fn emit_builtin_b(
     types.BfMapUpdate -> {
       emit_map_update(mut g, prog, &type_args[0], &type_args[1], args, c_args, mut buf, depth)
     }
+    types.BfMapWith -> {
+      emit_map_with(mut g, &type_args[0], &type_args[1], &type_args[2], False, args, c_args, mut buf, depth)
+    }
+    types.BfMapWithMut -> {
+      emit_map_with(mut g, &type_args[0], &type_args[1], &type_args[2], True, args, c_args, mut buf, depth)
+    }
     types.BfPoolNew -> c_call_0("{pool_c_name(&type_args[0])}_new")
     types.BfPoolWithCapacity -> c_call_1("{pool_c_name(&type_args[0])}_with_capacity", &c_args[0])
     types.BfPoolInsert -> c_call_all("{pool_c_name(&type_args[0])}_insert", c_args)
@@ -718,6 +724,59 @@ fn emit_arena_scope(
   str.push(mut buf, "{rname} {res} = {fp}.call({fp}.env, {ap});\n")
   indent(mut buf, depth)
   str.push(mut buf, "el_arena_rewind({ap}, {mk});\n")
+  res
+}
+
+fn emit_map_with(
+  g: mut Codegen,
+  kty: &types.Type,
+  vty: &types.Type,
+  rty: &types.Type,
+  is_mut: Bool,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let mname = map_c_name(kty, vty)
+  let cv = mono.c_type_name(vty)
+  let pmode = if is_mut { ast.ModeMut } else { ast.ModeRef }
+  let fname = fn1_c_name(pmode, vty, rty)
+  let rname = mono.c_type_name(rty)
+  let opt_name = opt_c_name(rty)
+  let vp = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  if is_mut {
+    str.push(mut buf, "{cv}* {vp} = {mname}_try_get_ptr_mut(")
+  } else {
+    str.push(mut buf, "const {cv}* {vp} = {mname}_try_get_ptr(")
+  }
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ", ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ");\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[2])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {res};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({vp} != NULL) {{\n")
+  let inner_res = fresh_tmp(mut g)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{rname} {inner_res} = {fp}.call({fp}.env, {vp});\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {inner_res} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[2], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
   res
 }
 
