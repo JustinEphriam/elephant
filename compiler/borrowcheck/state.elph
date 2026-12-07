@@ -1,0 +1,968 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type OwnershipState {
+  OsOwned
+  OsMoved(span: span.Span)
+  OsMaybeMoved(span: span.Span)
+  OsSharedBorrow
+  OsMutBorrow
+}
+
+pub type UnreassignedPath {
+  UnreassignedPath(msg: String, span: span.Span)
+}
+
+pub type VarState {
+  VarState(
+    name: String,
+    ty: types.Type,
+    mutable: Bool,
+    is_copy: Bool,
+    state: OwnershipState,
+    unreassigned_path: Option(UnreassignedPath),
+    decl_span: span.Span,
+    case_freeze_spans: Vec(span.Span),
+    for_freeze_spans: Vec(span.Span),
+    scope_freeze_spans: Vec(span.Span),
+    defer_pin_spans: Vec(span.Span),
+    view_freeze_spans: Vec(span.Span),
+    decl_depth: Int,
+  )
+}
+
+pub type ScopeEntry {
+  SeVar(id: types.VarId)
+  SeOwnedVecSlice(
+    iter_id: types.VarId,
+    idx_id: types.VarId,
+    vec_ty: types.Type,
+    elem_ty: types.Type,
+  )
+  SeDefer(expr: CheckedExpr, drop_result: Bool, pinned_vars: Vec(types.VarId))
+}
+
+pub type MovedRecord {
+  MovedRecord(id: types.VarId, span: span.Span)
+}
+
+pub type LoopFrame {
+  LoopFrame(
+    outer: Map(Int, Nil),
+    header_span: span.Span,
+    allow_moves: Bool,
+    moved: Vec(MovedRecord),
+    break_moved: Vec(MovedRecord),
+  )
+}
+
+pub type ViewSource {
+  ViewSource(id: types.VarId, path: Vec(Int), name: String)
+}
+
+pub type BranchPostState {
+  BranchPostState(vars: Option(Map(Int, VarState)), label: String, span: span.Span)
+}
+
+pub type BorrowChecker {
+  BorrowChecker(
+    vars: Map(Int, VarState),
+    scopes: Vec(Vec(ScopeEntry)),
+    drop_flag_vars: Map(Int, Nil),
+    loop_outer_cutoff: Option(Map(Int, Nil)),
+    defer_outer_cutoff: Option(Map(Int, Nil)),
+    defer_span: Option(span.Span),
+    loop_scope_depths: Vec(Int),
+    loop_frames: Vec(LoopFrame),
+    view_sources: Map(Int, Vec(ViewSource)),
+    current_depth: Int,
+    next_synth_id: Int,
+  )
+}
+
+pub fn bc_new(next_synth_id: Int) -> BorrowChecker {
+  BorrowChecker(
+    map.new(),
+    vec.new(),
+    map.new(),
+    None,
+    None,
+    None,
+    vec.new(),
+    vec.new(),
+    map.new(),
+    0,
+    next_synth_id,
+  )
+}
+
+pub fn fresh_synth_id(bc: mut BorrowChecker) -> types.VarId {
+  let id = types.VarId(bc.next_synth_id)
+  bc.next_synth_id += 1
+  id
+}
+
+pub fn push_loop_frame(
+  bc: mut BorrowChecker,
+  outer: Map(Int, Nil),
+  header_span: span.Span,
+  allow_moves: Bool,
+) -> Nil {
+  vec.push(
+    mut bc.loop_frames,
+    LoopFrame(outer, header_span, allow_moves, vec.new(), vec.new()),
+  )
+}
+
+pub fn reassignment_error(
+  bc: &BorrowChecker,
+  id: types.VarId,
+  moved_at: span.Span,
+  sp: span.Span,
+  what: StrView,
+) -> span.Diagnostic {
+  case map.get_clone(&bc.vars, &id.id) {
+    Some(vs) -> {
+      let mut diag = span.diag_new(
+        "`{vs.name}` is moved inside a loop but not reassigned before {what}; assign a new value to `{vs.name}` on every path or borrow it instead",
+        sp,
+      )
+      diag = span.diag_with_note(diag, "value moved here", moved_at)
+      case &vs.unreassigned_path {
+        Some(UnreassignedPath(path_msg, path_span)) -> {
+          diag = span.diag_with_note(diag, path_msg, path_span)
+        }
+        None -> {}
+      }
+      diag
+    }
+    None -> span.diag_new("variable moved inside a loop", sp)
+  }
+}
+
+pub fn finish_loop_frame(
+  bc: mut BorrowChecker,
+  body_diverges: Bool,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  case vec.pop(mut bc.loop_frames) {
+    Some(frame) -> {
+      if !body_diverges {
+        for mr in &frame.moved {
+          case map.get_clone(&bc.vars, &mr.id.id) {
+            Some(vs) -> {
+              let is_owned = case &vs.state {
+                OsOwned -> True
+                _ -> False
+              }
+              if !is_owned {
+                return Err(reassignment_error(bc, mr.id, mr.span, sp, "the end of the loop body"))
+              }
+            }
+            None -> {}
+          }
+        }
+      }
+      for mr in &frame.moved {
+        if map.has(&bc.vars, &mr.id.id) {
+          bc.vars[mr.id.id].state = OsOwned
+          bc.vars[mr.id.id].unreassigned_path = None
+        }
+      }
+      for bmr in &frame.break_moved {
+        if map.has(&bc.vars, &bmr.id.id) {
+          bc.vars[bmr.id.id].state = OsMaybeMoved(bmr.span)
+          bc.vars[bmr.id.id].unreassigned_path = None
+        }
+        map.set(mut bc.drop_flag_vars, bmr.id.id, Nil)
+      }
+      Ok(Nil)
+    }
+    None -> Ok(Nil)
+  }
+}
+
+pub fn note_loop_break(bc: mut BorrowChecker) -> Nil {
+  let n = vec.len(&bc.loop_frames)
+  if n == 0 {
+    return Nil
+  }
+  let mut found: Vec(MovedRecord) = vec.new()
+  for mr in &bc.loop_frames[n - 1].moved {
+    case map.get_clone(&bc.vars, &mr.id.id) {
+      Some(vs) -> {
+        let is_moved = case &vs.state {
+          OsMoved(_) | OsMaybeMoved(_) -> True
+          _ -> False
+        }
+        if is_moved {
+          vec.push(mut found, clone(mr))
+        }
+      }
+      None -> {}
+    }
+  }
+  for f in found {
+    let mut exists = False
+    for bm in &bc.loop_frames[n - 1].break_moved {
+      if bm.id == f.id {
+        exists = True
+        break
+      }
+    }
+    if !exists {
+      vec.push(mut bc.loop_frames[n - 1].break_moved, f)
+    }
+  }
+}
+
+pub fn verify_loop_continue(bc: &BorrowChecker, sp: span.Span) -> Result(Nil, span.Diagnostic) {
+  let n = vec.len(&bc.loop_frames)
+  if n == 0 {
+    return Ok(Nil)
+  }
+  for mr in &bc.loop_frames[n - 1].moved {
+    case map.get_clone(&bc.vars, &mr.id.id) {
+      Some(vs) -> {
+        let is_owned = case &vs.state {
+          OsOwned -> True
+          _ -> False
+        }
+        if !is_owned {
+          return Err(reassignment_error(bc, mr.id, mr.span, sp, "`continue`"))
+        }
+      }
+      None -> {}
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn push_scope(bc: mut BorrowChecker) -> Nil {
+  vec.push(mut bc.scopes, vec.new())
+}
+
+pub fn entry_to_drop(bc: &BorrowChecker, entry: &ScopeEntry) -> Option(DropTarget) {
+  case entry {
+    SeVar(id) -> {
+      case map.get_clone(&bc.vars, &id.id) {
+        Some(vs) -> {
+          let needs_drop = case &vs.state {
+            OsOwned | OsMaybeMoved(_) -> True
+            _ -> False
+          }
+          if !vs.is_copy && needs_drop {
+            Some(DropTarget(id, clone(&vs.ty), DkVar))
+          } else {
+            None
+          }
+        }
+        None -> None
+      }
+    }
+    SeOwnedVecSlice(iter_id, idx_id, vec_ty, elem_ty) -> {
+      Some(DropTarget(
+        iter_id,
+        clone(vec_ty),
+        DkOwnedVecSlice(idx_id, clone(elem_ty)),
+      ))
+    }
+    SeDefer(expr, drop_result, _) -> {
+      Some(DropTarget(
+        types.VarId(4294967295),
+        types.TyNil,
+        DkDefer(box.new(clone(expr)), drop_result),
+      ))
+    }
+  }
+}
+
+pub fn unpin_scope(bc: mut BorrowChecker, entries: &Vec(ScopeEntry)) -> Nil {
+  for entry in entries {
+    case entry {
+      SeDefer(_, _, pinned_vars) -> {
+        for id in pinned_vars {
+          if map.has(&bc.vars, &id.id) {
+            let _ = vec.pop(mut bc.vars[id.id].defer_pin_spans)
+          }
+        }
+      }
+      _ -> {}
+    }
+  }
+}
+
+pub fn discard_diverged_scope(bc: mut BorrowChecker) -> Nil {
+  case vec.pop(mut bc.scopes) {
+    Some(entries) -> unpin_scope(mut bc, &entries)
+    None -> {}
+  }
+}
+
+pub fn pop_scope_drops(bc: mut BorrowChecker) -> Vec(DropTarget) {
+  let entries = case vec.pop(mut bc.scopes) {
+    Some(e) -> e
+    None -> vec.new()
+  }
+  unpin_scope(mut bc, &entries)
+  let mut drops: Vec(DropTarget) = vec.new()
+  let n = vec.len(&entries)
+  let mut i = n
+  while i > 0 {
+    i -= 1
+    case entry_to_drop(bc, &entries[i]) {
+      Some(d) -> vec.push(mut drops, d)
+      None -> {}
+    }
+  }
+  drops
+}
+
+pub fn live_drops_from_depth(bc: &BorrowChecker, depth: Int) -> Vec(DropTarget) {
+  let mut drops: Vec(DropTarget) = vec.new()
+  let n = vec.len(&bc.scopes)
+  let mut si = n
+  while si > depth {
+    si -= 1
+    let m = vec.len(&bc.scopes[si])
+    let mut ei = m
+    while ei > 0 {
+      ei -= 1
+      case entry_to_drop(bc, &bc.scopes[si][ei]) {
+        Some(d) -> vec.push(mut drops, d)
+        None -> {}
+      }
+    }
+  }
+  drops
+}
+
+pub fn all_live_drops(bc: &BorrowChecker) -> Vec(DropTarget) {
+  live_drops_from_depth(bc, 0)
+}
+
+pub fn loop_live_drops(bc: mut BorrowChecker) -> Vec(DropTarget) {
+  let n = vec.len(&bc.loop_scope_depths)
+  let depth = if n > 0 { bc.loop_scope_depths[n - 1] } else { 0 }
+  let drops = live_drops_from_depth(bc, depth)
+  for d in &drops {
+    case &d.kind {
+      DkVar -> {
+        case map.get_clone(&bc.vars, &d.id.id) {
+          Some(vs) -> {
+            case &vs.state {
+              OsMaybeMoved(_) -> map.set(mut bc.drop_flag_vars, d.id.id, Nil)
+              _ -> {}
+            }
+          }
+          None -> {}
+        }
+      }
+      _ -> {}
+    }
+  }
+  drops
+}
+
+pub fn add_var(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  id: types.VarId,
+  name: String,
+  ty: types.Type,
+  mutable: Bool,
+  mode: ast.ParamMode,
+  decl_span: span.Span,
+) -> Nil {
+  let is_copy = types.is_copy(env, &ty)
+  let st = case mode {
+    ast.ModeOwned -> OsOwned
+    ast.ModeRef -> OsSharedBorrow
+    ast.ModeMut -> OsMutBorrow
+  }
+  map.set(
+    mut bc.vars,
+    id.id,
+    VarState(
+      name,
+      ty,
+      mutable,
+      is_copy,
+      st,
+      None,
+      decl_span,
+      vec.new(),
+      vec.new(),
+      vec.new(),
+      vec.new(),
+      vec.new(),
+      bc.current_depth,
+    ),
+  )
+  let n = vec.len(&bc.scopes)
+  if n > 0 {
+    vec.push(mut bc.scopes[n - 1], SeVar(id))
+  }
+}
+
+pub fn check_not_frozen(
+  vs: &VarState,
+  verb: StrView,
+  suffix: StrView,
+  sp: span.Span,
+  help: StrView,
+) -> Result(Nil, span.Diagnostic) {
+  let cn = vec.len(&vs.case_freeze_spans)
+  if cn > 0 {
+    let fsp = vs.case_freeze_spans[cn - 1]
+    let mut d = span.diag_new(
+      "cannot {verb} `{vs.name}`{suffix} while it is borrowed by `case &{vs.name}`",
+      sp,
+    )
+    d = span.diag_with_note(d, "borrowed by `case` scrutinee here", fsp)
+    return Err(span.diag_with_help(d, help))
+  }
+  let fn_len = vec.len(&vs.for_freeze_spans)
+  if fn_len > 0 {
+    let fsp = vs.for_freeze_spans[fn_len - 1]
+    let mut d = span.diag_new(
+      "cannot {verb} `{vs.name}`{suffix} while it is borrowed by a `for` loop",
+      sp,
+    )
+    d = span.diag_with_note(d, "borrowed by `for` loop here", fsp)
+    return Err(span.diag_with_help(d, help))
+  }
+  let sn = vec.len(&vs.scope_freeze_spans)
+  if sn > 0 {
+    let fsp = vs.scope_freeze_spans[sn - 1]
+    let mut d = span.diag_new(
+      "cannot {verb} `{vs.name}`{suffix} while it is frozen by an enclosing `thread.scope`",
+      sp,
+    )
+    d = span.diag_with_note(d, "frozen by `thread.scope` here", fsp)
+    return Err(span.diag_with_help(d, help))
+  }
+  let vn = vec.len(&vs.view_freeze_spans)
+  if vn > 0 {
+    let fsp = vs.view_freeze_spans[vn - 1]
+    let mut d = span.diag_new(
+      "cannot {verb} `{vs.name}`{suffix} while it is borrowed by a view",
+      sp,
+    )
+    d = span.diag_with_note(d, "view borrows variable here", fsp)
+    return Err(span.diag_with_help(d, help))
+  }
+  Ok(Nil)
+}
+
+pub fn ensure_var_usable(
+  bc: &BorrowChecker,
+  id: types.VarId,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  case map.get_clone(&bc.vars, &id.id) {
+    Some(vs) -> {
+      case &vs.state {
+        OsMoved(move_span) -> {
+          let mut d = span.diag_new("use of moved value `{vs.name}`", sp)
+          d = span.diag_with_note(d, "value moved here", move_span)
+          d = span.diag_with_note(d, "`{vs.name}` declared here", vs.decl_span)
+          Err(span.diag_with_help(
+            d,
+            "borrow `{vs.name}` with `&{vs.name}` instead of moving it, or call `clone(&{vs.name})` first",
+          ))
+        }
+        OsMaybeMoved(move_span) -> {
+          let mut d = span.diag_new("use of partially moved value `{vs.name}`", sp)
+          d = span.diag_with_note(d, "value may have been moved here", move_span)
+          d = span.diag_with_note(d, "`{vs.name}` declared here", vs.decl_span)
+          Err(span.diag_with_help(
+            d,
+            "reassign `{vs.name}` on every branch or borrow with `&{vs.name}`",
+          ))
+        }
+        _ -> Ok(Nil)
+      }
+    }
+    None -> Ok(Nil)
+  }
+}
+
+pub fn move_var(bc: mut BorrowChecker, id: types.VarId, sp: span.Span) -> Result(Bool, span.Diagnostic) {
+  ensure_var_usable(bc, id, sp)?
+  let vs = case map.get_clone(&bc.vars, &id.id) {
+    Some(v) -> v
+    None -> return Ok(False)
+  }
+  if vs.is_copy {
+    return Ok(False)
+  }
+  case &vs.state {
+    OsSharedBorrow -> {
+      let mut d = span.diag_new(
+        "cannot move owned value `{vs.name}` out of a `&` borrow; use `clone(&{vs.name})`",
+        sp,
+      )
+      d = span.diag_with_note(d, "shared `&` borrow `{vs.name}` declared here", vs.decl_span)
+      return Err(span.diag_with_help(d, "call `clone(&{vs.name})` to get an owned copy"))
+    }
+    OsMutBorrow -> {
+      let mut d = span.diag_new("cannot move owned value `{vs.name}` out of a `mut` borrow", sp)
+      d = span.diag_with_note(d, "mutable borrow `{vs.name}` declared here", vs.decl_span)
+      return Err(span.diag_with_help(
+        d,
+        "clone `&{vs.name}` if the type is `Clone`, or pass `{vs.name}` as `mut` instead of moving",
+      ))
+    }
+    OsOwned -> {}
+    _ -> {}
+  }
+  check_not_frozen(
+    &vs,
+    "move",
+    "",
+    sp,
+    "borrow with `&` instead, or wait until the borrow or scope ends",
+  )?
+  for frame in &bc.loop_frames {
+    if map.has(&frame.outer, &id.id) && !frame.allow_moves {
+      let d = span.diag_new(
+        "cannot move outer variable `{vs.name}` in a loop condition; borrow it with `&{vs.name}` or `mut {vs.name}` instead",
+        sp,
+      )
+      return Err(span.diag_with_note(d, "loop begins here", frame.header_span))
+    }
+  }
+  case &bc.defer_outer_cutoff {
+    Some(outer) -> {
+      if map.has(outer, &id.id) {
+        let dsp = case bc.defer_span {
+          Some(s) -> s
+          None -> sp
+        }
+        let d = span.diag_new(
+          "cannot move outer variable `{vs.name}` inside `defer`; borrow it with `&{vs.name}` or `mut {vs.name}` instead",
+          sp,
+        )
+        return Err(span.diag_with_note(d, "deferred expression here", dsp))
+      }
+    }
+    None -> {}
+  }
+  let dn = vec.len(&vs.defer_pin_spans)
+  if dn > 0 {
+    let pin_span = vs.defer_pin_spans[dn - 1]
+    let mut d = span.diag_new(
+      "cannot move `{vs.name}` while it is referenced by a pending `defer`",
+      sp,
+    )
+    d = span.diag_with_note(d, "referenced by pending `defer` here", pin_span)
+    return Err(span.diag_with_help(
+      d,
+      "borrow with `&` instead of moving while the `defer` is in scope",
+    ))
+  }
+  let fn_len = vec.len(&bc.loop_frames)
+  for fi in 0..<fn_len {
+    if map.has(&bc.loop_frames[fi].outer, &id.id) {
+      let mut found = False
+      for mr in &bc.loop_frames[fi].moved {
+        if mr.id == id {
+          found = True
+          break
+        }
+      }
+      if !found {
+        vec.push(mut bc.loop_frames[fi].moved, MovedRecord(id, sp))
+      }
+    }
+  }
+  if map.has(&bc.vars, &id.id) {
+    bc.vars[id.id].state = OsMoved(sp)
+  }
+  Ok(True)
+}
+
+pub fn check_borrow_var(
+  bc: &BorrowChecker,
+  id: types.VarId,
+  mutable: Bool,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  ensure_var_usable(bc, id, sp)?
+  case map.get_clone(&bc.vars, &id.id) {
+    Some(vs) -> {
+      if mutable {
+        if !vs.mutable {
+          let mut d = span.diag_new(
+            "cannot borrow immutable variable `{vs.name}` as `mut`; declare it with `let mut`",
+            sp,
+          )
+          d = span.diag_with_note(d, "immutable `{vs.name}` declared here", vs.decl_span)
+          return Err(span.diag_with_help(d, "change `let {vs.name}` to `let mut {vs.name}`"))
+        }
+        case &vs.state {
+          OsSharedBorrow -> {
+            let mut d = span.diag_new(
+              "cannot borrow `{vs.name}` as `mut` because it is a `&` borrow",
+              sp,
+            )
+            d = span.diag_with_note(d, "shared `&` borrow `{vs.name}` declared here", vs.decl_span)
+            return Err(span.diag_with_help(
+              d,
+              "change parameter or binding `{vs.name}` from `&` to `mut`",
+            ))
+          }
+          _ -> {}
+        }
+        check_not_frozen(
+          &vs,
+          "borrow",
+          " as `mut`",
+          sp,
+          "borrow mutably only after the active borrow or scope ends",
+        )?
+      }
+      Ok(Nil)
+    }
+    None -> Ok(Nil)
+  }
+}
+
+fn is_direct_view_source_builtin(kind: types.BuiltinFn) -> Bool {
+  case kind {
+    types.BfStrAsView
+    | types.BfVecAsSlice
+    | types.BfVecSlice
+    | types.BfArrAsSlice
+    | types.BfArrSlice
+    | types.BfArenaStr
+    | types.BfArenaSlice -> True
+    _ -> False
+  }
+}
+
+fn is_propagating_view_builtin(kind: types.BuiltinFn) -> Bool {
+  case kind {
+    types.BfStrView
+    | types.BfStrTrim
+    | types.BfStrTrimStart
+    | types.BfStrTrimEnd
+    | types.BfStrStripPrefix
+    | types.BfStrStripSuffix
+    | types.BfPathDirname
+    | types.BfPathBasename
+    | types.BfPathStem
+    | types.BfPathExt
+    | types.BfSliceSub -> True
+    _ -> False
+  }
+}
+
+pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(ViewSource) {
+  if !types.is_view(&expr.ty) {
+    return vec.new()
+  }
+  case &expr.kind {
+    types.TekVar(id, _, _) -> {
+      case map.get_clone(&bc.view_sources, &id.id) {
+        Some(srcs) -> srcs
+        None -> vec.new()
+      }
+    }
+    types.TekCall(callee, args) -> {
+      case callee {
+        types.CalleeBuiltin(kind, _) -> {
+          if is_direct_view_source_builtin(kind) {
+            if !vec.is_empty(args) {
+              case types.extract_typed_place(&args[0].expr) {
+                Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                  let mut out: Vec(ViewSource) = vec.new()
+                  vec.push(mut out, ViewSource(pid, ppath, pname))
+                  out
+                }
+                None -> vec.new()
+              }
+            } else {
+              vec.new()
+            }
+          } else if is_propagating_view_builtin(kind) {
+            if !vec.is_empty(args) {
+              if args[0].view_coercion != types.VcNone {
+                case types.extract_typed_place(&args[0].expr) {
+                  Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                    let mut out: Vec(ViewSource) = vec.new()
+                    vec.push(mut out, ViewSource(pid, ppath, pname))
+                    out
+                  }
+                  None -> vec.new()
+                }
+              } else {
+                collect_view_sources(bc, &args[0].expr)
+              }
+            } else {
+              vec.new()
+            }
+          } else {
+            vec.new()
+          }
+        }
+        _ -> vec.new()
+      }
+    }
+    types.TekBlock(b) -> {
+      case &b.tail {
+        Some(t) -> collect_view_sources(bc, t)
+        None -> vec.new()
+      }
+    }
+    types.TekIf(_, then_branch, else_branch) -> {
+      let mut out = case &then_branch.tail {
+        Some(t) -> collect_view_sources(bc, t)
+        None -> vec.new()
+      }
+      case else_branch {
+        Some(eb) -> {
+          let more = collect_view_sources(bc, eb)
+          for item in more {
+            vec.push(mut out, item)
+          }
+        }
+        None -> {}
+      }
+      out
+    }
+    types.TekCase(_, _, _, arms) -> {
+      let mut out: Vec(ViewSource) = vec.new()
+      for arm in arms {
+        let more = collect_view_sources(bc, &arm.body)
+        for item in more {
+          vec.push(mut out, item)
+        }
+      }
+      out
+    }
+    _ -> vec.new()
+  }
+}
+
+pub fn reject_escaping_view(
+  bc: &BorrowChecker,
+  expr: &types.TypedExpr,
+  min_decl_depth: Int,
+) -> Result(Nil, span.Diagnostic) {
+  if !types.is_view(&expr.ty) {
+    return Ok(Nil)
+  }
+  let sources = collect_view_sources(bc, expr)
+  for vs_src in sources {
+    case map.get_clone(&bc.vars, &vs_src.id.id) {
+      Some(vs) -> {
+        if vs.decl_depth >= min_decl_depth {
+          let mut d = span.diag_new(
+            "cannot return a view borrowing local variable `{vs_src.name}` from this block",
+            expr.span,
+          )
+          d = span.diag_with_note(
+            d,
+            "local variable `{vs_src.name}` declared here",
+            vs.decl_span,
+          )
+          return Err(span.diag_with_help(
+            d,
+            "convert the view to an owned `String` or `Vec` before returning (e.g. `str.to_string(...)` or `slice.to_vec(...)`)",
+          ))
+        }
+      }
+      None -> {}
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn merge_branch_states(
+  bc: mut BorrowChecker,
+  base_vars: Map(Int, VarState),
+  post_states: &Vec(BranchPostState),
+) -> Nil {
+  let tracked_outer_ids = map.keys(&base_vars)
+  bc.vars = base_vars
+  let mut non_div: Vec(Int) = vec.new()
+  let n = vec.len(post_states)
+  for idx in 0..<n {
+    case &post_states[idx].vars {
+      Some(_) -> vec.push(mut non_div, idx)
+      None -> {}
+    }
+  }
+  if vec.is_empty(&non_div) {
+    return Nil
+  }
+  for id in tracked_outer_ids {
+    let mut any_owned = False
+    let mut any_moved_span: Option(span.Span) = None
+    let mut all_moved = True
+    let mut first_unreassigned: Option(UnreassignedPath) = None
+
+    for idx in &non_div {
+      let opt_vs = case &post_states[idx].vars {
+        Some(st_map) -> map.get_clone(st_map, &id)
+        None -> None
+      }
+      case opt_vs {
+        Some(vs) -> {
+          case &vs.state {
+            OsOwned -> {
+              any_owned = True
+              all_moved = False
+            }
+            OsMoved(sp) -> {
+              if option.is_none(&any_moved_span) {
+                any_moved_span = Some(sp)
+              }
+              if option.is_none(&first_unreassigned) {
+                first_unreassigned = Some(case &vs.unreassigned_path {
+                  Some(up) -> clone(up)
+                  None -> UnreassignedPath(
+                    "{post_states[idx].label} does not reassign `{vs.name}`",
+                    post_states[idx].span,
+                  )
+                })
+              }
+            }
+            OsMaybeMoved(sp) -> {
+              all_moved = False
+              if option.is_none(&any_moved_span) {
+                any_moved_span = Some(sp)
+              }
+              if option.is_none(&first_unreassigned) {
+                first_unreassigned = Some(case &vs.unreassigned_path {
+                  Some(up) -> clone(up)
+                  None -> UnreassignedPath(
+                    "{post_states[idx].label} does not reassign `{vs.name}`",
+                    post_states[idx].span,
+                  )
+                })
+              }
+            }
+            OsSharedBorrow | OsMutBorrow -> {
+              all_moved = False
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+
+    if map.has(&bc.vars, &id) {
+      if all_moved {
+        case any_moved_span {
+          Some(sp) -> {
+            bc.vars[id].state = OsMoved(sp)
+            bc.vars[id].unreassigned_path = first_unreassigned
+          }
+          None -> {}
+        }
+      } else if any_owned && option.is_some(&any_moved_span) {
+        case any_moved_span {
+          Some(sp) -> {
+            bc.vars[id].state = OsMaybeMoved(sp)
+            bc.vars[id].unreassigned_path = first_unreassigned
+            map.set(mut bc.drop_flag_vars, id, Nil)
+          }
+          None -> {}
+        }
+      } else {
+        case any_moved_span {
+          Some(sp) -> {
+            let cur_owned_or_maybe = case &bc.vars[id].state {
+              OsOwned | OsMaybeMoved(_) -> True
+              _ -> False
+            }
+            if cur_owned_or_maybe {
+              bc.vars[id].state = OsMaybeMoved(sp)
+              bc.vars[id].unreassigned_path = first_unreassigned
+              map.set(mut bc.drop_flag_vars, id, Nil)
+            }
+          }
+          None -> {
+            if any_owned {
+              bc.vars[id].state = OsOwned
+              bc.vars[id].unreassigned_path = None
+            } else {
+              let is_cur_owned = case &bc.vars[id].state {
+                OsOwned -> True
+                _ -> False
+              }
+              if is_cur_owned {
+                bc.vars[id].unreassigned_path = None
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn bind_pattern(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  pat: &types.TypedPattern,
+  borrowed: Bool,
+) -> Result(CheckedPattern, span.Diagnostic) {
+  bind_pattern_inner(mut bc, env, pat, borrowed, True)
+}
+
+pub fn bind_pattern_inner(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  pat: &types.TypedPattern,
+  borrowed: Bool,
+  register_vars: Bool,
+) -> Result(CheckedPattern, span.Diagnostic) {
+  let kind = case &pat.kind {
+    types.TpkWildcard -> {
+      let drop_temp_id = if !borrowed && !types.is_copy(env, &pat.ty) {
+        Some(fresh_synth_id(mut bc))
+      } else {
+        None
+      }
+      CpkWildcard(drop_temp_id)
+    }
+    types.TpkVar(id, name, mode) -> {
+      if register_vars {
+        add_var(mut bc, env, id, clone(name), clone(&pat.ty), False, mode, pat.span)
+      }
+      CpkVar(id, clone(name), mode)
+    }
+    types.TpkInt(v) -> CpkInt(v)
+    types.TpkIntRange(start, end, inclusive) -> CpkIntRange(start, end, inclusive)
+    types.TpkBool(v) -> CpkBool(v)
+    types.TpkNil -> CpkNil
+    types.TpkOr(alts) -> {
+      let mut calts: Vec(CheckedPattern) = vec.with_capacity(vec.len(alts))
+      let n = vec.len(alts)
+      for i in 0..<n {
+        vec.push(mut calts, bind_pattern_inner(mut bc, env, &alts[i], borrowed, register_vars && i == 0)?)
+      }
+      CpkOr(calts)
+    }
+    types.TpkConstructor(type_name, type_args, variant_idx, variant_name, args, pat_borrowed) -> {
+      let mut cargs: Vec(CheckedPattern) = vec.with_capacity(vec.len(args))
+      for a in args {
+        vec.push(mut cargs, bind_pattern_inner(mut bc, env, a, pat_borrowed, register_vars)?)
+      }
+      CpkConstructor(
+        clone(type_name),
+        clone(type_args),
+        variant_idx,
+        clone(variant_name),
+        cargs,
+        pat_borrowed,
+      )
+    }
+  }
+  Ok(CheckedPattern(kind, clone(&pat.ty), pat.span))
+}

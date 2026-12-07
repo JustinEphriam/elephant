@@ -1,0 +1,548 @@
+import "../span"
+import "../ast"
+import "../types"
+
+pub type DropKind {
+  DkVar
+  DkOwnedVecSlice(idx_id: types.VarId, elem_ty: types.Type)
+  DkDefer(expr: Box(CheckedExpr), drop_result: Bool)
+}
+
+pub type DropTarget {
+  DropTarget(id: types.VarId, ty: types.Type, kind: DropKind)
+}
+
+pub type CheckedTest {
+  CheckedTest(name: String, is_root: Bool, func: CheckedFn)
+}
+
+pub type CheckedModule {
+  CheckedModule(env: types.TypeEnv, functions: Vec(CheckedFn), tests: Vec(CheckedTest))
+}
+
+pub type CheckedFn {
+  CheckedFn(
+    is_pub: Bool,
+    name: String,
+    type_params: Vec(String),
+    params: Vec(types.TypedParam),
+    ret_type: types.Type,
+    body: CheckedBlock,
+    param_end_drops: Vec(DropTarget),
+    drop_flag_vars: Map(Int, Nil),
+    span: span.Span,
+  )
+}
+
+pub type CheckedClosureCapture {
+  CheckedClosureCapture(
+    outer_id: types.VarId,
+    inner_id: types.VarId,
+    name: String,
+    ty: types.Type,
+    outer_mode: ast.ParamMode,
+    capture_mode: types.ClosureCaptureMode,
+    span: span.Span,
+  )
+}
+
+pub type CheckedOwnedClosureCapture {
+  CheckedOwnedClosureCapture(
+    outer_id: types.VarId,
+    inner_id: types.VarId,
+    name: String,
+    ty: types.Type,
+    outer_mode: ast.ParamMode,
+    capture_mode: types.CaptureMode,
+    mutable: Bool,
+    moves_outer: Bool,
+    span: span.Span,
+  )
+}
+
+pub type CheckedBlock {
+  CheckedBlock(
+    stmts: Vec(CheckedStmt),
+    tail: Option(Box(CheckedExpr)),
+    end_drops: Vec(DropTarget),
+    ty: types.Type,
+    span: span.Span,
+  )
+}
+
+pub type CheckedPlaceStep {
+  CpsField(field_idx: Int, field_name: String, field_ty: types.Type)
+  CpsIndex(
+    index: Box(CheckedExpr),
+    index_borrow: Option(types.ArgPassMode),
+    index_drop_temp: Bool,
+    kind: types.IndexKind,
+    container_ty: types.Type,
+    elem_ty: types.Type,
+  )
+}
+
+pub type CheckedStmt {
+  CsLet(
+    id: types.VarId,
+    name: String,
+    mutable: Bool,
+    ty: types.Type,
+    value: CheckedExpr,
+    span: span.Span,
+  )
+  CsAssign(
+    target_id: types.VarId,
+    target_name: String,
+    root_mode: ast.ParamMode,
+    steps: Vec(CheckedPlaceStep),
+    value: CheckedExpr,
+    pre_drop: Option(DropTarget),
+    pre_drop_field: Option(types.Type),
+    map_assign: Bool,
+    span: span.Span,
+  )
+  CsWhile(cond: CheckedExpr, body: CheckedBlock, span: span.Span)
+  CsForRange(
+    var_id: types.VarId,
+    var_name: String,
+    start: CheckedExpr,
+    end: CheckedExpr,
+    inclusive: Bool,
+    body: CheckedBlock,
+    span: span.Span,
+  )
+  CsForVec(
+    var_id: types.VarId,
+    var_name: String,
+    var_mode: ast.ParamMode,
+    elem_ty: types.Type,
+    iter: CheckedExpr,
+    borrowed: Bool,
+    iter_kind: types.ForIterKind,
+    iter_id: Option(types.VarId),
+    idx_id: Option(types.VarId),
+    body: CheckedBlock,
+    item_end_drops: Vec(DropTarget),
+    outer_drops: Vec(DropTarget),
+    span: span.Span,
+  )
+  CsExpr(expr: CheckedExpr, drop_result: Bool)
+}
+
+pub type CheckedCallArg {
+  CheckedCallArg(
+    expr: CheckedExpr,
+    pass_mode: types.ArgPassMode,
+    deref_box: Bool,
+    view_coercion: types.ViewCoercion,
+    param_mode: ast.ParamMode,
+    drop_temp: Bool,
+    span: span.Span,
+  )
+}
+
+pub type CheckedSpawnCapture {
+  CheckedSpawnCapture(
+    outer_id: types.VarId,
+    inner_id: types.VarId,
+    name: String,
+    ty: types.Type,
+    outer_mode: ast.ParamMode,
+    capture_mode: types.CaptureMode,
+    moves_outer: Bool,
+    span: span.Span,
+  )
+}
+
+pub type CheckedExpr {
+  CheckedExpr(kind: CheckedExprKind, ty: types.Type, span: span.Span)
+}
+
+pub type CheckedExprKind {
+  CekInt(val: ast.SignedInt)
+  CekFloat(val: Float)
+  CekBool(val: Bool)
+  CekNil
+  CekString(val: String)
+  CekStrViewLit(val: String)
+  CekArrayLit(elem_ty: types.Type, elems: Vec(CheckedExpr))
+  CekArrayRepeat(elem_ty: types.Type, value: Box(CheckedExpr), len: Int)
+  CekIndex(
+    target: Box(CheckedExpr),
+    index: Box(CheckedExpr),
+    index_borrow: Option(types.ArgPassMode),
+    index_drop_temp: Bool,
+    kind: types.IndexKind,
+    drop_temp_target: Bool,
+  )
+  CekVar(id: types.VarId, name: String, mode: ast.ParamMode, moves_var: Bool)
+  CekUnary(op: ast.UnaryOp, expr: Box(CheckedExpr))
+  CekTry(
+    expr: Box(CheckedExpr),
+    kind: types.TryKind,
+    ret_type: types.Type,
+    early_drops: Vec(DropTarget),
+  )
+  CekBinary(
+    op: ast.BinaryOp,
+    lhs: Box(CheckedExpr),
+    rhs: Box(CheckedExpr),
+    lhs_borrow: Option(types.ArgPassMode),
+    rhs_borrow: Option(types.ArgPassMode),
+    lhs_drop_temp: Bool,
+    rhs_drop_temp: Bool,
+  )
+  CekCall(callee: types.Callee, args: Vec(CheckedCallArg))
+  CekFieldAccess(
+    target: Box(CheckedExpr),
+    field_idx: Int,
+    field_name: String,
+    drop_temp_target: Bool,
+  )
+  CekConstructor(
+    type_name: String,
+    type_args: Vec(types.Type),
+    variant_idx: Int,
+    variant_name: String,
+    args: Vec(CheckedExpr),
+  )
+  CekCase(
+    scrutinee: Box(CheckedExpr),
+    scrutinee_borrowed: Bool,
+    scrutinee_moves_var: Option(types.VarId),
+    arms: Vec(CheckedCaseArm),
+  )
+  CekIf(
+    cond: Box(CheckedExpr),
+    then_branch: CheckedBlock,
+    else_branch: Option(Box(CheckedExpr)),
+  )
+  CekBlock(block: CheckedBlock)
+  CekSpawn(
+    mono_id: Int,
+    captures: Vec(CheckedSpawnCapture),
+    body: CheckedBlock,
+    capture_end_drops: Vec(DropTarget),
+    drop_flag_vars: Map(Int, Nil),
+  )
+  CekClosure(
+    mono_id: Int,
+    captures: Vec(CheckedClosureCapture),
+    params: Vec(types.TypedParam),
+    ret_type: types.Type,
+    body: CheckedBlock,
+    param_end_drops: Vec(DropTarget),
+    drop_flag_vars: Map(Int, Nil),
+  )
+  CekOwnedClosure(
+    mono_id: Int,
+    captures: Vec(CheckedOwnedClosureCapture),
+    params: Vec(types.TypedParam),
+    ret_type: types.Type,
+    body: CheckedBlock,
+    param_end_drops: Vec(DropTarget),
+    drop_flag_vars: Map(Int, Nil),
+  )
+  CekOwnedClosureCall(
+    callee: Box(CheckedExpr),
+    is_place: Bool,
+    drop_temp_callee: Bool,
+    args: Vec(CheckedCallArg),
+  )
+  CekThreadScope(body: CheckedBlock)
+  CekBreak(drops: Vec(DropTarget))
+  CekContinue(drops: Vec(DropTarget))
+  CekReturn(value: Option(Box(CheckedExpr)), drops: Vec(DropTarget))
+}
+
+pub type CheckedCaseArm {
+  CheckedCaseArm(
+    pattern: CheckedPattern,
+    body: CheckedExpr,
+    end_drops: Vec(DropTarget),
+    span: span.Span,
+  )
+}
+
+pub type CheckedPattern {
+  CheckedPattern(kind: CheckedPatternKind, ty: types.Type, span: span.Span)
+}
+
+pub type CheckedPatternKind {
+  CpkWildcard(drop_temp_id: Option(types.VarId))
+  CpkVar(id: types.VarId, name: String, mode: ast.ParamMode)
+  CpkInt(val: ast.SignedInt)
+  CpkIntRange(start: ast.SignedInt, end: ast.SignedInt, inclusive: Bool)
+  CpkBool(val: Bool)
+  CpkNil
+  CpkOr(alts: Vec(CheckedPattern))
+  CpkConstructor(
+    type_name: String,
+    type_args: Vec(types.Type),
+    variant_idx: Int,
+    variant_name: String,
+    args: Vec(CheckedPattern),
+    borrowed: Bool,
+  )
+}
+
+pub fn collect_used_vars_in_drops(drops: &Vec(DropTarget), out: mut Map(Int, Nil)) -> Nil {
+  for d in drops {
+    case &d.kind {
+      DkVar -> {
+        map.set(mut out, d.id.id, Nil)
+      }
+      DkOwnedVecSlice(idx_id, _) -> {
+        map.set(mut out, d.id.id, Nil)
+        map.set(mut out, idx_id.id, Nil)
+      }
+      DkDefer(expr, _) -> {
+        collect_used_vars_in_expr(expr, mut out)
+      }
+    }
+  }
+}
+
+pub fn collect_used_vars_in_block(block: &CheckedBlock, out: mut Map(Int, Nil)) -> Nil {
+  for s in &block.stmts {
+    case s {
+      CsLet(_, _, _, _, value, _) -> collect_used_vars_in_expr(value, mut out)
+      CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
+        map.set(mut out, target_id.id, Nil)
+        for step in steps {
+          case step {
+            CpsIndex(index, _, _, _, _, _) -> collect_used_vars_in_expr(index, mut out)
+            CpsField(_, _, _) -> {}
+          }
+        }
+        collect_used_vars_in_expr(value, mut out)
+      }
+      CsWhile(cond, body, _) -> {
+        collect_used_vars_in_expr(cond, mut out)
+        collect_used_vars_in_block(body, mut out)
+      }
+      CsForRange(_, _, start, end, _, body, _) -> {
+        collect_used_vars_in_expr(start, mut out)
+        collect_used_vars_in_expr(end, mut out)
+        collect_used_vars_in_block(body, mut out)
+      }
+      CsForVec(_, _, _, _, iter, _, _, _, _, body, _, _, _) -> {
+        collect_used_vars_in_expr(iter, mut out)
+        collect_used_vars_in_block(body, mut out)
+      }
+      CsExpr(expr, _) -> collect_used_vars_in_expr(expr, mut out)
+    }
+  }
+  case &block.tail {
+    Some(t) -> collect_used_vars_in_expr(t, mut out)
+    None -> {}
+  }
+  collect_used_vars_in_drops(&block.end_drops, mut out)
+}
+
+pub fn collect_used_vars_in_expr(expr: &CheckedExpr, out: mut Map(Int, Nil)) -> Nil {
+  case &expr.kind {
+    CekVar(id, _, _, _) -> {
+      map.set(mut out, id.id, Nil)
+    }
+    CekArrayLit(_, elems) -> {
+      for e in elems {
+        collect_used_vars_in_expr(e, mut out)
+      }
+    }
+    CekArrayRepeat(_, value, _) -> {
+      collect_used_vars_in_expr(value, mut out)
+    }
+    CekIndex(target, index, _, _, _, _) -> {
+      collect_used_vars_in_expr(target, mut out)
+      collect_used_vars_in_expr(index, mut out)
+    }
+    CekUnary(_, inner) | CekFieldAccess(inner, _, _, _) -> {
+      collect_used_vars_in_expr(inner, mut out)
+    }
+    CekTry(inner, _, _, early_drops) -> {
+      collect_used_vars_in_expr(inner, mut out)
+      collect_used_vars_in_drops(early_drops, mut out)
+    }
+    CekBinary(_, lhs, rhs, _, _, _, _) -> {
+      collect_used_vars_in_expr(lhs, mut out)
+      collect_used_vars_in_expr(rhs, mut out)
+    }
+    CekCall(callee, args) -> {
+      case callee {
+        types.CalleeClosureVar(id, _, _) -> map.set(mut out, id.id, Nil)
+        _ -> {}
+      }
+      for a in args {
+        collect_used_vars_in_expr(&a.expr, mut out)
+      }
+    }
+    CekConstructor(_, _, _, _, args) -> {
+      for a in args {
+        collect_used_vars_in_expr(a, mut out)
+      }
+    }
+    CekCase(scrutinee, _, _, arms) -> {
+      collect_used_vars_in_expr(scrutinee, mut out)
+      for arm in arms {
+        collect_used_vars_in_expr(&arm.body, mut out)
+        collect_used_vars_in_drops(&arm.end_drops, mut out)
+      }
+    }
+    CekIf(cond, then_branch, else_branch) -> {
+      collect_used_vars_in_expr(cond, mut out)
+      collect_used_vars_in_block(then_branch, mut out)
+      case else_branch {
+        Some(eb) -> collect_used_vars_in_expr(eb, mut out)
+        None -> {}
+      }
+    }
+    CekBlock(b) | CekThreadScope(b) -> {
+      collect_used_vars_in_block(b, mut out)
+    }
+    CekSpawn(_, captures, body, _, _) -> {
+      for cap in captures {
+        map.set(mut out, cap.outer_id.id, Nil)
+      }
+      collect_used_vars_in_block(body, mut out)
+    }
+    CekClosure(_, captures, _, _, body, _, _) -> {
+      for cap in captures {
+        map.set(mut out, cap.outer_id.id, Nil)
+      }
+      collect_used_vars_in_block(body, mut out)
+    }
+    CekOwnedClosure(_, captures, _, _, body, _, _) -> {
+      for cap in captures {
+        map.set(mut out, cap.outer_id.id, Nil)
+      }
+      collect_used_vars_in_block(body, mut out)
+    }
+    CekOwnedClosureCall(callee, _, _, args) -> {
+      collect_used_vars_in_expr(callee, mut out)
+      for a in args {
+        collect_used_vars_in_expr(&a.expr, mut out)
+      }
+    }
+    CekReturn(Some(v), _) -> {
+      collect_used_vars_in_expr(v, mut out)
+    }
+    _ -> {}
+  }
+}
+
+pub fn expr_diverges(expr: &CheckedExpr) -> Bool {
+  case &expr.kind {
+    CekBreak(_) | CekContinue(_) | CekReturn(_, _) -> True
+    CekBlock(b) | CekThreadScope(b) -> block_diverges(b)
+    CekCase(scrutinee, _, _, arms) -> {
+      if expr_diverges(scrutinee) {
+        return True
+      }
+      for arm in arms {
+        if !expr_diverges(&arm.body) {
+          return False
+        }
+      }
+      True
+    }
+    CekIf(cond, then_branch, else_branch) -> {
+      if expr_diverges(cond) {
+        return True
+      }
+      if !block_diverges(then_branch) {
+        return False
+      }
+      case else_branch {
+        Some(eb) -> expr_diverges(eb)
+        None -> False
+      }
+    }
+    CekUnary(_, inner) | CekFieldAccess(inner, _, _, _) | CekTry(inner, _, _, _) -> {
+      expr_diverges(inner)
+    }
+    CekBinary(op, lhs, rhs, _, _, _, _) -> {
+      if expr_diverges(lhs) {
+        return True
+      }
+      let short_circuit = op == ast.BinAnd || op == ast.BinOr
+      !short_circuit && expr_diverges(rhs)
+    }
+    CekArrayLit(_, elems) -> {
+      for e in elems {
+        if expr_diverges(e) {
+          return True
+        }
+      }
+      False
+    }
+    CekArrayRepeat(_, value, _) -> expr_diverges(value)
+    CekIndex(target, index, _, _, _, _) -> expr_diverges(target) || expr_diverges(index)
+    CekCall(_, args) -> {
+      for a in args {
+        if expr_diverges(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    CekOwnedClosureCall(callee, _, _, args) -> {
+      if expr_diverges(callee) {
+        return True
+      }
+      for a in args {
+        if expr_diverges(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    CekConstructor(_, _, _, _, args) -> {
+      for a in args {
+        if expr_diverges(a) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+pub fn stmt_diverges(stmt: &CheckedStmt) -> Bool {
+  case stmt {
+    CsLet(_, _, _, _, value, _) | CsExpr(value, _) -> expr_diverges(value)
+    CsAssign(_, _, _, steps, value, _, _, _, _) -> {
+      if expr_diverges(value) {
+        return True
+      }
+      for step in steps {
+        case step {
+          CpsIndex(index, _, _, _, _, _) -> {
+            if expr_diverges(index) {
+              return True
+            }
+          }
+          CpsField(_, _, _) -> {}
+        }
+      }
+      False
+    }
+    CsWhile(cond, _, _) -> expr_diverges(cond)
+    CsForRange(_, _, start, end, _, _, _) -> expr_diverges(start) || expr_diverges(end)
+    CsForVec(_, _, _, _, iter, _, _, _, _, _, _, _, _) -> expr_diverges(iter)
+  }
+}
+
+pub fn block_diverges(block: &CheckedBlock) -> Bool {
+  for s in &block.stmts {
+    if stmt_diverges(s) {
+      return True
+    }
+  }
+  case &block.tail {
+    Some(t) -> expr_diverges(t)
+    None -> False
+  }
+}
