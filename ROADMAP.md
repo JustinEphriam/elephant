@@ -58,6 +58,15 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 - [ ] **Extended BCE & loop-induction overflow elimination** — extend `--release` range/bounds analysis to `while i < n`, stencil loops (`for i in 1..<(n - 1)` accessing `i - 1`/`i + 1`), nested/2D indexing, and loop-induction arithmetic (`i + 1`, `i - 1`).
 - [ ] **Redundant temporary copy elimination & `float.*` math intrinsics** — audit emitted C temporaries (`T __t = val;`) that hinder SROA/register allocation, and add hardware-backed `<math.h>` intrinsics (`float.abs`, `floor`, `ceil`, `sin`, `cos`, `pow`, etc.) plus evaluate `-fno-math-errno`.
 
+### Compiler Speed & Build Performance
+
+- [x] **Parallel C sharding & content-hashed `.o` caching** — split `>= 16`-fn builds across CPU shards compiled in parallel via `thread.scope` + `spawn` with 128-bit content-hashed `.o` reuse (`ELEPHANT_CACHE_DIR`), dropping warm self-compile from ~60s to ~0.77s (`3ab53e9` also cut `check` from ~5.7s to ~1.15s).
+- [ ] **Slim `el_decls.h` for sharded C builds** — move heavy monomorphized helpers (`drop`, `clone`, `eq`, `hash`, `debug`, `Map`, `Pool`, `Chan`, `Mutex`) out of `el_decls.h` into dedicated `.c` shard(s) while keeping tiny hot accessors (`Vec_ptr_*`, `Vec_len`, `Array_ptr_*`, `Slice_ptr_*`) `static inline`, eliminating duplicated header parsing across parallel `cc` shards (target: cut cold `--release` self-compile from ~16 s to ~6–8 s).
+- [ ] **Swap remaining hot `map.get_clone(&env.types, ...)` calls to `map.with`** — eliminate the remaining ~37.5k `TypeSig` clones/drops and libc `malloc`/`free` churn across `typecheck` and `mono` without a full `TypeId` rewrite (target: cut frontend from ~0.83 s toward ~0.4–0.5 s).
+- [ ] **Cut parser `ExprKind` / `Token` clones** — avoid unnecessary `ExprKind_clone` (~174k) and `Token_clone` (~106k) in lookahead/Pratt parsing by borrowing.
+- [ ] **Whole-binary cache for unchanged `run` / `test`** — hash loaded source units, flags, and compiler version so unchanged re-runs (e.g., `elephant test --filter ...`) skip frontend and linking completely.
+- [ ] **Type interning (`TypeId`) & parallel frontend (later, for 50k–100k+ LoC)** — intern `Type` into integer `TypeId`s to remove ~2.2M `Type_clone`/`Type_drop` calls, and parallelize per-file lex/parse/check when single-threaded frontend time becomes noticeable.
+
 Deferred: native backend, async `Poller`, user-defined interfaces, `elephant fmt`, LSP.
 
 Evidence-gated: **second-class borrow-carrying structs** (a struct holding a `StrView`/`Slice`/`&` that can be passed down but never returned, stored, or put in a container; transitive, no lifetimes). Not scheduled. Revisit only after the self-hosted compiler (or a comparable large program) shows repeated friction from the existing patterns:
