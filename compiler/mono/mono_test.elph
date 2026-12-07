@@ -1,0 +1,184 @@
+import "../span"
+import "../ast"
+import "../parser"
+import "../pkg"
+import "../types"
+import "../typecheck"
+import "../borrowcheck"
+
+fn mono_source(src: StrView) -> Result(MonoProgram, span.Diagnostic) {
+  let m = parser.parse_source(src)?
+  let tm = typecheck.typecheck_module(&m)?
+  let cm = borrowcheck.borrowcheck_module(&tm)?
+  monomorphize(&cm)
+}
+
+fn mono_tests_source(src: StrView, include_imports: Bool) -> Result(MonoProgram, span.Diagnostic) {
+  let m = parser.parse_source(src)?
+  let tm = typecheck.typecheck_module(&m)?
+  let cm = borrowcheck.borrowcheck_module(&tm)?
+  monomorphize_tests(&cm, include_imports)
+}
+
+fn assert_mono_err(src: StrView, substr: StrView) -> Nil {
+  case mono_source(src) {
+    Ok(_) -> assert(False, "expected monomorphize failure containing `{substr}`")
+    Err(d) -> {
+      if !str.contains(&d.message, substr) {
+        assert(False, "expected `{substr}` in error `{d.message}`")
+      }
+    }
+  }
+}
+
+fn check_pkg_mono_ok(
+  base: StrView,
+  rel_path: StrView,
+  as_exe: Bool,
+  include_imports: Bool,
+) -> Nil {
+  let full = path.join(base, rel_path)
+  case pkg.load_package_from_path(&full) {
+    Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
+    Ok(loaded) -> {
+      case typecheck.typecheck_module(&loaded.module) {
+        Err(d) -> {
+          let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+          assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
+        }
+        Ok(tm) -> {
+          case borrowcheck.borrowcheck_module(&tm) {
+            Err(d) -> {
+              let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+              assert(False, "failed borrowchecking `{rel_path}`:\n{rendered}")
+            }
+            Ok(cm) -> {
+              let res = if as_exe {
+                monomorphize(&cm)
+              } else {
+                monomorphize_tests(&cm, include_imports)
+              }
+              case res {
+                Ok(mp) -> {
+                  assert(vec.len(&mp.functions) > 0)
+                }
+                Err(d) -> {
+                  let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+                  assert(False, "failed monomorphizing `{rel_path}`:\n{rendered}")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test "mono name mangling across primitives containers and functions" {
+  assert_eq(&mangle_type(&types.TyInt), &"Int")
+  assert_eq(&c_type_name(&types.TyInt), &"int64_t")
+  assert_eq(&c_type_name(&types.TyU8), &"uint8_t")
+  assert_eq(&c_type_name(&types.TyFloat), &"double")
+  assert_eq(&c_type_name(&types.TyNil), &"ElNil")
+
+  let vec_str = types.TyVec(box.new(types.TyString))
+  assert_eq(&mangle_type(&vec_str), &"Vec__String")
+  assert_eq(&c_type_name(&vec_str), &"El_Vec__String")
+
+  let arr_u8 = types.TyArray(box.new(types.TyU8), 16)
+  assert_eq(&mangle_type(&arr_u8), &"Array__U8__16")
+
+  let mut fp: Vec(types.FnParamType) = vec.new()
+  vec.push(mut fp, types.FnParamType(ast.ModeRef, types.TyString))
+  vec.push(mut fp, types.FnParamType(ast.ModeMut, types.TyInt))
+  let fn_t = types.TyFn(fp, box.new(types.TyBool))
+  assert_eq(&mangle_type(&fn_t), &"Fn__R_String__M_Int__Ret__Bool")
+
+  let mut ta: Vec(types.Type) = vec.new()
+  vec.push(mut ta, types.TyInt)
+  vec.push(mut ta, types.TyString)
+  assert_eq(&mangle_fn_name("pkg.foo", &ta), &"el_fn_pkg_foo__Int__String")
+  assert_eq(&mangle_fn_name("main", &vec.new()), &"el_fn_main")
+}
+
+test "mono positive specialization pruning topo order closures and tests" {
+  let src = "type Inner {{\n  Inner(v: Int)\n}}\ntype Outer {{\n  Outer(arr: [Inner; 2])\n}}\nfn dead_unused(x: a) -> a {{ x }}\nfn id(x: a) -> a {{ x }}\nfn main() -> Nil {{\n  let a = id(42)\n  let b = id(\"hi\")\n  let _ = a\n  let _ = str.len(&b)\n  let o = Outer([Inner(1), Inner(2)])\n  let _ = o.arr[0].v\n  let mut xs: Vec(Int) = vec.new()\n  vec.push(mut xs, 1)\n  vec.each(vec.as_slice(&xs), fn(x) {{ let _ = x }})\n  let s = \"cap\"\n  let mut f_clone: Fn(Int) -> Int = Fn(n: Int) -> Int {{ n + str.len(&s) }}\n  assert_eq(f_clone(2), 5)\n  let mut ar = arena.new()\n  let mut f_arena: Fn(Int) -> Int = Fn(n: Int) -> Int {{\n    let _ = arena.alloc(mut ar, n)\n    0\n  }}\n  let _ = f_arena(1)\n  let thr = thread.scope {{\n    let t = spawn {{ 9 }}\n    thread.join(t)\n  }}\n  let _ = thr\n  Nil\n}}\ntest \"sample mono test\" {{\n  assert_eq(id(10), 10)\n}}\n"
+  case mono_source(src) {
+    Ok(mp) -> {
+      assert(!mp.test_mode)
+      let mut has_id_int = False
+      let mut has_id_str = False
+      let mut has_dead = False
+      for f in &mp.functions {
+        if str.eq(&f.c_name, "el_fn_id__Int") { has_id_int = True }
+        if str.eq(&f.c_name, "el_fn_id__String") { has_id_str = True }
+        if str.eq(&f.orig_name, "dead_unused") { has_dead = True }
+      }
+      assert(has_id_int)
+      assert(has_id_str)
+      assert(!has_dead)
+
+      let mut idx_inner = -1
+      let mut idx_arr = -1
+      let mut idx_outer = -1
+      let vn = vec.len(&mp.value_types)
+      for i in 0..<vn {
+        let mt = mangle_type(&mp.value_types[i])
+        if str.eq(&mt, "Inner") { idx_inner = i }
+        if str.eq(&mt, "Array__Inner__2") { idx_arr = i }
+        if str.eq(&mt, "Outer") { idx_outer = i }
+      }
+      assert(idx_inner >= 0)
+      assert(idx_arr > idx_inner)
+      assert(idx_outer > idx_arr)
+
+      assert_eq(vec.len(&mp.closures), 1)
+      assert_eq(vec.len(&mp.spawns), 1)
+      assert_eq(vec.len(&mp.owned_closures), 2)
+      assert(mp.owned_closures[0].clonable)
+      assert(!mp.owned_closures[1].clonable)
+    }
+    Err(d) -> assert(False, "unexpected mono error: {d.message}")
+  }
+
+  case mono_tests_source(src, False) {
+    Ok(mtp) -> {
+      assert(mtp.test_mode)
+      assert_eq(vec.len(&mtp.tests), 1)
+      assert_eq(&mtp.tests[0].name, &"sample mono test")
+    }
+    Err(d) -> assert(False, "unexpected mono test error: {d.message}")
+  }
+}
+
+test "mono negative validation diagnostics" {
+  assert_mono_err("fn helper() -> Nil {{ Nil }}\n", "program has no `main` function")
+  assert_mono_err("fn main(x: Int) -> Nil {{ Nil }}\n", "`main` function must take 0 parameters")
+  assert_mono_err(
+    "fn mk(k: a) -> Map(a, Int) {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n  m\n}}\nfn main() -> Nil {{ let _ = mk(1.5) }}\n",
+    "not hashable",
+  )
+  assert_mono_err(
+    "fn main() -> Nil {{\n  let mut fs: Vec(Fn(Int) -> Int) = vec.new()\n  let f = Fn(x: Int) -> Int {{ x }}\n  vec.push(mut fs, Fn(x: Int) -> Int {{ x }})\n  let _ = vec.contains(vec.as_slice(&fs), &f)\n}}\n",
+    "is not supported for type",
+  )
+  assert_mono_err(
+    "fn wrap(x: a) -> Mutex(a) {{ mutex.new(x) }}\nfn main() -> Nil {{\n  let _ = thread.scope {{\n    let t = spawn {{ 1 }}\n    let _ = wrap(t)\n  }}\n}}\n",
+    "`Mutex` cannot hold values",
+  )
+}
+
+test "self-hosted mono of examples and compiler packages" {
+  let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
+  check_pkg_mono_ok(&base, "examples/ckw", True, False)
+  check_pkg_mono_ok(&base, "compiler/span", False, False)
+  check_pkg_mono_ok(&base, "compiler/ast", False, False)
+  check_pkg_mono_ok(&base, "compiler/lexer", False, False)
+  check_pkg_mono_ok(&base, "compiler/parser", False, False)
+  check_pkg_mono_ok(&base, "compiler/pkg", False, False)
+  check_pkg_mono_ok(&base, "compiler/types", False, False)
+  check_pkg_mono_ok(&base, "compiler/typecheck", False, False)
+  check_pkg_mono_ok(&base, "compiler/borrowcheck", False, False)
+  check_pkg_mono_ok(&base, "compiler/mono", False, True)
+}

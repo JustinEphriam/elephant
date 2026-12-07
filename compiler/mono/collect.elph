@@ -1,0 +1,1152 @@
+import "../ast"
+import "../types"
+import "../borrowcheck"
+
+fn opt_ty(inner: types.Type) -> types.Type {
+  let mut args: Vec(types.Type) = vec.with_capacity(1)
+  vec.push(mut args, inner)
+  types.TyAdt("Option", args)
+}
+
+fn res_ty(ok_ty: types.Type, err_ty: types.Type) -> types.Type {
+  let mut args: Vec(types.Type) = vec.with_capacity(2)
+  vec.push(mut args, ok_ty)
+  vec.push(mut args, err_ty)
+  types.TyAdt("Result", args)
+}
+
+fn fn1_ty(m: ast.ParamMode, p: types.Type, r: types.Type) -> types.Type {
+  let mut ps: Vec(types.FnParamType) = vec.with_capacity(1)
+  vec.push(mut ps, types.FnParamType(m, p))
+  types.TyFn(ps, box.new(r))
+}
+
+fn fn0_ty(r: types.Type) -> types.Type {
+  types.TyFn(vec.new(), box.new(r))
+}
+
+fn fn2_ty(
+  m0: ast.ParamMode,
+  p0: types.Type,
+  m1: ast.ParamMode,
+  p1: types.Type,
+  r: types.Type,
+) -> types.Type {
+  let mut ps: Vec(types.FnParamType) = vec.with_capacity(2)
+  vec.push(mut ps, types.FnParamType(m0, p0))
+  vec.push(mut ps, types.FnParamType(m1, p1))
+  types.TyFn(ps, box.new(r))
+}
+
+pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+  if map.has(&st.seen_types, ty) {
+    return Nil
+  }
+  map.set(mut st.seen_types, clone(ty), Nil)
+  vec.push(mut st.seen_list, clone(ty))
+  case ty {
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> {
+      collect_type(mut st, env, inner)
+    }
+    types.TyArenaSlice(inner) -> {
+      collect_type(mut st, env, inner)
+      collect_type(mut st, env, &types.TySlice(box.new(clone(inner))))
+    }
+    types.TyPool(inner) -> {
+      collect_type(mut st, env, inner)
+      collect_type(mut st, env, &types.TyHandle(box.new(clone(inner))))
+    }
+    types.TyMap(k, v) -> {
+      collect_type(mut st, env, k)
+      collect_type(mut st, env, v)
+    }
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for fp in params {
+        collect_type(mut st, env, &fp.ty)
+      }
+      collect_type(mut st, env, ret)
+    }
+    types.TyAdt(name, args) -> {
+      for a in args {
+        collect_type(mut st, env, a)
+      }
+      case map.get_clone(&env.types, name) {
+        Some(sig) -> {
+          let mut sub: Map(String, types.Type) = map.new()
+          let tp_len = vec.len(&sig.type_params)
+          let arg_len = vec.len(args)
+          let count = if tp_len < arg_len { tp_len } else { arg_len }
+          for i in 0..<count {
+            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+          }
+          for v in &sig.variants {
+            for f in &v.fields {
+              let subbed = types.substitute_type(f, &sub)
+              collect_type(mut st, env, &subbed)
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+}
+
+pub fn collect_from_drops(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  drops: Vec(borrowcheck.DropTarget),
+) -> Vec(borrowcheck.DropTarget) {
+  let mut out: Vec(borrowcheck.DropTarget) = vec.with_capacity(vec.len(&drops))
+  for d in drops {
+    let borrowcheck.DropTarget(did, dty, dkind) = d
+    let nkind = case dkind {
+      borrowcheck.DkDefer(expr, drop_result) -> {
+        let ce = collect_from_expr(mut st, env, box.unbox(expr))
+        borrowcheck.DkDefer(box.new(ce), drop_result)
+      }
+      borrowcheck.DkVar -> borrowcheck.DkVar
+      borrowcheck.DkOwnedVecSlice(idx_id, elem_ty) -> {
+        borrowcheck.DkOwnedVecSlice(idx_id, elem_ty)
+      }
+    }
+    vec.push(mut out, borrowcheck.DropTarget(did, dty, nkind))
+  }
+  out
+}
+
+pub fn collect_from_block(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  block: borrowcheck.CheckedBlock,
+) -> borrowcheck.CheckedBlock {
+  let borrowcheck.CheckedBlock(stmts, tail, end_drops, ty, sp) = block
+  collect_type(mut st, env, &ty)
+  let mut nstmts: Vec(borrowcheck.CheckedStmt) = vec.with_capacity(vec.len(&stmts))
+  for s in stmts {
+    vec.push(mut nstmts, collect_from_stmt(mut st, env, s))
+  }
+  let ntail: Option(Box(borrowcheck.CheckedExpr)) = case tail {
+    Some(t) -> Some(box.new(collect_from_expr(mut st, env, box.unbox(t))))
+    None -> None
+  }
+  let ndrops = collect_from_drops(mut st, env, end_drops)
+  borrowcheck.CheckedBlock(nstmts, ntail, ndrops, ty, sp)
+}
+
+fn collect_from_place_steps(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  steps: Vec(borrowcheck.CheckedPlaceStep),
+) -> Vec(borrowcheck.CheckedPlaceStep) {
+  let mut out: Vec(borrowcheck.CheckedPlaceStep) = vec.with_capacity(vec.len(&steps))
+  for step in steps {
+    let nstep = case step {
+      borrowcheck.CpsField(field_idx, field_name, field_ty) -> {
+        collect_type(mut st, env, &field_ty)
+        borrowcheck.CpsField(field_idx, field_name, field_ty)
+      }
+      borrowcheck.CpsIndex(index, index_borrow, index_drop_temp, kind, container_ty, elem_ty) -> {
+        collect_type(mut st, env, &container_ty)
+        collect_type(mut st, env, &elem_ty)
+        let ni = collect_from_expr(mut st, env, box.unbox(index))
+        borrowcheck.CpsIndex(
+          box.new(ni),
+          index_borrow,
+          index_drop_temp,
+          kind,
+          container_ty,
+          elem_ty,
+        )
+      }
+    }
+    vec.push(mut out, nstep)
+  }
+  out
+}
+
+pub fn collect_from_stmt(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  stmt: borrowcheck.CheckedStmt,
+) -> borrowcheck.CheckedStmt {
+  case stmt {
+    borrowcheck.CsLet(id, name, mutable, ty, value, sp) -> {
+      collect_type(mut st, env, &ty)
+      let nv = collect_from_expr(mut st, env, value)
+      borrowcheck.CsLet(id, name, mutable, ty, nv, sp)
+    }
+    borrowcheck.CsAssign(
+      target_id,
+      target_name,
+      root_mode,
+      steps,
+      value,
+      pre_drop,
+      pre_drop_field,
+      map_assign,
+      sp,
+    ) -> {
+      let nsteps = collect_from_place_steps(mut st, env, steps)
+      let nv = collect_from_expr(mut st, env, value)
+      borrowcheck.CsAssign(
+        target_id,
+        target_name,
+        root_mode,
+        nsteps,
+        nv,
+        pre_drop,
+        pre_drop_field,
+        map_assign,
+        sp,
+      )
+    }
+    borrowcheck.CsWhile(cond, body, sp) -> {
+      let nc = collect_from_expr(mut st, env, cond)
+      let nb = collect_from_block(mut st, env, body)
+      borrowcheck.CsWhile(nc, nb, sp)
+    }
+    borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, body, sp) -> {
+      let ns = collect_from_expr(mut st, env, start)
+      let ne = collect_from_expr(mut st, env, end)
+      let nb = collect_from_block(mut st, env, body)
+      borrowcheck.CsForRange(var_id, var_name, ns, ne, inclusive, nb, sp)
+    }
+    borrowcheck.CsForVec(
+      var_id,
+      var_name,
+      var_mode,
+      elem_ty,
+      iter,
+      borrowed,
+      iter_kind,
+      iter_id,
+      idx_id,
+      body,
+      item_end_drops,
+      outer_drops,
+      sp,
+    ) -> {
+      collect_type(mut st, env, &elem_ty)
+      let ni = collect_from_expr(mut st, env, iter)
+      let nb = collect_from_block(mut st, env, body)
+      borrowcheck.CsForVec(
+        var_id,
+        var_name,
+        var_mode,
+        elem_ty,
+        ni,
+        borrowed,
+        iter_kind,
+        iter_id,
+        idx_id,
+        nb,
+        item_end_drops,
+        outer_drops,
+        sp,
+      )
+    }
+    borrowcheck.CsExpr(expr, drop_result) -> {
+      let ne = collect_from_expr(mut st, env, expr)
+      borrowcheck.CsExpr(ne, drop_result)
+    }
+  }
+}
+
+fn collect_view_coercion_slice(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  ty: &types.Type,
+  vc: types.ViewCoercion,
+  deref_box: Bool,
+) -> Nil {
+  if deref_box {
+    case ty {
+      types.TyBox(b) -> {
+        collect_view_coercion_slice(mut st, env, b, vc, False)
+        return Nil
+      }
+      _ -> {}
+    }
+  }
+  case vc {
+    types.VcVecToSlice -> {
+      case ty {
+        types.TyVec(elem) -> {
+          collect_type(mut st, env, &types.TySlice(box.new(clone(elem))))
+        }
+        _ -> {}
+      }
+    }
+    types.VcArrToSlice(_) -> {
+      case ty {
+        types.TyArray(elem, _) -> {
+          collect_type(mut st, env, &types.TySlice(box.new(clone(elem))))
+        }
+        _ -> {}
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn collect_from_call_args(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  args: Vec(borrowcheck.CheckedCallArg),
+  collect_arg_ty: Bool,
+) -> Vec(borrowcheck.CheckedCallArg) {
+  let mut out: Vec(borrowcheck.CheckedCallArg) = vec.with_capacity(vec.len(&args))
+  for a in args {
+    let borrowcheck.CheckedCallArg(
+      aexpr,
+      pass_mode,
+      deref_box,
+      view_coercion,
+      param_mode,
+      drop_temp,
+      asp,
+    ) = a
+    if collect_arg_ty {
+      collect_type(mut st, env, &aexpr.ty)
+    }
+    let ne = collect_from_expr(mut st, env, aexpr)
+    collect_view_coercion_slice(mut st, env, &ne.ty, view_coercion, deref_box)
+    vec.push(
+      mut out,
+      borrowcheck.CheckedCallArg(
+        ne,
+        pass_mode,
+        deref_box,
+        view_coercion,
+        param_mode,
+        drop_temp,
+        asp,
+      ),
+    )
+  }
+  out
+}
+
+fn collect_from_builtin(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  kind: types.BuiltinFn,
+  type_args: &Vec(types.Type),
+) -> Nil {
+  let talen = vec.len(type_args)
+  case kind {
+    types.BfVecNew
+    | types.BfVecWithCapacity
+    | types.BfVecPush
+    | types.BfVecWith
+    | types.BfVecPop
+    | types.BfVecLen
+    | types.BfVecGet
+    | types.BfVecGetClone
+    | types.BfVecSet
+    | types.BfVecClear
+    | types.BfVecReserve
+    | types.BfVecCapacity
+    | types.BfVecIsEmpty
+    | types.BfVecExtendSlice
+    | types.BfVecAppend
+    | types.BfVecReverse
+    | types.BfVecTruncate
+    | types.BfVecRemove
+    | types.BfVecSwapRemove
+    | types.BfVecInsert
+    | types.BfVecSortBy
+    | types.BfVecAsSlice
+    | types.BfVecSlice -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TyVec(box.new(clone(&a_ty))))
+        if kind == types.BfVecSortBy {
+          let cmp_ty = fn2_ty(ast.ModeRef, clone(&a_ty), ast.ModeRef, clone(&a_ty), types.TyInt)
+          collect_type(mut st, env, &cmp_ty)
+        }
+        if kind == types.BfVecPop || kind == types.BfVecGet || kind == types.BfVecGetClone {
+          collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        }
+        if kind == types.BfVecAsSlice || kind == types.BfVecSlice || kind == types.BfVecExtendSlice {
+          collect_type(mut st, env, &types.TySlice(box.new(a_ty)))
+        }
+      }
+    }
+    types.BfVecContains -> {
+      if talen > 0 {
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
+      }
+    }
+    types.BfVecEach -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyNil))
+      }
+    }
+    types.BfVecMap -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let b_ty = clone(&type_args[1])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &types.TyVec(box.new(clone(&b_ty))))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, b_ty))
+      } else if talen > 0 {
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
+      }
+    }
+    types.BfVecFilter -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &types.TyVec(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
+    types.BfVecFold -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let b_ty = clone(&type_args[1])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(
+          mut st,
+          env,
+          &fn2_ty(ast.ModeOwned, clone(&b_ty), ast.ModeRef, a_ty, b_ty),
+        )
+      } else if talen > 0 {
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
+      }
+    }
+    types.BfVecAny | types.BfVecAll -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
+    types.BfVecFind -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
+    types.BfVecFindIndex -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &opt_ty(types.TyInt))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
+    types.BfArrAsSlice | types.BfArrSlice -> {
+      if talen > 0 {
+        case &type_args[0] {
+          types.TyArray(elem, _) -> {
+            collect_type(mut st, env, &types.TySlice(box.new(clone(elem))))
+          }
+          _ -> {}
+        }
+      }
+    }
+    types.BfSliceLen
+    | types.BfSliceIsEmpty
+    | types.BfSliceSub
+    | types.BfSliceGet
+    | types.BfSliceGetClone
+    | types.BfSliceToVec -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        if kind == types.BfSliceGet || kind == types.BfSliceGetClone {
+          collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        }
+        if kind == types.BfSliceToVec {
+          collect_type(mut st, env, &types.TyVec(box.new(a_ty)))
+        }
+      }
+    }
+    types.BfBoxNew | types.BfBoxUnbox -> {
+      if talen > 0 {
+        collect_type(mut st, env, &types.TyBox(box.new(clone(&type_args[0]))))
+      }
+    }
+    types.BfMapNew
+    | types.BfMapWithCapacity
+    | types.BfMapSet
+    | types.BfMapHas
+    | types.BfMapGet
+    | types.BfMapGetClone
+    | types.BfMapRemove
+    | types.BfMapClear
+    | types.BfMapLen
+    | types.BfMapIsEmpty
+    | types.BfMapKeys
+    | types.BfMapValues
+    | types.BfMapEach
+    | types.BfMapUpdate -> {
+      if talen >= 2 {
+        let k_ty = clone(&type_args[0])
+        let v_ty = clone(&type_args[1])
+        collect_type(
+          mut st,
+          env,
+          &types.TyMap(box.new(clone(&k_ty)), box.new(clone(&v_ty))),
+        )
+        if kind == types.BfMapGet || kind == types.BfMapGetClone || kind == types.BfMapRemove {
+          collect_type(mut st, env, &opt_ty(v_ty))
+        } else if kind == types.BfMapKeys {
+          collect_type(mut st, env, &types.TyVec(box.new(k_ty)))
+        } else if kind == types.BfMapValues {
+          collect_type(mut st, env, &types.TyVec(box.new(v_ty)))
+        } else if kind == types.BfMapEach {
+          collect_type(
+            mut st,
+            env,
+            &fn2_ty(ast.ModeRef, k_ty, ast.ModeRef, v_ty, types.TyNil),
+          )
+        } else if kind == types.BfMapUpdate {
+          collect_type(
+            mut st,
+            env,
+            &fn1_ty(ast.ModeOwned, clone(&v_ty), v_ty),
+          )
+        }
+      }
+    }
+    types.BfPoolNew
+    | types.BfPoolWithCapacity
+    | types.BfPoolInsert
+    | types.BfPoolRemove
+    | types.BfPoolContains
+    | types.BfPoolGet
+    | types.BfPoolGetClone
+    | types.BfPoolSet
+    | types.BfPoolLen
+    | types.BfPoolIsEmpty
+    | types.BfPoolHandles
+    | types.BfPoolClear -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TyPool(box.new(clone(&a_ty))))
+        if kind == types.BfPoolGet || kind == types.BfPoolGetClone || kind == types.BfPoolRemove {
+          collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        }
+        if kind == types.BfPoolHandles {
+          let hty = types.TyHandle(box.new(a_ty))
+          collect_type(mut st, env, &types.TyVec(box.new(hty)))
+        }
+      }
+    }
+    types.BfArenaAlloc
+    | types.BfArenaTryAlloc
+    | types.BfArenaGet
+    | types.BfArenaGetClone
+    | types.BfArenaSet
+    | types.BfArenaContains -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        let rty = types.TyArenaRef(box.new(clone(&a_ty)))
+        collect_type(mut st, env, &rty)
+        if kind == types.BfArenaTryAlloc {
+          collect_type(mut st, env, &opt_ty(rty))
+        }
+        if kind == types.BfArenaGet || kind == types.BfArenaGetClone {
+          collect_type(mut st, env, &opt_ty(a_ty))
+        }
+      }
+    }
+    types.BfArenaAllocSlice
+    | types.BfArenaTryAllocSlice
+    | types.BfArenaAllocRepeat
+    | types.BfArenaTryAllocRepeat
+    | types.BfArenaSlice
+    | types.BfArenaSliceLen
+    | types.BfArenaSliceGet
+    | types.BfArenaSliceGetClone
+    | types.BfArenaSliceSet -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        let asty = types.TyArenaSlice(box.new(clone(&a_ty)))
+        collect_type(mut st, env, &asty)
+        if kind == types.BfArenaTryAllocSlice || kind == types.BfArenaTryAllocRepeat {
+          collect_type(mut st, env, &opt_ty(asty))
+        }
+        if kind == types.BfArenaSliceGet || kind == types.BfArenaSliceGetClone {
+          collect_type(mut st, env, &opt_ty(a_ty))
+        }
+      }
+    }
+    types.BfArenaTryAllocStr -> {
+      collect_type(mut st, env, &opt_ty(types.TyArenaStr))
+    }
+    types.BfArenaScope -> {
+      if talen > 0 {
+        collect_type(
+          mut st,
+          env,
+          &fn1_ty(ast.ModeMut, types.TyArena, clone(&type_args[0])),
+        )
+      }
+    }
+    types.BfStrEachSplit | types.BfStrEachLine -> {
+      collect_type(mut st, env, &fn1_ty(ast.ModeOwned, types.TyStrView, types.TyNil))
+    }
+    types.BfStrByteAt
+    | types.BfStrFindByte
+    | types.BfStrFindSub
+    | types.BfStrRfindByte
+    | types.BfStrRfindSub -> {
+      collect_type(mut st, env, &opt_ty(types.TyInt))
+    }
+    types.BfIntParse | types.BfIntParseHex | types.BfIntParseRadix -> {
+      collect_type(mut st, env, &res_ty(types.TyInt, types.TyString))
+    }
+    types.BfU64Parse | types.BfU64ParseHex | types.BfU64ParseRadix -> {
+      collect_type(mut st, env, &res_ty(types.TyU64, types.TyString))
+    }
+    types.BfStrJoin -> {
+      collect_type(mut st, env, &types.TySlice(box.new(types.TyString)))
+    }
+    types.BfIoReadLine | types.BfOsEnvGet -> {
+      collect_type(mut st, env, &opt_ty(types.TyString))
+    }
+    types.BfOsExec -> {
+      collect_type(mut st, env, &types.TySlice(box.new(types.TyString)))
+      collect_type(mut st, env, &res_ty(types.TyInt, types.TyString))
+    }
+    types.BfOsExecCapture -> {
+      collect_type(mut st, env, &types.TySlice(box.new(types.TyString)))
+      let cmd_out = types.TyAdt("CmdOutput", vec.new())
+      collect_type(mut st, env, &cmd_out)
+      collect_type(mut st, env, &res_ty(cmd_out, types.TyString))
+    }
+    types.BfOptionIsSome
+    | types.BfOptionIsNone
+    | types.BfOptionTake
+    | types.BfOptionUnwrapOr -> {
+      if talen > 0 {
+        collect_type(mut st, env, &opt_ty(clone(&type_args[0])))
+      }
+    }
+    types.BfOptionMap -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let b_ty = clone(&type_args[1])
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &opt_ty(clone(&b_ty)))
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, a_ty, b_ty))
+      }
+    }
+    types.BfOptionAndThen -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let b_ty = clone(&type_args[1])
+        let ob = opt_ty(b_ty)
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &ob)
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, a_ty, ob))
+      }
+    }
+    types.BfOptionOrElse -> {
+      if talen > 0 {
+        let oa = opt_ty(clone(&type_args[0]))
+        collect_type(mut st, env, &oa)
+        collect_type(mut st, env, &fn0_ty(oa))
+      }
+    }
+    types.BfOptionUnwrapOrElse -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &fn0_ty(a_ty))
+      }
+    }
+    types.BfOptionOkOr -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let e_ty = clone(&type_args[1])
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &res_ty(a_ty, e_ty))
+      }
+    }
+    types.BfOptionOkOrElse -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let e_ty = clone(&type_args[1])
+        collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        collect_type(mut st, env, &res_ty(a_ty, clone(&e_ty)))
+        collect_type(mut st, env, &fn0_ty(e_ty))
+      }
+    }
+    types.BfResultIsOk | types.BfResultIsErr | types.BfResultUnwrapOr -> {
+      if talen >= 2 {
+        collect_type(
+          mut st,
+          env,
+          &res_ty(clone(&type_args[0]), clone(&type_args[1])),
+        )
+      }
+    }
+    types.BfResultOk -> {
+      if talen >= 2 {
+        collect_type(
+          mut st,
+          env,
+          &res_ty(clone(&type_args[0]), clone(&type_args[1])),
+        )
+        collect_type(mut st, env, &opt_ty(clone(&type_args[0])))
+      }
+    }
+    types.BfResultErr -> {
+      if talen >= 2 {
+        collect_type(
+          mut st,
+          env,
+          &res_ty(clone(&type_args[0]), clone(&type_args[1])),
+        )
+        collect_type(mut st, env, &opt_ty(clone(&type_args[1])))
+      }
+    }
+    types.BfResultMap -> {
+      if talen >= 3 {
+        let ok_ty = clone(&type_args[0])
+        let err_ty = clone(&type_args[1])
+        let b_ty = clone(&type_args[2])
+        collect_type(mut st, env, &res_ty(clone(&ok_ty), clone(&err_ty)))
+        collect_type(mut st, env, &res_ty(clone(&b_ty), err_ty))
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, ok_ty, b_ty))
+      }
+    }
+    types.BfResultMapErr -> {
+      if talen >= 3 {
+        let ok_ty = clone(&type_args[0])
+        let err_ty = clone(&type_args[1])
+        let e2_ty = clone(&type_args[2])
+        collect_type(mut st, env, &res_ty(clone(&ok_ty), clone(&err_ty)))
+        collect_type(mut st, env, &res_ty(ok_ty, clone(&e2_ty)))
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, err_ty, e2_ty))
+      }
+    }
+    types.BfResultAndThen -> {
+      if talen >= 3 {
+        let ok_ty = clone(&type_args[0])
+        let err_ty = clone(&type_args[1])
+        let b_ty = clone(&type_args[2])
+        let rb = res_ty(b_ty, clone(&err_ty))
+        collect_type(mut st, env, &res_ty(clone(&ok_ty), err_ty))
+        collect_type(mut st, env, &rb)
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, ok_ty, rb))
+      }
+    }
+    types.BfResultUnwrapOrElse -> {
+      if talen >= 2 {
+        let ok_ty = clone(&type_args[0])
+        let err_ty = clone(&type_args[1])
+        collect_type(mut st, env, &res_ty(clone(&ok_ty), clone(&err_ty)))
+        collect_type(mut st, env, &fn1_ty(ast.ModeOwned, err_ty, ok_ty))
+      }
+    }
+    types.BfFloatParse -> {
+      collect_type(mut st, env, &res_ty(types.TyFloat, types.TyString))
+    }
+    types.BfFsReadFile | types.BfIoReadAllStdin | types.BfFsCanonicalize | types.BfOsCwd -> {
+      collect_type(mut st, env, &res_ty(types.TyString, types.TyString))
+    }
+    types.BfFsWriteFile
+    | types.BfFsReadFileInto
+    | types.BfFsMkdir
+    | types.BfFsMkdirAll
+    | types.BfFsRemove
+    | types.BfFsRemoveAll
+    | types.BfFsRename
+    | types.BfFsAppendFile -> {
+      collect_type(mut st, env, &res_ty(types.TyNil, types.TyString))
+    }
+    types.BfThreadJoin -> {
+      if talen > 0 {
+        collect_type(mut st, env, &types.TyThread(box.new(clone(&type_args[0]))))
+      }
+    }
+    types.BfChanNew
+    | types.BfChanUnbounded
+    | types.BfChanSend
+    | types.BfChanRecv
+    | types.BfChanClose -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TyChan(box.new(clone(&a_ty))))
+        if kind == types.BfChanRecv {
+          collect_type(mut st, env, &opt_ty(a_ty))
+        }
+      }
+    }
+    types.BfMutexNew
+    | types.BfMutexWith
+    | types.BfMutexTryWith
+    | types.BfMutexGet
+    | types.BfMutexGetClone
+    | types.BfMutexSet
+    | types.BfMutexReplace -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TyMutex(box.new(clone(&a_ty))))
+        if (kind == types.BfMutexWith || kind == types.BfMutexTryWith) && talen >= 2 {
+          let b_ty = clone(&type_args[1])
+          collect_type(mut st, env, &fn1_ty(ast.ModeMut, a_ty, clone(&b_ty)))
+          if kind == types.BfMutexTryWith {
+            collect_type(mut st, env, &opt_ty(b_ty))
+          }
+        }
+      }
+    }
+    types.BfStrSplit | types.BfStrLines | types.BfOsArgs -> {
+      collect_type(mut st, env, &types.TyVec(box.new(types.TyString)))
+    }
+    types.BfFsListDir -> {
+      let vec_s = types.TyVec(box.new(types.TyString))
+      collect_type(mut st, env, &vec_s)
+      collect_type(mut st, env, &res_ty(vec_s, types.TyString))
+    }
+    types.BfFsReadDir -> {
+      let dir_ent = types.TyAdt("DirEntry", vec.new())
+      let vec_de = types.TyVec(box.new(dir_ent))
+      collect_type(mut st, env, &vec_de)
+      collect_type(mut st, env, &res_ty(vec_de, types.TyString))
+    }
+    _ -> {}
+  }
+}
+
+pub fn collect_from_expr(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  expr: borrowcheck.CheckedExpr,
+) -> borrowcheck.CheckedExpr {
+  let borrowcheck.CheckedExpr(ekind, ety, esp) = expr
+  collect_type(mut st, env, &ety)
+  let expr_ty = clone(&ety)
+  let nkind = case ekind {
+    borrowcheck.CekUnary(op, inner) -> {
+      borrowcheck.CekUnary(op, box.new(collect_from_expr(mut st, env, box.unbox(inner))))
+    }
+    borrowcheck.CekTry(inner, tkind, ret_type, early_drops) -> {
+      collect_type(mut st, env, &ret_type)
+      let ni = collect_from_expr(mut st, env, box.unbox(inner))
+      let nd = collect_from_drops(mut st, env, early_drops)
+      borrowcheck.CekTry(box.new(ni), tkind, ret_type, nd)
+    }
+    borrowcheck.CekBinary(op, lhs, rhs, lhs_borrow, rhs_borrow, lhs_drop_temp, rhs_drop_temp) -> {
+      let nl = collect_from_expr(mut st, env, box.unbox(lhs))
+      let nr = collect_from_expr(mut st, env, box.unbox(rhs))
+      borrowcheck.CekBinary(
+        op,
+        box.new(nl),
+        box.new(nr),
+        lhs_borrow,
+        rhs_borrow,
+        lhs_drop_temp,
+        rhs_drop_temp,
+      )
+    }
+    borrowcheck.CekCall(callee, args) -> {
+      let nargs = collect_from_call_args(mut st, env, args, False)
+      case &callee {
+        types.CalleeUser(name, type_args) -> {
+          for ta in type_args {
+            collect_type(mut st, env, ta)
+          }
+          enqueue_fn(mut st, clone(name), clone(type_args))
+        }
+        types.CalleeBuiltin(bkind, type_args) -> {
+          for ta in type_args {
+            collect_type(mut st, env, ta)
+          }
+          collect_from_builtin(mut st, env, bkind, type_args)
+        }
+        types.CalleeClosureVar(_, _, _) -> {}
+      }
+      borrowcheck.CekCall(callee, nargs)
+    }
+    borrowcheck.CekArrayLit(elem_ty, elems) -> {
+      collect_type(mut st, env, &elem_ty)
+      let mut nelems: Vec(borrowcheck.CheckedExpr) = vec.with_capacity(vec.len(&elems))
+      for e in elems {
+        vec.push(mut nelems, collect_from_expr(mut st, env, e))
+      }
+      borrowcheck.CekArrayLit(elem_ty, nelems)
+    }
+    borrowcheck.CekArrayRepeat(elem_ty, value, len) -> {
+      collect_type(mut st, env, &elem_ty)
+      let nv = collect_from_expr(mut st, env, box.unbox(value))
+      borrowcheck.CekArrayRepeat(elem_ty, box.new(nv), len)
+    }
+    borrowcheck.CekIndex(target, index, index_borrow, index_drop_temp, ikind, drop_temp_target) -> {
+      let nt = collect_from_expr(mut st, env, box.unbox(target))
+      let ni = collect_from_expr(mut st, env, box.unbox(index))
+      borrowcheck.CekIndex(
+        box.new(nt),
+        box.new(ni),
+        index_borrow,
+        index_drop_temp,
+        ikind,
+        drop_temp_target,
+      )
+    }
+    borrowcheck.CekFieldAccess(target, field_idx, field_name, drop_temp_target) -> {
+      let nt = collect_from_expr(mut st, env, box.unbox(target))
+      borrowcheck.CekFieldAccess(box.new(nt), field_idx, field_name, drop_temp_target)
+    }
+    borrowcheck.CekConstructor(type_name, type_args, variant_idx, variant_name, args) -> {
+      let mut nargs: Vec(borrowcheck.CheckedExpr) = vec.with_capacity(vec.len(&args))
+      for a in args {
+        vec.push(mut nargs, collect_from_expr(mut st, env, a))
+      }
+      borrowcheck.CekConstructor(type_name, type_args, variant_idx, variant_name, nargs)
+    }
+    borrowcheck.CekCase(scrutinee, scrutinee_borrowed, scrutinee_moves_var, arms) -> {
+      let ns = collect_from_expr(mut st, env, box.unbox(scrutinee))
+      let mut narms: Vec(borrowcheck.CheckedCaseArm) = vec.with_capacity(vec.len(&arms))
+      for arm in arms {
+        let borrowcheck.CheckedCaseArm(pat, body, end_drops, asp) = arm
+        collect_from_pattern(mut st, env, &pat)
+        let nb = collect_from_expr(mut st, env, body)
+        let nd = collect_from_drops(mut st, env, end_drops)
+        vec.push(mut narms, borrowcheck.CheckedCaseArm(pat, nb, nd, asp))
+      }
+      borrowcheck.CekCase(box.new(ns), scrutinee_borrowed, scrutinee_moves_var, narms)
+    }
+    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+      let nc = collect_from_expr(mut st, env, box.unbox(cond))
+      let nthen = collect_from_block(mut st, env, then_branch)
+      let nelse: Option(Box(borrowcheck.CheckedExpr)) = case else_branch {
+        Some(eb) -> Some(box.new(collect_from_expr(mut st, env, box.unbox(eb))))
+        None -> None
+      }
+      borrowcheck.CekIf(box.new(nc), nthen, nelse)
+    }
+    borrowcheck.CekBlock(b) -> borrowcheck.CekBlock(collect_from_block(mut st, env, b))
+    borrowcheck.CekThreadScope(b) -> borrowcheck.CekThreadScope(collect_from_block(mut st, env, b))
+    borrowcheck.CekSpawn(_, captures, body, capture_end_drops, drop_flag_vars) -> {
+      let id = st.next_spawn_id
+      st.next_spawn_id += 1
+      let ret_type = case expr_ty {
+        types.TyThread(inner) -> box.unbox(inner)
+        other -> other
+      }
+      for c in &captures {
+        collect_type(mut st, env, &c.ty)
+      }
+      collect_type(mut st, env, &ret_type)
+      let nbody = collect_from_block(mut st, env, body)
+      vec.push(
+        mut st.spawns,
+        MonoSpawn(
+          id,
+          "el_spawn_{id}",
+          clone(&captures),
+          ret_type,
+          clone(&nbody),
+          clone(&capture_end_drops),
+          clone(&drop_flag_vars),
+        ),
+      )
+      borrowcheck.CekSpawn(id, captures, nbody, capture_end_drops, drop_flag_vars)
+    }
+    borrowcheck.CekClosure(_, captures, params, ret_type, body, param_end_drops, drop_flag_vars) -> {
+      let id = st.next_closure_id
+      st.next_closure_id += 1
+      for c in &captures {
+        collect_type(mut st, env, &c.ty)
+      }
+      for p in &params {
+        collect_type(mut st, env, &p.ty)
+      }
+      collect_type(mut st, env, &ret_type)
+      let nbody = collect_from_block(mut st, env, body)
+      vec.push(
+        mut st.closures,
+        MonoClosure(
+          id,
+          "el_clos_{id}",
+          expr_ty,
+          clone(&captures),
+          clone(&params),
+          clone(&ret_type),
+          clone(&nbody),
+          clone(&param_end_drops),
+          clone(&drop_flag_vars),
+        ),
+      )
+      borrowcheck.CekClosure(
+        id,
+        captures,
+        params,
+        ret_type,
+        nbody,
+        param_end_drops,
+        drop_flag_vars,
+      )
+    }
+    borrowcheck.CekOwnedClosure(_, captures, params, ret_type, body, param_end_drops, drop_flag_vars) -> {
+      let id = st.next_owned_closure_id
+      st.next_owned_closure_id += 1
+      let mut clonable = True
+      for c in &captures {
+        collect_type(mut st, env, &c.ty)
+        if types.contains_thread(env, &c.ty) || types.contains_arena(env, &c.ty) {
+          clonable = False
+        }
+      }
+      for p in &params {
+        collect_type(mut st, env, &p.ty)
+      }
+      collect_type(mut st, env, &ret_type)
+      let ndrops = collect_from_drops(mut st, env, param_end_drops)
+      let nbody = collect_from_block(mut st, env, body)
+      vec.push(
+        mut st.owned_closures,
+        MonoOwnedClosure(
+          id,
+          "el_owned_closure_{id}",
+          expr_ty,
+          clone(&captures),
+          clone(&params),
+          clone(&ret_type),
+          clone(&nbody),
+          clone(&ndrops),
+          clone(&drop_flag_vars),
+          clonable,
+        ),
+      )
+      borrowcheck.CekOwnedClosure(id, captures, params, ret_type, nbody, ndrops, drop_flag_vars)
+    }
+    borrowcheck.CekOwnedClosureCall(callee, is_place, drop_temp_callee, args) -> {
+      let nc = collect_from_expr(mut st, env, box.unbox(callee))
+      let nargs = collect_from_call_args(mut st, env, args, True)
+      borrowcheck.CekOwnedClosureCall(box.new(nc), is_place, drop_temp_callee, nargs)
+    }
+    borrowcheck.CekBreak(drops) -> {
+      borrowcheck.CekBreak(collect_from_drops(mut st, env, drops))
+    }
+    borrowcheck.CekContinue(drops) -> {
+      borrowcheck.CekContinue(collect_from_drops(mut st, env, drops))
+    }
+    borrowcheck.CekReturn(value, drops) -> {
+      let nv: Option(Box(borrowcheck.CheckedExpr)) = case value {
+        Some(v) -> Some(box.new(collect_from_expr(mut st, env, box.unbox(v))))
+        None -> None
+      }
+      let nd = collect_from_drops(mut st, env, drops)
+      borrowcheck.CekReturn(nv, nd)
+    }
+    borrowcheck.CekInt(v) -> borrowcheck.CekInt(v)
+    borrowcheck.CekFloat(v) -> borrowcheck.CekFloat(v)
+    borrowcheck.CekBool(v) -> borrowcheck.CekBool(v)
+    borrowcheck.CekNil -> borrowcheck.CekNil
+    borrowcheck.CekString(s) -> borrowcheck.CekString(s)
+    borrowcheck.CekStrViewLit(s) -> borrowcheck.CekStrViewLit(s)
+    borrowcheck.CekVar(id, name, mode, moves_var) -> {
+      borrowcheck.CekVar(id, name, mode, moves_var)
+    }
+  }
+  borrowcheck.CheckedExpr(nkind, ety, esp)
+}
+
+pub fn collect_from_pattern(
+  st: mut MonoState,
+  env: &types.TypeEnv,
+  pat: &borrowcheck.CheckedPattern,
+) -> Nil {
+  collect_type(mut st, env, &pat.ty)
+  case &pat.kind {
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      for a in args {
+        collect_from_pattern(mut st, env, a)
+      }
+    }
+    borrowcheck.CpkOr(alts) -> {
+      for alt in alts {
+        collect_from_pattern(mut st, env, alt)
+      }
+    }
+    _ -> {}
+  }
+}
+
+pub fn topo_sort_value_types(
+  tys: &Vec(types.Type),
+  env: &types.TypeEnv,
+) -> Vec(types.Type) {
+  let mut all_map: Map(types.Type, Nil) = map.new()
+  for ty in tys {
+    map.set(mut all_map, clone(ty), Nil)
+  }
+  let mut state: Map(types.Type, Int) = map.new()
+  let mut order: Vec(types.Type) = vec.new()
+  for ty in tys {
+    topo_visit(ty, &all_map, env, mut state, mut order)
+  }
+  order
+}
+
+fn topo_visit(
+  ty: &types.Type,
+  all_map: &Map(types.Type, Nil),
+  env: &types.TypeEnv,
+  state: mut Map(types.Type, Int),
+  order: mut Vec(types.Type),
+) -> Nil {
+  let cur_state = case map.get_clone(state, ty) {
+    Some(s) -> s
+    None -> 0
+  }
+  if cur_state != 0 {
+    return Nil
+  }
+  map.set(mut state, clone(ty), 1)
+  case ty {
+    types.TySlice(elem) | types.TyArray(elem, _) -> {
+      if is_value_struct_type(elem) && map.has(all_map, elem) {
+        topo_visit(elem, all_map, env, mut state, mut order)
+      }
+    }
+    types.TyAdt(name, args) -> {
+      case map.get_clone(&env.types, name) {
+        Some(sig) -> {
+          let mut sub: Map(String, types.Type) = map.new()
+          let tp_len = vec.len(&sig.type_params)
+          let arg_len = vec.len(args)
+          let count = if tp_len < arg_len { tp_len } else { arg_len }
+          for i in 0..<count {
+            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+          }
+          for v in &sig.variants {
+            for f in &v.fields {
+              let cf = types.substitute_type(f, &sub)
+              if is_value_struct_type(&cf) && map.has(all_map, &cf) {
+                topo_visit(&cf, all_map, env, mut state, mut order)
+              }
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+  map.set(mut state, clone(ty), 2)
+  vec.push(mut order, clone(ty))
+}
