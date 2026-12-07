@@ -80,6 +80,10 @@ fn expr_span(e: &borrowcheck.CheckedExpr) -> span.Span {
   e.span
 }
 
+fn expr_box_depth(e: &borrowcheck.CheckedExpr) -> Int {
+  types.unwrap_box_depth(&e.ty)
+}
+
 fn emit_single_drop(
   g: mut Codegen,
   prog: &mono.MonoProgram,
@@ -593,7 +597,10 @@ pub fn emit_stmt(
       let step_end = if map_assign { nsteps - 1 } else { nsteps }
       for si in 0..<step_end {
         case &steps[si] {
-          borrowcheck.CpsField(field_idx, _, _) -> {
+          borrowcheck.CpsField(field_idx, _, _, box_derefs) -> {
+            for _ in 0..<box_derefs {
+              cur_ptr = "(*({cur_ptr}))"
+            }
             cur_ptr = "(&(({cur_ptr})->f{field_idx}))"
           }
           borrowcheck.CpsIndex(
@@ -677,7 +684,7 @@ pub fn emit_stmt(
               }
             }
           }
-          borrowcheck.CpsField(_, _, _) -> {
+          borrowcheck.CpsField(_, _, _, _) -> {
             truncate_temps(mut g, temp_mark)
           }
         }
@@ -1682,8 +1689,19 @@ fn emit_field_access_expr(
   str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
   let res = fresh_tmp(mut g)
   let ecty = mono.c_type_name(&expr.ty)
+  let derefs = types.unwrap_box_depth(&target.ty)
+  let mut access_expr = ""
+  if derefs == 0 {
+    access_expr = "{ttmp}.f{field_idx}"
+  } else {
+    let mut p = clone(&ttmp)
+    for _ in 1..<derefs {
+      p = "(*({p}))"
+    }
+    access_expr = "({p})->f{field_idx}"
+  }
   indent(mut buf, depth)
-  str.push(mut buf, "{ecty} {res} = {ttmp}.f{field_idx};\n")
+  str.push(mut buf, "{ecty} {res} = {access_expr};\n")
   if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
     let dstmt = c_drop_stmt(prog, &target.ty, "&{ttmp}")
     if str.len(&dstmt) > 0 {
@@ -2039,7 +2057,7 @@ pub fn emit_place_ptr(
       }
     }
     borrowcheck.CekFieldAccess(target, field_idx, _, _) -> {
-      let base = emit_place_ptr(
+      let mut base = emit_place_ptr(
         mut g,
         prog,
         target,
@@ -2051,6 +2069,10 @@ pub fn emit_place_ptr(
         mut post_drops,
         mut diverged,
       )?
+      let derefs = expr_box_depth(target)
+      for _ in 0..<derefs {
+        base = "(*({base}))"
+      }
       Some("(&(({base})->f{field_idx}))")
     }
     borrowcheck.CekIndex(target, index, index_borrow, index_drop_temp, kind, _) -> {
@@ -2558,7 +2580,7 @@ pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> 
       }
       for st in steps {
         case st {
-          borrowcheck.CpsField(_, _, _) -> {}
+          borrowcheck.CpsField(_, _, _, _) -> {}
           borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
             if expr_mutates_var(index, var_id) {
               return True

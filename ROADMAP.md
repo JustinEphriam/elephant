@@ -34,7 +34,7 @@ Ordered milestones to build a 100% standalone self-hosted Elephant compiler in O
 
 ### Post-Bootstrap Ergonomics (after Stage 5)
 
-- [ ] **`Box(T)` auto-deref on field access (`b.field`)** — allow field reads and writes through `Box(T)` to auto-deref without helper wrappers.
+- [x] **`Box(T)` auto-deref on field access (`b.field`)** — allow field reads and writes through `Box(T)` to auto-deref without helper wrappers.
 - [ ] **Scoped local `&` aliases (`let v = &vec[i]`, `let v = &m[&k]`)** — reuse existing view-freezing rules (`view_freeze_spans` + non-escaping block check) to allow short local `&` bindings without `'a` lifetimes, eliminating repeated indexing and most `map.get_clone` calls.
 - [ ] **Zero-copy map access combinators (`map.with` / `map.with_mut`)** — scoped closure helpers mirroring `mutex.with` for borrowing or mutating map entries in place without `Option(&T)`.
 - [ ] **In-place mutable pattern matching (`case mut x`)** — mirror `case &x` by freezing `mut x` for the arm and binding payload fields as disjoint `mut` borrows.

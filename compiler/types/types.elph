@@ -485,7 +485,7 @@ pub type ForIterKind {
 }
 
 pub type TypedPlaceStep {
-  TpsField(field_idx: Int, field_name: String, field_ty: Type)
+  TpsField(field_idx: Int, field_name: String, field_ty: Type, box_derefs: Int)
   TpsIndex(
     index: Box(TypedExpr),
     index_borrow: Option(ArgPassMode),
@@ -1352,13 +1352,22 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(String, Nil)
   }
 }
 
-pub fn lookup_record_field(
+pub fn unwrap_box_depth(ty: &Type) -> Int {
+  case ty {
+    TyBox(inner) -> 1 + unwrap_box_depth(inner)
+    _ -> 0
+  }
+}
+
+fn lookup_record_field_inner(
   env: &TypeEnv,
-  ty: &Type,
+  orig_ty: &Type,
+  cur_ty: &Type,
   field: StrView,
   sp: span.Span,
 ) -> Result(FieldLookup, span.Diagnostic) {
-  case ty {
+  case cur_ty {
+    TyBox(inner) -> lookup_record_field_inner(env, orig_ty, inner, field, sp)
     TyAdt(name, args) -> {
       let sig = case map.get_clone(&env.types, name) {
         Some(s) -> s
@@ -1407,10 +1416,19 @@ pub fn lookup_record_field(
       Ok(FieldLookup(found_idx, fty))
     }
     _ -> {
-      let disp = type_display(ty)
+      let disp = type_display(orig_ty)
       Err(span.diag_new("type `{disp}` has no field `{field}`", sp))
     }
   }
+}
+
+pub fn lookup_record_field(
+  env: &TypeEnv,
+  ty: &Type,
+  field: StrView,
+  sp: span.Span,
+) -> Result(FieldLookup, span.Diagnostic) {
+  lookup_record_field_inner(env, ty, ty, field, sp)
 }
 
 pub fn check_no_direct_cycles(env: &TypeEnv) -> Result(Nil, span.Diagnostic) {

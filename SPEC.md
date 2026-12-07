@@ -123,7 +123,7 @@ pub type Tree(a) {
 - **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
-Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x`):
+Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x` and automatic dereferencing through `Box(T)` such as `boxed.field` or `boxed.field = val`):
 - **Reading `Copy` fields**: Accessing a `Copy` field (`u.age`, `r.origin.x`) copies the field value without moving the parent struct.
 - **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), or destructure the whole record via `case`.
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
@@ -183,7 +183,7 @@ At call sites:
 - Pass `&x` (or reborrow a `&T`/`mut T` parameter) for `&T`.
 - Pass `mut x` (or reborrow a `mut T` parameter) for `mut T`.
 - Temporary rvalues (e.g., `io.println("hi")` or `io.println(int.to_string(42))`) are automatically materialized, borrowed as `&T`, and dropped right after the call.
-- `&Box(T)` / `mut Box(T)` automatically dereferences when passed where `&T` / `mut T` is expected.
+- `&Box(T)` / `mut Box(T)` automatically dereferences when passed where `&T` / `mut T` is expected, and field accesses/assignments (`b.field`, `b.field = val`, `&b.field`, `mut b.field`) automatically dereference through `Box(T)` (including nested `Box(Box(T))`).
 
 ### 4.2 Single-Writer Aliasing Rules
 Within a single call expression:
