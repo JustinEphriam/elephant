@@ -49,30 +49,80 @@ pub fn generate_sharded_c_with_options(
 ) -> ShardedC {
   let mut g = codegen_new(prog, units, mode)
   let k = if num_shards < 1 { 1 } else { num_shards }
+  let helper_k = if k >= 8 { k / 4 } else { 1 }
+  let fn_k = if k > helper_k { k - helper_k } else { 1 }
   emit_program_header(mut g, prog, True)
   let mut header_out = mem.replace(mut g.out, str.with_capacity(4096))
 
   let prefix = "#include \"el_decls.h\"\n\n"
   let prefix_len = str.len(prefix)
-  let mut shard_bodies: Vec(String) = vec.with_capacity(k)
-  for _ in 0..<k {
+  let mut helper_bodies: Vec(String) = vec.with_capacity(helper_k)
+  for _ in 0..<helper_k {
+    vec.push(mut helper_bodies, str.to_string(prefix))
+  }
+  let mut shard_bodies: Vec(String) = vec.with_capacity(fn_k)
+  for _ in 0..<fn_k {
     vec.push(mut shard_bodies, str.to_string(prefix))
   }
 
+  for ty in &prog.value_types {
+    let cname = mono.c_type_name(ty)
+    let b = shard_bucket(&cname, helper_k)
+    emit_type_drop_and_clone(mut g, prog, ty, "")
+    case ty {
+      types.TyVec(inner) -> emit_vec_heavy_impls(mut g, prog, inner, "")
+      types.TySlice(inner) -> emit_slice_heavy_impls(mut g, prog, inner, &cname, "")
+      types.TyMap(k_ty, v_ty) -> emit_map_impls(mut g, prog, k_ty, v_ty, "")
+      types.TyPool(inner) -> emit_pool_heavy_impls(mut g, prog, inner, "")
+      types.TyArenaRef(inner) -> emit_arena_ref_impls(mut g, prog, inner, "")
+      types.TyArenaSlice(inner) -> emit_arena_slice_impls(mut g, prog, inner, "")
+      types.TyChan(inner) -> emit_chan_impls(mut g, prog, inner, "")
+      types.TyMutex(inner) -> emit_mutex_impls(mut g, prog, inner, "")
+      types.TyThread(inner) -> emit_thread_impls(mut g, inner, "")
+      _ -> {}
+    }
+    if types.is_eq_type(&prog.env, ty) {
+      emit_type_eq(mut g, prog, ty, "")
+    }
+    if types.is_hashable_type(&prog.env, ty) {
+      emit_type_hash(mut g, prog, ty, "")
+    }
+    emit_type_debug(mut g, prog, ty, "")
+    str.push(mut helper_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+  for inner in &prog.box_types {
+    let m = mono.mangle_type(inner)
+    let bname = "El_Box__{m}"
+    let b = shard_bucket(&bname, helper_k)
+    emit_box_impls(mut g, prog, inner, "")
+    let box_ty = types.TyBox(box.new(clone(inner)))
+    if types.is_eq_type(&prog.env, &box_ty) {
+      emit_box_eq(mut g, inner, "")
+    }
+    if types.is_hashable_type(&prog.env, &box_ty) {
+      emit_box_hash(mut g, inner, "")
+    }
+    emit_box_debug(mut g, inner, "")
+    str.push(mut helper_bodies[b], &g.out)
+    str.clear(mut g.out)
+  }
+
   for sp in &prog.spawns {
-    let b = shard_bucket(&sp.c_name, k)
+    let b = shard_bucket(&sp.c_name, fn_k)
     emit_spawn_fn_with_linkage(mut g, prog, sp, "")
     str.push(mut shard_bodies[b], &g.out)
     str.clear(mut g.out)
   }
   for cl in &prog.closures {
-    let b = shard_bucket(&cl.c_name, k)
+    let b = shard_bucket(&cl.c_name, fn_k)
+    emit_closure_drop_uncalled(mut g, prog, cl, "")
     emit_closure_fn_with_linkage(mut g, prog, cl, "")
     str.push(mut shard_bodies[b], &g.out)
     str.clear(mut g.out)
   }
   for oc in &prog.owned_closures {
-    let b = shard_bucket(&oc.c_name, k)
+    let b = shard_bucket(&oc.c_name, fn_k)
     emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "")
     emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "")
     emit_owned_closure_fn_with_linkage(mut g, prog, oc, "")
@@ -80,7 +130,7 @@ pub fn generate_sharded_c_with_options(
     str.clear(mut g.out)
   }
   for f in &prog.functions {
-    let b = shard_bucket(&f.c_name, k)
+    let b = shard_bucket(&f.c_name, fn_k)
     emit_fn_with_linkage(mut g, prog, f, "")
     str.push(mut shard_bodies[b], &g.out)
     str.clear(mut g.out)
@@ -112,7 +162,12 @@ pub fn generate_sharded_c_with_options(
   }
 
   let Codegen(main_shard, _, _, _, _, _, _, _, _, _, _, _) = g
-  let mut final_shards: Vec(String) = vec.with_capacity(k + 1)
+  let mut final_shards: Vec(String) = vec.with_capacity(helper_k + fn_k + 1)
+  for hb in helper_bodies {
+    if str.len(&hb) > prefix_len {
+      vec.push(mut final_shards, hb)
+    }
+  }
   for sb in shard_bodies {
     if str.len(&sb) > prefix_len {
       vec.push(mut final_shards, sb)
@@ -128,6 +183,8 @@ fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -
   }
   let linkage_str = if sharded { "" } else { "static " }
   let linkage = str.as_view(&linkage_str)
+  let hl_str = if sharded { "" } else { "static inline " }
+  let hl = str.as_view(&hl_str)
   str.push(mut g.out, RUNTIME_H)
   str.push_byte(mut g.out, 10)
 
@@ -176,27 +233,27 @@ fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -
 
   for ty in &prog.value_types {
     let cname = mono.c_type_name(ty)
-    str.push(mut g.out, "static inline void {cname}_drop({cname}* p);\n")
-    str.push(mut g.out, "static inline {cname} {cname}_clone(const {cname}* p);\n")
+    str.push(mut g.out, "{hl}void {cname}_drop({cname}* p);\n")
+    str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p);\n")
     if types.is_eq_type(&prog.env, ty) {
-      str.push(mut g.out, "static inline bool {cname}_eq(const {cname}* a, const {cname}* b);\n")
+      str.push(mut g.out, "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b);\n")
     }
     if types.is_hashable_type(&prog.env, ty) {
-      str.push(mut g.out, "static inline uint64_t {cname}_hash(const {cname}* p);\n")
+      str.push(mut g.out, "{hl}uint64_t {cname}_hash(const {cname}* p);\n")
     }
-    str.push(mut g.out, "static inline void {cname}_debug_into(ElString* out, const {cname}* p);\n")
-    str.push(mut g.out, "static inline ElString {cname}_debug(const {cname}* p);\n")
+    str.push(mut g.out, "{hl}void {cname}_debug_into(ElString* out, const {cname}* p);\n")
+    str.push(mut g.out, "{hl}ElString {cname}_debug(const {cname}* p);\n")
     case ty {
-      types.TyVec(inner) -> emit_vec_decls(mut g, inner, &cname)
-      types.TySlice(inner) -> emit_slice_decls(mut g, prog, inner, &cname)
+      types.TyVec(inner) -> emit_vec_decls(mut g, inner, &cname, hl)
+      types.TySlice(inner) -> emit_slice_decls(mut g, prog, inner, &cname, hl)
       types.TyArray(inner, len) -> emit_array_decls(mut g, inner, len, &cname)
-      types.TyMap(k, v) -> emit_map_decls(mut g, k, v, &cname)
-      types.TyPool(inner) -> emit_pool_decls(mut g, inner, &cname)
-      types.TyArenaRef(inner) -> emit_arena_ref_decls(mut g, prog, inner, &cname)
-      types.TyArenaSlice(inner) -> emit_arena_slice_decls(mut g, prog, inner, &cname)
-      types.TyChan(inner) -> emit_chan_decls(mut g, inner, &cname)
-      types.TyMutex(inner) -> emit_mutex_decls(mut g, prog, inner, &cname)
-      types.TyThread(inner) -> emit_thread_decls(mut g, inner, &cname)
+      types.TyMap(k, v) -> emit_map_decls(mut g, k, v, &cname, hl)
+      types.TyPool(inner) -> emit_pool_decls(mut g, inner, &cname, hl)
+      types.TyArenaRef(inner) -> emit_arena_ref_decls(mut g, prog, inner, &cname, hl)
+      types.TyArenaSlice(inner) -> emit_arena_slice_decls(mut g, prog, inner, &cname, hl)
+      types.TyChan(inner) -> emit_chan_decls(mut g, inner, &cname, hl)
+      types.TyMutex(inner) -> emit_mutex_decls(mut g, prog, inner, &cname, hl)
+      types.TyThread(inner) -> emit_thread_decls(mut g, inner, &cname, hl)
       _ -> {}
     }
   }
@@ -205,18 +262,18 @@ fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -
     let bname = "El_Box__{m}"
     let iname = mono.c_type_name(inner)
     let box_ty = types.TyBox(box.new(clone(inner)))
-    str.push(mut g.out, "static inline void {bname}_drop({bname}* p);\n")
-    str.push(mut g.out, "static inline {bname} {bname}_clone(const {bname}* p);\n")
+    str.push(mut g.out, "{hl}void {bname}_drop({bname}* p);\n")
+    str.push(mut g.out, "{hl}{bname} {bname}_clone(const {bname}* p);\n")
     if types.is_eq_type(&prog.env, &box_ty) {
-      str.push(mut g.out, "static inline bool {bname}_eq(const {bname}* a, const {bname}* b);\n")
+      str.push(mut g.out, "{hl}bool {bname}_eq(const {bname}* a, const {bname}* b);\n")
     }
     if types.is_hashable_type(&prog.env, &box_ty) {
-      str.push(mut g.out, "static inline uint64_t {bname}_hash(const {bname}* p);\n")
+      str.push(mut g.out, "{hl}uint64_t {bname}_hash(const {bname}* p);\n")
     }
-    str.push(mut g.out, "static inline void {bname}_debug_into(ElString* out, const {bname}* p);\n")
-    str.push(mut g.out, "static inline ElString {bname}_debug(const {bname}* p);\n")
-    str.push(mut g.out, "static inline {bname} {bname}_new({iname} val);\n")
-    str.push(mut g.out, "static inline {iname} {bname}_unbox({bname} b);\n")
+    str.push(mut g.out, "{hl}void {bname}_debug_into(ElString* out, const {bname}* p);\n")
+    str.push(mut g.out, "{hl}ElString {bname}_debug(const {bname}* p);\n")
+    str.push(mut g.out, "{hl}{bname} {bname}_new({iname} val);\n")
+    str.push(mut g.out, "{hl}{iname} {bname}_unbox({bname} b);\n")
   }
   for f in &prog.functions {
     let sig = fn_signature_with_linkage(f, linkage)
@@ -236,7 +293,7 @@ fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -
       }
     }
     if has_move {
-      str.push(mut g.out, "static inline void {cl.c_name}_drop_uncalled(void* __raw_env);\n")
+      str.push(mut g.out, "{hl}void {cl.c_name}_drop_uncalled(void* __raw_env);\n")
     }
   }
   for oc in &prog.owned_closures {
@@ -252,51 +309,61 @@ fn emit_program_header(g: mut Codegen, prog: &mono.MonoProgram, sharded: Bool) -
   str.push_byte(mut g.out, 10)
 
   for ty in &prog.value_types {
-    emit_type_drop_and_clone(mut g, prog, ty)
     case ty {
-      types.TyVec(inner) -> emit_vec_impls(mut g, prog, inner)
-      types.TySlice(inner) -> emit_slice_impls(mut g, prog, inner, &mono.c_type_name(ty))
+      types.TyVec(inner) -> emit_vec_inline_impls(mut g, inner)
+      types.TySlice(inner) -> emit_slice_inline_impls(mut g, inner, &mono.c_type_name(ty))
       types.TyArray(inner, len) -> emit_array_impls(mut g, prog, inner, len, &mono.c_type_name(ty))
-      types.TyMap(k, v) -> emit_map_impls(mut g, prog, k, v)
-      types.TyPool(inner) -> emit_pool_impls(mut g, prog, inner)
-      types.TyArenaRef(inner) -> emit_arena_ref_impls(mut g, prog, inner)
-      types.TyArenaSlice(inner) -> emit_arena_slice_impls(mut g, prog, inner)
-      types.TyChan(inner) -> emit_chan_impls(mut g, prog, inner)
-      types.TyMutex(inner) -> emit_mutex_impls(mut g, prog, inner)
-      types.TyThread(inner) -> emit_thread_impls(mut g, inner)
+      types.TyPool(inner) -> emit_pool_inline_impls(mut g, inner)
       _ -> {}
     }
   }
-  for inner in &prog.box_types {
-    emit_box_impls(mut g, prog, inner)
-  }
-  for ty in &prog.value_types {
-    if types.is_eq_type(&prog.env, ty) {
-      emit_type_eq(mut g, prog, ty)
+  if !sharded {
+    for ty in &prog.value_types {
+      emit_type_drop_and_clone(mut g, prog, ty, hl)
+      case ty {
+        types.TyVec(inner) -> emit_vec_heavy_impls(mut g, prog, inner, hl)
+        types.TySlice(inner) -> emit_slice_heavy_impls(mut g, prog, inner, &mono.c_type_name(ty), hl)
+        types.TyMap(k, v) -> emit_map_impls(mut g, prog, k, v, hl)
+        types.TyPool(inner) -> emit_pool_heavy_impls(mut g, prog, inner, hl)
+        types.TyArenaRef(inner) -> emit_arena_ref_impls(mut g, prog, inner, hl)
+        types.TyArenaSlice(inner) -> emit_arena_slice_impls(mut g, prog, inner, hl)
+        types.TyChan(inner) -> emit_chan_impls(mut g, prog, inner, hl)
+        types.TyMutex(inner) -> emit_mutex_impls(mut g, prog, inner, hl)
+        types.TyThread(inner) -> emit_thread_impls(mut g, inner, hl)
+        _ -> {}
+      }
     }
-    if types.is_hashable_type(&prog.env, ty) {
-      emit_type_hash(mut g, prog, ty)
+    for inner in &prog.box_types {
+      emit_box_impls(mut g, prog, inner, hl)
     }
-  }
-  for inner in &prog.box_types {
-    let box_ty = types.TyBox(box.new(clone(inner)))
-    if types.is_eq_type(&prog.env, &box_ty) {
-      emit_box_eq(mut g, inner)
+    for ty in &prog.value_types {
+      if types.is_eq_type(&prog.env, ty) {
+        emit_type_eq(mut g, prog, ty, hl)
+      }
+      if types.is_hashable_type(&prog.env, ty) {
+        emit_type_hash(mut g, prog, ty, hl)
+      }
     }
-    if types.is_hashable_type(&prog.env, &box_ty) {
-      emit_box_hash(mut g, inner)
+    for inner in &prog.box_types {
+      let box_ty = types.TyBox(box.new(clone(inner)))
+      if types.is_eq_type(&prog.env, &box_ty) {
+        emit_box_eq(mut g, inner, hl)
+      }
+      if types.is_hashable_type(&prog.env, &box_ty) {
+        emit_box_hash(mut g, inner, hl)
+      }
     }
-  }
-  for ty in &prog.value_types {
-    emit_type_debug(mut g, prog, ty)
-  }
-  for inner in &prog.box_types {
-    emit_box_debug(mut g, inner)
+    for ty in &prog.value_types {
+      emit_type_debug(mut g, prog, ty, hl)
+    }
+    for inner in &prog.box_types {
+      emit_box_debug(mut g, inner, hl)
+    }
+    for cl in &prog.closures {
+      emit_closure_drop_uncalled(mut g, prog, cl, hl)
+    }
   }
   emit_stdlib_wrappers(mut g, prog)
-  for cl in &prog.closures {
-    emit_closure_drop_uncalled(mut g, prog, cl)
-  }
 }
 
 fn emit_program(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
