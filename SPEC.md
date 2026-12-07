@@ -563,7 +563,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
    - `mut T` compiles to `T*`.
    - `Box(T)` compiles to `T*` (heap-allocated).
    - Multi-variant ADTs compile to tagged structs (`struct { int tag; union { ... } data; }`).
-3. **Standalone Binary & Build Modes**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -O2 -pthread`.
+3. **Standalone Binary & Build Modes**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -pthread` (`-O0` for default `--checked` dev/test builds, `-O1` for `--asan`, and `-O2` for `--release`).
    - `--checked` *(default)*: checks signed/unsigned integer overflow, division/modulo by zero, and all array/Vec/Slice/String/StrView bounds at runtime.
    - `--release`: elides runtime bounds checks (`for i in 0..<vec.len(&v)`, provably in-bounds array indices) and integer arithmetic overflow checks wherever value ranges/bounds can be statically proven safe (e.g. non-mutated `Vec` loops and bounded constants), while keeping safety checks where static proof does not hold.
 
