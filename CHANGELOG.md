@@ -1,0 +1,55 @@
+# Elephant (`.elph`) Changelog
+
+Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
+
+## Self-Hosting Stages (`compiler/` in `.elph`)
+
+- **Stage 0: `embed_str`** — compile-time `embed_str("relative/path")` resolved relative to the `.elph` file, emitted as static `unsigned char[]` C11 data; works in `const` and coerces to `StrView`; documented in SPEC with ASan tests.
+- **Stage 1: Front-end** (`span`, `ast`, `lexer`, `parser`, `package`) — tokenizer, AST, recursive-descent + Pratt parser, Odin-style multi-file package loader; parses every file in `examples/` and `compiler/`.
+- **Stage 2: Type system & typechecker** (`types`, `typecheck`) — unification inference, generics + inferred capabilities, destructuring, labeled/default args, view coercions, exhaustiveness, const eval, `embed_str`; matches Rust `check` on valid and negative tests.
+- **Stage 3: Borrow checker & monomorphizer** (`borrowcheck`, `mono`) — ownership/move states, aliasing, frozen `case &x`, view provenance, loop definite-reassignment, drop flags/schedules, reachable monomorphization.
+- **Stage 4: C11 codegen & CLI** (`codegen_c`, `main`) — embeds `runtime/elephant_rt.h`, emits strict ISO C11, wires `check`, `build`, `run`, `test`, `--checked`/`--release`, `--asan`.
+- **Stage 5: 3-stage fixed-point bootstrap** — `stage0` (Rust) → `stage1` → `stage2` → `stage3`; `stage2` and `stage3` emit byte-identical C and pass the full integration/ASan suite.
+
+## Language
+
+- `if` / `else` expressions; `while`, `for` (borrowed, owned, ranges `..<` / `..=`).
+- Diverging `break` / `continue` / `return` as expressions (`Never` type) and `?` propagation for `Result` / `Option`.
+- Direct indexing, container place borrows, fixed-size arrays `[T; N]`.
+- Second-class views `StrView` / `Slice(a)`; ownership helpers `mem.swap` / `mem.replace`.
+- Second-class (non-escaping) closures and escaping owned closures `Fn(a) -> b` (zero-alloc when capture-free; clonable unless capturing `Thread`/`Arena`).
+- Compiler-derived `==` / `!=`, `Map` hashing, `debug` / `echo`, and string interpolation (including nested string literals inside `{...}`).
+- Sized numeric types (`I8`…`U64`, `F32`, `F64`) and `bit.*` operations (replaced symbolic bitwise operators).
+- Top-level `const`; named record construction, field punning, partial patterns; `let` destructuring; labeled/default arguments.
+- `defer`; `while let`; `let ... else`; byte/char literals; `const`, range and or-patterns in `case`; assignment as bare `case` arm; discardable `Bool` built-in results.
+- Nested irrefutable single-variant patterns in exhaustiveness checks.
+- Move-then-reassign in loops (definite-reassignment analysis).
+- Inferred capability constraints for generics (no `where` clauses), with multi-hop diagnostics.
+- `Box(T)` auto-deref on field access; scoped local `&` aliases (`let v = &vec[i]`); `case mut x`.
+- String literal bindings coerce to `StrView`; `let v: StrView = "lit"`.
+- Ergonomic `spawn` captures (`spawn clone(ch, wg) { ... }`, `spawn f(args)`).
+- Compile-time overflow/bounds mode switch (`--checked` / `--release`).
+- Better diagnostics: move/borrow note chains, fix suggestions, inferred types in "cannot infer", typo suggestions, loop-move notes naming the skipping path.
+- SPEC §10: patterns for keeping references out of structs.
+
+## Runtime & Standard Library
+
+- `str.*` / `slice.*` alignment: `str.cmp`, `<` / `>` on strings, `split`, `lines`, `trim*`, `rfind_byte`, `rfind_sub`, `each_split`, `each_line`, `Option(Int)` find returns, `vec.with_capacity`.
+- Combinators: `vec.each/map/filter/fold/any/all/find/find_index`; `option.*` and `result.*`.
+- `map.update`, `map.with`, `map.with_mut`.
+- `Arena` (bump / stack / fixed-budget) with `ArenaRef`, `ArenaSlice`, `ArenaStr`, `ArenaMark`; reusable buffers (`vec.clear`/`reserve`, `str.clear`/`reserve`, `map.clear`).
+- Generational `Pool(a)` / `Handle(a)`.
+- Owned `Mutex(a)`; `Chan`, `WaitGroup`, `Thread`, `thread.scope`.
+
+## Tooling
+
+- `#line` directives in emitted C for `gdb`/`lldb`/ASan source mapping.
+- Built-in `test "name" { ... }` blocks (`elephant test [--asan] [--all] [--filter]`).
+- Self-hosted compiler in `.elph` (see stages above).
+- Simplified `examples/calc.elph` using move-then-reassign.
+
+## Compiler Speed & Build Performance
+
+- **Parallel C sharding & content-hashed `.o` cache** — builds with ≥16 fns split across CPU shards (`thread.scope` + `spawn`), 128-bit content-hashed reuse (`ELEPHANT_CACHE_DIR`); warm self-compile ~60 s → ~0.77 s; `check` ~5.7 s → ~1.15 s (`3ab53e9`).
+- **Slim `el_decls.h`** — moved heavy monomorphized helpers into parallel `.c` shards, kept hot accessors `static inline`: `el_decls.h` 2.7 MB → 779 KB, `./elephant` 18 MB → 4.6 MB, `check` 1.15 s → 0.57 s, warm `--release` 0.81 s, cold dev (`-O0`) self-compile 4.47 s.
+- **Prune uncalled monomorphized helpers** (`compiler/codegen_c/needed.elph`) — AST reachability closure: helper shards 1.72 MB → 405 KB, `el_decls.h` 509 KB, `./elephant` 3.6 MB, cold `--release` 18.93 s → 8.64 s, cold dev 4.47 s → 1.94 s, warm `--release` 0.76 s, `check` 0.52 s, `--emit-c` 0.69 s.

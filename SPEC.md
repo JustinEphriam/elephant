@@ -42,9 +42,9 @@ Consequences to keep in mind:
     (`<`, `<=`, `>`, `>=` also order `String` and `StrView` operands, in any mix, lexicographically by bytes)
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
-  - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`.
+  - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`. Float literals do not support exponent notation (`1e15` is rejected as an invalid suffix; write `1000000000000000.0`). Byte/character literals are integers (default `Int`, or `U8` by context), not a separate character type: `"{'a'}"` prints `97`.
   - Error propagation: `?`
-  - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->`
+  - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->` (`;` appears only inside `[T; N]` and `[val; N]`; a statement-terminating `;` is a syntax error)
 - **Newline Rules (No Semicolons)**:
   Statements do not require semicolons. To avoid ambiguity across lines:
   - A `(` on a new line does **not** continue the previous expression as a function call.
@@ -219,6 +219,7 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
 - Assignment statements (`x = e`, `v[i] = e`, `x += e`) may be used directly as an arm body (`Some(c) -> counts[&w] = c + 1`); the arm evaluates to `Nil`.
+- String literal patterns (`"foo" ->`) are not supported; compare with `str.eq` in an `if` / `else if` chain.
 - Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`), range patterns (`'a'..='z' ->`, `0..<10 ->`), and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
 - **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
@@ -247,6 +248,9 @@ for j in 0..<5 {
 for c in 'a'..='c' {
   io.println("{c}")
 }
+```
+(prints `97`, `98`, `99`: character literals are integers)
+```gleam
 
 for item in &items {
   io.println(item)
@@ -282,7 +286,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 
 ## 6. Standard Built-ins (v0.1)
 
-- `clone(x: &a) -> a`
+- `clone(x: &a) -> a` *(known deviation: `&Box(T)` auto-dereferences to `&T`, so `clone(&b)` on a `Box(T)` currently returns `T`, not `Box(T)`; tracked in ROADMAP)*
 - `embed_str(path: "relative/path") -> String` *(compile-time UTF-8 file embedding resolved relative to the calling `.elph` file; usable in `const` and expressions, coerces directly to `StrView` without `&`, and emits deduplicated `static const unsigned char[]` byte tables in C11)*
 - `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
 - `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
@@ -558,6 +562,16 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 
 ---
 
+## 6.1 Runtime Behavior (Verified)
+
+- **Panics**: bounds violations, integer overflow, division/modulo by zero, `bit.shl`/`bit.shr` range errors, and failed `assert`/`assert_eq`/`assert_ne` print a message to stderr (`elephant panic: <reason>` or `assertion failed at <file>:<line>: <msg>`) and exit with status `1`. There is no unwinding: pending `defer` actions and RAII drops do **not** run on a panic.
+- **Integer overflow** panics for every integer type in both `--checked` and `--release`; `--release` only removes checks the compiler proves unnecessary, so it never wraps silently.
+- **Floats** follow IEEE-754: `NaN == NaN` is `False`. `Float` and `F32` are not `Map` keys. String interpolation and `float.to_string` use `%g` formatting (6 significant digits, `1.0` prints `1`, `1.0 / 3.0` prints `0.333333`); use `float.format(f, decimals)` for fixed precision.
+- **Strings are byte buffers.** `str.len` counts bytes (`str.len("é")` is `2`), `s[i]` yields the byte, and `char.*` helpers are ASCII-only. There is no character or grapheme type.
+- **`Never`** is the type of diverging expressions (`break`, `continue`, `return`) and unifies with any type, but it cannot be written in a type annotation.
+
+---
+
 ## 7. Compilation Model (C11)
 
 1. **Monomorphization**: Generic functions and ADTs (`Vec(Int)`, `Tree(Int)`, etc.) are specialized for every concrete type instantiation reachable from `main`.
@@ -568,7 +582,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
    - `Box(T)` compiles to `T*` (heap-allocated).
    - Multi-variant ADTs compile to tagged structs (`struct { int tag; union { ... } data; }`).
 3. **Standalone Binary & Build Modes**: Generated C11 + inline runtime (`elephant_rt.h`) is compiled with `cc -std=c11 -pthread` (`-O0` for default `--checked` dev/test builds, `-O1` for `--asan`, and `-O2` for `--release`).
-   - `--checked` *(default)*: checks signed/unsigned integer overflow, division/modulo by zero, and all array/Vec/Slice/String/StrView bounds at runtime.
+   - `--checked` *(default)*: checks signed/unsigned integer overflow (for every sized integer type, including `U8` and `I32`), division/modulo by zero, and all array/Vec/Slice/String/StrView bounds at runtime.
    - `--release`: elides runtime bounds checks (`for i in 0..<vec.len(&v)`, provably in-bounds array indices) and integer arithmetic overflow checks wherever value ranges/bounds can be statically proven safe (e.g. non-mutated `Vec` loops and bounded constants), while keeping safety checks where static proof does not hold.
 
 ---
@@ -584,14 +598,18 @@ Elephant uses Odin's directory-as-package model:
   ```gleam
   import "lexer"                  // resolves ./lexer/ with default alias `lexer`
   import p "compiler/parser"      // custom alias `p`
-  import "core:fs"                // planned standard library collection syntax
+  import "std:fs"                 // planned standard library collection syntax; not implemented (any `collection:name` import is rejected as an unknown package directory)
   ```
 - **Qualified access**: Imported functions, types, and constructors are referenced via their package alias (`lexer.tokenize(&src)`, `p.Node(v, l, r)`).
 - **Acyclic imports**: Cyclic package imports are rejected at compile time.
 - **CLI modes**:
+  - `elephant check <file.elph | dir>` typechecks and borrowchecks only.
+  - `elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release] [--asan]` produces a native binary (or the generated C with `--emit-c`).
+  - `elephant run <file.elph | dir> [--checked | --release] [--asan] [-- <args>...]` builds and runs, forwarding arguments after `--`.
+  - Build cache: `ELEPHANT_CACHE_DIR` sets the content-hashed `.o` cache directory; `ELEPHANT_NO_CACHE` disables it.
   - `elephant run file.elph` compiles a single standalone file.
   - `elephant run ./dir` compiles all `.elph` files in `./dir/` as the root package and resolves imported package directories.
-  - `elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
+  - `elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--no-capture] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
 
 ---
 
