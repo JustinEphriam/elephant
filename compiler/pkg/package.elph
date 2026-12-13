@@ -91,7 +91,7 @@ fn demangle_pkg_names(text: StrView, pkg_names: &Map(Int, String)) -> String {
   let mut i = 0
   while i < n {
     let at_boundary = i == 0 || !is_ident_cont_byte(text[i - 1])
-    if at_boundary && (text[i] == 'P' || text[i] == 'p') && i + 2 < n && char.is_digit(text[i + 1]) {
+    if at_boundary && (text[i] == 'P' || text[i] == 'p') && i + 2 < n && text[i + 1] >= '1' && text[i + 1] <= '9' {
       let mut j = i + 1
       let mut pid = 0
       let mut overflow = False
@@ -103,7 +103,16 @@ fn demangle_pkg_names(text: StrView, pkg_names: &Map(Int, String)) -> String {
         pid = pid * 10 + (text[j] - '0')
         j += 1
       }
-      if !overflow && j < n && text[j] == '_' && j + 1 < n && (char.is_alpha(text[j + 1]) || text[j + 1] == '_') {
+      let valid_next = if !overflow && j < n && text[j] == '_' && j + 1 < n {
+        if text[i] == 'P' {
+          text[j + 1] >= 'A' && text[j + 1] <= 'Z'
+        } else {
+          (text[j + 1] >= 'a' && text[j + 1] <= 'z') || text[j + 1] == '_'
+        }
+      } else {
+        False
+      }
+      if valid_next {
         let replaced = case map.with(pkg_names, &pid, fn(pname) {
           if str.is_empty(pname) {
             False
@@ -1157,10 +1166,10 @@ fn compiler_exe_dir() -> Option(String) {
   }
 }
 
-fn has_parent_segment(p: StrView) -> Bool {
+fn has_dot_segment(p: StrView) -> Bool {
   let parts = str.split(p, "/")
   for part in &parts {
-    if str.eq(part, "..") {
+    if str.eq(part, "..") || str.eq(part, ".") {
       return True
     }
   }
@@ -1170,7 +1179,7 @@ fn has_parent_segment(p: StrView) -> Bool {
 fn resolve_import_target_dir(pkg_dir: StrView, imp: &ast.ImportDef) -> Result(String, span.Diagnostic) {
   if str.starts_with(&imp.path, "std:") {
     let sub = str.view(&imp.path, 4, str.len(&imp.path))
-    if str.is_empty(sub) || path.is_abs(sub) || has_parent_segment(sub) {
+    if str.is_empty(sub) || path.is_abs(sub) || has_dot_segment(sub) {
       return Err(span.diag_new("invalid standard library import `{imp.path}`", imp.span))
     }
     let mut candidates: Vec(String) = vec.new()
@@ -1401,11 +1410,10 @@ fn rewrite_array_len(
   case len {
     ast.ArrayLenInt(n) -> Ok(ast.ArrayLenInt(n))
     ast.ArrayLenConst(m, name, sp) -> {
-      let resolved = case resolve_const_name(loader, imports, current_pkg, m, name, sp)? {
-        Some(r) -> r
-        None -> clone(name)
+      case resolve_const_name(loader, imports, current_pkg, m, name, sp)? {
+        Some(r) -> Ok(ast.ArrayLenConst(None, r, sp))
+        None -> Ok(ast.ArrayLenConst(clone(m), clone(name), sp))
       }
-      Ok(ast.ArrayLenConst(None, resolved, sp))
     }
   }
 }
@@ -1699,12 +1707,12 @@ fn rewrite_closure_parts(
 fn rewrite_callee(
   loader: &Loader,
   imports: &Map(String, Int),
-  ctx: &RewriteCtx,
+  ctx: mut RewriteCtx,
   callee: &ast.Expr,
 ) -> Result(ast.Expr, String) {
   case &callee.kind {
     ast.EkVar(name) -> {
-      let resolved = if !is_local(ctx, name) {
+      let resolved = if !is_local(&ctx, name) {
         case map.get_clone(&loader.packages[ctx.current_pkg].fns, name) {
           Some(SymEntry(_, mangled)) -> mangled
           None -> clone(name)
@@ -1717,7 +1725,7 @@ fn rewrite_callee(
     ast.EkFieldAccess(target, field) -> {
       case extract_var_name(target) {
         Some(alias) -> {
-          if !is_local(ctx, &alias) {
+          if !is_local(&ctx, &alias) {
             case map.get(imports, &alias) {
               Some(target_idx) -> {
                 case map.get_clone(&loader.packages[target_idx].fns, field) {
@@ -1754,9 +1762,9 @@ fn rewrite_callee(
         }
         None -> {}
       }
-      Ok(clone(callee))
+      rewrite_expr(loader, imports, mut ctx, callee)
     }
-    _ -> Ok(clone(callee))
+    _ -> rewrite_expr(loader, imports, mut ctx, callee)
   }
 }
 
@@ -1865,7 +1873,7 @@ fn rewrite_expr(
         let rv = rewrite_expr(loader, imports, mut ctx, &a.value)?
         vec.push(mut rargs, ast.CallArg(clone(&a.label), rv))
       }
-      let rcallee = rewrite_callee(loader, imports, &ctx, callee)?
+      let rcallee = rewrite_callee(loader, imports, mut ctx, callee)?
       ast.EkCall(box.new(rcallee), rargs)
     }
     ast.EkConstructor(module, name, args) -> {
@@ -2213,17 +2221,54 @@ test "package loader resolves imports visibility embeds and errors" {
   assert(str.contains(&rendered, "note: secondary"))
   assert(str.contains(&rendered, "help: fix hint"))
 
-  let mangle_diag = span.diag_new("type mismatch between P1_Boxed and p1_make", u0_sp)
+  let mangle_diag = span.diag_new("type mismatch between P1_Boxed, p1_make, P01_Keep, p01_keep, P1_lower, and p1_Upper (and my_P1_Keep)", u0_sp)
   let demangled = format_package_diagnostic(&loaded.units, &mangle_diag)
   assert(str.contains(&demangled, "sub.Boxed"))
   assert(str.contains(&demangled, "sub.make"))
+  assert(str.contains(&demangled, "P01_Keep"))
+  assert(str.contains(&demangled, "p01_keep"))
+  assert(str.contains(&demangled, "P1_lower"))
+  assert(str.contains(&demangled, "p1_Upper"))
+  assert(str.contains(&demangled, "my_P1_Keep"))
   assert(!str.contains(&demangled, "P1_Boxed"))
   assert(!str.contains(&demangled, "p1_make"))
 
   assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:", u0_sp))))
   assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:/abs", u0_sp))))
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:.", u0_sp))))
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:./foo", u0_sp))))
   assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:../escape", u0_sp))))
   assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:__missing_pkg__", u0_sp))))
+
+  let callee_ok = path.join(&base, "callee_ok")
+  let callee_sub = path.join(&callee_ok, "sub")
+  assert(result.is_ok(&fs.mkdir_all(&callee_sub)))
+  assert(result.is_ok(&fs.write_file(&path.join(&callee_sub, "sub.elph"), "pub fn make_adder(k: Int) -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ k + x }} }}\nfn secret_adder() -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ x }} }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&callee_ok, "main.elph"), "import \"sub\"\npub fn main() -> Int {{ sub.make_adder(5)(10) }}\n")))
+  assert(result.is_ok(&load_package_from_path(&callee_ok)))
+
+  let callee_priv = path.join(&base, "callee_priv")
+  assert(result.is_ok(&fs.mkdir_all(&callee_priv)))
+  assert(result.is_ok(&fs.write_file(&path.join(&callee_priv, "main.elph"), "import \"../callee_ok/sub\"\npub fn main() -> Int {{ sub.secret_adder()(10) }}\n")))
+  case load_package_from_path(&callee_priv) {
+    Ok(_) -> assert(False, "expected private callee error")
+    Err(e) -> assert(str.contains(&e, "is private"))
+  }
+
+  let bogus_arr = path.join(&base, "bogus_arr")
+  assert(result.is_ok(&fs.mkdir_all(&bogus_arr)))
+  assert(result.is_ok(&fs.write_file(&path.join(&bogus_arr, "main.elph"), "const N = 4\npub fn main(a: &[Int; bogus.N]) -> Int {{ a[0] }}\n")))
+  case load_package_from_path(&bogus_arr) {
+    Ok(ld) -> {
+      assert_eq(vec.len(&ld.module.functions), 1)
+      let f0 = &ld.module.functions[0]
+      case &f0.params[0].ty.array_len {
+        Some(ast.ArrayLenConst(mod_opt, _, _)) -> assert(option.is_some(mod_opt))
+        _ -> assert(False, "expected ArrayLenConst with qualifier preserved")
+      }
+    }
+    Err(e) -> assert(False, "unexpected pkg load err: {e}")
+  }
 
   let priv_fn_dir = path.join(&base, "priv_fn")
   assert(result.is_ok(&fs.mkdir_all(&priv_fn_dir)))

@@ -296,6 +296,7 @@ fn next_starts_spawn_expr(p: &Parser) -> Bool {
     | lexer.TkTrue
     | lexer.TkFalse
     | lexer.TkStringLit(_)
+    | lexer.TkStringInterp(_)
     | lexer.TkCharLit(_)
     | lexer.TkNil
     | lexer.TkLParen
@@ -1096,8 +1097,10 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
     parse_primary(mut p)?
   }
 
+  let mut ctor_had_parens = False
   while True {
     if eat(mut p, &lexer.TkDot) {
+      ctor_had_parens = False
       let nidx = peek_idx(&p)
       let nsp = p.tokens[nidx].span
       let tag = case &p.tokens[nidx].kind {
@@ -1157,12 +1160,21 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
       }
     } else if !peek_newline(&p) && eat(mut p, &lexer.TkLParen) {
       if expr_is_empty_ctor(&expr) {
+        if ctor_had_parens {
+          return Err(
+            span.diag_new(
+              "unexpected `(` after constructor argument list",
+              prev_span(&p),
+            ),
+          )
+        }
         let args = parse_ctor_arg_list(mut p)?
         let end = prev_span(&p)
         let ast.Expr(ekind, espan) = expr
         let full_span = span.span_merge(espan, end)
         expr = case ekind {
           ast.EkConstructor(module, name, _) -> {
+            ctor_had_parens = True
             ast.Expr(ast.EkConstructor(module, name, args), full_span)
           }
           _ -> {
@@ -1170,12 +1182,14 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
           }
         }
       } else {
+        ctor_had_parens = False
         let args = parse_arg_list(mut p)?
         let end = prev_span(&p)
         let full_span = span.span_merge(expr.span, end)
         expr = ast.Expr(ast.EkCall(box.new(expr), args), full_span)
       }
     } else if !peek_newline(&p) && eat(mut p, &lexer.TkLBracket) {
+      ctor_had_parens = False
       let index = parse_expr(mut p, 0)?
       let end = expect(mut p, &lexer.TkRBracket, "`]`")?
       let full_span = span.span_merge(expr.span, end)
@@ -1319,6 +1333,19 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
             for i in 0..<st_len {
               sub_tokens[i].span.start += offset
               sub_tokens[i].span.end += offset
+              case mut sub_tokens[i].kind {
+                lexer.TkStringInterp(inner_parts) -> {
+                  for pi in 0..<vec.len(&inner_parts) {
+                    case mut inner_parts[pi] {
+                      lexer.SpExpr(_, inner_off) -> {
+                        inner_off += offset
+                      }
+                      _ -> {}
+                    }
+                  }
+                }
+                _ -> {}
+              }
             }
             let mut sub = new_parser(sub_tokens)
             let e = parse_expr(mut sub, 0)?
@@ -1492,6 +1519,7 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
     PdReturn -> {
       let _ = advance(mut p)
       let no_val = check(&p, &lexer.TkRBrace)
+        || check(&p, &lexer.TkRBracket)
         || check(&p, &lexer.TkComma)
         || check(&p, &lexer.TkRParen)
         || check(&p, &lexer.TkElse)
@@ -2019,6 +2047,11 @@ test "parser constructs and error diagnostics" {
       assert(!str.contains(&d.message, "TkEq"))
     }
   }
+
+  assert(result.is_ok(&parse_source("fn f() -> String {{ return \"a\nb\" }}")))
+  assert(result.is_ok(&parse_source("fn f(s: String) -> Nil {{ let _ = spawn clone(s) \"hi {{s}}\" }}")))
+  assert(result.is_ok(&parse_source("fn f() -> Nil {{ let _ = [return] }}")))
+  assert(result.is_err(&parse_source("fn f() -> Option(Int) {{ Some()(1) }}")))
 }
 
 test "parser parses all examples and compiler sources" {

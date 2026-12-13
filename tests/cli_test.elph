@@ -622,3 +622,90 @@ test "cli sharded build populates and reuses object cache" {
   assert_eq(str.as_view(&out1.stdout), "total=210\n")
   assert_eq(str.as_view(&out2.stdout), str.as_view(&out1.stdout))
 }
+
+test "cli front end lexer parser and pkg fixes" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "bin_bad_digit",
+    "fn main() -> Nil {{\n  let _x = 0b102\n}}\n",
+    "invalid binary digit",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "oct_bad_digit",
+    "fn main() -> Nil {{\n  let _x = 0o78\n}}\n",
+    "invalid octal digit",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ctor_double_parens",
+    "fn main() -> Nil {{\n  let _x: Option(Int) = Some()(42)\n}}\n",
+    "unexpected `(` after constructor argument list",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "bogus_pkg_array_len",
+    "const N = 4\nfn f(_a: &[Int; bogus.N]) -> Nil {{ Nil }}\nfn main() -> Nil {{ Nil }}\n",
+    "bogus",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "std_dot_import",
+    "import s \"std:.\"\nfn main() -> Nil {{ Nil }}\n",
+    "invalid standard library import",
+  )
+
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_callee_rw_{pid}")
+  let sub_dir = path.join(&work_dir, "sub")
+  let priv_dir = path.join(&work_dir, "priv_app")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&sub_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&priv_dir)))
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&sub_dir, "sub.elph"),
+        "pub fn make_adder(k: Int) -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ k + x }} }}\nfn secret_adder() -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ x }} }}\n",
+      ),
+    ),
+  )
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&work_dir, "main.elph"),
+        "import \"sub\"\npub fn main() -> Nil {{ io.println_int(sub.make_adder(5)(10)) }}\n",
+      ),
+    ),
+  )
+  let mut ok_args: Vec(String) = vec.new()
+  vec.push(mut ok_args, str.to_string("run"))
+  vec.push(mut ok_args, clone(&work_dir))
+  let ok_res = cli_exec_elephant(&base, &ok_args)
+  assert(ok_res.status == 0, "sub.make_adder(5)(10) failed:\n{ok_res.stderr}")
+  assert(str.contains(&ok_res.stdout, "15"))
+
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&priv_dir, "main.elph"),
+        "import \"../sub\"\npub fn main() -> Nil {{ io.println_int(sub.secret_adder()(10)) }}\n",
+      ),
+    ),
+  )
+  let mut priv_args: Vec(String) = vec.new()
+  vec.push(mut priv_args, str.to_string("check"))
+  vec.push(mut priv_args, clone(&priv_dir))
+  let priv_res = cli_exec_elephant(&base, &priv_args)
+  assert(priv_res.status != 0, "expected private callee rejection")
+  assert(str.contains(&priv_res.stderr, "is private"))
+}
