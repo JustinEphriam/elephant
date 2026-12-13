@@ -2,14 +2,14 @@ import "../span"
 import "../ast"
 import "../types"
 
-type UseKind {
+pub type UseKind {
   UkCopyMove
   UkRef
   UkMut
   UkMove
 }
 
-type AliasUse {
+pub type AliasUse {
   AliasUse(id: types.VarId, path: Vec(Int), kind: UseKind, span: span.Span, name: String)
 }
 
@@ -166,6 +166,23 @@ pub fn check_place_borrowed(
       if mutable && ikind == types.IdxSlice {
         return Err(span.diag_new("cannot mutably borrow element of immutable `Slice`", expr.span))
       }
+      let mut base_seen: Vec(AliasUse) = vec.new()
+      case types.extract_typed_place(target) {
+        Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+          let uk = if mutable { UkMut } else { UkRef }
+          vec.push(mut base_seen, AliasUse(pid, ppath, uk, target.span, pname))
+        }
+        None -> {}
+      }
+      if types.is_view(&target.ty) {
+        for src in collect_view_sources(bc, target) {
+          let ViewSource(sid, spath, sname) = src
+          vec.push(mut base_seen, AliasUse(sid, spath, UkRef, target.span, sname))
+        }
+      }
+      let mut idx_uses: Vec(AliasUse) = vec.new()
+      collect_expr_alias_uses(bc, env, index, mut idx_uses)
+      check_uses_against_seen(&base_seen, &idx_uses)?
       let target_c = check_place_borrowed(mut bc, env, target, mutable)?
       let idx_c = check_maybe_borrowed_operand(mut bc, env, index, index_borrow)?
       let index_drop_temp = case index_borrow {
@@ -302,6 +319,27 @@ fn check_binary_move(
   lhs_borrow: Option(types.ArgPassMode),
   rhs_borrow: Option(types.ArgPassMode),
 ) -> Result(CheckedExprKind, span.Diagnostic) {
+  let mut lhs_seen: Vec(AliasUse) = vec.new()
+  let lhs_holds_borrow = is_borrow_or_temp(lhs_borrow) || types.is_view(&lhs.ty)
+  if lhs_holds_borrow {
+    case types.extract_typed_place(lhs) {
+      Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+        vec.push(mut lhs_seen, AliasUse(pid, ppath, UkRef, lhs.span, pname))
+      }
+      None -> {}
+    }
+    if types.is_view(&lhs.ty) {
+      for src in collect_view_sources(bc, lhs) {
+        let ViewSource(sid, spath, sname) = src
+        vec.push(mut lhs_seen, AliasUse(sid, spath, UkRef, lhs.span, sname))
+      }
+    }
+  }
+  if !vec.is_empty(&lhs_seen) {
+    let mut rhs_uses: Vec(AliasUse) = vec.new()
+    collect_expr_alias_uses(bc, env, rhs, mut rhs_uses)
+    check_uses_against_seen(&lhs_seen, &rhs_uses)?
+  }
   let lhs_c = check_maybe_borrowed_operand(mut bc, env, lhs, lhs_borrow)?
   let rhs_c = if op == ast.BinAnd || op == ast.BinOr {
     let base_vars = clone(&bc.vars)
@@ -492,6 +530,369 @@ fn check_and_push_alias(
   Ok(Nil)
 }
 
+fn is_borrow_or_temp(m: Option(types.ArgPassMode)) -> Bool {
+  case m {
+    Some(types.PassBorrowRef) -> True
+    Some(types.PassTempBorrow) -> True
+    _ -> False
+  }
+}
+
+pub fn check_uses_against_seen(
+  seen: &Vec(AliasUse),
+  uses: &Vec(AliasUse),
+) -> Result(Nil, span.Diagnostic) {
+  for u in uses {
+    for prev in seen {
+      if prev.id == u.id
+        && (path_starts_with(&u.path, &prev.path) || path_starts_with(&prev.path, &u.path))
+        && (u.kind == UkMut
+          || prev.kind == UkMut
+          || (u.kind == UkMove && prev.kind == UkRef)
+          || (prev.kind == UkMove && u.kind == UkRef))
+      {
+        let mut d = span.diag_new(
+          "cannot borrow or move `{u.name}` while it or an overlapping field is borrowed earlier in the same expression",
+          u.span,
+        )
+        d = span.diag_with_note(d, "conflicting borrow here", prev.span)
+        return Err(span.diag_with_help(
+          d,
+          "evaluate the mutating or moving sub-expression first in its own `let` binding",
+        ))
+      }
+    }
+  }
+  Ok(Nil)
+}
+
+fn collect_block_alias_uses(
+  bc: &BorrowChecker,
+  env: &types.TypeEnv,
+  block: &types.TypedBlock,
+  out: mut Vec(AliasUse),
+) -> Nil {
+  for st in &block.stmts {
+    collect_stmt_alias_uses(bc, env, st, mut out)
+  }
+  case &block.tail {
+    Some(t) -> collect_expr_alias_uses(bc, env, t, mut out)
+    None -> {}
+  }
+}
+
+fn collect_stmt_alias_uses(
+  bc: &BorrowChecker,
+  env: &types.TypeEnv,
+  stmt: &types.TypedStmt,
+  out: mut Vec(AliasUse),
+) -> Nil {
+  case stmt {
+    types.TsLet(_, _, _, is_ref, _, value, _) -> {
+      if is_ref {
+        case types.extract_typed_place(value) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkRef, value.span, pname))
+            }
+          }
+          None -> collect_expr_alias_uses(bc, env, value, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, value, mut out)
+      }
+    }
+    types.TsAssign(target_id, target_name, _, steps, value, sp) -> {
+      let mut field_path: Vec(Int) = vec.new()
+      let mut all_fields = True
+      for stp in steps {
+        case stp {
+          types.TpsField(fidx, _, _, _) -> vec.push(mut field_path, fidx)
+          types.TpsIndex(index, _, _, _, _) -> {
+            all_fields = False
+            collect_expr_alias_uses(bc, env, index, mut out)
+          }
+        }
+      }
+      if map.has(&bc.vars, &target_id.id) {
+        let upath = if all_fields { field_path } else { vec.new() }
+        vec.push(mut out, AliasUse(target_id, upath, UkMut, sp, clone(target_name)))
+      }
+      collect_expr_alias_uses(bc, env, value, mut out)
+    }
+    types.TsWhile(cond, body, _) -> {
+      collect_expr_alias_uses(bc, env, cond, mut out)
+      collect_block_alias_uses(bc, env, body, mut out)
+    }
+    types.TsForRange(_, _, start, end, _, body, _) -> {
+      collect_expr_alias_uses(bc, env, start, mut out)
+      collect_expr_alias_uses(bc, env, end, mut out)
+      collect_block_alias_uses(bc, env, body, mut out)
+    }
+    types.TsForVec(_, _, _, _, iter, borrowed, _, _, body, _) -> {
+      if borrowed {
+        case types.extract_typed_place(iter) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkRef, iter.span, pname))
+            }
+          }
+          None -> collect_expr_alias_uses(bc, env, iter, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, iter, mut out)
+      }
+      collect_block_alias_uses(bc, env, body, mut out)
+    }
+    types.TsDefer(_, _) -> {}
+    types.TsExpr(e) -> collect_expr_alias_uses(bc, env, e, mut out)
+  }
+}
+
+fn collect_call_arg_list_uses(
+  bc: &BorrowChecker,
+  env: &types.TypeEnv,
+  args: &Vec(types.TypedCallArg),
+  out: mut Vec(AliasUse),
+) -> Nil {
+  for a in args {
+    if types.is_fn(&a.expr.ty) {
+      case &a.expr.kind {
+        types.TekVar(id, name, _) -> {
+          if map.has(&bc.vars, &id.id) {
+            vec.push(mut out, AliasUse(id, vec.new(), UkMut, a.span, clone(name)))
+          }
+        }
+        _ -> collect_expr_alias_uses(bc, env, &a.expr, mut out)
+      }
+      continue
+    }
+    if types.is_view(&a.expr.ty) {
+      for src in collect_view_sources(bc, &a.expr) {
+        let ViewSource(sid, spath, sname) = src
+        if map.has(&bc.vars, &sid.id) {
+          vec.push(mut out, AliasUse(sid, spath, UkRef, a.span, sname))
+        }
+      }
+    }
+    case a.pass_mode {
+      types.PassBorrowMut | types.PassBorrowRef -> {
+        case types.extract_typed_place(&a.expr) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if map.has(&bc.vars, &pid.id) {
+              let uk = if a.pass_mode == types.PassBorrowMut { UkMut } else { UkRef }
+              vec.push(mut out, AliasUse(pid, ppath, uk, a.span, pname))
+            }
+            collect_place_index_uses(bc, env, &a.expr, mut out)
+          }
+          None -> collect_expr_alias_uses(bc, env, &a.expr, mut out)
+        }
+      }
+      types.PassTempBorrow -> {
+        case types.extract_typed_place(&a.expr) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if !types.is_copy(env, &a.expr.ty) && map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkRef, a.span, pname))
+            }
+            collect_place_index_uses(bc, env, &a.expr, mut out)
+          }
+          None -> collect_expr_alias_uses(bc, env, &a.expr, mut out)
+        }
+      }
+      types.PassMove -> collect_expr_alias_uses(bc, env, &a.expr, mut out)
+    }
+  }
+}
+
+fn collect_place_index_uses(
+  bc: &BorrowChecker,
+  env: &types.TypeEnv,
+  expr: &types.TypedExpr,
+  out: mut Vec(AliasUse),
+) -> Nil {
+  case &expr.kind {
+    types.TekFieldAccess(target, _, _) -> collect_place_index_uses(bc, env, target, mut out)
+    types.TekIndex(target, index, _, _) -> {
+      collect_place_index_uses(bc, env, target, mut out)
+      collect_expr_alias_uses(bc, env, index, mut out)
+    }
+    _ -> {}
+  }
+}
+
+pub fn collect_expr_alias_uses(
+  bc: &BorrowChecker,
+  env: &types.TypeEnv,
+  expr: &types.TypedExpr,
+  out: mut Vec(AliasUse),
+) -> Nil {
+  case &expr.kind {
+    types.TekVar(id, name, _) -> {
+      if !types.is_copy(env, &expr.ty) && map.has(&bc.vars, &id.id) {
+        vec.push(mut out, AliasUse(id, vec.new(), UkMove, expr.span, clone(name)))
+      }
+    }
+    types.TekArrayLit(_, elems) -> {
+      for e in elems {
+        collect_expr_alias_uses(bc, env, e, mut out)
+      }
+    }
+    types.TekArrayRepeat(_, value, _) -> collect_expr_alias_uses(bc, env, value, mut out)
+    types.TekIndex(target, index, _, _) -> {
+      if option.is_none(&types.extract_typed_place(target)) {
+        collect_expr_alias_uses(bc, env, target, mut out)
+      } else {
+        collect_place_index_uses(bc, env, target, mut out)
+      }
+      collect_expr_alias_uses(bc, env, index, mut out)
+    }
+    types.TekUnary(_, inner) | types.TekTry(inner, _, _) -> {
+      collect_expr_alias_uses(bc, env, inner, mut out)
+    }
+    types.TekFieldAccess(target, _, _) -> {
+      if option.is_none(&types.extract_typed_place(expr)) {
+        collect_expr_alias_uses(bc, env, target, mut out)
+      } else {
+        collect_place_index_uses(bc, env, target, mut out)
+      }
+    }
+    types.TekBinary(_, lhs, rhs, lhs_borrow, rhs_borrow) -> {
+      if is_borrow_or_temp(lhs_borrow) {
+        case types.extract_typed_place(lhs) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if !types.is_copy(env, &lhs.ty) && map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkRef, lhs.span, pname))
+            }
+            collect_place_index_uses(bc, env, lhs, mut out)
+          }
+          None -> collect_expr_alias_uses(bc, env, lhs, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, lhs, mut out)
+      }
+      if is_borrow_or_temp(rhs_borrow) {
+        case types.extract_typed_place(rhs) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if !types.is_copy(env, &rhs.ty) && map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkRef, rhs.span, pname))
+            }
+            collect_place_index_uses(bc, env, rhs, mut out)
+          }
+          None -> collect_expr_alias_uses(bc, env, rhs, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, rhs, mut out)
+      }
+    }
+    types.TekCall(callee, args) -> {
+      case callee {
+        types.CalleeClosureVar(id, name, _) -> {
+          if map.has(&bc.vars, &id.id) {
+            vec.push(mut out, AliasUse(id, vec.new(), UkMut, expr.span, clone(name)))
+          }
+        }
+        _ -> {}
+      }
+      collect_call_arg_list_uses(bc, env, args, mut out)
+    }
+    types.TekOwnedClosureCall(callee, is_place, args) -> {
+      if is_place {
+        case types.extract_typed_place(callee) {
+          Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+            if map.has(&bc.vars, &pid.id) {
+              vec.push(mut out, AliasUse(pid, ppath, UkMut, expr.span, pname))
+            }
+            collect_place_index_uses(bc, env, callee, mut out)
+          }
+          None -> collect_expr_alias_uses(bc, env, callee, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, callee, mut out)
+      }
+      collect_call_arg_list_uses(bc, env, args, mut out)
+    }
+    types.TekConstructor(_, _, _, _, args) -> {
+      for a in args {
+        collect_expr_alias_uses(bc, env, a, mut out)
+      }
+    }
+    types.TekClosure(captures, _, _, _) -> {
+      for cap in captures {
+        if map.has(&bc.vars, &cap.outer_id.id) {
+          let uk = case cap.capture_mode {
+            types.ClCapMove -> UkMove
+            types.ClCapMut -> UkMut
+            types.ClCapRef -> UkRef
+          }
+          vec.push(mut out, AliasUse(cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name)))
+        }
+      }
+    }
+    types.TekOwnedClosure(captures, _, _, _) -> {
+      for cap in captures {
+        if map.has(&bc.vars, &cap.outer_id.id) {
+          let uk = if types.is_copy(env, &cap.ty) { UkCopyMove } else { UkMove }
+          vec.push(mut out, AliasUse(cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name)))
+        }
+      }
+    }
+    types.TekSpawn(captures, _) -> {
+      for cap in captures {
+        if map.has(&bc.vars, &cap.outer_id.id) {
+          let uk = case cap.capture_mode {
+            types.CapCopy -> UkCopyMove
+            types.CapMove -> if types.is_copy(env, &cap.ty) { UkCopyMove } else { UkMove }
+            types.CapRef -> UkRef
+          }
+          vec.push(mut out, AliasUse(cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name)))
+        }
+      }
+    }
+    types.TekCase(scrutinee, mode, scrut_var, arms) -> {
+      if mode == ast.ModeMut {
+        case scrut_var {
+          Some(vid) -> {
+            if map.has(&bc.vars, &vid.id) {
+              vec.push(mut out, AliasUse(vid, vec.new(), UkMut, scrutinee.span, clone(&bc.vars[vid.id].name)))
+            }
+          }
+          None -> collect_expr_alias_uses(bc, env, scrutinee, mut out)
+        }
+      } else if mode == ast.ModeRef {
+        case scrut_var {
+          Some(vid) -> {
+            if map.has(&bc.vars, &vid.id) {
+              vec.push(mut out, AliasUse(vid, vec.new(), UkRef, scrutinee.span, clone(&bc.vars[vid.id].name)))
+            }
+          }
+          None -> collect_expr_alias_uses(bc, env, scrutinee, mut out)
+        }
+      } else {
+        collect_expr_alias_uses(bc, env, scrutinee, mut out)
+      }
+      for arm in arms {
+        collect_expr_alias_uses(bc, env, &arm.body, mut out)
+      }
+    }
+    types.TekIf(cond, then_b, else_opt) -> {
+      collect_expr_alias_uses(bc, env, cond, mut out)
+      collect_block_alias_uses(bc, env, then_b, mut out)
+      case else_opt {
+        Some(eb) -> collect_expr_alias_uses(bc, env, eb, mut out)
+        None -> {}
+      }
+    }
+    types.TekBlock(b) | types.TekThreadScope(b) -> collect_block_alias_uses(bc, env, b, mut out)
+    types.TekReturn(val_opt) -> {
+      case val_opt {
+        Some(v) -> collect_expr_alias_uses(bc, env, v, mut out)
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+}
+
 fn check_call_aliasing(
   bc: &BorrowChecker,
   env: &types.TypeEnv,
@@ -551,6 +952,7 @@ fn check_call_aliasing_inner(
 
   for a in args {
     let mut handled_closure = False
+    let mut sub_uses: Vec(AliasUse) = vec.new()
     case &a.expr.kind {
       types.TekClosure(captures, _, _, _) -> {
         handled_closure = True
@@ -580,8 +982,16 @@ fn check_call_aliasing_inner(
           }
         }
       }
-      _ -> {}
+      _ -> {
+        if !types.is_fn(&a.expr.ty) {
+          case types.extract_typed_place(&a.expr) {
+            Some(_) -> collect_place_index_uses(bc, env, &a.expr, mut sub_uses)
+            None -> collect_expr_alias_uses(bc, env, &a.expr, mut sub_uses)
+          }
+        }
+      }
     }
+    check_uses_against_seen(&seen, &sub_uses)?
     if handled_closure {
       continue
     }
@@ -995,12 +1405,13 @@ fn check_case_arm_inner(
   arm: &types.TypedCaseArm,
   scrutinee_borrowed: Bool,
   allow_wildcard_scrutinee: Bool,
+  scrut_view_srcs: &Vec(ViewSource),
   arm_depth: Int,
 ) -> Result(CaseArmResult, span.Diagnostic) {
   let cpat = if allow_wildcard_scrutinee {
     CheckedPattern(CpkWildcard(None), clone(&arm.pattern.ty), arm.pattern.span)
   } else {
-    bind_pattern(mut bc, env, &arm.pattern, scrutinee_borrowed)?
+    bind_pattern_with_views(mut bc, env, &arm.pattern, scrutinee_borrowed, scrut_view_srcs)?
   }
   let cbody = check_expr_move(mut bc, env, &arm.body)?
   let diverged = expr_diverges(&cbody)
@@ -1021,6 +1432,7 @@ fn check_case(
   let is_borrowed = scrutinee_mode != ast.ModeOwned
   let is_mut = scrutinee_mode == ast.ModeMut
   let mut scrutinee_moves_var: Option(types.VarId) = None
+  let scrut_view_srcs = collect_view_sources(&bc, scrutinee)
   let scrut_c = if is_borrowed {
     if option.is_some(&types.extract_typed_place(scrutinee)) {
       check_place_borrowed(mut bc, env, scrutinee, is_mut)?
@@ -1039,11 +1451,21 @@ fn check_case(
     check_expr_move(mut bc, env, scrutinee)?
   }
 
+  for src in &scrut_view_srcs {
+    if map.has(&bc.vars, &src.id.id) {
+      vec.push(mut bc.vars[src.id.id].view_freeze_spans, scrutinee.span)
+    }
+  }
+
   if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
-          vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+          if is_mut {
+            vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+          } else {
+            vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+          }
         }
       }
       None -> {}
@@ -1084,7 +1506,15 @@ fn check_case(
     } else {
       0
     }
-    let res = check_case_arm_inner(mut bc, env, arm, is_borrowed, is_wild_move_arm, arm_depth)
+    let res = check_case_arm_inner(
+      mut bc,
+      env,
+      arm,
+      is_borrowed,
+      is_wild_move_arm,
+      &scrut_view_srcs,
+      arm_depth,
+    )
     bc.current_depth -= 1
     case res {
       Ok(CaseArmResult(cpat, cbody, diverged)) -> {
@@ -1118,6 +1548,19 @@ fn check_case(
                     mark_moved_exit = True
                   }
                   bc.vars[vid.id].state = OsMoved(scrutinee.span)
+                } else {
+                  let st_snap = clone(&bc.vars[vid.id].state)
+                  case &st_snap {
+                    OsMoved(_) -> {
+                      if !diverged {
+                        mark_moved_exit = True
+                      }
+                    }
+                    OsMaybeMoved(_) -> {
+                      map.set(mut bc.drop_flag_vars, vid.id, Nil)
+                    }
+                    _ -> {}
+                  }
                 }
               }
             }
@@ -1133,6 +1576,11 @@ fn check_case(
       }
       Err(e) -> {
         discard_diverged_scope(mut bc)
+        for src in &scrut_view_srcs {
+          if map.has(&bc.vars, &src.id.id) {
+            let _ = vec.pop(mut bc.vars[src.id.id].view_freeze_spans)
+          }
+        }
         return Err(e)
       }
     }
@@ -1140,11 +1588,21 @@ fn check_case(
 
   merge_branch_states(mut bc, base_vars, &post_states)
 
+  for src in &scrut_view_srcs {
+    if map.has(&bc.vars, &src.id.id) {
+      let _ = vec.pop(mut bc.vars[src.id.id].view_freeze_spans)
+    }
+  }
+
   if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
-          let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+          if is_mut {
+            let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+          } else {
+            let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+          }
         }
       }
       None -> {}

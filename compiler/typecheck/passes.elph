@@ -427,7 +427,7 @@ pub fn check_no_chan_of_thread(
   sp: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
   let mut visiting: Map(types.Type, Nil) = map.new()
-  check_no_chan_of_thread_inner(ty, env, sp, mut visiting)
+  check_no_chan_of_thread_inner(ty, env, sp, mut visiting, 0)
 }
 
 fn check_no_chan_of_thread_inner(
@@ -435,6 +435,7 @@ fn check_no_chan_of_thread_inner(
   env: &types.TypeEnv,
   sp: span.Span,
   visiting: mut Map(types.Type, Nil),
+  depth: Int,
 ) -> Result(Nil, span.Diagnostic) {
   case ty {
     types.TyChan(inner) -> {
@@ -444,7 +445,7 @@ fn check_no_chan_of_thread_inner(
           span.diag_new("`Chan` cannot hold values of type `{disp}` containing `Thread`", sp),
         )
       }
-      check_no_chan_of_thread_inner(inner, env, sp, mut visiting)
+      check_no_chan_of_thread_inner(inner, env, sp, mut visiting, depth)
     }
     types.TyMutex(inner) -> {
       if types.contains_thread(env, inner) {
@@ -453,17 +454,17 @@ fn check_no_chan_of_thread_inner(
           span.diag_new("`Mutex` cannot hold values of type `{disp}` containing `Thread`", sp),
         )
       }
-      check_no_chan_of_thread_inner(inner, env, sp, mut visiting)
+      check_no_chan_of_thread_inner(inner, env, sp, mut visiting, depth)
     }
     types.TyVec(inner)
     | types.TySlice(inner)
     | types.TyArray(inner, _)
     | types.TyBox(inner)
     | types.TyPool(inner)
-    | types.TyThread(inner) -> check_no_chan_of_thread_inner(inner, env, sp, mut visiting)
+    | types.TyThread(inner) -> check_no_chan_of_thread_inner(inner, env, sp, mut visiting, depth)
     types.TyMap(k, v) -> {
-      check_no_chan_of_thread_inner(k, env, sp, mut visiting)?
-      check_no_chan_of_thread_inner(v, env, sp, mut visiting)
+      check_no_chan_of_thread_inner(k, env, sp, mut visiting, depth)?
+      check_no_chan_of_thread_inner(v, env, sp, mut visiting, depth)
     }
     types.TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
@@ -471,7 +472,7 @@ fn check_no_chan_of_thread_inner(
       }
       map.set(mut visiting, clone(ty), Nil)
       for a in args {
-        check_no_chan_of_thread_inner(a, env, sp, mut visiting)?
+        check_no_chan_of_thread_inner(a, env, sp, mut visiting, depth)?
       }
       let res_opt = map.with(
         &env.types,
@@ -480,15 +481,23 @@ fn check_no_chan_of_thread_inner(
           if vec.is_empty(&sig.type_params) {
             for v in &sig.variants {
               for f in &v.fields {
-                check_no_chan_of_thread_inner(f, env, sp, mut visiting)?
+                check_no_chan_of_thread_inner(f, env, sp, mut visiting, depth)?
               }
             }
           } else {
+            if depth >= 64 {
+              return Err(
+                span.diag_new(
+                  "recursive generic type exceeds depth limit; polymorphic recursion does not terminate",
+                  sp,
+                ),
+              )
+            }
             let sub = types.build_type_sub(&sig.type_params, args)
             for v in &sig.variants {
               for f in &v.fields {
                 let cf = types.substitute_type(f, &sub)
-                check_no_chan_of_thread_inner(&cf, env, sp, mut visiting)?
+                check_no_chan_of_thread_inner(&cf, env, sp, mut visiting, depth + 1)?
               }
             }
           }
@@ -510,7 +519,7 @@ pub fn check_type_map_keys(
   sp: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
   let mut visiting: Map(types.Type, Nil) = map.new()
-  check_type_map_keys_inner(ty, env, sp, mut visiting)
+  check_type_map_keys_inner(ty, env, sp, mut visiting, 0)
 }
 
 fn check_type_map_keys_inner(
@@ -518,6 +527,7 @@ fn check_type_map_keys_inner(
   env: &types.TypeEnv,
   sp: span.Span,
   visiting: mut Map(types.Type, Nil),
+  depth: Int,
 ) -> Result(Nil, span.Diagnostic) {
   case ty {
     types.TyMap(k, v) -> {
@@ -525,8 +535,8 @@ fn check_type_map_keys_inner(
         let disp = types.type_display(k)
         return Err(span.diag_new("`Map` key type `{disp}` is not hashable", sp))
       }
-      check_type_map_keys_inner(k, env, sp, mut visiting)?
-      check_type_map_keys_inner(v, env, sp, mut visiting)
+      check_type_map_keys_inner(k, env, sp, mut visiting, depth)?
+      check_type_map_keys_inner(v, env, sp, mut visiting, depth)
     }
     types.TyVec(inner)
     | types.TySlice(inner)
@@ -538,12 +548,12 @@ fn check_type_map_keys_inner(
     | types.TyArenaSlice(inner)
     | types.TyMutex(inner)
     | types.TyThread(inner)
-    | types.TyChan(inner) -> check_type_map_keys_inner(inner, env, sp, mut visiting)
+    | types.TyChan(inner) -> check_type_map_keys_inner(inner, env, sp, mut visiting, depth)
     types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
       for p in params {
-        check_type_map_keys_inner(&p.ty, env, sp, mut visiting)?
+        check_type_map_keys_inner(&p.ty, env, sp, mut visiting, depth)?
       }
-      check_type_map_keys_inner(ret, env, sp, mut visiting)
+      check_type_map_keys_inner(ret, env, sp, mut visiting, depth)
     }
     types.TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
@@ -551,7 +561,7 @@ fn check_type_map_keys_inner(
       }
       map.set(mut visiting, clone(ty), Nil)
       for a in args {
-        check_type_map_keys_inner(a, env, sp, mut visiting)?
+        check_type_map_keys_inner(a, env, sp, mut visiting, depth)?
       }
       let res_opt = map.with(
         &env.types,
@@ -560,15 +570,23 @@ fn check_type_map_keys_inner(
           if vec.is_empty(&sig.type_params) {
             for v in &sig.variants {
               for f in &v.fields {
-                check_type_map_keys_inner(f, env, sp, mut visiting)?
+                check_type_map_keys_inner(f, env, sp, mut visiting, depth)?
               }
             }
           } else {
+            if depth >= 64 {
+              return Err(
+                span.diag_new(
+                  "recursive generic type exceeds depth limit; polymorphic recursion does not terminate",
+                  sp,
+                ),
+              )
+            }
             let sub = types.build_type_sub(&sig.type_params, args)
             for v in &sig.variants {
               for f in &v.fields {
                 let cf = types.substitute_type(f, &sub)
-                check_type_map_keys_inner(&cf, env, sp, mut visiting)?
+                check_type_map_keys_inner(&cf, env, sp, mut visiting, depth + 1)?
               }
             }
           }

@@ -24,6 +24,7 @@ pub type VarState {
     unreassigned_path: Option(UnreassignedPath),
     decl_span: span.Span,
     case_freeze_spans: Vec(span.Span),
+    case_mut_freeze_spans: Vec(span.Span),
     for_freeze_spans: Vec(span.Span),
     scope_freeze_spans: Vec(span.Span),
     defer_pin_spans: Vec(span.Span),
@@ -398,6 +399,7 @@ pub fn add_var(
       vec.new(),
       vec.new(),
       vec.new(),
+      vec.new(),
       bc.current_depth,
       0,
     ),
@@ -415,6 +417,16 @@ pub fn check_not_frozen(
   sp: span.Span,
   help: StrView,
 ) -> Result(Nil, span.Diagnostic) {
+  let cmn = vec.len(&vs.case_mut_freeze_spans)
+  if cmn > 0 {
+    let fsp = vs.case_mut_freeze_spans[cmn - 1]
+    let mut d = span.diag_new(
+      "cannot {verb} `{vs.name}`{suffix} while it is mutably borrowed by `case mut {vs.name}`",
+      sp,
+    )
+    d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
+    return Err(span.diag_with_help(d, help))
+  }
   let cn = vec.len(&vs.case_freeze_spans)
   if cn > 0 {
     let fsp = vs.case_freeze_spans[cn - 1]
@@ -625,6 +637,20 @@ pub fn check_borrow_var(
           sp,
           "borrow mutably only after the active borrow or scope ends",
         )?
+      } else {
+        let cmn = vec.len(&vs.case_mut_freeze_spans)
+        if cmn > 0 {
+          let fsp = vs.case_mut_freeze_spans[cmn - 1]
+          let mut d = span.diag_new(
+            "cannot borrow `{vs.name}` as `&` while it is mutably borrowed by `case mut {vs.name}`",
+            sp,
+          )
+          d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
+          return Err(span.diag_with_help(
+            d,
+            "borrow `{vs.name}` only after the `case mut` block ends",
+          ))
+        }
       }
       Ok(Nil)
     }
@@ -728,7 +754,7 @@ pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(V
         _ -> vec.new()
       }
     }
-    types.TekBlock(b) -> {
+    types.TekBlock(b) | types.TekThreadScope(b) -> {
       case &b.tail {
         Some(t) -> collect_view_sources(bc, t)
         None -> vec.new()
@@ -818,9 +844,11 @@ pub fn merge_branch_states(
   }
   for id in tracked_outer_ids {
     let mut any_owned = False
+    let mut any_maybe_moved = False
     let mut any_moved_span: Option(span.Span) = None
     let mut all_moved = True
     let mut first_unreassigned: Option(UnreassignedPath) = None
+    let mut max_assign_seq = if map.has(&bc.vars, &id) { bc.vars[id].assign_seq } else { 0 }
 
     for idx in &non_div {
       let opt_vs = case &post_states[idx].vars {
@@ -829,6 +857,9 @@ pub fn merge_branch_states(
       }
       case opt_vs {
         Some(vs) -> {
+          if vs.assign_seq > max_assign_seq {
+            max_assign_seq = vs.assign_seq
+          }
           case &vs.state {
             OsOwned -> {
               any_owned = True
@@ -849,6 +880,7 @@ pub fn merge_branch_states(
               }
             }
             OsMaybeMoved(sp) -> {
+              any_maybe_moved = True
               all_moved = False
               if option.is_none(&any_moved_span) {
                 any_moved_span = Some(sp)
@@ -881,7 +913,7 @@ pub fn merge_branch_states(
           }
           None -> {}
         }
-      } else if any_owned && option.is_some(&any_moved_span) {
+      } else if (any_owned || any_maybe_moved) && option.is_some(&any_moved_span) {
         case any_moved_span {
           Some(sp) -> {
             bc.vars[id].state = OsMaybeMoved(sp)
@@ -919,6 +951,7 @@ pub fn merge_branch_states(
           }
         }
       }
+      bc.vars[id].assign_seq = max_assign_seq
     }
   }
 }
@@ -929,7 +962,18 @@ pub fn bind_pattern(
   pat: &types.TypedPattern,
   borrowed: Bool,
 ) -> Result(CheckedPattern, span.Diagnostic) {
-  bind_pattern_inner(mut bc, env, pat, borrowed, True)
+  let empty_srcs: Vec(ViewSource) = vec.new()
+  bind_pattern_inner(mut bc, env, pat, borrowed, True, &empty_srcs)
+}
+
+pub fn bind_pattern_with_views(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  pat: &types.TypedPattern,
+  borrowed: Bool,
+  scrut_view_srcs: &Vec(ViewSource),
+) -> Result(CheckedPattern, span.Diagnostic) {
+  bind_pattern_inner(mut bc, env, pat, borrowed, True, scrut_view_srcs)
 }
 
 pub fn bind_pattern_inner(
@@ -938,6 +982,7 @@ pub fn bind_pattern_inner(
   pat: &types.TypedPattern,
   borrowed: Bool,
   register_vars: Bool,
+  scrut_view_srcs: &Vec(ViewSource),
 ) -> Result(CheckedPattern, span.Diagnostic) {
   let kind = case &pat.kind {
     types.TpkWildcard -> {
@@ -951,6 +996,9 @@ pub fn bind_pattern_inner(
     types.TpkVar(id, name, mode) -> {
       if register_vars {
         add_var(mut bc, env, id, clone(name), clone(&pat.ty), mode == ast.ModeMut, mode, pat.span)
+        if types.is_view(&pat.ty) && !vec.is_empty(scrut_view_srcs) {
+          map.set(mut bc.view_sources, id.id, clone(scrut_view_srcs))
+        }
       }
       CpkVar(id, clone(name), mode)
     }
@@ -970,14 +1018,27 @@ pub fn bind_pattern_inner(
       let mut calts: Vec(CheckedPattern) = vec.with_capacity(vec.len(alts))
       let n = vec.len(alts)
       for i in 0..<n {
-        vec.push(mut calts, bind_pattern_inner(mut bc, env, &alts[i], borrowed, register_vars && i == 0)?)
+        vec.push(
+          mut calts,
+          bind_pattern_inner(
+            mut bc,
+            env,
+            &alts[i],
+            borrowed,
+            register_vars && i == 0,
+            scrut_view_srcs,
+          )?,
+        )
       }
       CpkOr(calts)
     }
     types.TpkConstructor(type_name, type_args, variant_idx, variant_name, args, pat_borrowed) -> {
       let mut cargs: Vec(CheckedPattern) = vec.with_capacity(vec.len(args))
       for a in args {
-        vec.push(mut cargs, bind_pattern_inner(mut bc, env, a, pat_borrowed, register_vars)?)
+        vec.push(
+          mut cargs,
+          bind_pattern_inner(mut bc, env, a, pat_borrowed, register_vars, scrut_view_srcs)?,
+        )
       }
       CpkConstructor(
         clone(type_name),

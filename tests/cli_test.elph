@@ -70,6 +70,41 @@ fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_subs
   )
 }
 
+fn cli_assert_build_err(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let tmp_file = path.join(&td, "elph_neg_bld_{tag}_{pid}.elph")
+  let tmp_out = path.join(&td, "elph_neg_bld_{tag}_{pid}_out")
+  let tmp_c = path.join(&td, "elph_neg_bld_{tag}_{pid}_out.c")
+  defer {
+    let _ = fs.remove(&tmp_file)
+    let _ = fs.remove(&tmp_out)
+    let _ = fs.remove(&tmp_c)
+  }
+  case fs.write_file(&tmp_file, src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write_file `{tmp_file}` failed: {e}")
+  }
+  let mut args: Vec(String) = vec.new()
+  vec.push(mut args, str.to_string("build"))
+  vec.push(mut args, clone(&tmp_file))
+  vec.push(mut args, str.to_string("--emit-c"))
+  vec.push(mut args, str.to_string("-o"))
+  vec.push(mut args, clone(&tmp_out))
+  let res = cli_exec_elephant(base, &args)
+  assert(
+    res.status != 0,
+    "expected `{tag}` build failure containing `{expected_substr}`, but build succeeded",
+  )
+  let combined = "{res.stderr}\n{res.stdout}"
+  let low_comb = str.to_lower(&combined)
+  let low_needle = str.to_lower(expected_substr)
+  assert(
+    str.contains(&low_comb, &low_needle),
+    "build error for `{tag}` missing `{expected_substr}`, got:\n{combined}",
+  )
+}
+
 test "cli runs all 12 examples and release mode" {
   let base = cli_repo_base()
   let empty: Vec(String) = vec.new()
@@ -760,5 +795,65 @@ test "cli typechecker soundness negative diagnostics" {
     "reserved_pool",
     "type Pool {{ P }}\nfn main() -> Nil {{ Nil }}\n",
     "already defined",
+  )
+}
+
+test "cli borrowcheck and mono soundness negative diagnostics" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "case_mut_shared_alias",
+    "fn f(_a: &Option(String), _b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut opt: Option(String) = Some(\"hi\")\n  case mut opt {{\n    Some(s) -> f(&opt, mut s)\n    None -> {{}}\n  }}\n}}\n",
+    "case mut",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "call_subexpr_alias",
+    "fn f(_a: &String, _b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  f(&v[0], {{\n    vec.push(mut v, \"b\")\n    0\n  }})\n}}\n",
+    "borrowed earlier",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "zero_iter_loop_uaf",
+    "fn main() -> Nil {{\n  let mut s = \"hi\" <> \"!\"\n  let _m = s\n  while False {{ s = \"fresh\" }}\n  io.println(&s)\n}}\n",
+    "partially moved",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "defer_moved_reassign",
+    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  let _m = s\n  defer {{ s = \"fresh\" }}\n  Nil\n}}\n",
+    "inside `defer`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "case_view_escape",
+    "fn main() -> Nil {{\n  let _d: StrView = {{\n    let s = \"hi\"\n    case str.as_view(&s) {{ v -> v }}\n  }}\n}}\n",
+    "cannot return a view",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "thread_scope_view_mut",
+    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  let v: StrView = thread.scope {{ str.as_view(&s) }}\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
+    "borrowed by a view",
+  )
+
+  cli_assert_build_err(
+    &base,
+    "mono_poly_rec_fn",
+    "fn blow_up(n: Int, x: a) -> Int {{\n  if n == 0 {{ 0 }} else {{ blow_up(n - 1, Some(x)) }}\n}}\nfn main() -> Nil {{\n  let _ = blow_up(3, 1)\n}}\n",
+    "depth limit",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "mono_poly_rec_adt",
+    "type Nested(a) {{\n  Done\n  More(v: Box(Nested(Option(a))))\n}}\nfn main() -> Nil {{\n  let _x: Nested(Int) = Done\n}}\n",
+    "depth limit",
   )
 }

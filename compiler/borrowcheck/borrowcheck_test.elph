@@ -160,6 +160,46 @@ test "borrowcheck negative diagnostics" {
     "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = False || take(s) > 0\n  let _ = take(s)\n}}\n",
     "use of partially moved value",
   )
+  assert_bc_err(
+    "fn f(_a: &Option(String), _b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut opt: Option(String) = Some(\"hi\")\n  case mut opt {{\n    Some(s) -> f(&opt, mut s)\n    None -> {{}}\n  }}\n}}\n",
+    "case mut",
+  )
+  assert_bc_err(
+    "fn f(_a: &String, _b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  f(&v[0], {{\n    vec.push(mut v, \"b\")\n    0\n  }})\n}}\n",
+    "borrowed earlier",
+  )
+  assert_bc_err(
+    "fn f(_a: &String, _b: Fn() -> Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  f(&s, Fn() -> Int {{ str.len(&s) }})\n}}\n",
+    "borrowed earlier",
+  )
+  assert_bc_err(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  let _ = s <> {{\n    let _ = take(s)\n    \"!\"\n  }}\n}}\n",
+    "borrowed earlier",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut grid: Vec(Vec(Int)) = vec.new()\n  vec.push(mut grid, vec.new())\n  grid[0][{{\n    vec.clear(mut grid)\n    0\n  }}] = 1\n}}\n",
+    "borrowed earlier",
+  )
+  assert_bc_err(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  while False {{ s = \"fresh\" }}\n  let _ = take(s)\n}}\n",
+    "partially moved",
+  )
+  assert_bc_err(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  defer {{ s = \"fresh\" }}\n  Nil\n}}\n",
+    "inside `defer`",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  case str.as_view(&s) {{\n    v -> {{\n      str.push(mut s, \"!\")\n      let _ = str.len(v)\n    }}\n  }}\n}}\n",
+    "borrowed by a view",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let _d: StrView = {{\n    let s = \"hi\"\n    case str.as_view(&s) {{ v -> v }}\n  }}\n}}\n",
+    "cannot return a view borrowing local variable",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  let v: StrView = thread.scope {{ str.as_view(&s) }}\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
+    "borrowed by a view",
+  )
 }
 
 test "borrowcheck short circuit logical moves drop flags and diverging rhs" {
@@ -167,6 +207,14 @@ test "borrowcheck short circuit logical moves drop flags and diverging rhs" {
   case bc_source(src) {
     Ok(cm) -> {
       assert_eq(map.len(&cm.functions[1].drop_flag_vars), 2)
+    }
+    Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
+  }
+
+  let wild_src = "fn check_wild(c: Bool) -> Result(Int, String) {{\n  let mut x: Result(Int, String) = Err(\"ab\")\n  case x {{\n    Ok(n) -> {{ x = Ok(n + 1) }}\n    _ -> {{\n      if c {{ x = Ok(1) }} else {{ x = Ok(2) }}\n    }}\n  }}\n  x\n}}\nfn cond_reinit(c1: Bool, c2: Bool) -> Nil {{\n  let mut s = \"init\"\n  let _t = s\n  if c1 {{\n    if c2 {{ s = \"leaked\" }}\n  }}\n  Nil\n}}\nfn main() -> Nil {{ Nil }}\n"
+  case bc_source(wild_src) {
+    Ok(cm) -> {
+      assert(map.len(&cm.functions[1].drop_flag_vars) >= 1)
     }
     Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
   }

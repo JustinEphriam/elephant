@@ -185,6 +185,8 @@ fn check_stmt_in_block(
     }
     types.TsAssign(target_id, target_name, root_mode, steps, value, sp) -> {
       let val = check_expr_move(mut bc, env, value)?
+      let mut base_seen: Vec(AliasUse) = vec.new()
+      vec.push(mut base_seen, AliasUse(target_id, vec.new(), UkRef, sp, clone(target_name)))
       let mut checked_steps: Vec(CheckedPlaceStep) = vec.with_capacity(vec.len(steps))
       for step in steps {
         case step {
@@ -195,6 +197,9 @@ fn check_stmt_in_block(
             )
           }
           types.TpsIndex(index, index_borrow, kind, container_ty, elem_ty) -> {
+            let mut idx_uses: Vec(AliasUse) = vec.new()
+            collect_expr_alias_uses(bc, env, index, mut idx_uses)
+            check_uses_against_seen(&base_seen, &idx_uses)?
             let idx_c = check_maybe_borrowed_operand(mut bc, env, index, index_borrow)?
             let index_drop_temp = case index_borrow {
               Some(types.PassTempBorrow) -> !types.is_copy(env, &idx_c.ty)
@@ -280,13 +285,34 @@ fn check_stmt_in_block(
             OsMaybeMoved(_) -> True
             _ -> False
           }
+          let vs_is_moved = case &bc.vars[target_id.id].state {
+            OsMoved(_) -> True
+            _ -> False
+          }
+          let in_defer_outer = case &bc.defer_outer_cutoff {
+            Some(outer) -> map.has(outer, &target_id.id)
+            None -> False
+          }
+          if in_defer_outer && (vs_is_moved || vs_is_maybe) {
+            return Err(
+              span.diag_new("cannot reassign moved variable `{target_name}` inside `defer`", sp),
+            )
+          }
+          let in_loop_outer_moved = if vs_is_moved {
+            case &bc.loop_outer_cutoff {
+              Some(outer) -> map.has(outer, &target_id.id)
+              None -> False
+            }
+          } else {
+            False
+          }
           if root_mode == ast.ModeMut {
             if !vs_is_copy {
               pre_drop_field = Some(vs_ty)
             }
           } else {
-            if !vs_is_copy && (vs_is_owned || vs_is_maybe) {
-              if vs_is_maybe {
+            if !vs_is_copy && (vs_is_owned || vs_is_maybe || in_loop_outer_moved) {
+              if vs_is_maybe || in_loop_outer_moved {
                 map.set(mut bc.drop_flag_vars, target_id.id, Nil)
               }
               pre_drop = Some(DropTarget(target_id, vs_ty, DkVar))
@@ -334,6 +360,7 @@ fn check_stmt_in_block(
       }
       let lfn = vec.len(&bc.loop_frames)
       bc.loop_frames[lfn - 1].allow_moves = True
+      let pre_loop_vars = clone(&bc.vars)
       vec.push(mut bc.loop_scope_depths, vec.len(&bc.scopes))
       let body_res = check_block(mut bc, env, body)
       let _ = vec.pop(mut bc.loop_scope_depths)
@@ -341,6 +368,15 @@ fn check_stmt_in_block(
       let body_c = case body_res {
         Ok(b) -> {
           finish_loop_frame(mut bc, block_diverges(&b), sp)?
+          let always_loops_forever = checked_expr_is_true_lit(&cond_c)
+            && !checked_block_has_unscoped_break(&b)
+          if !always_loops_forever {
+            let post_loop = clone(&bc.vars)
+            let mut post_states: Vec(BranchPostState) = vec.with_capacity(2)
+            vec.push(mut post_states, BranchPostState(Some(clone(&pre_loop_vars)), "skipping `while` loop", sp))
+            vec.push(mut post_states, BranchPostState(Some(post_loop), "exiting `while` loop", sp))
+            merge_branch_states(mut bc, pre_loop_vars, &post_states)
+          }
           b
         }
         Err(e) -> {
@@ -358,6 +394,7 @@ fn check_stmt_in_block(
       push_loop_frame(mut bc, clone(&outer_ids), sp, True)
       bc.loop_outer_cutoff = Some(outer_ids)
 
+      let pre_loop_vars = clone(&bc.vars)
       vec.push(mut bc.loop_scope_depths, vec.len(&bc.scopes))
       push_scope(mut bc)
       bc.current_depth += 1
@@ -380,6 +417,11 @@ fn check_stmt_in_block(
       let _ = vec.pop(mut bc.loop_scope_depths)
       bc.loop_outer_cutoff = prev_cutoff
       let body_c = body_res2?
+      let post_loop = clone(&bc.vars)
+      let mut post_states: Vec(BranchPostState) = vec.with_capacity(2)
+      vec.push(mut post_states, BranchPostState(Some(clone(&pre_loop_vars)), "empty `for` range", sp))
+      vec.push(mut post_states, BranchPostState(Some(post_loop), "exiting `for` loop", sp))
+      merge_branch_states(mut bc, pre_loop_vars, &post_states)
       Ok(CsForRange(var_id, clone(var_name), start_c, end_c, inclusive, body_c, sp))
     }
     types.TsForVec(var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, body, sp) -> {
@@ -460,6 +502,7 @@ fn check_stmt_in_block(
       push_loop_frame(mut bc, clone(&outer_ids), sp, True)
       bc.loop_outer_cutoff = Some(outer_ids)
 
+      let pre_loop_vars = clone(&bc.vars)
       vec.push(mut bc.loop_scope_depths, vec.len(&bc.scopes))
       push_scope(mut bc)
       bc.current_depth += 1
@@ -482,6 +525,13 @@ fn check_stmt_in_block(
       let _ = vec.pop(mut bc.loop_scope_depths)
       bc.loop_outer_cutoff = prev_cutoff
 
+      let body_c = body_res2?
+      let post_loop = clone(&bc.vars)
+      let mut post_states: Vec(BranchPostState) = vec.with_capacity(2)
+      vec.push(mut post_states, BranchPostState(Some(clone(&pre_loop_vars)), "empty `for` collection", sp))
+      vec.push(mut post_states, BranchPostState(Some(post_loop), "exiting `for` loop", sp))
+      merge_branch_states(mut bc, pre_loop_vars, &post_states)
+
       if borrowed {
         case iter_var {
           Some(vid) -> {
@@ -499,7 +549,6 @@ fn check_stmt_in_block(
       }
       let outer_drops = pop_scope_drops(mut bc)
 
-      let body_c = body_res2?
       Ok(CsForVec(
         var_id,
         clone(var_name),
@@ -531,6 +580,7 @@ fn check_defer(
   expr: &types.TypedExpr,
 ) -> Result(Nil, span.Diagnostic) {
   let outer_ids = build_outer_id_set(&bc.vars)
+  let pre_defer_vars = clone(&bc.vars)
   let prev_defer_cutoff = clone(&bc.defer_outer_cutoff)
   let prev_defer_span = bc.defer_span
   bc.defer_outer_cutoff = Some(clone(&outer_ids))
@@ -538,6 +588,7 @@ fn check_defer(
   let expr_res = check_expr_move(mut bc, env, expr)
   bc.defer_outer_cutoff = prev_defer_cutoff
   bc.defer_span = prev_defer_span
+  bc.vars = pre_defer_vars
   let expr_c = expr_res?
 
   let mut used: Map(Int, Nil) = map.new()

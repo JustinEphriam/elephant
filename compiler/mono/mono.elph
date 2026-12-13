@@ -60,6 +60,14 @@ fn validate_map_keys_in_type_inner(
       validate_map_keys_in_type_inner(ret, env, sp, validated, mut visiting)
     }
     types.TyAdt(name, args) -> {
+      if type_depth(ty) > 64 {
+        return Err(
+          span.diag_new(
+            "monomorphization depth limit exceeded; recursive generic type does not terminate",
+            sp,
+          ),
+        )
+      }
       map.set(mut visiting, clone(ty), Nil)
       for a in args {
         validate_map_keys_in_type_inner(a, env, sp, validated, mut visiting)?
@@ -348,6 +356,15 @@ fn validate_mono_program(
           return Err(span.diag_new("`Map` key type `{disp}` is not hashable", span.span_default()))
         }
       }
+      types.TyChan(inner) -> {
+        if types.contains_thread(env, inner) {
+          let disp = types.type_display(inner)
+          return Err(span.diag_new(
+            "`Chan` cannot hold values of type `{disp}` containing `Thread`",
+            span.span_default(),
+          ))
+        }
+      }
       types.TyMutex(inner) -> {
         if types.contains_thread(env, inner) {
           let disp = types.type_display(inner)
@@ -480,10 +497,36 @@ fn monomorphize_roots(
     enqueue_fn(mut st, clone(&r.name), clone(&r.type_args))
   }
 
+  let mut fn_inst_counts: Map(String, Int) = map.new()
   let mut q_head = 0
   while q_head < vec.len(&st.queue) {
     let MonoFnKey(fname, type_args) = clone(&st.queue[q_head])
     q_head += 1
+    if !vec.is_empty(&type_args) {
+      for ta in &type_args {
+        if type_depth(ta) > 64 {
+          return Err(
+            span.diag_new(
+              "monomorphization depth limit exceeded while specializing `{fname}`; polymorphic recursion may not terminate",
+              span.span_default(),
+            ),
+          )
+        }
+      }
+      let prev_cnt = case map.get(&fn_inst_counts, &fname) {
+        Some(n) -> n
+        None -> 0
+      }
+      if prev_cnt >= 256 {
+        return Err(
+          span.diag_new(
+            "monomorphization specialization limit exceeded for `{fname}`; polymorphic recursion may not terminate",
+            span.span_default(),
+          ),
+        )
+      }
+      map.set(mut fn_inst_counts, clone(&fname), prev_cnt + 1)
+    }
     let idx = case map.get_clone(&fn_idx, &fname) {
       Some(found) -> found
       None -> {
@@ -494,6 +537,10 @@ fn monomorphize_roots(
       monomorphize_one_fn(mut st, &module.env, &module.functions[idx], fname, type_args)
     } else {
       monomorphize_one_fn(mut st, &module.env, &extra_fns[idx - base_len], fname, type_args)
+    }
+    case &st.depth_error {
+      Some(d) -> return Err(clone(d))
+      None -> {}
     }
     vec.push(mut mono_fns, mf)
   }
@@ -544,7 +591,7 @@ fn monomorphize_roots(
   )?
 
   let value_types = topo_sort_value_types(&raw_value_types, &module.env)
-  let MonoState(_, _, _, _, spawns, _, closures, _, owned_closures, _) = st
+  let MonoState(_, _, _, _, spawns, _, closures, _, owned_closures, _, _) = st
 
   Ok(MonoProgram(
     clone(&module.env),

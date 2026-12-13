@@ -1076,10 +1076,10 @@ pub fn build_type_sub(type_params: &Vec(String), args: &Vec(Type)) -> Map(String
 
 pub fn is_copy(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Bool) = map.new()
-  is_copy_inner(env, ty, mut visiting)
+  is_copy_inner(env, ty, mut visiting, 0)
 }
 
-fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Bool {
+fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth: Int) -> Bool {
   case ty {
     TyInt
     | TyI8
@@ -1102,7 +1102,7 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Boo
     | TyArenaStr
     | TyArenaMark
     | TyFn(_, _) -> True
-    TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting)
+    TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting, depth)
     TyAdt(name, args) -> {
       case map.get(&visiting, ty) {
         Some(cached) -> return cached
@@ -1117,7 +1117,7 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Boo
           if vec.is_empty(&sig.type_params) {
             for v in &sig.variants {
               for f in &v.fields {
-                if !is_copy_inner(env, f, mut visiting) {
+                if !is_copy_inner(env, f, mut visiting, depth) {
                   all_ok = False
                   break
                 }
@@ -1127,11 +1127,14 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Boo
               }
             }
           } else {
+            if depth >= 64 {
+              return False
+            }
             let sub = build_type_sub(&sig.type_params, args)
             for v in &sig.variants {
               for f in &v.fields {
                 let concrete = substitute_type(f, &sub)
-                if !is_copy_inner(env, &concrete, mut visiting) {
+                if !is_copy_inner(env, &concrete, mut visiting, depth + 1) {
                   all_ok = False
                   break
                 }
@@ -1156,32 +1159,32 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool)) -> Boo
 
 pub fn is_eq_type(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, False, False, mut visiting)
+  supports_structural_inner(env, ty, False, False, False, mut visiting, 0)
 }
 
 pub fn is_eq_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, True, False, mut visiting)
+  supports_structural_inner(env, ty, False, True, False, mut visiting, 0)
 }
 
 pub fn is_eq_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, True, True, mut visiting)
+  supports_structural_inner(env, ty, False, True, True, mut visiting, 0)
 }
 
 pub fn is_hashable_type(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, False, False, mut visiting)
+  supports_structural_inner(env, ty, True, False, False, mut visiting, 0)
 }
 
 pub fn is_hashable_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, True, False, mut visiting)
+  supports_structural_inner(env, ty, True, True, False, mut visiting, 0)
 }
 
 pub fn is_hashable_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, True, True, mut visiting)
+  supports_structural_inner(env, ty, True, True, True, mut visiting, 0)
 }
 
 fn supports_structural_inner(
@@ -1191,6 +1194,7 @@ fn supports_structural_inner(
   allow_params: Bool,
   allow_vars: Bool,
   visiting: mut Map(Type, Nil),
+  depth: Int,
 ) -> Bool {
   case ty {
     TyInt
@@ -1222,14 +1226,38 @@ fn supports_structural_inner(
     | TyOwnedFn(_, _) -> False
     TySlice(inner) -> {
       !require_hash
-        && supports_structural_inner(env, inner, require_hash, allow_params, allow_vars, mut visiting)
+        && supports_structural_inner(
+          env,
+          inner,
+          require_hash,
+          allow_params,
+          allow_vars,
+          mut visiting,
+          depth,
+        )
     }
     TyVec(inner) | TyArray(inner, _) | TyBox(inner) | TyPool(inner) -> {
-      supports_structural_inner(env, inner, require_hash, allow_params, allow_vars, mut visiting)
+      supports_structural_inner(
+        env,
+        inner,
+        require_hash,
+        allow_params,
+        allow_vars,
+        mut visiting,
+        depth,
+      )
     }
     TyMap(k, v) -> {
-      supports_structural_inner(env, k, require_hash, allow_params, allow_vars, mut visiting)
-        && supports_structural_inner(env, v, require_hash, allow_params, allow_vars, mut visiting)
+      supports_structural_inner(env, k, require_hash, allow_params, allow_vars, mut visiting, depth)
+        && supports_structural_inner(
+          env,
+          v,
+          require_hash,
+          allow_params,
+          allow_vars,
+          mut visiting,
+          depth,
+        )
     }
     TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
@@ -1251,6 +1279,7 @@ fn supports_structural_inner(
                   allow_params,
                   allow_vars,
                   mut visiting,
+                  depth,
                 ) {
                   all_ok = False
                   break
@@ -1261,6 +1290,9 @@ fn supports_structural_inner(
               }
             }
           } else {
+            if depth >= 64 {
+              return False
+            }
             let sub = build_type_sub(&sig.type_params, args)
             for v in &sig.variants {
               for f in &v.fields {
@@ -1272,6 +1304,7 @@ fn supports_structural_inner(
                   allow_params,
                   allow_vars,
                   mut visiting,
+                  depth + 1,
                 ) {
                   all_ok = False
                   break
@@ -1292,10 +1325,15 @@ fn supports_structural_inner(
 
 pub fn contains_thread(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  contains_thread_inner(env, ty, mut visiting)
+  contains_thread_inner(env, ty, mut visiting, 0)
 }
 
-fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
+fn contains_thread_inner(
+  env: &TypeEnv,
+  ty: &Type,
+  visiting: mut Map(Type, Nil),
+  depth: Int,
+) -> Bool {
   case ty {
     TyThread(_) -> True
     TyVec(inner)
@@ -1304,9 +1342,10 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil))
     | TyBox(inner)
     | TyPool(inner)
     | TyMutex(inner)
-    | TyChan(inner) -> contains_thread_inner(env, inner, mut visiting)
+    | TyChan(inner) -> contains_thread_inner(env, inner, mut visiting, depth)
     TyMap(k, v) -> {
-      contains_thread_inner(env, k, mut visiting) || contains_thread_inner(env, v, mut visiting)
+      contains_thread_inner(env, k, mut visiting, depth)
+        || contains_thread_inner(env, v, mut visiting, depth)
     }
     TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
@@ -1315,7 +1354,7 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil))
       map.set(mut visiting, clone(ty), Nil)
       let mut found = False
       for a in args {
-        if contains_thread_inner(env, a, mut visiting) {
+        if contains_thread_inner(env, a, mut visiting, depth) {
           found = True
           break
         }
@@ -1329,7 +1368,7 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil))
             if vec.is_empty(&sig.type_params) {
               for v in &sig.variants {
                 for f in &v.fields {
-                  if contains_thread_inner(env, f, mut visiting) {
+                  if contains_thread_inner(env, f, mut visiting, depth) {
                     hit = True
                     break
                   }
@@ -1339,11 +1378,14 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil))
                 }
               }
             } else {
+              if depth >= 64 {
+                return False
+              }
               let sub = build_type_sub(&sig.type_params, args)
               for v in &sig.variants {
                 for f in &v.fields {
                   let concrete = substitute_type(f, &sub)
-                  if contains_thread_inner(env, &concrete, mut visiting) {
+                  if contains_thread_inner(env, &concrete, mut visiting, depth + 1) {
                     hit = True
                     break
                   }
@@ -1366,10 +1408,15 @@ fn contains_thread_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil))
 
 pub fn contains_arena(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  contains_arena_inner(env, ty, mut visiting)
+  contains_arena_inner(env, ty, mut visiting, 0)
 }
 
-fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
+fn contains_arena_inner(
+  env: &TypeEnv,
+  ty: &Type,
+  visiting: mut Map(Type, Nil),
+  depth: Int,
+) -> Bool {
   case ty {
     TyArena -> True
     TyVec(inner)
@@ -1379,9 +1426,10 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
     | TyPool(inner)
     | TyMutex(inner)
     | TyThread(inner)
-    | TyChan(inner) -> contains_arena_inner(env, inner, mut visiting)
+    | TyChan(inner) -> contains_arena_inner(env, inner, mut visiting, depth)
     TyMap(k, v) -> {
-      contains_arena_inner(env, k, mut visiting) || contains_arena_inner(env, v, mut visiting)
+      contains_arena_inner(env, k, mut visiting, depth)
+        || contains_arena_inner(env, v, mut visiting, depth)
     }
     TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
@@ -1390,7 +1438,7 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
       map.set(mut visiting, clone(ty), Nil)
       let mut found = False
       for a in args {
-        if contains_arena_inner(env, a, mut visiting) {
+        if contains_arena_inner(env, a, mut visiting, depth) {
           found = True
           break
         }
@@ -1404,7 +1452,7 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
             if vec.is_empty(&sig.type_params) {
               for v in &sig.variants {
                 for f in &v.fields {
-                  if contains_arena_inner(env, f, mut visiting) {
+                  if contains_arena_inner(env, f, mut visiting, depth) {
                     hit = True
                     break
                   }
@@ -1414,11 +1462,14 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
                 }
               }
             } else {
+              if depth >= 64 {
+                return False
+              }
               let sub = build_type_sub(&sig.type_params, args)
               for v in &sig.variants {
                 for f in &v.fields {
                   let concrete = substitute_type(f, &sub)
-                  if contains_arena_inner(env, &concrete, mut visiting) {
+                  if contains_arena_inner(env, &concrete, mut visiting, depth + 1) {
                     hit = True
                     break
                   }
@@ -1441,10 +1492,15 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
 
 pub fn contains_arena_handle(env: &TypeEnv, ty: &Type) -> Bool {
   let mut visiting: Map(Type, Nil) = map.new()
-  contains_arena_handle_inner(env, ty, mut visiting)
+  contains_arena_handle_inner(env, ty, mut visiting, 0)
 }
 
-fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
+fn contains_arena_handle_inner(
+  env: &TypeEnv,
+  ty: &Type,
+  visiting: mut Map(Type, Nil),
+  depth: Int,
+) -> Bool {
   case ty {
     TyArenaRef(_) | TyArenaSlice(_) | TyArenaStr -> True
     TyVec(inner)
@@ -1455,12 +1511,12 @@ fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type,
     | TyHandle(inner)
     | TyMutex(inner)
     | TyThread(inner)
-    | TyChan(inner) -> contains_arena_handle_inner(env, inner, mut visiting)
+    | TyChan(inner) -> contains_arena_handle_inner(env, inner, mut visiting, depth)
     TyMap(k, v) -> {
-      contains_arena_handle_inner(env, k, mut visiting)
-        || contains_arena_handle_inner(env, v, mut visiting)
+      contains_arena_handle_inner(env, k, mut visiting, depth)
+        || contains_arena_handle_inner(env, v, mut visiting, depth)
     }
-    TyOwnedFn(_, ret) -> contains_arena_handle_inner(env, ret, mut visiting)
+    TyOwnedFn(_, ret) -> contains_arena_handle_inner(env, ret, mut visiting, depth)
     TyAdt(name, args) -> {
       if map.has(&visiting, ty) {
         return False
@@ -1468,7 +1524,7 @@ fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type,
       map.set(mut visiting, clone(ty), Nil)
       let mut found = False
       for a in args {
-        if contains_arena_handle_inner(env, a, mut visiting) {
+        if contains_arena_handle_inner(env, a, mut visiting, depth) {
           found = True
           break
         }
@@ -1482,7 +1538,7 @@ fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type,
             if vec.is_empty(&sig.type_params) {
               for v in &sig.variants {
                 for f in &v.fields {
-                  if contains_arena_handle_inner(env, f, mut visiting) {
+                  if contains_arena_handle_inner(env, f, mut visiting, depth) {
                     hit = True
                     break
                   }
@@ -1492,11 +1548,14 @@ fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type,
                 }
               }
             } else {
+              if depth >= 64 {
+                return False
+              }
               let sub = build_type_sub(&sig.type_params, args)
               for v in &sig.variants {
                 for f in &v.fields {
                   let concrete = substitute_type(f, &sub)
-                  if contains_arena_handle_inner(env, &concrete, mut visiting) {
+                  if contains_arena_handle_inner(env, &concrete, mut visiting, depth + 1) {
                     hit = True
                     break
                   }

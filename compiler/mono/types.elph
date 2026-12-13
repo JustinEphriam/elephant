@@ -91,6 +91,7 @@ pub type MonoState {
     next_closure_id: Int,
     owned_closures: Vec(MonoOwnedClosure),
     next_owned_closure_id: Int,
+    depth_error: Option(span.Diagnostic),
   )
 }
 
@@ -106,7 +107,50 @@ pub fn mono_state_new() -> MonoState {
     0,
     vec.new(),
     0,
+    None,
   )
+}
+
+pub fn type_depth(ty: &types.Type) -> Int {
+  case ty {
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> 1 + type_depth(inner)
+    types.TyMap(k, v) -> {
+      let dk = type_depth(k)
+      let dv = type_depth(v)
+      1 + if dk > dv { dk } else { dv }
+    }
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      let mut m = type_depth(ret)
+      for p in params {
+        let pd = type_depth(&p.ty)
+        if pd > m {
+          m = pd
+        }
+      }
+      1 + m
+    }
+    types.TyAdt(_, args) -> {
+      let mut m = 0
+      for a in args {
+        let ad = type_depth(a)
+        if ad > m {
+          m = ad
+        }
+      }
+      1 + m
+    }
+    _ -> 1
+  }
 }
 
 pub fn enqueue_fn(st: mut MonoState, name: String, type_args: Vec(types.Type)) -> Nil {
