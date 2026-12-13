@@ -1455,51 +1455,52 @@ fn lookup_record_field_inner(
   case cur_ty {
     TyBox(inner) -> lookup_record_field_inner(env, orig_ty, inner, field, sp)
     TyAdt(name, args) -> {
-      let sig = case map.get_clone(&env.types, name) {
-        Some(s) -> s
-        None -> return Err(span.diag_new("unknown type `{name}`", sp))
-      }
-      if vec.len(&sig.variants) != 1 {
-        return Err(
-          span.diag_new(
-            "cannot access field `{field}` on multi-variant type `{name}`; use `case` instead",
-            sp,
-          ),
-        )
-      }
-      let nfields = vec.len(&sig.variants[0].field_names)
-      let mut found_idx = -1
-      for i in 0..<nfields {
-        case &sig.variants[0].field_names[i] {
-          Some(fnm) -> {
-            if str.eq(fnm, field) {
-              found_idx = i
-              break
-            }
-          }
-          None -> {}
+      case map.with(&env.types, name, fn(sig) {
+        if vec.len(&sig.variants) != 1 {
+          return Err(
+            span.diag_new(
+              "cannot access field `{field}` on multi-variant type `{name}`; use `case` instead",
+              sp,
+            ),
+          )
         }
-      }
-      if found_idx < 0 {
-        let mut diag = span.diag_new("record `{name}` has no field `{field}`", sp)
-        let mut cands: Vec(String) = vec.new()
-        for fn_opt in &sig.variants[0].field_names {
-          case fn_opt {
-            Some(fnm) -> vec.push(mut cands, clone(fnm))
+        let nfields = vec.len(&sig.variants[0].field_names)
+        let mut found_idx = -1
+        for i in 0..<nfields {
+          case &sig.variants[0].field_names[i] {
+            Some(fnm) -> {
+              if str.eq(fnm, field) {
+                found_idx = i
+                break
+              }
+            }
             None -> {}
           }
         }
-        case span.suggest_closest(field, &cands) {
-          Some(sug) -> {
-            diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+        if found_idx < 0 {
+          let mut diag = span.diag_new("record `{name}` has no field `{field}`", sp)
+          let mut cands: Vec(String) = vec.new()
+          for fn_opt in &sig.variants[0].field_names {
+            case fn_opt {
+              Some(fnm) -> vec.push(mut cands, clone(fnm))
+              None -> {}
+            }
           }
-          None -> {}
+          case span.suggest_closest(field, &cands) {
+            Some(sug) -> {
+              diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+            }
+            None -> {}
+          }
+          return Err(diag)
         }
-        return Err(diag)
+        let sub = build_type_sub(&sig.type_params, args)
+        let fty = substitute_type(&sig.variants[0].fields[found_idx], &sub)
+        Ok(FieldLookup(found_idx, fty))
+      }) {
+        Some(res) -> res
+        None -> Err(span.diag_new("unknown type `{name}`", sp))
       }
-      let sub = build_type_sub(&sig.type_params, args)
-      let fty = substitute_type(&sig.variants[0].fields[found_idx], &sub)
-      Ok(FieldLookup(found_idx, fty))
     }
     _ -> {
       let disp = type_display(orig_ty)
@@ -1527,10 +1528,10 @@ pub fn check_no_direct_cycles(env: &TypeEnv) -> Result(Nil, span.Diagnostic) {
       None -> 0
     }
     if st == 0 {
-      let origin = case map.get_clone(&env.types, name) {
-        Some(sig) -> sig.span
-        None -> span.span_default()
-      }
+      let origin = option.unwrap_or(
+        map.with(&env.types, name, fn(sig) { sig.span }),
+        span.span_default(),
+      )
       dfs_cycle(env, name, origin, mut state)?
     }
   }
@@ -1544,14 +1545,15 @@ fn dfs_cycle(
   state: mut Map(String, Int),
 ) -> Result(Nil, span.Diagnostic) {
   map.set(mut state, clone(name), 1)
-  case map.get_clone(&env.types, name) {
-    Some(sig) -> {
-      for v in &sig.variants {
-        for f in &v.fields {
-          check_field_cycle(env, f, v.span, origin_span, mut state)?
-        }
+  case map.with(&env.types, name, fn(sig) {
+    for v in &sig.variants {
+      for f in &v.fields {
+        check_field_cycle(env, f, v.span, origin_span, mut state)?
       }
     }
+    Ok(Nil)
+  }) {
+    Some(res) -> res?
     None -> {}
   }
   map.set(mut state, clone(name), 2)
@@ -1592,10 +1594,10 @@ fn check_field_cycle(
         )
         return Err(span.diag_with_note(diag, "type defined here", origin_span))
       } else if st == 0 {
-        let next_span = case map.get_clone(&env.types, name) {
-          Some(sig) -> sig.span
-          None -> field_span
-        }
+        let next_span = option.unwrap_or(
+          map.with(&env.types, name, fn(sig) { sig.span }),
+          field_span,
+        )
         dfs_cycle(env, name, next_span, mut state)?
       }
       for a in args {

@@ -78,23 +78,27 @@ pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> 
       for a in args {
         collect_type(mut st, env, a)
       }
-      case map.get_clone(&env.types, name) {
-        Some(sig) -> {
-          let mut sub: Map(String, types.Type) = map.new()
-          let tp_len = vec.len(&sig.type_params)
-          let arg_len = vec.len(args)
-          let count = if tp_len < arg_len { tp_len } else { arg_len }
-          for i in 0..<count {
-            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
-          }
-          for v in &sig.variants {
-            for f in &v.fields {
-              let subbed = types.substitute_type(f, &sub)
-              collect_type(mut st, env, &subbed)
-            }
+      let sub_fields = case map.with(&env.types, name, fn(sig) {
+        let mut sub: Map(String, types.Type) = map.new()
+        let tp_len = vec.len(&sig.type_params)
+        let arg_len = vec.len(args)
+        let count = if tp_len < arg_len { tp_len } else { arg_len }
+        for i in 0..<count {
+          map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+        }
+        let mut out: Vec(types.Type) = vec.new()
+        for v in &sig.variants {
+          for f in &v.fields {
+            vec.push(mut out, types.substitute_type(f, &sub))
           }
         }
-        None -> {}
+        out
+      }) {
+        Some(fs) -> fs
+        None -> vec.new()
+      }
+      for subbed in &sub_fields {
+        collect_type(mut st, env, subbed)
       }
     }
     _ -> {}
@@ -1131,25 +1135,30 @@ fn topo_visit(
       }
     }
     types.TyAdt(name, args) -> {
-      case map.get_clone(&env.types, name) {
-        Some(sig) -> {
-          let mut sub: Map(String, types.Type) = map.new()
-          let tp_len = vec.len(&sig.type_params)
-          let arg_len = vec.len(args)
-          let count = if tp_len < arg_len { tp_len } else { arg_len }
-          for i in 0..<count {
-            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
-          }
-          for v in &sig.variants {
-            for f in &v.fields {
-              let cf = types.substitute_type(f, &sub)
-              if is_value_struct_type(&cf) && map.has(all_map, &cf) {
-                topo_visit(&cf, all_map, env, mut state, mut order)
-              }
+      let deps = case map.with(&env.types, name, fn(sig) {
+        let mut sub: Map(String, types.Type) = map.new()
+        let tp_len = vec.len(&sig.type_params)
+        let arg_len = vec.len(args)
+        let count = if tp_len < arg_len { tp_len } else { arg_len }
+        for i in 0..<count {
+          map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+        }
+        let mut out: Vec(types.Type) = vec.new()
+        for v in &sig.variants {
+          for f in &v.fields {
+            let cf = types.substitute_type(f, &sub)
+            if is_value_struct_type(&cf) && map.has(all_map, &cf) {
+              vec.push(mut out, cf)
             }
           }
         }
-        None -> {}
+        out
+      }) {
+        Some(ds) -> ds
+        None -> vec.new()
+      }
+      for cf in &deps {
+        topo_visit(cf, all_map, env, mut state, mut order)
       }
     }
     _ -> {}

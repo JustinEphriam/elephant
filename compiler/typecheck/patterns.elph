@@ -6,6 +6,15 @@ pub type ScrutineeResult {
   ScrutineeResult(scrutinee: types.TypedExpr, mode: ast.ParamMode, var_id: Option(types.VarId))
 }
 
+type CtorLookupInfo {
+  CtorLookupInfo(
+    slots: CtorSlotsResult,
+    sig_name: String,
+    type_params: Vec(String),
+    vfields: Vec(types.Type),
+  )
+}
+
 pub fn check_case_scrutinee(
   c: mut Checker,
   scrutinee: &ast.Expr,
@@ -355,40 +364,54 @@ pub fn check_pattern(
         Some(t) -> t
         None -> return Err(span.diag_new("unknown constructor `{name}` in pattern", pat.span))
       }
-      let sig = case map.get_clone(&c.env.types, &type_name) {
-        Some(s) -> s
-        None -> return Err(span.diag_new("unknown type `{type_name}`", pat.span))
-      }
       let n_args = vec.len(args)
       let mut slot_items: Vec(CtorSlotItem) = vec.with_capacity(n_args)
       for a in args {
         vec.push(mut slot_items, CtorSlotItem(clone(&a.label), a.pattern.span))
       }
-      let CtorSlotsResult(_, field_to_arg) = resolve_ctor_slots(
-        name,
-        &sig.variants[vidx],
-        &slot_items,
-        n_args,
-        has_rest,
-        True,
-        pat.span,
-      )?
+      let CtorLookupInfo(
+        CtorSlotsResult(_, field_to_arg),
+        sig_name,
+        sig_type_params,
+        vfields,
+      ) = case map.with(&c.env.types, &type_name, fn(sig) {
+        let slots = resolve_ctor_slots(
+          name,
+          &sig.variants[vidx],
+          &slot_items,
+          n_args,
+          has_rest,
+          True,
+          pat.span,
+        )?
+        Ok(
+          CtorLookupInfo(
+            slots,
+            clone(&sig.name),
+            clone(&sig.type_params),
+            clone(&sig.variants[vidx].fields),
+          ),
+        )
+      }) {
+        Some(res) -> res?
+        None -> return Err(span.diag_new("unknown type `{type_name}`", pat.span))
+      }
 
       let mut sub: Map(String, types.Type) = map.new()
-      let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
-      for tp in &sig.type_params {
+      let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig_type_params))
+      for tp in &sig_type_params {
         let fv = unifier_fresh_var(mut c.unifier)
         map.set(mut sub, clone(tp), clone(&fv))
         vec.push(mut type_args, fv)
       }
 
-      let adt_ty = types.TyAdt(clone(&sig.name), clone(&type_args))
+      let adt_ty = types.TyAdt(sig_name, clone(&type_args))
       unifier_unify(mut c.unifier, &adt_ty, &resolved_exp, pat.span)?
 
-      let n_vfields = vec.len(&sig.variants[vidx].fields)
+      let n_vfields = vec.len(&vfields)
       let mut typed_args: Vec(types.TypedPattern) = vec.with_capacity(n_vfields)
       for i in 0..<n_vfields {
-        let concrete_fty = types.substitute_type(&sig.variants[vidx].fields[i], &sub)
+        let concrete_fty = types.substitute_type(&vfields[i], &sub)
         case field_to_arg[i] {
           Some(arg_idx) -> {
             vec.push(
@@ -659,21 +682,21 @@ fn matrix_is_exhaustive(
       matrix_is_exhaustive(&nil_rows, &tail_tys, env)
     }
     types.TyAdt(name, type_args) -> {
-      case map.get_clone(&env.types, name) {
-        Some(sig) -> {
+      option.unwrap_or(
+        map.with(&env.types, name, fn(sig) {
           let n_vars = vec.len(&sig.variants)
           for vidx in 0..<n_vars {
             let n_fields = vec.len(&sig.variants[vidx].fields)
             let sub_rows = specialize_adt_rows(&rows, vidx, n_fields, &col_tys[0])
-            let sub_tys = adt_variant_col_tys(&sig, type_args, vidx, &tail_tys)
+            let sub_tys = adt_variant_col_tys(sig, type_args, vidx, &tail_tys)
             if !matrix_is_exhaustive(&sub_rows, &sub_tys, env) {
               return False
             }
           }
           True
-        }
-        None -> True
-      }
+        }),
+        True,
+      )
     }
     _ -> {
       let mut def_rows: Vec(Vec(types.TypedPattern)) = vec.new()
@@ -727,30 +750,31 @@ pub fn check_exhaustiveness(
       Ok(Nil)
     }
     types.TyAdt(name, type_args) -> {
-      case map.get_clone(&c.env.types, name) {
-        Some(sig) -> {
+      let missing = option.unwrap_or(
+        map.with(&c.env.types, name, fn(sig) {
           let rows = expand_or_rows(&matrix)
           let empty_tail: Vec(types.Type) = vec.new()
           let n_vars = vec.len(&sig.variants)
-          let mut missing: Vec(String) = vec.new()
+          let mut miss: Vec(String) = vec.new()
           for vidx in 0..<n_vars {
             let n_fields = vec.len(&sig.variants[vidx].fields)
             let sub_rows = specialize_adt_rows(&rows, vidx, n_fields, &r)
-            let sub_tys = adt_variant_col_tys(&sig, type_args, vidx, &empty_tail)
+            let sub_tys = adt_variant_col_tys(sig, type_args, vidx, &empty_tail)
             if !matrix_is_exhaustive(&sub_rows, &sub_tys, &c.env) {
-              vec.push(mut missing, clone(&sig.variants[vidx].name))
+              vec.push(mut miss, clone(&sig.variants[vidx].name))
             }
           }
-          if !vec.is_empty(&missing) {
-            let joined = str.join(&missing, ", ")
-            return Err(
-              span.diag_new("non-exhaustive `case` on `{name}`: missing pattern(s) {joined}", sp),
-            )
-          }
-          Ok(Nil)
-        }
-        None -> Ok(Nil)
+          miss
+        }),
+        vec.new(),
+      )
+      if !vec.is_empty(&missing) {
+        let joined = str.join(&missing, ", ")
+        return Err(
+          span.diag_new("non-exhaustive `case` on `{name}`: missing pattern(s) {joined}", sp),
+        )
       }
+      Ok(Nil)
     }
     _ -> {
       let mut col_tys: Vec(types.Type) = vec.with_capacity(1)

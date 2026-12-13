@@ -88,6 +88,74 @@ fn check(p: &Parser, kind: &lexer.TokenKind) -> Bool {
   p.tokens[peek_idx(p)].kind == kind
 }
 
+fn take_token(p: mut Parser) -> lexer.Token {
+  let idx = peek_idx(&p)
+  let dummy = lexer.Token(lexer.TkEof, p.tokens[idx].span, p.tokens[idx].newline_before)
+  let tok = mem.replace(mut p.tokens[idx], dummy)
+  let _ = advance(mut p)
+  tok
+}
+
+fn take_ident_str(p: mut Parser) -> String {
+  let lexer.Token(kind, _, _) = take_token(mut p)
+  case kind {
+    lexer.TkIdent(s) | lexer.TkUpperIdent(s) -> s
+    _ -> ""
+  }
+}
+
+fn take_string_lit(p: mut Parser) -> String {
+  let lexer.Token(kind, _, _) = take_token(mut p)
+  case kind {
+    lexer.TkStringLit(s) -> s
+    _ -> ""
+  }
+}
+
+fn take_string_interp(p: mut Parser) -> Vec(lexer.StringPart) {
+  let lexer.Token(kind, _, _) = take_token(mut p)
+  case kind {
+    lexer.TkStringInterp(parts) -> parts
+    _ -> vec.new()
+  }
+}
+
+type PrimaryDispatch {
+  PdChar(val: U8)
+  PdInt(val: U64, suffix: Option(ast.IntSuffix))
+  PdFloat(val: Float, suffix: Option(ast.FloatSuffix))
+  PdBool(val: Bool)
+  PdNil
+  PdStringLit
+  PdStringInterp
+  PdIdent
+  PdUpperIdent(is_fn_closure: Bool)
+  PdLParen
+  PdLBracket
+  PdLBrace
+  PdSpawn
+  PdBreak
+  PdContinue
+  PdReturn
+  PdCase
+  PdIf
+  PdFn
+  PdSemicolon
+  PdOther
+}
+
+type PatAtomDispatch {
+  PadIdent
+  PadChar(val: U8)
+  PadInt(val: U64, suffix: Option(ast.IntSuffix))
+  PadMinus
+  PadBool(val: Bool)
+  PadNil
+  PadStringLit
+  PadUpperIdent
+  PadOther
+}
+
 fn eat(p: mut Parser, kind: &lexer.TokenKind) -> Bool {
   if check(&p, kind) {
     let _ = advance(mut p)
@@ -162,32 +230,36 @@ fn peek_next_is_colon_or_eq(p: &Parser) -> Bool {
 }
 
 fn expect_ident(p: mut Parser, what: StrView) -> Result(IdentSpan, span.Diagnostic) {
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
-    lexer.TkIdent(name) -> {
-      let _ = advance(mut p)
-      Ok(IdentSpan(name, sp))
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      Err(span.diag_new("expected {what}, found {got}", sp))
-    }
+  let idx = peek_idx(&p)
+  let ok = case &p.tokens[idx].kind {
+    lexer.TkIdent(_) -> True
+    _ -> False
+  }
+  if ok {
+    let sp = p.tokens[idx].span
+    let name = take_ident_str(mut p)
+    Ok(IdentSpan(name, sp))
+  } else {
+    let sp = p.tokens[idx].span
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    Err(span.diag_new("expected {what}, found {got}", sp))
   }
 }
 
 fn expect_upper_ident(p: mut Parser, what: StrView) -> Result(IdentSpan, span.Diagnostic) {
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
-    lexer.TkUpperIdent(name) -> {
-      let _ = advance(mut p)
-      Ok(IdentSpan(name, sp))
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      Err(span.diag_new("expected {what}, found {got}", sp))
-    }
+  let idx = peek_idx(&p)
+  let ok = case &p.tokens[idx].kind {
+    lexer.TkUpperIdent(_) -> True
+    _ -> False
+  }
+  if ok {
+    let sp = p.tokens[idx].span
+    let name = take_ident_str(mut p)
+    Ok(IdentSpan(name, sp))
+  } else {
+    let sp = p.tokens[idx].span
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    Err(span.diag_new("expected {what}, found {got}", sp))
   }
 }
 
@@ -284,28 +356,29 @@ pub fn parse_module(p: mut Parser) -> Result(ast.Module, span.Diagnostic) {
 
 fn parse_test_def(p: mut Parser, start: span.Span) -> Result(ast.TestDef, span.Diagnostic) {
   let _ = advance(mut p)
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  let name = case kind {
-    lexer.TkStringLit(n) -> {
-      let _ = advance(mut p)
-      if str.is_empty(&n) {
-        return Err(span.diag_new("test name cannot be empty", sp))
-      }
-      n
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let tag = case &p.tokens[idx].kind {
+    lexer.TkStringLit(_) -> 0
+    lexer.TkStringInterp(_) -> 1
+    _ -> 2
+  }
+  let name = if tag == 0 {
+    let n = take_string_lit(mut p)
+    if str.is_empty(&n) {
+      return Err(span.diag_new("test name cannot be empty", sp))
     }
-    lexer.TkStringInterp(_) -> {
-      return Err(
-        span.diag_new(
-          "test name must be a plain string literal, not an interpolated string",
-          sp,
-        ),
-      )
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      return Err(span.diag_new("expected string literal for test name, found {got}", sp))
-    }
+    n
+  } else if tag == 1 {
+    return Err(
+      span.diag_new(
+        "test name must be a plain string literal, not an interpolated string",
+        sp,
+      ),
+    )
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    return Err(span.diag_new("expected string literal for test name, found {got}", sp))
   }
   let body = parse_block(mut p)?
   let end = body.span.end
@@ -318,17 +391,17 @@ fn parse_const_def(
   start: span.Span,
 ) -> Result(ast.ConstDef, span.Diagnostic) {
   let _ = expect(mut p, &lexer.TkConst, "`const`")?
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  let name = case kind {
-    lexer.TkUpperIdent(n) | lexer.TkIdent(n) -> {
-      let _ = advance(mut p)
-      n
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      return Err(span.diag_new("expected constant name, found {got}", sp))
-    }
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let is_name = case &p.tokens[idx].kind {
+    lexer.TkUpperIdent(_) | lexer.TkIdent(_) -> True
+    _ -> False
+  }
+  let name = if is_name {
+    take_ident_str(mut p)
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    return Err(span.diag_new("expected constant name, found {got}", sp))
   }
   let ty = if eat(mut p, &lexer.TkColon) {
     Some(parse_type_expr(mut p)?)
@@ -348,17 +421,18 @@ fn parse_import_def(p: mut Parser, start: span.Span) -> Result(ast.ImportDef, sp
   } else {
     None
   }
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
-    lexer.TkStringLit(path) -> {
-      let _ = advance(mut p)
-      Ok(ast.ImportDef(alias, path, span.span_merge(start, sp)))
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      Err(span.diag_new("expected package path string in `import`, found {got}", sp))
-    }
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let is_str = case &p.tokens[idx].kind {
+    lexer.TkStringLit(_) -> True
+    _ -> False
+  }
+  if is_str {
+    let path = take_string_lit(mut p)
+    Ok(ast.ImportDef(alias, path, span.span_merge(start, sp)))
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    Err(span.diag_new("expected package path string in `import`, found {got}", sp))
   }
 }
 
@@ -521,51 +595,59 @@ fn parse_fn_def(
 }
 
 fn parse_array_len(p: mut Parser) -> Result(ast.ArrayLen, span.Diagnostic) {
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let mut int_val = 0u64
+  let mut int_has_suffix = False
+  let tag = case &p.tokens[idx].kind {
     lexer.TkIntLit(n, suffix) -> {
-      let _ = advance(mut p)
-      if option.is_some(&suffix) {
-        return Err(span.diag_new("fixed-size array length cannot have a type suffix", sp))
-      }
-      if n < 1u64 || n > 9223372036854775807u64 {
-        return Err(span.diag_new("fixed-size array length must be at least 1", sp))
-      }
-      Ok(ast.ArrayLenInt(int(n)))
+      int_val = n
+      int_has_suffix = option.is_some(suffix)
+      0
     }
-    lexer.TkUpperIdent(name) -> {
-      let _ = advance(mut p)
-      Ok(ast.ArrayLenConst(None, name, sp))
+    lexer.TkUpperIdent(_) -> 1
+    lexer.TkIdent(_) -> 2
+    _ -> 3
+  }
+  if tag == 0 {
+    let _ = advance(mut p)
+    if int_has_suffix {
+      return Err(span.diag_new("fixed-size array length cannot have a type suffix", sp))
     }
-    lexer.TkIdent(s) -> {
-      let _ = advance(mut p)
-      if eat(mut p, &lexer.TkDot) {
-        let next = clone(&p.tokens[peek_idx(&p)])
-        let lexer.Token(nkind, nsp, _) = next
-        case nkind {
-          lexer.TkUpperIdent(n) | lexer.TkIdent(n) -> {
-            let _ = advance(mut p)
-            Ok(ast.ArrayLenConst(Some(s), n, span.span_merge(sp, nsp)))
-          }
-          other -> {
-            let got = lexer.token_kind_display(&other)
-            Err(span.diag_new("expected constant name after `.`, found {got}", nsp))
-          }
-        }
+    if int_val < 1u64 || int_val > 9223372036854775807u64 {
+      return Err(span.diag_new("fixed-size array length must be at least 1", sp))
+    }
+    Ok(ast.ArrayLenInt(int(int_val)))
+  } else if tag == 1 {
+    let name = take_ident_str(mut p)
+    Ok(ast.ArrayLenConst(None, name, sp))
+  } else if tag == 2 {
+    let s = take_ident_str(mut p)
+    if eat(mut p, &lexer.TkDot) {
+      let nidx = peek_idx(&p)
+      let nsp = p.tokens[nidx].span
+      let nok = case &p.tokens[nidx].kind {
+        lexer.TkUpperIdent(_) | lexer.TkIdent(_) -> True
+        _ -> False
+      }
+      if nok {
+        let n = take_ident_str(mut p)
+        Ok(ast.ArrayLenConst(Some(s), n, span.span_merge(sp, nsp)))
       } else {
-        Ok(ast.ArrayLenConst(None, s, sp))
+        let got = lexer.token_kind_display(&p.tokens[nidx].kind)
+        Err(span.diag_new("expected constant name after `.`, found {got}", nsp))
       }
+    } else {
+      Ok(ast.ArrayLenConst(None, s, sp))
     }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      Err(
-        span.diag_new(
-          "expected positive integer or constant name for array length, found {got}",
-          sp,
-        ),
-      )
-    }
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    Err(
+      span.diag_new(
+        "expected positive integer or constant name for array length, found {got}",
+        sp,
+      ),
+    )
   }
 }
 
@@ -622,30 +704,31 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
     )
   }
 
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  let tinfo = case kind {
-    lexer.TkUpperIdent(n) -> {
-      let _ = advance(mut p)
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let tag = case &p.tokens[idx].kind {
+    lexer.TkUpperIdent(_) -> 0
+    lexer.TkIdent(_) -> 1
+    lexer.TkNil -> 2
+    _ -> 3
+  }
+  let tinfo = if tag == 0 {
+    let n = take_ident_str(mut p)
+    TypeNameInfo(None, n, sp)
+  } else if tag == 1 {
+    let n = take_ident_str(mut p)
+    if eat(mut p, &lexer.TkDot) {
+      let IdentSpan(tname, _) = expect_upper_ident(mut p, "type name")?
+      TypeNameInfo(Some(n), tname, sp)
+    } else {
       TypeNameInfo(None, n, sp)
     }
-    lexer.TkIdent(n) -> {
-      let _ = advance(mut p)
-      if eat(mut p, &lexer.TkDot) {
-        let IdentSpan(tname, _) = expect_upper_ident(mut p, "type name")?
-        TypeNameInfo(Some(n), tname, sp)
-      } else {
-        TypeNameInfo(None, n, sp)
-      }
-    }
-    lexer.TkNil -> {
-      let _ = advance(mut p)
-      TypeNameInfo(None, "Nil", sp)
-    }
-    other -> {
-      let got = lexer.token_kind_display(&other)
-      return Err(span.diag_new("expected type name, found {got}", sp))
-    }
+  } else if tag == 2 {
+    let _ = advance(mut p)
+    TypeNameInfo(None, "Nil", sp)
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    return Err(span.diag_new("expected type name, found {got}", sp))
   }
   let TypeNameInfo(module, name, start) = tinfo
 
@@ -893,11 +976,8 @@ fn parse_expr(p: mut Parser, min_bp: Int) -> Result(ast.Expr, span.Diagnostic) {
     if bp.l_bp < min_bp {
       break
     }
-    let tok = clone(&p.tokens[idx])
-    let _ = advance(mut p)
-    let lexer.Token(tkind, tsp, _) = tok
-
-    if tkind == lexer.TkPipe {
+    if p.tokens[idx].kind == lexer.TkPipe {
+      let _ = advance(mut p)
       let rhs = parse_expr(mut p, bp.r_bp)?
       let full_span = span.span_merge(lhs.span, rhs.span)
       let ast.Expr(rhs_kind, rhs_span) = rhs
@@ -943,25 +1023,8 @@ fn parse_expr(p: mut Parser, min_bp: Int) -> Result(ast.Expr, span.Diagnostic) {
       continue
     }
 
-    if tkind == lexer.TkPlus {
-      let next_idx = peek_idx(&p)
-      if p.tokens[next_idx].kind == lexer.TkPlus
-        && !p.tokens[next_idx].newline_before
-        && p.tokens[next_idx].span.start == tsp.end
-      {
-        return Err(
-          span.diag_with_help(
-            span.diag_new(
-              "unexpected `++` operator",
-              span.span_merge(tsp, p.tokens[next_idx].span),
-            ),
-            "use `<>` for string concatenation or `+= 1` to increment",
-          ),
-        )
-      }
-    }
-
-    let op = case tkind {
+    let is_plus = p.tokens[idx].kind == lexer.TkPlus
+    let op = case &p.tokens[idx].kind {
       lexer.TkOrOr -> ast.BinOr
       lexer.TkAndAnd -> ast.BinAnd
       lexer.TkEqEq -> ast.BinEq
@@ -977,7 +1040,26 @@ fn parse_expr(p: mut Parser, min_bp: Int) -> Result(ast.Expr, span.Diagnostic) {
       lexer.TkSlash -> ast.BinDiv
       lexer.TkPercent -> ast.BinMod
       _ -> {
-        return Err(span.diag_new("internal parser operator error", tsp))
+        return Err(span.diag_new("internal parser operator error", p.tokens[idx].span))
+      }
+    }
+    let tsp = advance(mut p)
+
+    if is_plus {
+      let next_idx = peek_idx(&p)
+      if p.tokens[next_idx].kind == lexer.TkPlus
+        && !p.tokens[next_idx].newline_before
+        && p.tokens[next_idx].span.start == tsp.end
+      {
+        return Err(
+          span.diag_with_help(
+            span.diag_new(
+              "unexpected `++` operator",
+              span.span_merge(tsp, p.tokens[next_idx].span),
+            ),
+            "use `<>` for string concatenation or `+= 1` to increment",
+          ),
+        )
       }
     }
     let rhs = parse_expr(mut p, bp.r_bp)?
@@ -1016,61 +1098,62 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
 
   while True {
     if eat(mut p, &lexer.TkDot) {
-      let next = clone(&p.tokens[peek_idx(&p)])
-      let lexer.Token(nkind, nsp, _) = next
-      case nkind {
-        lexer.TkIdent(field) -> {
-          let _ = advance(mut p)
-          let full_span = span.span_merge(expr.span, nsp)
-          let is_thread_scope = str.eq(&field, "scope")
-            && is_var_named(&expr, "thread")
-            && !peek_newline(&p)
-          if is_thread_scope && check(&p, &lexer.TkLParen) {
-            return Err(
-              span.diag_with_help(
-                span.diag_new("unexpected `(` after `thread.scope`", peek_span(&p)),
-                "`thread.scope` takes a block without parentheses: `thread.scope {{ ... }}`",
-              ),
-            )
-          }
-          let is_thread_scope_block = is_thread_scope && check(&p, &lexer.TkLBrace)
-          expr = ast.Expr(ast.EkFieldAccess(box.new(expr), field), full_span)
-          if is_thread_scope_block {
-            let body = parse_block(mut p)?
-            let scope_span = span.span_merge(expr.span, body.span)
-            expr = ast.Expr(ast.EkThreadScope(body), scope_span)
-          }
-        }
-        lexer.TkUpperIdent(ctor) -> {
-          let _ = advance(mut p)
-          let ast.Expr(ekind, espan) = expr
-          let full_span = span.span_merge(espan, nsp)
-          expr = case ekind {
-            ast.EkVar(mod_name) -> {
-              ast.Expr(
-                ast.EkConstructor(Some(mod_name), ctor, vec.new()),
-                full_span,
-              )
-            }
-            _ -> {
-              return Err(
-                span.diag_new(
-                  "qualified constructor requires a package identifier",
-                  nsp,
-                ),
-              )
-            }
-          }
-        }
-        other -> {
-          let got = lexer.token_kind_display(&other)
+      let nidx = peek_idx(&p)
+      let nsp = p.tokens[nidx].span
+      let tag = case &p.tokens[nidx].kind {
+        lexer.TkIdent(_) -> 0
+        lexer.TkUpperIdent(_) -> 1
+        _ -> 2
+      }
+      if tag == 0 {
+        let field = take_ident_str(mut p)
+        let full_span = span.span_merge(expr.span, nsp)
+        let is_thread_scope = str.eq(&field, "scope")
+          && is_var_named(&expr, "thread")
+          && !peek_newline(&p)
+        if is_thread_scope && check(&p, &lexer.TkLParen) {
           return Err(
-            span.diag_new(
-              "expected field, function, or constructor name after `.`, found {got}",
-              nsp,
+            span.diag_with_help(
+              span.diag_new("unexpected `(` after `thread.scope`", peek_span(&p)),
+              "`thread.scope` takes a block without parentheses: `thread.scope {{ ... }}`",
             ),
           )
         }
+        let is_thread_scope_block = is_thread_scope && check(&p, &lexer.TkLBrace)
+        expr = ast.Expr(ast.EkFieldAccess(box.new(expr), field), full_span)
+        if is_thread_scope_block {
+          let body = parse_block(mut p)?
+          let scope_span = span.span_merge(expr.span, body.span)
+          expr = ast.Expr(ast.EkThreadScope(body), scope_span)
+        }
+      } else if tag == 1 {
+        let ctor = take_ident_str(mut p)
+        let ast.Expr(ekind, espan) = expr
+        let full_span = span.span_merge(espan, nsp)
+        expr = case ekind {
+          ast.EkVar(mod_name) -> {
+            ast.Expr(
+              ast.EkConstructor(Some(mod_name), ctor, vec.new()),
+              full_span,
+            )
+          }
+          _ -> {
+            return Err(
+              span.diag_new(
+                "qualified constructor requires a package identifier",
+                nsp,
+              ),
+            )
+          }
+        }
+      } else {
+        let got = lexer.token_kind_display(&p.tokens[nidx].kind)
+        return Err(
+          span.diag_new(
+            "expected field, function, or constructor name after `.`, found {got}",
+            nsp,
+          ),
+        )
       }
     } else if !peek_newline(&p) && eat(mut p, &lexer.TkLParen) {
       if expr_is_empty_ctor(&expr) {
@@ -1164,39 +1247,60 @@ fn parse_ctor_arg_list(p: mut Parser) -> Result(Vec(ast.ConstructorArg), span.Di
 }
 
 fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
-    lexer.TkCharLit(b) -> {
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let next_lparen = peek_next_is(&p, &lexer.TkLParen)
+  let dispatch = case &p.tokens[idx].kind {
+    lexer.TkCharLit(b) -> PdChar(b)
+    lexer.TkIntLit(v, suffix) -> PdInt(v, suffix)
+    lexer.TkFloatLit(v, suffix) -> PdFloat(v, suffix)
+    lexer.TkTrue -> PdBool(True)
+    lexer.TkFalse -> PdBool(False)
+    lexer.TkNil -> PdNil
+    lexer.TkStringLit(_) -> PdStringLit
+    lexer.TkStringInterp(_) -> PdStringInterp
+    lexer.TkIdent(_) -> PdIdent
+    lexer.TkUpperIdent(name) -> PdUpperIdent(str.eq(name, "Fn") && next_lparen)
+    lexer.TkLParen -> PdLParen
+    lexer.TkLBracket -> PdLBracket
+    lexer.TkLBrace -> PdLBrace
+    lexer.TkSpawn -> PdSpawn
+    lexer.TkBreak -> PdBreak
+    lexer.TkContinue -> PdContinue
+    lexer.TkReturn -> PdReturn
+    lexer.TkCase -> PdCase
+    lexer.TkIf -> PdIf
+    lexer.TkFn -> PdFn
+    lexer.TkSemicolon -> PdSemicolon
+    _ -> PdOther
+  }
+  case dispatch {
+    PdChar(b) -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkInt(u64(b), None), sp))
     }
-    lexer.TkIntLit(v, suffix) -> {
+    PdInt(v, suffix) -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkInt(v, suffix), sp))
     }
-    lexer.TkFloatLit(v, suffix) -> {
+    PdFloat(v, suffix) -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkFloat(v, suffix), sp))
     }
-    lexer.TkTrue -> {
+    PdBool(b) -> {
       let _ = advance(mut p)
-      Ok(ast.Expr(ast.EkBool(True), sp))
+      Ok(ast.Expr(ast.EkBool(b), sp))
     }
-    lexer.TkFalse -> {
-      let _ = advance(mut p)
-      Ok(ast.Expr(ast.EkBool(False), sp))
-    }
-    lexer.TkNil -> {
+    PdNil -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkNil, sp))
     }
-    lexer.TkStringLit(s) -> {
-      let _ = advance(mut p)
+    PdStringLit -> {
+      let s = take_string_lit(mut p)
       Ok(ast.Expr(ast.EkString(s), sp))
     }
-    lexer.TkStringInterp(parts) -> {
-      let _ = advance(mut p)
+    PdStringInterp -> {
+      let parts = take_string_interp(mut p)
       let mut ast_parts: Vec(ast.InterpPart) = vec.with_capacity(vec.len(&parts))
       for part in parts {
         case part {
@@ -1235,12 +1339,12 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
       }
       Ok(ast.Expr(ast.EkStringInterp(ast_parts), sp))
     }
-    lexer.TkIdent(name) -> {
-      let _ = advance(mut p)
+    PdIdent -> {
+      let name = take_ident_str(mut p)
       Ok(ast.Expr(ast.EkVar(name), sp))
     }
-    lexer.TkUpperIdent(name) -> {
-      if str.eq(&name, "Fn") && peek_next_is(&p, &lexer.TkLParen) {
+    PdUpperIdent(is_fn_closure) -> {
+      if is_fn_closure {
         let start = advance(mut p)
         let cr = parse_closure_rest(mut p)?
         let ClosureRest(params, ret_type, body) = cr
@@ -1252,18 +1356,18 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
           ),
         )
       } else {
-        let _ = advance(mut p)
+        let name = take_ident_str(mut p)
         Ok(ast.Expr(ast.EkConstructor(None, name, vec.new()), sp))
       }
     }
-    lexer.TkLParen -> {
+    PdLParen -> {
       let _ = advance(mut p)
       let mut inner = parse_expr(mut p, 0)?
       let end = expect(mut p, &lexer.TkRParen, "`)`")?
       inner.span = span.span_merge(sp, end)
       Ok(inner)
     }
-    lexer.TkLBracket -> {
+    PdLBracket -> {
       let _ = advance(mut p)
       if check(&p, &lexer.TkRBracket) {
         return Err(
@@ -1296,12 +1400,12 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
         Ok(ast.Expr(ast.EkArrayLit(elems), span.span_merge(sp, end)))
       }
     }
-    lexer.TkLBrace -> {
+    PdLBrace -> {
       let block = parse_block(mut p)?
       let bspan = block.span
       Ok(ast.Expr(ast.EkBlock(block), bspan))
     }
-    lexer.TkSpawn -> {
+    PdSpawn -> {
       let _ = advance(mut p)
       let mut clone_vars: Vec(IdentSpan) = vec.new()
       if peek_is_ident_named(&p, "clone") && peek_next_is(&p, &lexer.TkLParen) {
@@ -1377,15 +1481,15 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
         )
       }
     }
-    lexer.TkBreak -> {
+    PdBreak -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkBreak, sp))
     }
-    lexer.TkContinue -> {
+    PdContinue -> {
       let _ = advance(mut p)
       Ok(ast.Expr(ast.EkContinue, sp))
     }
-    lexer.TkReturn -> {
+    PdReturn -> {
       let _ = advance(mut p)
       let no_val = check(&p, &lexer.TkRBrace)
         || check(&p, &lexer.TkComma)
@@ -1401,10 +1505,10 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
         Ok(ast.Expr(ast.EkReturn(Some(box.new(val))), full_span))
       }
     }
-    lexer.TkCase -> parse_case_expr(mut p)
-    lexer.TkIf -> parse_if_expr(mut p)
-    lexer.TkFn -> parse_closure_expr(mut p)
-    lexer.TkSemicolon -> {
+    PdCase -> parse_case_expr(mut p)
+    PdIf -> parse_if_expr(mut p)
+    PdFn -> parse_closure_expr(mut p)
+    PdSemicolon -> {
       Err(
         span.diag_with_help(
           span.diag_new("unexpected `;`", sp),
@@ -1412,8 +1516,8 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
         ),
       )
     }
-    other -> {
-      let got = lexer.token_kind_display(&other)
+    PdOther -> {
+      let got = lexer.token_kind_display(&p.tokens[idx].kind)
       Err(span.diag_new("unexpected token {got} in expression", sp))
     }
   }
@@ -1637,112 +1741,129 @@ fn is_unsigned_int_suffix(s: ast.IntSuffix) -> Bool {
 }
 
 fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
-  let tok = clone(&p.tokens[peek_idx(&p)])
-  let lexer.Token(kind, sp, _) = tok
-  case kind {
-    lexer.TkIdent(s) -> {
-      let _ = advance(mut p)
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let dispatch = case &p.tokens[idx].kind {
+    lexer.TkIdent(_) -> PadIdent
+    lexer.TkCharLit(b) -> PadChar(b)
+    lexer.TkIntLit(v, suffix) -> PadInt(v, suffix)
+    lexer.TkMinus -> PadMinus
+    lexer.TkTrue -> PadBool(True)
+    lexer.TkFalse -> PadBool(False)
+    lexer.TkNil -> PadNil
+    lexer.TkStringLit(_) -> PadStringLit
+    lexer.TkUpperIdent(_) -> PadUpperIdent
+    _ -> PadOther
+  }
+  case dispatch {
+    PadIdent -> {
+      let s = take_ident_str(mut p)
       if str.eq(&s, "_") {
         return Ok(ast.Pattern(ast.PkWildcard, sp))
       }
       if eat(mut p, &lexer.TkDot) {
-        let next = clone(&p.tokens[peek_idx(&p)])
-        let lexer.Token(nkind, nsp, _) = next
-        case nkind {
-          lexer.TkUpperIdent(ctor) -> {
-            let _ = advance(mut p)
-            let mut args: Vec(ast.PatternArg) = vec.new()
-            let mut has_rest = False
-            let mut end = nsp
-            if !peek_newline(&p) && eat(mut p, &lexer.TkLParen) {
-              let cpa = parse_ctor_pattern_args(mut p)?
-              let CtorPatArgs(pa, hr, pend) = cpa
-              args = pa
-              has_rest = hr
-              end = pend
-            }
-            Ok(
-              ast.Pattern(
-                ast.PkConstructor(Some(s), ctor, args, has_rest),
-                span.span_merge(sp, end),
-              ),
-            )
+        let nidx = peek_idx(&p)
+        let nsp = p.tokens[nidx].span
+        let ntag = case &p.tokens[nidx].kind {
+          lexer.TkUpperIdent(_) -> 0
+          lexer.TkIdent(_) -> 1
+          _ -> 2
+        }
+        if ntag == 0 {
+          let ctor = take_ident_str(mut p)
+          let mut args: Vec(ast.PatternArg) = vec.new()
+          let mut has_rest = False
+          let mut end = nsp
+          if !peek_newline(&p) && eat(mut p, &lexer.TkLParen) {
+            let cpa = parse_ctor_pattern_args(mut p)?
+            let CtorPatArgs(pa, hr, pend) = cpa
+            args = pa
+            has_rest = hr
+            end = pend
           }
-          lexer.TkIdent(cname) -> {
-            let _ = advance(mut p)
-            Ok(ast.Pattern(ast.PkConst(Some(s), cname), span.span_merge(sp, nsp)))
-          }
-          other -> {
-            let got = lexer.token_kind_display(&other)
-            Err(
-              span.diag_new(
-                "expected constructor or constant name after `.`, found {got}",
-                nsp,
-              ),
-            )
-          }
+          Ok(
+            ast.Pattern(
+              ast.PkConstructor(Some(s), ctor, args, has_rest),
+              span.span_merge(sp, end),
+            ),
+          )
+        } else if ntag == 1 {
+          let cname = take_ident_str(mut p)
+          Ok(ast.Pattern(ast.PkConst(Some(s), cname), span.span_merge(sp, nsp)))
+        } else {
+          let got = lexer.token_kind_display(&p.tokens[nidx].kind)
+          Err(
+            span.diag_new(
+              "expected constructor or constant name after `.`, found {got}",
+              nsp,
+            ),
+          )
         }
       } else {
         Ok(ast.Pattern(ast.PkVar(s), sp))
       }
     }
-    lexer.TkCharLit(b) -> {
+    PadChar(b) -> {
       let _ = advance(mut p)
       Ok(ast.Pattern(ast.PkInt(ast.signed_pos(u64(b)), None), sp))
     }
-    lexer.TkIntLit(v, suffix) -> {
+    PadInt(v, suffix) -> {
       let _ = advance(mut p)
       Ok(ast.Pattern(ast.PkInt(ast.signed_pos(v), suffix), sp))
     }
-    lexer.TkMinus -> {
+    PadMinus -> {
       let _ = advance(mut p)
-      let next = clone(&p.tokens[peek_idx(&p)])
-      let lexer.Token(nkind, nsp, _) = next
-      case nkind {
+      let nidx = peek_idx(&p)
+      let nsp = p.tokens[nidx].span
+      let mut has_int = False
+      let mut int_v = 0u64
+      let mut int_suf: Option(ast.IntSuffix) = None
+      case &p.tokens[nidx].kind {
         lexer.TkIntLit(v, suffix) -> {
-          let _ = advance(mut p)
-          let is_unsigned = case suffix {
-            Some(suf) -> is_unsigned_int_suffix(suf)
-            None -> False
-          }
-          if is_unsigned {
-            return Err(
-              span.diag_new(
-                "cannot negate unsigned integer literal in pattern",
-                span.span_merge(sp, nsp),
-              ),
-            )
-          }
-          Ok(
-            ast.Pattern(
-              ast.PkInt(ast.signed_neg(v), suffix),
+          has_int = True
+          int_v = v
+          int_suf = suffix
+        }
+        _ -> {}
+      }
+      if has_int {
+        let _ = advance(mut p)
+        let is_unsigned = case int_suf {
+          Some(suf) -> is_unsigned_int_suffix(suf)
+          None -> False
+        }
+        if is_unsigned {
+          return Err(
+            span.diag_new(
+              "cannot negate unsigned integer literal in pattern",
               span.span_merge(sp, nsp),
             ),
           )
         }
-        _ -> {
-          Err(span.diag_new("expected integer literal after `-` in pattern", nsp))
-        }
+        Ok(
+          ast.Pattern(
+            ast.PkInt(ast.signed_neg(int_v), int_suf),
+            span.span_merge(sp, nsp),
+          ),
+        )
+      } else {
+        Err(span.diag_new("expected integer literal after `-` in pattern", nsp))
       }
     }
-    lexer.TkTrue -> {
+    PadBool(b) -> {
       let _ = advance(mut p)
-      Ok(ast.Pattern(ast.PkBool(True), sp))
+      Ok(ast.Pattern(ast.PkBool(b), sp))
     }
-    lexer.TkFalse -> {
-      let _ = advance(mut p)
-      Ok(ast.Pattern(ast.PkBool(False), sp))
-    }
-    lexer.TkNil -> {
+    PadNil -> {
       let _ = advance(mut p)
       Ok(ast.Pattern(ast.PkNil, sp))
     }
-    lexer.TkStringLit(s) -> {
-      let _ = advance(mut p)
+    PadStringLit -> {
+      let s = take_string_lit(mut p)
       Ok(ast.Pattern(ast.PkString(s), sp))
     }
-    lexer.TkUpperIdent(name) -> {
-      let _ = advance(mut p)
+    PadUpperIdent -> {
+      let name = take_ident_str(mut p)
       let mut args: Vec(ast.PatternArg) = vec.new()
       let mut has_rest = False
       let mut end = sp
@@ -1760,8 +1881,8 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
         ),
       )
     }
-    other -> {
-      let got = lexer.token_kind_display(&other)
+    PadOther -> {
+      let got = lexer.token_kind_display(&p.tokens[idx].kind)
       Err(span.diag_new("unexpected token {got} in pattern", sp))
     }
   }

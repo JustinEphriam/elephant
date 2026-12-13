@@ -97,53 +97,51 @@ pub fn emit_type_def(g: mut Codegen, prog: &mono.MonoProgram, ty: &types.Type) -
       )
     }
     types.TyAdt(name, args) -> {
-      case map.get_clone(&prog.env.types, name) {
-        Some(sig) -> {
-          let sub = build_adt_sub(&sig, args)
-          let vlen = vec.len(&sig.variants)
-          if vlen == 1 {
-            if vec.is_empty(&sig.variants[0].fields) {
-              str.push(mut g.out, "struct {cname} {{ uint8_t _unused; }};\n")
-            } else {
-              str.push(mut g.out, "struct {cname} {{\n")
-              let flen = vec.len(&sig.variants[0].fields)
-              for i in 0..<flen {
-                let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
-                let fc = mono.c_type_name(&cf)
-                str.push(mut g.out, "    {fc} f{i};\n")
-              }
-              str.push(mut g.out, "}};\n")
-            }
+      let _ = map.with(&prog.env.types, name, fn(sig) {
+        let sub = build_adt_sub(sig, args)
+        let vlen = vec.len(&sig.variants)
+        if vlen == 1 {
+          if vec.is_empty(&sig.variants[0].fields) {
+            str.push(mut g.out, "struct {cname} {{ uint8_t _unused; }};\n")
           } else {
-            let mut has_any = False
-            for v in &sig.variants {
-              if !vec.is_empty(&v.fields) {
-                has_any = True
-                break
-              }
+            str.push(mut g.out, "struct {cname} {{\n")
+            let flen = vec.len(&sig.variants[0].fields)
+            for i in 0..<flen {
+              let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
+              let fc = mono.c_type_name(&cf)
+              str.push(mut g.out, "    {fc} f{i};\n")
             }
-            if !has_any {
-              str.push(mut g.out, "struct {cname} {{ int tag; }};\n")
-            } else {
-              str.push(mut g.out, "struct {cname} {{\n    int tag;\n    union {{\n")
-              for vi in 0..<vlen {
-                let flen = vec.len(&sig.variants[vi].fields)
-                if flen > 0 {
-                  str.push(mut g.out, "        struct {{\n")
-                  for fi in 0..<flen {
-                    let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-                    let fc = mono.c_type_name(&cf)
-                    str.push(mut g.out, "            {fc} f{fi};\n")
-                  }
-                  str.push(mut g.out, "        }} v{vi};\n")
-                }
-              }
-              str.push(mut g.out, "    }} data;\n}};\n")
+            str.push(mut g.out, "}};\n")
+          }
+        } else {
+          let mut has_any = False
+          for v in &sig.variants {
+            if !vec.is_empty(&v.fields) {
+              has_any = True
+              break
             }
           }
+          if !has_any {
+            str.push(mut g.out, "struct {cname} {{ int tag; }};\n")
+          } else {
+            str.push(mut g.out, "struct {cname} {{\n    int tag;\n    union {{\n")
+            for vi in 0..<vlen {
+              let flen = vec.len(&sig.variants[vi].fields)
+              if flen > 0 {
+                str.push(mut g.out, "        struct {{\n")
+                for fi in 0..<flen {
+                  let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                  let fc = mono.c_type_name(&cf)
+                  str.push(mut g.out, "            {fc} f{fi};\n")
+                }
+                str.push(mut g.out, "        }} v{vi};\n")
+              }
+            }
+            str.push(mut g.out, "    }} data;\n}};\n")
+          }
         }
-        None -> {}
-      }
+        Nil
+      })
     }
     _ -> {}
   }
@@ -582,84 +580,82 @@ pub fn emit_type_drop_and_clone(
       }
     }
     types.TyAdt(name, args) -> {
-      case map.get_clone(&prog.env.types, name) {
-        Some(sig) -> {
-          let sub = build_adt_sub(&sig, args)
-          let vlen = vec.len(&sig.variants)
-          if need_drop {
-            str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
-            if vlen == 1 {
-              let flen = vec.len(&sig.variants[0].fields)
+      let _ = map.with(&prog.env.types, name, fn(sig) {
+        let sub = build_adt_sub(sig, args)
+        let vlen = vec.len(&sig.variants)
+        if need_drop {
+          str.push(mut g.out, "{hl}void {cname}_drop({cname}* p) {{\n    if (!p) return;\n")
+          if vlen == 1 {
+            let flen = vec.len(&sig.variants[0].fields)
+            for fi in 0..<flen {
+              let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+              if !types.is_copy(&prog.env, &cf) {
+                let ds = c_drop_stmt(prog, &cf, "&p->f{fi}")
+                str.push(mut g.out, "    {ds};\n")
+              }
+            }
+          } else {
+            str.push(mut g.out, "    switch (p->tag) {{\n")
+            for vi in 0..<vlen {
+              let flen = vec.len(&sig.variants[vi].fields)
+              let mut any_move = False
               for fi in 0..<flen {
-                let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+                let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
                 if !types.is_copy(&prog.env, &cf) {
-                  let ds = c_drop_stmt(prog, &cf, "&p->f{fi}")
-                  str.push(mut g.out, "    {ds};\n")
+                  any_move = True
+                  break
                 }
               }
-            } else {
-              str.push(mut g.out, "    switch (p->tag) {{\n")
-              for vi in 0..<vlen {
-                let flen = vec.len(&sig.variants[vi].fields)
-                let mut any_move = False
+              if any_move {
+                str.push(mut g.out, "        case {vi}: {{\n")
                 for fi in 0..<flen {
                   let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
                   if !types.is_copy(&prog.env, &cf) {
-                    any_move = True
-                    break
+                    let ds = c_drop_stmt(prog, &cf, "&p->data.v{vi}.f{fi}")
+                    str.push(mut g.out, "            {ds};\n")
                   }
                 }
-                if any_move {
-                  str.push(mut g.out, "        case {vi}: {{\n")
-                  for fi in 0..<flen {
-                    let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-                    if !types.is_copy(&prog.env, &cf) {
-                      let ds = c_drop_stmt(prog, &cf, "&p->data.v{vi}.f{fi}")
-                      str.push(mut g.out, "            {ds};\n")
-                    }
-                  }
-                  str.push(mut g.out, "            break;\n        }}\n")
-                }
+                str.push(mut g.out, "            break;\n        }}\n")
               }
-              str.push(mut g.out, "        default: break;\n    }}\n")
             }
-            str.push(mut g.out, "}}\n")
+            str.push(mut g.out, "        default: break;\n    }}\n")
           }
-          if need_clone {
-            str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
-            if vlen == 1 {
-              let flen = vec.len(&sig.variants[0].fields)
-              if flen == 0 {
-                str.push(mut g.out, "    return *p;\n}}\n")
-              } else {
-                str.push(mut g.out, "    {cname} out;\n")
-                for fi in 0..<flen {
-                  let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-                  let cl = c_clone_expr(prog, &cf, "&p->f{fi}")
-                  str.push(mut g.out, "    out.f{fi} = {cl};\n")
-                }
-                str.push(mut g.out, "    return out;\n}}\n")
-              }
+          str.push(mut g.out, "}}\n")
+        }
+        if need_clone {
+          str.push(mut g.out, "{hl}{cname} {cname}_clone(const {cname}* p) {{\n")
+          if vlen == 1 {
+            let flen = vec.len(&sig.variants[0].fields)
+            if flen == 0 {
+              str.push(mut g.out, "    return *p;\n}}\n")
             } else {
-              str.push(mut g.out, "    {cname} out = {{0}};\n    out.tag = p->tag;\n    switch (p->tag) {{\n")
-              for vi in 0..<vlen {
-                let flen = vec.len(&sig.variants[vi].fields)
-                if flen > 0 {
-                  str.push(mut g.out, "        case {vi}: {{\n")
-                  for fi in 0..<flen {
-                    let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-                    let cl = c_clone_expr(prog, &cf, "&p->data.v{vi}.f{fi}")
-                    str.push(mut g.out, "            out.data.v{vi}.f{fi} = {cl};\n")
-                  }
-                  str.push(mut g.out, "            break;\n        }}\n")
-                }
+              str.push(mut g.out, "    {cname} out;\n")
+              for fi in 0..<flen {
+                let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+                let cl = c_clone_expr(prog, &cf, "&p->f{fi}")
+                str.push(mut g.out, "    out.f{fi} = {cl};\n")
               }
-              str.push(mut g.out, "        default: break;\n    }}\n    return out;\n}}\n")
+              str.push(mut g.out, "    return out;\n}}\n")
             }
+          } else {
+            str.push(mut g.out, "    {cname} out = {{0}};\n    out.tag = p->tag;\n    switch (p->tag) {{\n")
+            for vi in 0..<vlen {
+              let flen = vec.len(&sig.variants[vi].fields)
+              if flen > 0 {
+                str.push(mut g.out, "        case {vi}: {{\n")
+                for fi in 0..<flen {
+                  let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                  let cl = c_clone_expr(prog, &cf, "&p->data.v{vi}.f{fi}")
+                  str.push(mut g.out, "            out.data.v{vi}.f{fi} = {cl};\n")
+                }
+                str.push(mut g.out, "            break;\n        }}\n")
+              }
+            }
+            str.push(mut g.out, "        default: break;\n    }}\n    return out;\n}}\n")
           }
         }
-        None -> {}
-      }
+        Nil
+      })
     }
     _ -> {}
   }

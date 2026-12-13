@@ -569,8 +569,8 @@ pub fn try_check_closure_var_call(
             let resolved_lty = unifier_resolve(mut c.unifier, &lty)
             let has_field = case &resolved_lty {
               types.TyAdt(tname, _) -> {
-                case map.get_clone(&c.env.types, tname) {
-                  Some(sig) -> {
+                option.unwrap_or(
+                  map.with(&c.env.types, tname, fn(sig) {
                     if vec.len(&sig.variants) == 1 {
                       let mut found_fnm = False
                       for fnm in &sig.variants[0].field_names {
@@ -588,9 +588,9 @@ pub fn try_check_closure_var_call(
                     } else {
                       False
                     }
-                  }
-                  None -> False
-                }
+                  }),
+                  False,
+                )
               }
               _ -> False
             }
@@ -2137,28 +2137,42 @@ pub fn check_constructor(
     Some(t) -> t
     None -> return Err(span.diag_new("unknown constructor `{name}`", sp))
   }
-  let sig = case map.get_clone(&c.env.types, &type_name) {
-    Some(s) -> s
-    None -> return Err(span.diag_new("unknown type `{type_name}`", sp))
-  }
   let n_args = vec.len(args)
   let mut slot_items: Vec(CtorSlotItem) = vec.with_capacity(n_args)
   for a in args {
     vec.push(mut slot_items, CtorSlotItem(clone(&a.label), a.value.span))
   }
-  let CtorSlotsResult(arg_to_field, field_to_arg) = resolve_ctor_slots(
-    name,
-    &sig.variants[vidx],
-    &slot_items,
-    n_args,
-    False,
-    False,
-    sp,
-  )?
+  let CtorLookupInfo(
+    CtorSlotsResult(arg_to_field, field_to_arg),
+    sig_name,
+    sig_type_params,
+    vfields,
+  ) = case map.with(&c.env.types, &type_name, fn(sig) {
+    let slots = resolve_ctor_slots(
+      name,
+      &sig.variants[vidx],
+      &slot_items,
+      n_args,
+      False,
+      False,
+      sp,
+    )?
+    Ok(
+      CtorLookupInfo(
+        slots,
+        clone(&sig.name),
+        clone(&sig.type_params),
+        clone(&sig.variants[vidx].fields),
+      ),
+    )
+  }) {
+    Some(res) -> res?
+    None -> return Err(span.diag_new("unknown type `{type_name}`", sp))
+  }
 
   let mut sub: Map(String, types.Type) = map.new()
-  let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
-  for tp in &sig.type_params {
+  let mut type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig_type_params))
+  for tp in &sig_type_params {
     let fv = unifier_fresh_var_with_origin(
       mut c.unifier,
       "unresolved type parameter `{tp}` introduced by constructor `{name}`",
@@ -2172,7 +2186,7 @@ pub fn check_constructor(
   let mut checked_by_arg: Vec(Option(types.TypedExpr)) = vec.with_capacity(n_args)
   for arg_idx in 0..<n_args {
     let field_i = arg_to_field[arg_idx]
-    let expected = types.substitute_type(&sig.variants[vidx].fields[field_i], &sub)
+    let expected = types.substitute_type(&vfields[field_i], &sub)
     let exp_opt: Option(types.Type) = Some(clone(&expected))
     let ta = check_expr_expected(mut c, &args[arg_idx].value, &exp_opt)?
     reject_raw_borrow_expr(mut c, &ta)?
@@ -2180,7 +2194,7 @@ pub fn check_constructor(
     vec.push(mut checked_by_arg, Some(ta))
   }
 
-  let n_vfields = vec.len(&sig.variants[vidx].fields)
+  let n_vfields = vec.len(&vfields)
   let mut typed_args: Vec(types.TypedExpr) = vec.with_capacity(n_vfields)
   for slot in &field_to_arg {
     case slot {
@@ -2194,8 +2208,8 @@ pub fn check_constructor(
     }
   }
 
-  let mut adt_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig.type_params))
-  for tp in &sig.type_params {
+  let mut adt_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig_type_params))
+  for tp in &sig_type_params {
     case map.get_clone(&sub, tp) {
       Some(t) -> vec.push(mut adt_args, t)
       None -> {}
@@ -2204,7 +2218,7 @@ pub fn check_constructor(
   Ok(
     types.TypedExpr(
       types.TekConstructor(type_name, type_args, vidx, clone(name), typed_args),
-      types.TyAdt(clone(&sig.name), adt_args),
+      types.TyAdt(sig_name, adt_args),
       sp,
     ),
   )

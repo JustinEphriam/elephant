@@ -36,8 +36,6 @@ Items within each section are in priority order.
 ## 6. Compiler Speed
 
 - [ ] **Tune `-O2` shard concurrency & load balancing** — cap heavy shards near physical core count; balance by code size, not name hash.
-- [ ] **Swap hot `map.get_clone(&env.types, ...)` for `map.with`** — removes ~37.5k `TypeSig` clones in `typecheck`/`mono` (target frontend ~0.83 s → ~0.4–0.5 s).
-- [ ] **Cut parser `ExprKind` / `Token` clones** — ~174k / ~106k clones in lookahead/Pratt parsing; borrow instead.
 - [ ] **Whole-binary cache for unchanged `run` / `test`** — hash sources, flags, compiler version; skip frontend and link on a hit.
 - [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC)*.
 
