@@ -412,11 +412,9 @@ pub fn resolve_type_expr_in_fn(
   te: &ast.TypeExpr,
   env: &types.TypeEnv,
   consts: &Map(String, ConstEntry),
-  allowed_params: mut Map(String, Nil),
+  allowed_params: &Map(String, Nil),
 ) -> Result(types.Type, span.Diagnostic) {
-  let mut unused: Vec(String) = vec.new()
-  collect_type_params(te, mut unused, mut allowed_params)
-  resolve_type_expr(te, env, consts, &allowed_params)
+  resolve_type_expr(te, env, consts, allowed_params)
 }
 
 pub fn contains_unresolved_var(ty: &types.Type) -> Bool {
@@ -491,6 +489,86 @@ fn check_no_chan_of_thread_inner(
               for f in &v.fields {
                 let cf = types.substitute_type(f, &sub)
                 check_no_chan_of_thread_inner(&cf, env, sp, mut visiting)?
+              }
+            }
+          }
+          Ok(Nil)
+        },
+      )
+      case res_opt {
+        Some(r) -> r
+        None -> Ok(Nil)
+      }
+    }
+    _ -> Ok(Nil)
+  }
+}
+
+pub fn check_type_map_keys(
+  ty: &types.Type,
+  env: &types.TypeEnv,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  let mut visiting: Map(types.Type, Nil) = map.new()
+  check_type_map_keys_inner(ty, env, sp, mut visiting)
+}
+
+fn check_type_map_keys_inner(
+  ty: &types.Type,
+  env: &types.TypeEnv,
+  sp: span.Span,
+  visiting: mut Map(types.Type, Nil),
+) -> Result(Nil, span.Diagnostic) {
+  case ty {
+    types.TyMap(k, v) -> {
+      if !types.is_hashable_type_allowing_params(env, k) {
+        let disp = types.type_display(k)
+        return Err(span.diag_new("`Map` key type `{disp}` is not hashable", sp))
+      }
+      check_type_map_keys_inner(k, env, sp, mut visiting)?
+      check_type_map_keys_inner(v, env, sp, mut visiting)
+    }
+    types.TyVec(inner)
+    | types.TySlice(inner)
+    | types.TyArray(inner, _)
+    | types.TyBox(inner)
+    | types.TyPool(inner)
+    | types.TyHandle(inner)
+    | types.TyArenaRef(inner)
+    | types.TyArenaSlice(inner)
+    | types.TyMutex(inner)
+    | types.TyThread(inner)
+    | types.TyChan(inner) -> check_type_map_keys_inner(inner, env, sp, mut visiting)
+    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+      for p in params {
+        check_type_map_keys_inner(&p.ty, env, sp, mut visiting)?
+      }
+      check_type_map_keys_inner(ret, env, sp, mut visiting)
+    }
+    types.TyAdt(name, args) -> {
+      if map.has(&visiting, ty) {
+        return Ok(Nil)
+      }
+      map.set(mut visiting, clone(ty), Nil)
+      for a in args {
+        check_type_map_keys_inner(a, env, sp, mut visiting)?
+      }
+      let res_opt = map.with(
+        &env.types,
+        name,
+        fn(sig: &types.TypeSig) -> Result(Nil, span.Diagnostic) {
+          if vec.is_empty(&sig.type_params) {
+            for v in &sig.variants {
+              for f in &v.fields {
+                check_type_map_keys_inner(f, env, sp, mut visiting)?
+              }
+            }
+          } else {
+            let sub = types.build_type_sub(&sig.type_params, args)
+            for v in &sig.variants {
+              for f in &v.fields {
+                let cf = types.substitute_type(f, &sub)
+                check_type_map_keys_inner(&cf, env, sp, mut visiting)?
               }
             }
           }

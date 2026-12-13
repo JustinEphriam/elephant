@@ -299,8 +299,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
     ast.StmtLet(name, mutable, ty_opt, value, sp) -> {
       let ann_opt: Option(types.Type) = case ty_opt {
         Some(te) -> {
-          let mut allowed: Map(String, Nil) = map.new()
-          Some(resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed)?)
+          Some(resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params)?)
         }
         None -> None
       }
@@ -345,6 +344,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
             }
           }
           check_no_chan_of_thread(&val.ty, &c.env, sp)?
+      vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
           let id = fresh_var_id(mut c)
           insert_binding(
             mut c,
@@ -396,6 +396,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         )
       }
       check_no_chan_of_thread(&val.ty, &c.env, sp)?
+      vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
       let id = fresh_var_id(mut c)
       if !mutable && is_plain_str_lit && val.ty == types.TyString {
         map.set(mut c.str_lit_vars, id.id, Nil)
@@ -944,6 +945,10 @@ pub fn check_spawn_expr(
   let body = body_res?
   let SpawnFrame(_, _, frame_captures, _) = frame
   let ret_resolved = unifier_resolve(mut c.unifier, &spawn_ret)
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&ret_resolved), sp, "spawn"),
+  )
   Ok(
     types.TypedExpr(
       types.TekSpawn(frame_captures, body),
@@ -1269,7 +1274,9 @@ pub fn check_binary(
         )
       }
       unifier_unify_sym(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
-      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let lhs_r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rhs_r = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      let r = if lhs_r == types.TyNever { rhs_r } else { lhs_r }
       if types.is_numeric(&r)
         || r == types.TyBool
         || r == types.TyStrView
@@ -1317,7 +1324,9 @@ pub fn check_binary(
         )
       }
       unifier_unify_sym(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
-      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let lhs_r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rhs_r = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      let r = if lhs_r == types.TyNever { rhs_r } else { lhs_r }
       if !types.is_numeric(&r) && r != types.TyNever {
         case &r {
           types.TyVar(_) -> {
@@ -1341,7 +1350,10 @@ pub fn check_binary(
     }
     ast.BinAdd | ast.BinSub | ast.BinMul | ast.BinDiv -> {
       unifier_unify_sym(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
-      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let lhs_r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rhs_r = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      let lhs_is_never = lhs_r == types.TyNever
+      let r = if lhs_is_never { rhs_r } else { lhs_r }
       if !types.is_numeric(&r) && r != types.TyNever {
         case &r {
           types.TyVar(_) -> {
@@ -1355,17 +1367,21 @@ pub fn check_binary(
           }
         }
       }
+      let res_ty = if lhs_is_never { types.TyNever } else { r }
       Ok(
         types.TypedExpr(
           types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
-          r,
+          res_ty,
           sp,
         ),
       )
     }
     ast.BinMod -> {
       unifier_unify_sym(mut c.unifier, &lhs_t.ty, &rhs_t.ty, sp)?
-      let r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let lhs_r = unifier_resolve(mut c.unifier, &lhs_t.ty)
+      let rhs_r = unifier_resolve(mut c.unifier, &rhs_t.ty)
+      let lhs_is_never = lhs_r == types.TyNever
+      let r = if lhs_is_never { rhs_r } else { lhs_r }
       if !types.is_int(&r) && r != types.TyNever {
         case &r {
           types.TyVar(_) -> {
@@ -1377,10 +1393,11 @@ pub fn check_binary(
           }
         }
       }
+      let res_ty = if lhs_is_never { types.TyNever } else { r }
       Ok(
         types.TypedExpr(
           types.TekBinary(op, box.new(lhs_t), box.new(rhs_t), None, None),
-          r,
+          res_ty,
           sp,
         ),
       )

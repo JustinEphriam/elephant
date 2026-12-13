@@ -320,6 +320,13 @@ fn eval_const_bit_call(
         case &rv {
           CvInt(b, tb) -> {
             let ty_opt = merge_const_num_types(ta, tb, sp)?
+            case &ty_opt {
+              Some(ty) -> {
+                if option.is_none(ta) { check_int_range(ty, a, args[0].value.span)? }
+                if option.is_none(tb) { check_int_range(ty, b, args[1].value.span)? }
+              }
+              None -> {}
+            }
             let abits = signed_to_u64_bits(a)
             let bbits = signed_to_u64_bits(b)
             let asign = a.neg && a.mag != 0u64
@@ -571,6 +578,11 @@ fn eval_const_call(
   visiting: mut Map(String, Nil),
   resolved: mut Map(String, ConstEntry),
 ) -> Result(ConstVal, span.Diagnostic) {
+  for a in args {
+    if option.is_some(&a.label) {
+      return Err(span.diag_new("unexpected labeled argument in const call", a.value.span))
+    }
+  }
   case &callee.kind {
     ast.EkVar(fn_name) -> {
       case numeric_cast_target(fn_name) {
@@ -765,6 +777,13 @@ pub fn eval_const_expr(
               case op {
                 ast.BinAdd | ast.BinSub | ast.BinMul | ast.BinDiv | ast.BinMod -> {
                   let ty_opt = merge_const_num_types(ta, tb, sp)?
+                  case &ty_opt {
+                    Some(ty) -> {
+                      if option.is_none(ta) { check_int_range(ty, a, lhs.span)? }
+                      if option.is_none(tb) { check_int_range(ty, b, rhs.span)? }
+                    }
+                    None -> {}
+                  }
                   let res_val = case op {
                     ast.BinAdd -> {
                       case signed_add(a, b) {
@@ -794,6 +813,20 @@ pub fn eval_const_expr(
                       if b.mag == 0u64 {
                         return Err(span.diag_new("modulo by zero in const expression", sp))
                       }
+                      let mod_ty = case &ty_opt {
+                        Some(ty) -> clone(ty)
+                        None -> types.TyInt
+                      }
+                      if types.is_signed_int(&mod_ty) && a.neg && b.neg && b.mag == 1u64 {
+                        case types.int_range(&mod_ty) {
+                          Some(bounds) -> {
+                            if a.mag == bounds.lo.mag {
+                              return Err(span.diag_new("integer overflow in const expression", sp))
+                            }
+                          }
+                          None -> {}
+                        }
+                      }
                       signed_rem(a, b)
                     }
                   }
@@ -804,7 +837,14 @@ pub fn eval_const_expr(
                   return Ok(CvInt(res_val, ty_opt))
                 }
                 ast.BinEq | ast.BinNotEq | ast.BinLt | ast.BinLtEq | ast.BinGt | ast.BinGtEq -> {
-                  let _ = merge_const_num_types(ta, tb, sp)?
+                  let ty_opt = merge_const_num_types(ta, tb, sp)?
+                  case &ty_opt {
+                    Some(ty) -> {
+                      if option.is_none(ta) { check_int_range(ty, a, lhs.span)? }
+                      if option.is_none(tb) { check_int_range(ty, b, rhs.span)? }
+                    }
+                    None -> {}
+                  }
                   return Ok(CvBool(eval_const_int_cmp(op, a, b)))
                 }
                 _ -> {}
@@ -885,7 +925,7 @@ pub fn eval_const_expr(
   }
 }
 
-pub fn collect_params(ty: &types.Type, out: mut Vec(String)) -> Nil {
+pub fn collect_cap_params(ty: &types.Type, cap: Cap, out: mut Vec(String)) -> Nil {
   case ty {
     types.TyParam(p) -> {
       let mut found = False
@@ -899,34 +939,36 @@ pub fn collect_params(ty: &types.Type, out: mut Vec(String)) -> Nil {
         vec.push(mut out, clone(p))
       }
     }
+    types.TyHandle(_) | types.TyArenaRef(_) | types.TyArenaSlice(_) -> {}
     types.TyVec(inner)
     | types.TySlice(inner)
     | types.TyArray(inner, _)
     | types.TyBox(inner)
     | types.TyPool(inner)
-    | types.TyHandle(inner)
-    | types.TyArenaRef(inner)
-    | types.TyArenaSlice(inner)
     | types.TyMutex(inner)
     | types.TyThread(inner)
-    | types.TyChan(inner) -> collect_params(inner, mut out)
+    | types.TyChan(inner) -> collect_cap_params(inner, cap, mut out)
     types.TyMap(k, v) -> {
-      collect_params(k, mut out)
-      collect_params(v, mut out)
+      collect_cap_params(k, cap, mut out)
+      collect_cap_params(v, cap, mut out)
     }
     types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
       for p in params {
-        collect_params(&p.ty, mut out)
+        collect_cap_params(&p.ty, cap, mut out)
       }
-      collect_params(ret, mut out)
+      collect_cap_params(ret, cap, mut out)
     }
     types.TyAdt(_, args) -> {
       for a in args {
-        collect_params(a, mut out)
+        collect_cap_params(a, cap, mut out)
       }
     }
     _ -> {}
   }
+}
+
+pub fn collect_params(ty: &types.Type, out: mut Vec(String)) -> Nil {
+  collect_cap_params(ty, CapEq, mut out)
 }
 
 pub fn collect_type_params(
@@ -984,10 +1026,13 @@ pub fn resolve_array_len(
         Some(e) -> e
         None -> return Err(span.diag_new("unknown constant `{name}` in array length", sp))
       }
+      if entry.ty != types.TyInt {
+        return Err(span.diag_new("array length constant `{name}` must have type `Int`", sp))
+      }
       case &entry.val {
         CvInt(n, _) -> {
-          if n.neg || n.mag < 1u64 {
-            return Err(span.diag_new("array length constant `{name}` must be at least 1", sp))
+          if n.neg || n.mag < 1u64 || n.mag > 9223372036854775807u64 {
+            return Err(span.diag_new("array length constant `{name}` must be between 1 and 9223372036854775807", sp))
           }
           Ok(int(n.mag))
         }
@@ -1145,7 +1190,11 @@ fn resolve_named_type(
     }
     Ok(types.TyMap(box.new(key), box.new(val)))
   } else {
-    let tp_len = case map.with(&env.types, &te.name, fn(sig) { vec.len(&sig.type_params) }) {
+    let mut has_variants = False
+    let tp_len = case map.with(&env.types, &te.name, fn(sig) {
+      has_variants = !vec.is_empty(&sig.variants)
+      vec.len(&sig.type_params)
+    }) {
       Some(n) -> n
       None -> return Err(span.diag_new("unknown type `{te.name}`", te.span))
     }
@@ -1156,7 +1205,11 @@ fn resolve_named_type(
       reject_view_in_container(&resolved_arg, &te.name, a.span)?
       vec.push(mut args, resolved_arg)
     }
-    Ok(types.TyAdt(clone(&te.name), args))
+    let adt_ty = types.TyAdt(clone(&te.name), args)
+    if !vec.is_empty(&te.args) && has_variants {
+      check_type_map_keys(&adt_ty, env, te.span)?
+    }
+    Ok(adt_ty)
   }
 }
 

@@ -164,12 +164,27 @@ pub fn check_pattern(
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
 ) -> Result(types.TypedPattern, span.Diagnostic) {
+  let mut seen: Map(String, span.Span) = map.new()
+  check_pattern_inner(mut c, pat, expected_ty, scrut_mode, mut seen)
+}
+
+fn check_pattern_inner(
+  c: mut Checker,
+  pat: &ast.Pattern,
+  expected_ty: &types.Type,
+  scrut_mode: ast.ParamMode,
+  seen: mut Map(String, span.Span),
+) -> Result(types.TypedPattern, span.Diagnostic) {
   let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
   case &pat.kind {
     ast.PkWildcard -> {
       Ok(types.TypedPattern(types.TpkWildcard, resolved_exp, pat.span))
     }
     ast.PkVar(name) -> {
+      if map.has(&seen, name) {
+        return Err(span.diag_new("duplicate binding `{name}` in pattern", pat.span))
+      }
+      map.set(mut seen, clone(name), pat.span)
       let id = fresh_var_id(mut c)
       let mode = if scrut_mode == ast.ModeMut {
         ast.ModeMut
@@ -191,12 +206,12 @@ pub fn check_pattern(
         Some(s) -> {
           let t = types.from_int_suffix(s)
           check_int_range(&t, v, pat.span)?
-          unifier_unify(mut c.unifier, &t, &resolved_exp, pat.span)?
+          unifier_unify_exact(mut c.unifier, &t, &resolved_exp, pat.span)?
           t
         }
         None -> {
           let t = unifier_fresh_int_var(mut c.unifier)
-          unifier_unify(mut c.unifier, &t, &resolved_exp, pat.span)?
+          unifier_unify_exact(mut c.unifier, &t, &resolved_exp, pat.span)?
           vec.push(mut c.int_lit_checks, IntLitCheck(clone(&t), v, pat.span))
           t
         }
@@ -204,18 +219,18 @@ pub fn check_pattern(
       Ok(types.TypedPattern(types.TpkInt(v), pat_ty, pat.span))
     }
     ast.PkBool(v) -> {
-      unifier_unify(mut c.unifier, &types.TyBool, &resolved_exp, pat.span)?
+      unifier_unify_exact(mut c.unifier, &types.TyBool, &resolved_exp, pat.span)?
       Ok(types.TypedPattern(types.TpkBool(v), types.TyBool, pat.span))
     }
     ast.PkNil -> {
-      unifier_unify(mut c.unifier, &types.TyNil, &resolved_exp, pat.span)?
+      unifier_unify_exact(mut c.unifier, &types.TyNil, &resolved_exp, pat.span)?
       Ok(types.TypedPattern(types.TpkNil, types.TyNil, pat.span))
     }
     ast.PkString(s) -> {
       let pat_ty = if resolved_exp == types.TyStrView {
         types.TyStrView
       } else {
-        unifier_unify(mut c.unifier, &types.TyString, &resolved_exp, pat.span)?
+        unifier_unify_exact(mut c.unifier, &types.TyString, &resolved_exp, pat.span)?
         types.TyString
       }
       Ok(types.TypedPattern(types.TpkString(clone(s)), pat_ty, pat.span))
@@ -230,8 +245,10 @@ pub fn check_pattern(
       check_const_pattern(mut c, name, &resolved_exp, pat.span)
     }
     ast.PkRange(start, end, inclusive) -> {
-      let start_t = check_pattern(mut c, start, &resolved_exp, scrut_mode)?
-      let end_t = check_pattern(mut c, end, &resolved_exp, scrut_mode)?
+      let mut s_seen: Map(String, span.Span) = map.new()
+      let start_t = check_pattern_inner(mut c, start, &resolved_exp, scrut_mode, mut s_seen)?
+      let mut e_seen: Map(String, span.Span) = map.new()
+      let end_t = check_pattern_inner(mut c, end, &resolved_exp, scrut_mode, mut e_seen)?
       let sv = case extract_pat_int(&start_t) {
         Some(v) -> v
         None -> {
@@ -261,7 +278,7 @@ pub fn check_pattern(
         let sep = if inclusive { "..=" } else { "..<" }
         return Err(span.diag_new("empty range pattern: `{sv_s}` {sep} `{ev_s}`", pat.span))
       }
-      unifier_unify(mut c.unifier, &start_t.ty, &end_t.ty, pat.span)?
+      unifier_unify_exact(mut c.unifier, &start_t.ty, &end_t.ty, pat.span)?
       Ok(
         types.TypedPattern(
           types.TpkIntRange(sv, ev, inclusive),
@@ -272,7 +289,8 @@ pub fn check_pattern(
     }
     ast.PkOr(alts) -> {
       push_scope(mut c)
-      let first_pat = check_pattern(mut c, &alts[0], &resolved_exp, scrut_mode)?
+      let mut first_seen = clone(&seen)
+      let first_pat = check_pattern_inner(mut c, &alts[0], &resolved_exp, scrut_mode, mut first_seen)?
       let b0 = pop_scope_bindings(mut c)
       let n_alts = vec.len(alts)
       let mut typed_alts: Vec(types.TypedPattern) = vec.with_capacity(n_alts)
@@ -281,7 +299,8 @@ pub fn check_pattern(
       let b0_keys = map.keys(&b0)
       for idx in 1..<n_alts {
         push_scope(mut c)
-        let pi = check_pattern(mut c, &alts[idx], &resolved_exp, scrut_mode)?
+        let mut alt_seen = clone(&seen)
+        let pi = check_pattern_inner(mut c, &alts[idx], &resolved_exp, scrut_mode, mut alt_seen)?
         let bi = pop_scope_bindings(mut c)
 
         let mut missing: Vec(String) = vec.new()
@@ -323,7 +342,7 @@ pub fn check_pattern(
             Some(info_i) -> {
               case map.get_clone(&b0, k) {
                 Some(info_0) -> {
-                  unifier_unify(mut c.unifier, &info_0.ty, &info_i.ty, alts[idx].span)?
+                  unifier_unify_exact(mut c.unifier, &info_0.ty, &info_i.ty, alts[idx].span)?
                   map.set(mut id_remap, info_i.id.id, VarRemap(info_0.id, info_0.mode))
                 }
                 None -> {}
@@ -336,6 +355,7 @@ pub fn check_pattern(
       }
 
       for k in b0_keys {
+        map.set(mut seen, clone(&k), pat.span)
         case map.get_clone(&b0, &k) {
           Some(info_0) -> insert_binding(mut c, k, info_0)
           None -> {}
@@ -406,7 +426,7 @@ pub fn check_pattern(
       }
 
       let adt_ty = types.TyAdt(sig_name, clone(&type_args))
-      unifier_unify(mut c.unifier, &adt_ty, &resolved_exp, pat.span)?
+      unifier_unify_exact(mut c.unifier, &adt_ty, &resolved_exp, pat.span)?
 
       let n_vfields = vec.len(&vfields)
       let mut typed_args: Vec(types.TypedPattern) = vec.with_capacity(n_vfields)
@@ -416,7 +436,7 @@ pub fn check_pattern(
           Some(arg_idx) -> {
             vec.push(
               mut typed_args,
-              check_pattern(mut c, &args[arg_idx].pattern, &concrete_fty, scrut_mode)?,
+              check_pattern_inner(mut c, &args[arg_idx].pattern, &concrete_fty, scrut_mode, mut seen)?,
             )
           }
           None -> {
@@ -462,22 +482,22 @@ pub fn check_const_pattern(
   }
   case &cval {
     CvInt(n, _) -> {
-      unifier_unify(mut c.unifier, &cty, resolved_exp, sp)?
+      unifier_unify_exact(mut c.unifier, &cty, resolved_exp, sp)?
       Ok(types.TypedPattern(types.TpkInt(n), cty, sp))
     }
     CvBool(b) -> {
-      unifier_unify(mut c.unifier, &types.TyBool, resolved_exp, sp)?
+      unifier_unify_exact(mut c.unifier, &types.TyBool, resolved_exp, sp)?
       Ok(types.TypedPattern(types.TpkBool(b), types.TyBool, sp))
     }
     CvNil -> {
-      unifier_unify(mut c.unifier, &types.TyNil, resolved_exp, sp)?
+      unifier_unify_exact(mut c.unifier, &types.TyNil, resolved_exp, sp)?
       Ok(types.TypedPattern(types.TpkNil, types.TyNil, sp))
     }
     CvString(s) -> {
       if resolved_exp == types.TyStrView {
         Ok(types.TypedPattern(types.TpkString(clone(s)), types.TyStrView, sp))
       } else {
-        unifier_unify(mut c.unifier, &types.TyString, resolved_exp, sp)?
+        unifier_unify_exact(mut c.unifier, &types.TyString, resolved_exp, sp)?
         Ok(types.TypedPattern(types.TpkString(clone(s)), types.TyString, sp))
       }
     }

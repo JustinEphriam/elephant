@@ -1591,8 +1591,7 @@ pub fn check_closure_expr(
             ),
           )
         }
-        let mut allowed: Map(String, Nil) = map.new()
-        let ann_res = resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed)
+        let ann_res = resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params)
         let ann = case ann_res {
           Ok(t) -> t
           Err(d) -> {
@@ -1635,8 +1634,7 @@ pub fn check_closure_expr(
 
   case ret_type {
     Some(rte) -> {
-      let mut allowed: Map(String, Nil) = map.new()
-      let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)
+      let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)
       case ann_ret_res {
         Ok(ann_ret) -> {
           case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
@@ -1681,6 +1679,16 @@ pub fn check_closure_expr(
   let typed_body = body_res?
   let ClosureFrame(_, _, _, _, frame_captures, _) = frame
   let final_ret = unifier_resolve(mut c.unifier, &exp_ret)
+  if types.contains_second_class(&final_ret) {
+    let disp = types.type_display(&final_ret)
+    return Err(
+      span.diag_new("cannot return second-class type `{disp}` from a closure", sp),
+    )
+  }
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&final_ret), sp, "escaping `Fn` closure return"),
+  )
   let mut final_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&typed_params))
   for p in &typed_params {
     vec.push(mut final_params, types.FnParamType(p.mode, unifier_resolve(mut c.unifier, &p.ty)))
@@ -1736,8 +1744,7 @@ pub fn check_owned_closure_expr(
     None -> {
       case ret_type {
         Some(rte) -> {
-          let mut allowed: Map(String, Nil) = map.new()
-          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)?
+          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)?
           if types.contains_second_class(&ann) {
             let disp = types.type_display(&ann)
             return Err(
@@ -1804,8 +1811,7 @@ pub fn check_owned_closure_expr(
               ),
             )
           }
-          let mut allowed: Map(String, Nil) = map.new()
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed) {
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               pop_scope(mut c)
@@ -1844,8 +1850,7 @@ pub fn check_owned_closure_expr(
             Some(m) -> m
             None -> ast.ModeOwned
           }
-          let mut allowed: Map(String, Nil) = map.new()
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, mut allowed) {
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               pop_scope(mut c)
@@ -1907,8 +1912,7 @@ pub fn check_owned_closure_expr(
   if has_exp_sig {
     case ret_type {
       Some(rte) -> {
-        let mut allowed: Map(String, Nil) = map.new()
-        let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, mut allowed)
+        let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)
         case ann_ret_res {
           Ok(ann_ret) -> {
             case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
@@ -1970,6 +1974,24 @@ pub fn check_owned_closure_expr(
         ),
       )
     }
+    if types.contains_arena_handle(&c.env, &rty) {
+      let disp = types.type_display(&rty)
+      return Err(
+        span.diag_new(
+          "escaping `Fn` closure cannot capture arena handle `{cname}` of type `{disp}`",
+          csp,
+        ),
+      )
+    }
+    if types.contains_thread(&c.env, &rty) {
+      let disp = types.type_display(&rty)
+      return Err(
+        span.diag_new(
+          "escaping `Fn` closure cannot capture `Thread` value `{cname}` of type `{disp}`",
+          csp,
+        ),
+      )
+    }
     if !types.is_copy(&c.env, &rty) && omode != ast.ModeOwned {
       let diag = span.diag_new(
         "escaping `Fn` closure cannot capture borrowed value `{cname}` by move",
@@ -1986,6 +2008,16 @@ pub fn check_owned_closure_expr(
   }
 
   let final_ret = unifier_resolve(mut c.unifier, &exp_ret)
+  if types.contains_second_class(&final_ret) {
+    let disp = types.type_display(&final_ret)
+    return Err(
+      span.diag_new("cannot return second-class type `{disp}` from a closure", sp),
+    )
+  }
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&final_ret), sp, "escaping `Fn` closure return"),
+  )
   let mut final_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&typed_params))
   for p in &typed_params {
     vec.push(mut final_params, types.FnParamType(p.mode, unifier_resolve(mut c.unifier, &p.ty)))

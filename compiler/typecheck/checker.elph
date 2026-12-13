@@ -7,6 +7,7 @@ fn check_thread_elem_list(
   checks: Vec(TypeSpanCheck),
   container: StrView,
 ) -> Result(Nil, span.Diagnostic) {
+  let reason = "`{container}` element"
   for item in checks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
@@ -16,6 +17,7 @@ fn check_thread_elem_list(
         span.diag_new("`{container}` cannot hold values of type `{disp}` containing `Thread`", sp),
       )
     }
+    note_cap_reqs(mut c, &resolved, CapNoThread, sp, &reason)
   }
   Ok(Nil)
 }
@@ -138,6 +140,7 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
       for v in &sig.variants {
         for f in &v.fields {
           check_no_chan_of_thread(f, &env, v.span)?
+          check_type_map_keys(f, &env, v.span)?
         }
       }
       Ok(Nil)
@@ -282,6 +285,8 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
     _,
     _,
     _,
+    _,
+    _,
   ) = c
   Ok(types.TypedModule(final_env, typed_fns, typed_tests))
 }
@@ -310,6 +315,7 @@ pub fn check_fn_with_sig(
   vec.clear(mut c.chan_elem_checks)
   vec.clear(mut c.mutex_elem_checks)
   vec.clear(mut c.arena_elem_checks)
+  vec.clear(mut c.no_chan_thread_checks)
   vec.clear(mut c.scope_escape_checks)
   vec.clear(mut c.no_view_checks)
   vec.clear(mut c.int_lit_checks)
@@ -325,6 +331,10 @@ pub fn check_fn_with_sig(
   map.clear(mut c.non_clonable_fn_vars)
   c.allow_once_closure_move = False
   map.clear(mut c.str_lit_vars)
+  map.clear(mut c.current_type_params)
+  for tp in &sig.type_params {
+    map.set(mut c.current_type_params, clone(tp), Nil)
+  }
 
   c.current_ret_type = clone(&sig.ret_type)
   push_scope(mut c)
@@ -543,6 +553,13 @@ pub fn check_fn_with_sig(
   check_thread_elem_list(mut c, mutex_chks, "Mutex")?
   let arena_chks = mem.replace(mut c.arena_elem_checks, vec.new())
   check_thread_elem_list(mut c, arena_chks, "Arena")?
+
+  let nct_chks = mem.replace(mut c.no_chan_thread_checks, vec.new())
+  for item in nct_chks {
+    let TypeSpanCheck(ty, sp) = item
+    let resolved = unifier_resolve(mut c.unifier, &ty)
+    check_no_chan_of_thread(&resolved, &c.env, sp)?
+  }
 
   let escape_chks = mem.replace(mut c.scope_escape_checks, vec.new())
   for item in escape_chks {

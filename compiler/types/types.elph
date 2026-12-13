@@ -926,6 +926,7 @@ pub fn contains_view(ty: &Type) -> Bool {
 pub fn contains_second_class(ty: &Type) -> Bool {
   case ty {
     TyStrView | TySlice(_) | TyFn(_, _) -> True
+    TyOwnedFn(_, ret) -> contains_second_class(ret)
     TyVec(inner)
     | TyArray(inner, _)
     | TyBox(inner)
@@ -1418,6 +1419,84 @@ fn contains_arena_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) 
                 for f in &v.fields {
                   let concrete = substitute_type(f, &sub)
                   if contains_arena_inner(env, &concrete, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
+                  break
+                }
+              }
+            }
+            hit
+          },
+        )
+        found = option.unwrap_or(inner_found, False)
+      }
+      found
+    }
+    _ -> False
+  }
+}
+
+pub fn contains_arena_handle(env: &TypeEnv, ty: &Type) -> Bool {
+  let mut visiting: Map(Type, Nil) = map.new()
+  contains_arena_handle_inner(env, ty, mut visiting)
+}
+
+fn contains_arena_handle_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Nil)) -> Bool {
+  case ty {
+    TyArenaRef(_) | TyArenaSlice(_) | TyArenaStr -> True
+    TyVec(inner)
+    | TySlice(inner)
+    | TyArray(inner, _)
+    | TyBox(inner)
+    | TyPool(inner)
+    | TyHandle(inner)
+    | TyMutex(inner)
+    | TyThread(inner)
+    | TyChan(inner) -> contains_arena_handle_inner(env, inner, mut visiting)
+    TyMap(k, v) -> {
+      contains_arena_handle_inner(env, k, mut visiting)
+        || contains_arena_handle_inner(env, v, mut visiting)
+    }
+    TyOwnedFn(_, ret) -> contains_arena_handle_inner(env, ret, mut visiting)
+    TyAdt(name, args) -> {
+      if map.has(&visiting, ty) {
+        return False
+      }
+      map.set(mut visiting, clone(ty), Nil)
+      let mut found = False
+      for a in args {
+        if contains_arena_handle_inner(env, a, mut visiting) {
+          found = True
+          break
+        }
+      }
+      if !found {
+        let inner_found = map.with(
+          &env.types,
+          name,
+          fn(sig: &TypeSig) -> Bool {
+            let mut hit = False
+            if vec.is_empty(&sig.type_params) {
+              for v in &sig.variants {
+                for f in &v.fields {
+                  if contains_arena_handle_inner(env, f, mut visiting) {
+                    hit = True
+                    break
+                  }
+                }
+                if hit {
+                  break
+                }
+              }
+            } else {
+              let sub = build_type_sub(&sig.type_params, args)
+              for v in &sig.variants {
+                for f in &v.fields {
+                  let concrete = substitute_type(f, &sub)
+                  if contains_arena_handle_inner(env, &concrete, mut visiting) {
                     hit = True
                     break
                   }
