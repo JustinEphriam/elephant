@@ -29,6 +29,10 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 - String literal bindings coerce to `StrView`; `let v: StrView = "lit"`.
 - Ergonomic `spawn` captures (`spawn clone(ch, wg) { ... }`, `spawn f(args)`).
 - Compile-time overflow/bounds mode switch (`--checked` / `--release`).
+- Short-circuit `&&` / `||` conditional move tracking with drop flags (matching `if` / `else` soundness).
+- `clone(&b)` on `Box(T)` clones the `Box(T)` rather than auto-dereferencing into `&T` on unconstrained generic type parameters.
+- `Never` usable in type annotations (`fn fail() -> Never`, `Result(Int, Never)`), with `os.exit(code: Int) -> Never`, invariant container/fn-type checks, and `Never` divergence propagation.
+- Fixed misleading type-mismatch diagnostics (removed `;` suggestion on `Nil` mismatch; updated `String` vs numeric/bool help to `int.to_string` and `"{{...}}"`).
 - Better diagnostics: move/borrow note chains, fix suggestions, inferred types in "cannot infer", typo suggestions, loop-move notes naming the skipping path.
 - SPEC §10: patterns for keeping references out of structs.
 

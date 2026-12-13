@@ -57,7 +57,13 @@ test "unifier chains occurs numeric vars and mismatch diagnostics" {
   assert_eq(&unifier_resolve(mut u, &iv), &types.TyInt)
   assert_eq(&unifier_resolve(mut u, &fv), &types.TyFloat)
 
-  assert(result.is_ok(&unifier_unify(mut u, &types.TyNever, &types.TyBool, span.Span(0, 1))))
+  assert(result.is_ok(&unifier_unify(mut u, &types.TyBool, &types.TyNever, span.Span(0, 1))))
+  assert(result.is_ok(&unifier_unify(mut u, &types.TyNever, &types.TyNever, span.Span(0, 1))))
+  assert(result.is_err(&unifier_unify(mut u, &types.TyNever, &types.TyBool, span.Span(0, 1))))
+  assert(result.is_ok(&unifier_unify_sym(mut u, &types.TyNever, &types.TyBool, span.Span(0, 1))))
+  let fn_int = types.TyFn(vec.new(), box.new(types.TyInt))
+  let fn_nev = types.TyFn(vec.new(), box.new(types.TyNever))
+  assert(result.is_err(&unifier_unify(mut u, &fn_int, &fn_nev, span.Span(0, 1))))
 
   let mut p_ref: Vec(types.FnParamType) = vec.new()
   vec.push(mut p_ref, types.FnParamType(ast.ModeRef, types.TyInt))
@@ -91,11 +97,18 @@ test "unifier chains occurs numeric vars and mismatch diagnostics" {
   let d_opt = type_mismatch_diag(&o2, &types.TyU16, span.Span(0, 1))
   assert(str.contains(&d_opt.helps[0], "Some(...)"))
   let d_nil = type_mismatch_diag(&types.TyNil, &types.TyBool, span.Span(0, 1))
-  assert(str.contains(&d_nil.helps[0], "end the expression"))
+  assert(str.contains(&d_nil.helps[0], "let _ ="))
+  assert(!str.contains(&d_nil.helps[0], ";"))
+  let d_str_num = type_mismatch_diag(&types.TyString, &types.TyInt, span.Span(0, 1))
+  assert(str.contains(&d_str_num.helps[0], "int.to_string"))
+  assert(str.contains(&d_str_num.helps[0], "\"{{...}}\""))
+  assert(!str.contains(&d_str_num.helps[0], "str.from_int"))
+  assert(!str.contains(&d_str_num.helps[0], "${{"))
 
   assert(str.contains(&cap_help(&types.TyFloat, CapHash), "floating-point"))
   assert(str.contains(&cap_help(&types.TyStrView, CapHash), "StrView"))
   assert(is_reserved_type_name("Byte"))
+  assert(is_reserved_type_name("Never"))
   assert(!is_reserved_type_name("MyType"))
 }
 
@@ -220,6 +233,18 @@ test "type expression resolution and array lengths" {
   let te_fn = parse_first_fn_param_type("fn f(cb: fn(&String, mut t) -> Bool) -> Nil {{ Nil }}\n")
   case resolve_type_expr(&te_fn, &env, &cs, &allowed) {
     Ok(ty) -> assert_eq(&types.type_display(&ty), &"fn(&String, mut t) -> Bool")
+    Err(d) -> assert(False, "unexpected error: {d.message}")
+  }
+
+  let te_nev = parse_first_fn_param_type("fn f(x: Never) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_nev, &env, &cs, &allowed) {
+    Ok(ty) -> assert_eq(&types.type_display(&ty), &"Never")
+    Err(d) -> assert(False, "unexpected error: {d.message}")
+  }
+
+  let te_fn_nev = parse_first_fn_param_type("fn f(cb: fn() -> Never) -> Nil {{ Nil }}\n")
+  case resolve_type_expr(&te_fn_nev, &env, &cs, &allowed) {
+    Ok(ty) -> assert_eq(&types.type_display(&ty), &"fn() -> Never")
     Err(d) -> assert(False, "unexpected error: {d.message}")
   }
 

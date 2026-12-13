@@ -65,6 +65,7 @@ Consequences to keep in mind:
 | `F32` | `float` | `Copy` |
 | `Bool` | `bool` (`True` / `False`) | `Copy` |
 | `Nil` | `ElNil` (`Nil`) | `Copy` |
+| `Never` | `ElNil` | `Copy` (bottom / diverging type) |
 
 ### 2.2 Built-in Owned Types (Move)
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
@@ -286,7 +287,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 
 ## 6. Standard Built-ins (v0.1)
 
-- `clone(x: &a) -> a` *(known deviation: `&Box(T)` auto-dereferences to `&T`, so `clone(&b)` on a `Box(T)` currently returns `T`, not `Box(T)`; tracked in ROADMAP)*
+- `clone(x: &a) -> a`
 - `embed_str(path: "relative/path") -> String` *(compile-time UTF-8 file embedding resolved relative to the calling `.elph` file; usable in `const` and expressions, coerces directly to `StrView` without `&`, and emits deduplicated `static const unsigned char[]` byte tables in C11)*
 - `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
 - `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
@@ -516,7 +517,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `os.cwd() -> Result(String, String)`
   - `os.temp_dir() -> String`
   - `os.pid() -> Int`
-  - `os.exit(code: Int) -> Nil`
+  - `os.exit(code: Int) -> Never`
 - **Option & Result (`option`, `result`)**:
   - `option.is_some(opt: &Option(a)) -> Bool`
   - `option.is_none(opt: &Option(a)) -> Bool`
@@ -568,7 +569,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - **Integer overflow** panics for every integer type in both `--checked` and `--release`; `--release` only removes checks the compiler proves unnecessary, so it never wraps silently.
 - **Floats** follow IEEE-754: `NaN == NaN` is `False`. `Float` and `F32` are not `Map` keys. String interpolation and `float.to_string` use `%g` formatting (6 significant digits, `1.0` prints `1`, `1.0 / 3.0` prints `0.333333`); use `float.format(f, decimals)` for fixed precision.
 - **Strings are byte buffers.** `str.len` counts bytes (`str.len("é")` is `2`), `s[i]` yields the byte, and `char.*` helpers are ASCII-only. There is no character or grapheme type.
-- **`Never`** is the type of diverging expressions (`break`, `continue`, `return`) and unifies with any type, but it cannot be written in a type annotation.
+- **`Never`** is the bottom type of diverging expressions (`break`, `continue`, `return`, calls to `-> Never` functions such as `os.exit`). It can be written in type annotations (e.g., `fn fail() -> Never`, `Result(Int, Never)`), coerces to any expected expression type, and requires a `-> Never` function body to diverge on all paths.
 
 ---
 

@@ -2003,11 +2003,18 @@ static inline ElString el_path_join(ElStrView a, ElStrView b) {
     if (b.len <= 0) {
         return el_str_view_to_string(a);
     }
-    ElString out = el_str_view_to_string(a);
-    if (out.len > 0 && out.data[out.len - 1] != '/') {
-        el_string_push_byte(&out, '/');
-    }
-    el_string_push(&out, b);
+    bool need_sep = a.data[a.len - 1] != '/';
+    size_t alen = (size_t)a.len;
+    size_t blen = (size_t)b.len;
+    size_t total = alen + (need_sep ? 1 : 0) + blen;
+    char* buf = (char*)malloc(total + 1);
+    if (!buf) el_panic("out of memory");
+    memcpy(buf, a.data, alen);
+    size_t pos = alen;
+    if (need_sep) buf[pos++] = '/';
+    memcpy(buf + pos, b.data, blen);
+    buf[total] = '\0';
+    ElString out = { buf, total, total + 1 };
     return out;
 }
 

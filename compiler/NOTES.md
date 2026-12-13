@@ -19,7 +19,7 @@
   - `./elephant test tests --asan` / `tests` / `tests --release`: **15 passed, 0 failed** in all 3 modes (0 ASan/LSan errors).
   - `./elephant test compiler/codegen_c --all`: **32 passed, 0 failed**.
 - **Next Session Goal**:
-  - Plan a new self-hosted native backend in `.elph` to remove the external `gcc`/`cc` dependency (tracked in `ROADMAP.md` under *Next Session: Native Backend (Divorce `cc`/`gcc`)*).
+  - Nail down the Elephant language spec and eliminate remaining spec/compiler inconsistencies (before considering any native backend).
 
 ## 2. Project Rules & User Directives
 - **Strict zero-comments policy (`AGENTS.md`)**: NEVER write comments (`//`, `///`, `//!`, `/* */`) in any `.elph`, `.h`, or `.c` file. Always audit new directories with `rg '(//|/\*)' <dir>` before committing.
@@ -37,14 +37,13 @@
 - **No moving a scrutinee while borrowed by `case &x`**: Call `clone(&x)` inside the arm or match by value.
 - **No moving scrutinee variable in wildcard `_ ->` arms**: Match remaining leaf variants individually when transforming by value.
 - **Avoid conditional partial-move ambiguity**: Extract `Option(String)` via `case &expr.kind { ... }` before returning rather than destructuring `expr` under an `if cond` branch whose fallback arm leaves `expr` moved.
-- **`Box(T)` behavior**: `&Box(T)` auto-coerces to `&T` on function parameters, so `clone(&b)` clones `T` (NOT `Box(T)` — use `box.unbox(b)` + `box.new(clone(&inner))`), and `b.field` / `b.field = val` / `&b.field` / `mut b.field` auto-deref through `Box(T)` (including nested `Box(Box(T))`).
+- **`Box(T)` behavior**: `&Box(T)` auto-coerces to `&T` for concrete parameters (`f(x: &T)`), while unconstrained generic parameters (`clone(&b)`) preserve `Box(T)` so `clone(&b)` returns `Box(T)` directly; `b.field` / `b.field = val` / `&b.field` / `mut b.field` auto-deref through `Box(T)` (including nested `Box(Box(T))`).
 - **No `Option<&T>` or slice references**: Pass `&Option(T)` and `(items: &Vec(T), start_idx: Int, ...)`.
 - **Closure kinds**: Non-escaping borrowed closures use `fn(...)`; escaping heap closures use `Fn(...)`. Calling an `Fn` variable requires `let mut f` since calling borrows it as `mut`.
 - **Syntax details**: Statements are newline-delimited (no `;`), `thread.scope { ... }` takes no parentheses, and literal `{`/`}` inside string literals must be escaped as `{{`/`}}`.
 - **Moving out of `mut` / `Vec`**: Use `mem.replace(mut place, dummy)` and `option.take(mut vec[i])`.
 - **Exhaustiveness on nested `Option`**: After matching `Variant(Some(v))`, use `Variant(_)` instead of `Variant(None)`.
 - **Memoize recursive ADT type walks**: Mutually recursive ADTs (`CheckedExpr`/`CheckedBlock`/`CheckedStmt`/`DropTarget`) must memoize visited types across calls rather than removing from `visiting` on exit, or traversal becomes exponential.
-- **Avoid moving owned values inside short-circuit `&&` / `||` RHS**: Moving a local inside the RHS of `&&` when the LHS may short-circuit can skip initialization of the drop or leak on short-circuit; prepare/clone values into bindings before the `&&` expression.
 - **No `Option(StrView)` & `path.stem`/`path.basename` return `StrView`**: Use `""` sentinel `StrView` (or `Option(String)`), and convert `path.stem`/`path.basename` via `str.to_string(...)` when an owned `String` is needed.
 - **Float literals in C codegen**: `float.to_string` uses `%g` (6 sig digits); codegen uses full 16/15-digit `float.format` + scientific scaling so `nbody.elph` matches IEEE-754 double precision. Also remember the Elephant lexer rejects `1e15`/`e308` float suffixes without workarounds — use decimal literals (`1000000000000000.0`) and `v - v != 0.0` for `Inf`.
 

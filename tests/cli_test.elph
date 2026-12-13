@@ -349,6 +349,70 @@ test "cli negative compile diagnostics" {
     "type Pair2 {{ Pair2(a: String, b: String) }}\nfn main() -> Nil {{\n  let mut opt: Option(Pair2) = Some(Pair2(\"a\", \"b\"))\n  case mut opt {{\n    Some(Pair2(a, _)) -> mem.swap(mut a, mut a)\n    None -> {{}}\n  }}\n}}\n",
     "alias",
   )
+
+  cli_assert_check_err(
+    &base,
+    "never_ret_int",
+    "fn bad() -> Never {{ 42 }}\nfn main() -> Nil {{ Nil }}\n",
+    "expected `Never`, found `Int`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "never_ret_nil",
+    "fn bad() -> Never {{}}\nfn main() -> Nil {{ Nil }}\n",
+    "expected `Never`, found `Nil`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "never_early_ret_nil",
+    "fn bad() -> Never {{ return }}\nfn main() -> Nil {{ Nil }}\n",
+    "expected `Never`, found `Nil`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "never_early_ret_int",
+    "fn bad() -> Never {{ return 1 }}\nfn main() -> Nil {{ Nil }}\n",
+    "expected `Never`, found `Int`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "never_reserved_type",
+    "type Never {{ Never }}\nfn main() -> Nil {{ Nil }}\n",
+    "reserved",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "fn_never_mismatch",
+    "fn main() -> Nil {{\n  let _f: Fn() -> Int = Fn() -> Never {{ os.exit(1) }}\n  Nil\n}}\n",
+    "type mismatch",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "short_circuit_partial_move",
+    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  let _ = True && take(s)\n  let _ = take(s)\n}}\n",
+    "partially moved",
+  )
+
+  let td_d = os.temp_dir()
+  let pid_d = os.pid()
+  let diag_file = path.join(&td_d, "elph_neg_if_diag_{pid_d}.elph")
+  defer {
+    let _ = fs.remove(&diag_file)
+  }
+  assert(result.is_ok(&fs.write_file(&diag_file, "fn main() -> Nil {{\n  let _x = if True {{ 1 }}\n}}\n")))
+  let mut diag_args: Vec(String) = vec.new()
+  vec.push(mut diag_args, str.to_string("check"))
+  vec.push(mut diag_args, clone(&diag_file))
+  let diag_res = cli_exec_elephant(&base, &diag_args)
+  assert(diag_res.status != 0, "expected if-without-else mismatch error")
+  assert(str.contains(&diag_res.stderr, "let _ ="), "expected `let _ =` help in:\n{diag_res.stderr}")
+  assert(!str.contains(&diag_res.stderr, ";"), "unexpected `;` in:\n{diag_res.stderr}")
 }
 
 test "cli sharded build populates and reuses object cache" {

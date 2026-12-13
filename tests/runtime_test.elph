@@ -27,6 +27,18 @@ fn rt_box_holder_count(b: &Box(RtBoxHolder)) -> Int {
   b.count
 }
 
+fn rt_holder_count(h: &RtBoxHolder) -> Int {
+  h.count
+}
+
+fn rt_fail(code: Int) -> Never {
+  os.exit(code)
+}
+
+fn rt_consume_vec(v: Vec(String)) -> Int {
+  vec.len(&v)
+}
+
 type RtMutPair {
   RtMutPair(first: String, second: String)
 }
@@ -601,4 +613,103 @@ test "in place mutable pattern matching case mut" {
     }
   }
   assert_eq(choice, RtChoicePair(RtMutPair(str.to_string("x1"), str.to_string("y2"))))
+}
+
+test "short circuit conditional move drop flags" {
+  let f = False
+  let t = True
+
+  let s1 = str.to_string("short-and")
+  let r1 = f && (rt_consume_str(s1) > 0)
+  assert(!r1)
+
+  let s2 = str.to_string("eval-and")
+  let r2 = t && (rt_consume_str(s2) > 0)
+  assert(r2)
+
+  let s3 = str.to_string("short-or")
+  let r3 = t || (rt_consume_str(s3) > 0)
+  assert(r3)
+
+  let s4 = str.to_string("eval-or")
+  let r4 = f || (rt_consume_str(s4) > 0)
+  assert(r4)
+
+  let mut v1: Vec(String) = vec.new()
+  vec.push(mut v1, str.to_string("x"))
+  let mut v2: Vec(String) = vec.new()
+  vec.push(mut v2, str.to_string("y"))
+  let mut v3: Vec(String) = vec.new()
+  vec.push(mut v3, str.to_string("z"))
+  let r5 = (f && rt_consume_vec(v1) > 0) || (t && rt_consume_vec(v2) > 0) || (rt_consume_vec(v3) > 0)
+  assert(r5)
+
+  let mut s5 = str.to_string("maybe-reassigned")
+  if f && (rt_consume_str(s5) > 0) {
+    s5 = str.to_string("reassigned-true")
+  } else {
+    s5 = str.to_string("reassigned-false")
+  }
+  assert_eq(str.as_view(&s5), "reassigned-false")
+}
+
+test "box clone generic vs concrete auto deref" {
+  let bi = box.new(42)
+  let bi2: Box(Int) = clone(&bi)
+  assert_eq(box.unbox(bi), 42)
+  assert_eq(box.unbox(bi2), 42)
+
+  let bs = box.new(str.to_string("boxed-str"))
+  let bs2: Box(String) = clone(&bs)
+  assert_eq(str.as_view(&bs2), "boxed-str")
+  assert_eq(str.as_view(&bs), "boxed-str")
+
+  let mut bh = box.new(RtBoxHolder(str.to_string("h1"), 9, vec.new(), Some(str.to_string("n"))))
+  let bh2: Box(RtBoxHolder) = clone(&bh)
+  assert_eq(rt_holder_count(&bh), 9)
+  assert_eq(bh2.count, 9)
+  assert_eq(str.as_view(&bh2.label), "h1")
+  let old_bh = mem.replace(mut bh, box.new(RtBoxHolder(str.to_string("h2"), 12, vec.new(), None)))
+  assert_eq(old_bh.count, 9)
+  assert_eq(bh.count, 12)
+
+  let bbs = box.new(box.new(str.to_string("nested")))
+  let bbs2: Box(Box(String)) = clone(&bbs)
+  let nested_s = box.unbox(box.unbox(bbs2))
+  assert_eq(str.as_view(&nested_s), "nested")
+
+  let dbg = debug(&box.new(42))
+  assert_eq(str.as_view(&dbg), "Box(42)")
+}
+
+test "never type annotations and os exit divergence" {
+  let ok_res: Result(Int, Never) = Ok(42)
+  let v1 = case ok_res {
+    Ok(n) -> n
+    Err(never_val) -> {
+      let _: Never = never_val
+      rt_fail(1)
+    }
+  }
+  assert_eq(v1, 42)
+
+  let v2 = if False {
+    rt_fail(1)
+  } else {
+    99
+  }
+  assert_eq(v2, 99)
+
+  let opt: Option(Int) = Some(7)
+  let Some(v3) = opt else {
+    os.exit(1)
+  }
+  assert_eq(v3, 7)
+
+  let v4 = if False {
+    os.exit(1)
+  } else {
+    12
+  }
+  assert_eq(v4, 12)
 }

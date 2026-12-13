@@ -6,11 +6,7 @@ Items within each section are in priority order.
 
 ## 1. Correctness & Soundness (do first)
 
-- [ ] **Fix short-circuit `&&` / `||` move leak** — track conditional moves on the RHS with drop flags (matching `if` / `else`) so short-circuiting never leaks or skips drops on non-`Copy` values.
-- [ ] **Fix `clone(&b)` on `Box(T)`** — skip `&Box(T)` → `&T` auto-deref when matching an unconstrained generic type parameter so `clone(&b)` clones the `Box(T)` (concrete `f(x: &T)` parameters still auto-deref).
 - [ ] **Decide whether panics should run `defer`/drops** — SPEC §6.1 now documents the current behaviour (no unwinding; `defer` and drops are skipped on panic, exit status `1`).
-- [ ] **Fix misleading diagnostic** — `if` without `else` producing a non-`Nil` value suggests "end the expression with `;`", but `;` is a syntax error in `.elph`.
-- [ ] **Allow `Never` in type annotations** (e.g. `fn fail() -> Never`) — currently rejected as an unknown type.
 
 ## 2. Language Ergonomics
 
@@ -51,16 +47,9 @@ Items within each section are in priority order.
 - [ ] **Whole-binary cache for unchanged `run` / `test`** — hash sources, flags, compiler version; skip frontend and link on a hit.
 - [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC)*.
 
-## 7. Native Backend (Next Session: plan only)
-
-- [ ] **Plan a self-hosted native backend in `.elph`** to remove the `gcc`/`cc` dependency.
-  - First decide the goal: build speed, zero external dependencies, or runtime speed — a backend matching `gcc -O2` is a very large effort.
-  - Evaluate: flat basic-block SSA with block parameters (recommended; QBE / Cranelift style) vs. Sea of Nodes (alternative); x86_64 codegen; ELF/linker strategy; runtime ABI, syscalls and libc boundary; staged bring-up.
-  - Keep C11 as the reference/bootstrap oracle until parity.
-
 ## Deferred
 
-Async `Poller`, user-defined interfaces, `elephant fmt`, LSP (listed above; not scheduled).
+Self-hosted native backend (flat basic-block SSA vs. Sea of Nodes to eventually remove `gcc`/`cc`), async `Poller`, user-defined interfaces, `elephant fmt`, LSP (not scheduled until the language spec and core semantics are nailed down).
 
 ## Evidence-gated
 
