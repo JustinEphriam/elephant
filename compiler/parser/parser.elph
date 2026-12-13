@@ -106,7 +106,7 @@ fn expect(
     Ok(advance(mut p))
   } else {
     let idx = peek_idx(&p)
-    let got = debug(&p.tokens[idx].kind)
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
     let sp = p.tokens[idx].span
     Err(span.diag_new("expected {what}, found {got}", sp))
   }
@@ -170,7 +170,7 @@ fn expect_ident(p: mut Parser, what: StrView) -> Result(IdentSpan, span.Diagnost
       Ok(IdentSpan(name, sp))
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(span.diag_new("expected {what}, found {got}", sp))
     }
   }
@@ -185,7 +185,7 @@ fn expect_upper_ident(p: mut Parser, what: StrView) -> Result(IdentSpan, span.Di
       Ok(IdentSpan(name, sp))
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(span.diag_new("expected {what}, found {got}", sp))
     }
   }
@@ -268,7 +268,7 @@ pub fn parse_module(p: mut Parser) -> Result(ast.Module, span.Diagnostic) {
       vec.push(mut tests, parse_test_def(mut p, start)?)
     } else {
       let idx = peek_idx(&p)
-      let got = debug(&p.tokens[idx].kind)
+      let got = lexer.token_kind_display(&p.tokens[idx].kind)
       let sp = p.tokens[idx].span
       return Err(
         span.diag_new(
@@ -303,7 +303,7 @@ fn parse_test_def(p: mut Parser, start: span.Span) -> Result(ast.TestDef, span.D
       )
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       return Err(span.diag_new("expected string literal for test name, found {got}", sp))
     }
   }
@@ -326,7 +326,7 @@ fn parse_const_def(
       n
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       return Err(span.diag_new("expected constant name, found {got}", sp))
     }
   }
@@ -356,7 +356,7 @@ fn parse_import_def(p: mut Parser, start: span.Span) -> Result(ast.ImportDef, sp
       Ok(ast.ImportDef(alias, path, span.span_merge(start, sp)))
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(span.diag_new("expected package path string in `import`, found {got}", sp))
     }
   }
@@ -549,7 +549,7 @@ fn parse_array_len(p: mut Parser) -> Result(ast.ArrayLen, span.Diagnostic) {
             Ok(ast.ArrayLenConst(Some(s), n, span.span_merge(sp, nsp)))
           }
           other -> {
-            let got = debug(&other)
+            let got = lexer.token_kind_display(&other)
             Err(span.diag_new("expected constant name after `.`, found {got}", nsp))
           }
         }
@@ -558,7 +558,7 @@ fn parse_array_len(p: mut Parser) -> Result(ast.ArrayLen, span.Diagnostic) {
       }
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(
         span.diag_new(
           "expected positive integer or constant name for array length, found {got}",
@@ -643,7 +643,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
       TypeNameInfo(None, "Nil", sp)
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       return Err(span.diag_new("expected type name, found {got}", sp))
     }
   }
@@ -700,6 +700,14 @@ fn parse_block(p: mut Parser) -> Result(ast.Block, span.Diagnostic) {
   while !check(&p, &lexer.TkRBrace) {
     if check(&p, &lexer.TkEof) {
       return Err(span.diag_new("unclosed block `{{`", lbrace))
+    }
+    if check(&p, &lexer.TkSemicolon) {
+      return Err(
+        span.diag_with_help(
+          span.diag_new("unexpected `;`", peek_span(&p)),
+          "Elephant statements are newline-delimited and do not use `;`",
+        ),
+      )
     }
     if check(&p, &lexer.TkLet) {
       vec.push(mut stmts, parse_let_stmt(mut p)?)
@@ -935,6 +943,24 @@ fn parse_expr(p: mut Parser, min_bp: Int) -> Result(ast.Expr, span.Diagnostic) {
       continue
     }
 
+    if tkind == lexer.TkPlus {
+      let next_idx = peek_idx(&p)
+      if p.tokens[next_idx].kind == lexer.TkPlus
+        && !p.tokens[next_idx].newline_before
+        && p.tokens[next_idx].span.start == tsp.end
+      {
+        return Err(
+          span.diag_with_help(
+            span.diag_new(
+              "unexpected `++` operator",
+              span.span_merge(tsp, p.tokens[next_idx].span),
+            ),
+            "use `<>` for string concatenation or `+= 1` to increment",
+          ),
+        )
+      }
+    }
+
     let op = case tkind {
       lexer.TkOrOr -> ast.BinOr
       lexer.TkAndAnd -> ast.BinAnd
@@ -999,9 +1025,17 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
           let is_thread_scope = str.eq(&field, "scope")
             && is_var_named(&expr, "thread")
             && !peek_newline(&p)
-            && check(&p, &lexer.TkLBrace)
+          if is_thread_scope && check(&p, &lexer.TkLParen) {
+            return Err(
+              span.diag_with_help(
+                span.diag_new("unexpected `(` after `thread.scope`", peek_span(&p)),
+                "`thread.scope` takes a block without parentheses: `thread.scope {{ ... }}`",
+              ),
+            )
+          }
+          let is_thread_scope_block = is_thread_scope && check(&p, &lexer.TkLBrace)
           expr = ast.Expr(ast.EkFieldAccess(box.new(expr), field), full_span)
-          if is_thread_scope {
+          if is_thread_scope_block {
             let body = parse_block(mut p)?
             let scope_span = span.span_merge(expr.span, body.span)
             expr = ast.Expr(ast.EkThreadScope(body), scope_span)
@@ -1029,7 +1063,7 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
           }
         }
         other -> {
-          let got = debug(&other)
+          let got = lexer.token_kind_display(&other)
           return Err(
             span.diag_new(
               "expected field, function, or constructor name after `.`, found {got}",
@@ -1186,9 +1220,12 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
             let e = parse_expr(mut sub, 0)?
             if !check(&sub, &lexer.TkEof) {
               return Err(
-                span.diag_new(
-                  "unexpected token inside string interpolation",
-                  peek_span(&sub),
+                span.diag_with_help(
+                  span.diag_new(
+                    "unexpected token inside string interpolation",
+                    peek_span(&sub),
+                  ),
+                  "escape literal `{{` / `}}` in strings as `{{{{` / `}}}}`",
                 ),
               )
             }
@@ -1367,8 +1404,16 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
     lexer.TkCase -> parse_case_expr(mut p)
     lexer.TkIf -> parse_if_expr(mut p)
     lexer.TkFn -> parse_closure_expr(mut p)
+    lexer.TkSemicolon -> {
+      Err(
+        span.diag_with_help(
+          span.diag_new("unexpected `;`", sp),
+          "Elephant statements are newline-delimited and do not use `;`",
+        ),
+      )
+    }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(span.diag_new("unexpected token {got} in expression", sp))
     }
   }
@@ -1628,7 +1673,7 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
             Ok(ast.Pattern(ast.PkConst(Some(s), cname), span.span_merge(sp, nsp)))
           }
           other -> {
-            let got = debug(&other)
+            let got = lexer.token_kind_display(&other)
             Err(
               span.diag_new(
                 "expected constructor or constant name after `.`, found {got}",
@@ -1692,6 +1737,10 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
       let _ = advance(mut p)
       Ok(ast.Pattern(ast.PkNil, sp))
     }
+    lexer.TkStringLit(s) -> {
+      let _ = advance(mut p)
+      Ok(ast.Pattern(ast.PkString(s), sp))
+    }
     lexer.TkUpperIdent(name) -> {
       let _ = advance(mut p)
       let mut args: Vec(ast.PatternArg) = vec.new()
@@ -1712,7 +1761,7 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
       )
     }
     other -> {
-      let got = debug(&other)
+      let got = lexer.token_kind_display(&other)
       Err(span.diag_new("unexpected token {got} in pattern", sp))
     }
   }
@@ -1814,6 +1863,41 @@ test "parser constructs and error diagnostics" {
   assert(result.is_err(&parse_source("fn f() -> Int {{ case x {{ Foo(.., a) -> 0 }} }}")))
   assert(result.is_err(&parse_source("fn f() -> Int {{ 1 |> 2 }}")))
   assert(result.is_err(&parse_source("fn f() -> Nil {{ let x = 1")))
+
+  case parse_source("fn f() -> Nil {{\n  let x = 1;\n}}") {
+    Ok(_) -> assert(False, "expected semicolon error")
+    Err(d) -> {
+      assert(str.contains(&d.message, "`;`"))
+      assert(!str.contains(&d.message, "TkSemicolon"))
+    }
+  }
+  case parse_source("fn f() -> Nil {{\n  let mut x = 0\n  x++\n}}") {
+    Ok(_) -> assert(False, "expected ++ error")
+    Err(d) -> {
+      assert(str.contains(&d.message, "`++`"))
+      assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "`+= 1`"))
+      assert(!str.contains(&d.message, "TkPlus"))
+    }
+  }
+  case parse_source("fn f() -> Nil {{\n  let _ = thread.scope(fn() {{ 1 }})\n}}") {
+    Ok(_) -> assert(False, "expected thread.scope parens error")
+    Err(d) -> {
+      assert(str.contains(&d.message, "thread.scope"))
+      assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "thread.scope {{"))
+    }
+  }
+  case parse_source("fn f() -> String {{\n  \"hi {{1 2}}\"\n}}") {
+    Ok(_) -> assert(False, "expected interp parse error")
+    Err(d) -> {
+      assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "{{{{"))
+    }
+  }
+  case parse_source("fn f() -> Int {{ let = 1 }}") {
+    Ok(_) -> assert(False, "expected pattern error")
+    Err(d) -> {
+      assert(!str.contains(&d.message, "TkEq"))
+    }
+  }
 }
 
 test "parser parses all examples and compiler sources" {

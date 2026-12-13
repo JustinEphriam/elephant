@@ -10,19 +10,13 @@ Items within each section are in priority order.
 
 ## 2. Language Ergonomics
 
-- [ ] **Scientific float literals** (`1e15`, `1.5e-3`) — lexer support for `[eE][+-]?[0-9]+`.
-- [ ] **String literal patterns in `case`** (`"foo" ->`, `"a" | "b" ->`) — match `String` / `StrView` scrutinees (requires `_` for exhaustiveness).
-- [ ] **Nested multi-variant exhaustiveness** — recognize `Variant(Some(v))` + `Variant(None)` as exhaustive without a `Variant(_)` wildcard.
-- [ ] **Move scrutinee in a wildcard arm** — in an owned `case x { Special(a) -> ..., _ -> x }`, allow moving/returning `x` in a `_` arm that binds no fields.
-- [ ] **Optional `&` on `==` / `!=` operands** (`&a == b`).
-- [ ] **Better parser error hints** — targeted recovery for `++` → `<>`, trailing `;`, unescaped `{`/`}` in interpolation, `thread.scope(...)` parentheses.
 - [ ] **Doc comments & `elephant doc`** — `///` comments, with inferred generic capabilities and ownership modes in signatures.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
 
 - [ ] **First-class C FFI (`extern fn`)** — bindings with C header includes and linker flags (`-lsqlite3`, `-lz`, ...).
-- [ ] **Odin-style `std:*` packages** — `import "std:<pkg>"` (and optional `vendor:*`) resolved from `std/` next to the `elephant` binary or `$ELEPHANT_ROOT`; core types stay built-in. *(SPEC §8 still says `core:` — align to `std:`.)*
+- [ ] **Odin-style `std:*` packages** — `import "std:<pkg>"` path resolution (`$ELEPHANT_ROOT/std`, `<exe_dir>/std`, `./std`) is implemented; populate reusable packages in `std/` (core types stay built-in).
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
 ## 4. Tooling

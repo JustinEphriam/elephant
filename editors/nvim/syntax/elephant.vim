@@ -26,7 +26,7 @@ syn match elephantNumber "\v<\d[0-9_]*([iu](8|16|32|64))?>"
 syn match elephantNumber "\v<0[xX][0-9a-fA-F_]+([iu](8|16|32|64))?>"
 syn match elephantNumber "\v<0[bB][01_]+([iu](8|16|32|64))?>"
 syn match elephantNumber "\v<0[oO][0-7_]+([iu](8|16|32|64))?>"
-syn match elephantFloat  "\v<\d[0-9_]*\.\d[0-9_]*(f(32|64))?>"
+syn match elephantFloat  "\v<\d[0-9_]*(\.\d[0-9_]*)?([eE][+-]?\d[0-9_]*)?(f(32|64))?>"
 
 syn match elephantOperator  "\v\|\>|\-\>|\<\>|\.\.\<|\.\.\=|\.\.|\=\=|\!\=|\<\=|\>\=|\+\=|\-\=|\*\=|\/\=|\%\=|\&\&|\|\||[&|+\-*/%!=<>?]"
 syn match elephantDelimiter "[{}()\[\],:.;]"

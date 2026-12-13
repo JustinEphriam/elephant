@@ -403,6 +403,7 @@ pub fn resolve_pattern(
     types.TpkIntRange(s, e, inc) -> types.TpkIntRange(s, e, inc)
     types.TpkBool(v) -> types.TpkBool(v)
     types.TpkNil -> types.TpkNil
+    types.TpkString(s) -> types.TpkString(s)
   }
   Ok(types.TypedPattern(new_kind, rty, sp))
 }
@@ -1020,6 +1021,7 @@ pub fn collect_pattern_bound_names(pat: &ast.Pattern, out: mut Map(String, Nil))
     | ast.PkInt(_, _)
     | ast.PkBool(_)
     | ast.PkNil
+    | ast.PkString(_)
     | ast.PkConst(_, _)
     | ast.PkRange(_, _, _) -> {}
   }
@@ -1207,6 +1209,117 @@ pub fn typed_expr_diverges(expr: &types.TypedExpr) -> Bool {
   }
 }
 
+fn typed_expr_has_unscoped_break(expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekBreak -> True
+    types.TekBlock(b) | types.TekThreadScope(b) -> typed_block_has_unscoped_break(b)
+    types.TekIf(c, tb, eb) -> {
+      if typed_expr_has_unscoped_break(c) || typed_block_has_unscoped_break(tb) {
+        return True
+      }
+      case eb {
+        Some(e) -> typed_expr_has_unscoped_break(e)
+        None -> False
+      }
+    }
+    types.TekCase(s, _, _, arms) -> {
+      if typed_expr_has_unscoped_break(s) {
+        return True
+      }
+      for arm in arms {
+        if typed_expr_has_unscoped_break(&arm.body) {
+          return True
+        }
+      }
+      False
+    }
+    types.TekUnary(_, inner)
+    | types.TekFieldAccess(inner, _, _)
+    | types.TekTry(inner, _, _)
+    | types.TekArrayRepeat(_, inner, _) -> typed_expr_has_unscoped_break(inner)
+    types.TekBinary(_, l, r, _, _) | types.TekIndex(l, r, _, _) -> {
+      typed_expr_has_unscoped_break(l) || typed_expr_has_unscoped_break(r)
+    }
+    types.TekArrayLit(_, elems) | types.TekConstructor(_, _, _, _, elems) -> {
+      for e in elems {
+        if typed_expr_has_unscoped_break(e) {
+          return True
+        }
+      }
+      False
+    }
+    types.TekCall(_, args) -> {
+      for a in args {
+        if typed_expr_has_unscoped_break(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    types.TekOwnedClosureCall(callee, _, args) -> {
+      if typed_expr_has_unscoped_break(callee) {
+        return True
+      }
+      for a in args {
+        if typed_expr_has_unscoped_break(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+fn typed_stmt_has_unscoped_break(stmt: &types.TypedStmt) -> Bool {
+  case stmt {
+    types.TsLet(_, _, _, _, _, value, _) | types.TsExpr(value) -> {
+      typed_expr_has_unscoped_break(value)
+    }
+    types.TsAssign(_, _, _, steps, value, _) -> {
+      if typed_expr_has_unscoped_break(value) {
+        return True
+      }
+      for s in steps {
+        case s {
+          types.TpsIndex(idx, _, _, _, _) -> {
+            if typed_expr_has_unscoped_break(idx) {
+              return True
+            }
+          }
+          types.TpsField(_, _, _, _) -> {}
+        }
+      }
+      False
+    }
+    types.TsWhile(cond, _, _) -> typed_expr_has_unscoped_break(cond)
+    types.TsForRange(_, _, start, end, _, _, _) -> {
+      typed_expr_has_unscoped_break(start) || typed_expr_has_unscoped_break(end)
+    }
+    types.TsForVec(_, _, _, _, iter, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
+    types.TsDefer(_, _) -> False
+  }
+}
+
+fn typed_block_has_unscoped_break(block: &types.TypedBlock) -> Bool {
+  for s in &block.stmts {
+    if typed_stmt_has_unscoped_break(s) {
+      return True
+    }
+  }
+  case &block.tail {
+    Some(t) -> typed_expr_has_unscoped_break(t)
+    None -> False
+  }
+}
+
+fn typed_expr_is_true_lit(expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekBool(v) -> v
+    _ -> False
+  }
+}
+
 pub fn typed_stmt_diverges(stmt: &types.TypedStmt) -> Bool {
   case stmt {
     types.TsLet(_, _, _, _, _, value, _) | types.TsExpr(value) -> typed_expr_diverges(value)
@@ -1226,7 +1339,10 @@ pub fn typed_stmt_diverges(stmt: &types.TypedStmt) -> Bool {
       }
       False
     }
-    types.TsWhile(cond, _, _) -> typed_expr_diverges(cond)
+    types.TsWhile(cond, body, _) -> {
+      typed_expr_diverges(cond)
+        || (typed_expr_is_true_lit(cond) && !typed_block_has_unscoped_break(body))
+    }
     types.TsForRange(_, _, start, end, _, _, _) -> {
       typed_expr_diverges(start) || typed_expr_diverges(end)
     }
@@ -1433,6 +1549,7 @@ pub fn remap_typed_pattern_vars(
     types.TpkIntRange(s, e, inc) -> types.TpkIntRange(s, e, inc)
     types.TpkBool(v) -> types.TpkBool(v)
     types.TpkNil -> types.TpkNil
+    types.TpkString(s) -> types.TpkString(s)
   }
   types.TypedPattern(nkind, ty, sp)
 }
@@ -1471,6 +1588,7 @@ pub fn fix_copy_pattern_vars(
     types.TpkIntRange(s, e, inc) -> types.TpkIntRange(s, e, inc)
     types.TpkBool(v) -> types.TpkBool(v)
     types.TpkNil -> types.TpkNil
+    types.TpkString(s) -> types.TpkString(s)
   }
   types.TypedPattern(nkind, ty, sp)
 }
@@ -1561,7 +1679,7 @@ pub fn is_irrefutable_pattern(pat: &types.TypedPattern, env: &types.TypeEnv) -> 
       }
       True
     }
-    types.TpkInt(_) | types.TpkIntRange(_, _, _) | types.TpkBool(_) -> False
+    types.TpkInt(_) | types.TpkIntRange(_, _, _) | types.TpkBool(_) | types.TpkString(_) -> False
   }
 }
 

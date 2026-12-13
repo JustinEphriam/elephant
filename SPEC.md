@@ -42,7 +42,7 @@ Consequences to keep in mind:
     (`<`, `<=`, `>`, `>=` also order `String` and `StrView` operands, in any mix, lexicographically by bytes)
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
-  - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`. Float literals do not support exponent notation (`1e15` is rejected as an invalid suffix; write `1000000000000000.0`). Byte/character literals are integers (default `Int`, or `U8` by context), not a separate character type: `"{'a'}"` prints `97`.
+  - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), scientific floats (`1e15`, `1.5e-3`, `1e-9f32`, `1_000e+2`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`. Byte/character literals are integers (default `Int`, or `U8` by context), not a separate character type: `"{'a'}"` prints `97`.
   - Error propagation: `?`
   - Punctuation: `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `;`, `.`, `->` (`;` appears only inside `[T; N]` and `[val; N]`; a statement-terminating `;` is a syntax error)
 - **Newline Rules (No Semicolons)**:
@@ -121,7 +121,7 @@ pub type Tree(a) {
 
 - **Inferred capabilities for generics**: generic functions carry no `where` clauses. The compiler records which capabilities each type parameter needs (`==` comparable, `Map`-key hashable, `clone`-able) from the body (`==`, `Map` keys, `clone`), propagates them through calls to other generic functions (including recursion), and checks them at every call site that instantiates the parameter with a concrete type. A violation is reported at the call (`` `Float` is not hashable; required by `count_keys` for type parameter `a` because of `Map` key ``) with a note pointing at the requirement.
 
-- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them. `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
+- **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them (optional `&` is also allowed on either operand, e.g. `&a == b` or `a != &b`). `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x` and automatic dereferencing through `Box(T)` such as `boxed.field` or `boxed.field = val`):
@@ -216,13 +216,13 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
 - Where a block must have type `Nil` (function bodies returning `Nil`, loop bodies, `if` without `else`, closures expecting `Nil`), a trailing call to a `Bool`-returning built-in (`chan.send`, `pool.set`, `arena.set`, `map.has`, ...) is evaluated and its result discarded without `let _ =`. Likewise, in `if`/`else` and `case` expressions where at least one branch/arm evaluates to `Nil` and the other branches/arms evaluate to `Nil`, diverge, or end in a discardable `Bool` built-in call, those `Bool` built-in results are discarded to `Nil`. User-defined `Bool` functions are not discarded this way.
 
 ### 5.2 `case` Expressions
-- Exhaustive pattern matching is enforced for `Bool`, `Int` (requires wildcard/var), and all ADTs.
+- Exhaustive pattern matching is enforced across nested constructor patterns for `Bool`, `Int` / `String` / `StrView` (require wildcard/var), and all ADTs (e.g. matching `Variant(Some(v))`, `Variant(None)`, and remaining variants without needing `Variant(_)`).
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
 - Assignment statements (`x = e`, `v[i] = e`, `x += e`) may be used directly as an arm body (`Some(c) -> counts[&w] = c + 1`); the arm evaluates to `Nil`.
-- String literal patterns (`"foo" ->`) are not supported; compare with `str.eq` in an `if` / `else if` chain.
+- String literal patterns (`"foo" ->`, `"a" | "b" ->`, `CONST_STR ->`) match `String`, `StrView`, and nested string fields (e.g. `Some("ok") ->`), requiring a `_` or variable catch-all for exhaustiveness.
 - Constant patterns (`TOK_IDENT ->`, `pkg.CODE ->`, `'a' ->`, `-1 ->`), range patterns (`'a'..='z' ->`, `0..<10 ->`), and `|` or-patterns (`'c' | 'h' ->`, `Some(1 | 2) ->`, `Ok(x) | Err(x) ->`) are supported natively; all alternatives of a `|` pattern must bind the same variable names with compatible types.
-- **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm.
+- **Owned `case expr`**: consumes an owned scrutinee. Pattern variables bind owned values (moved fields) and are dropped at the end of the arm unless moved. Ignored Move fields (`_`) are dropped upon entering the arm; a bare wildcard arm `_ ->` may move/return or reassign the scrutinee variable directly (`case x { Special(a) -> ..., _ -> x }`), or drop it if unmoved.
 - **Borrowed `case &expr`** (or `case p` where `p` is `&T`/`mut T`): inspects without consuming.
   - `Copy` fields bind as owned copies.
   - Move fields bind as shared borrows (`&FieldType`).
@@ -569,7 +569,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - **Integer overflow** panics for every integer type in both `--checked` and `--release`; `--release` only removes checks the compiler proves unnecessary, so it never wraps silently.
 - **Floats** follow IEEE-754: `NaN == NaN` is `False`. `Float` and `F32` are not `Map` keys. String interpolation and `float.to_string` use `%g` formatting (6 significant digits, `1.0` prints `1`, `1.0 / 3.0` prints `0.333333`); use `float.format(f, decimals)` for fixed precision.
 - **Strings are byte buffers.** `str.len` counts bytes (`str.len("é")` is `2`), `s[i]` yields the byte, and `char.*` helpers are ASCII-only. There is no character or grapheme type.
-- **`Never`** is the bottom type of diverging expressions (`break`, `continue`, `return`, calls to `-> Never` functions such as `os.exit`). It can be written in type annotations (e.g., `fn fail() -> Never`, `Result(Int, Never)`), coerces to any expected expression type, and requires a `-> Never` function body to diverge on all paths.
+- **`Never`** is the bottom type of diverging expressions (`break`, `continue`, `return`, break-free `while True` loops, calls to `-> Never` functions such as `os.exit`). It can be written in type annotations (e.g., `fn fail() -> Never`, `Result(Int, Never)`), coerces to any expected expression type, and requires a `-> Never` function body to diverge on all paths.
 
 ---
 
@@ -599,7 +599,7 @@ Elephant uses Odin's directory-as-package model:
   ```gleam
   import "lexer"                  // resolves ./lexer/ with default alias `lexer`
   import p "compiler/parser"      // custom alias `p`
-  import "std:fs"                 // planned standard library collection syntax; not implemented (any `collection:name` import is rejected as an unknown package directory)
+  import "std:fs"                 // standard library package (default alias `fs`), searched in $ELEPHANT_ROOT/std/<pkg>, <exe_dir>/std/<pkg>, and ./std/<pkg>; rejects empty, absolute, or `..` subpaths
   ```
 - **Qualified access**: Imported functions, types, and constructors are referenced via their package alias (`lexer.tokenize(&src)`, `p.Node(v, l, r)`).
 - **Acyclic imports**: Cyclic package imports are rejected at compile time.

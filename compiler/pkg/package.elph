@@ -4,7 +4,13 @@ import "../lexer"
 import "../parser"
 
 pub type SourceUnit {
-  SourceUnit(filename: String, source: String, base_offset: Int)
+  SourceUnit(
+    filename: String,
+    source: String,
+    base_offset: Int,
+    pkg_id: Int,
+    pkg_name: String,
+  )
 }
 
 pub type LoadedPackageProgram {
@@ -72,13 +78,70 @@ fn shift_local_span(sp: span.Span, base: Int) -> span.Span {
   span.Span(int.max(sp.start - base, 0), int.max(sp.end - base, 0))
 }
 
+fn is_ident_cont_byte(b: Int) -> Bool {
+  char.is_alpha(b) || char.is_digit(b) || b == '_'
+}
+
+fn demangle_pkg_names(text: StrView, pkg_names: &Map(Int, String)) -> String {
+  if map.is_empty(pkg_names) {
+    return str.to_string(text)
+  }
+  let n = str.len(text)
+  let mut out = str.with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let at_boundary = i == 0 || !is_ident_cont_byte(text[i - 1])
+    if at_boundary && (text[i] == 'P' || text[i] == 'p') && i + 2 < n && char.is_digit(text[i + 1]) {
+      let mut j = i + 1
+      let mut pid = 0
+      let mut overflow = False
+      while j < n && char.is_digit(text[j]) {
+        if pid > 100000000 {
+          overflow = True
+          break
+        }
+        pid = pid * 10 + (text[j] - '0')
+        j += 1
+      }
+      if !overflow && j < n && text[j] == '_' && j + 1 < n && (char.is_alpha(text[j + 1]) || text[j + 1] == '_') {
+        let replaced = case map.with(pkg_names, &pid, fn(pname) {
+          if str.is_empty(pname) {
+            False
+          } else {
+            str.push(mut out, pname)
+            str.push_byte(mut out, '.')
+            True
+          }
+        }) {
+          Some(ok) -> ok
+          None -> False
+        }
+        if replaced {
+          i = j + 1
+          continue
+        }
+      }
+    }
+    str.push_byte(mut out, text[i])
+    i += 1
+  }
+  out
+}
+
 pub fn format_package_diagnostic(
   units: &Vec(SourceUnit),
   diag: &span.Diagnostic,
 ) -> String {
+  let mut pkg_names: Map(Int, String) = map.new()
+  for u in units {
+    if u.pkg_id > 0 && !str.is_empty(&u.pkg_name) {
+      map.set(mut pkg_names, u.pkg_id, clone(&u.pkg_name))
+    }
+  }
   let unit_idx = find_unit_idx(units, diag.span.start)
   let base = units[unit_idx].base_offset
   let shifted_span = shift_local_span(diag.span, base)
+  let diag_msg = demangle_pkg_names(&diag.message, &pkg_names)
 
   let mut shifted_notes: Vec(span.DiagNote) = vec.new()
   let mut extra_notes: Vec(ExtraNote) = vec.new()
@@ -87,19 +150,25 @@ pub fn format_package_diagnostic(
     let nunit_idx = find_unit_idx(units, n.span.start)
     let nbase = units[nunit_idx].base_offset
     let local_span = shift_local_span(n.span, nbase)
+    let nmsg = demangle_pkg_names(&n.message, &pkg_names)
     if nbase == base {
-      vec.push(mut shifted_notes, span.DiagNote(clone(&n.message), local_span))
+      vec.push(mut shifted_notes, span.DiagNote(nmsg, local_span))
     } else {
-      vec.push(mut extra_notes, ExtraNote(nunit_idx, clone(&n.message), local_span))
+      vec.push(mut extra_notes, ExtraNote(nunit_idx, nmsg, local_span))
     }
+  }
+
+  let mut demangled_helps: Vec(String) = vec.with_capacity(vec.len(&diag.helps))
+  for h in &diag.helps {
+    vec.push(mut demangled_helps, demangle_pkg_names(h, &pkg_names))
   }
 
   if vec.is_empty(&extra_notes) {
     let shifted_diag = span.Diagnostic(
-      clone(&diag.message),
+      diag_msg,
       shifted_span,
       shifted_notes,
-      clone(&diag.helps),
+      demangled_helps,
     )
     return span.format_diagnostic(
       &units[unit_idx].source,
@@ -109,7 +178,7 @@ pub fn format_package_diagnostic(
   }
 
   let shifted_diag = span.Diagnostic(
-    clone(&diag.message),
+    diag_msg,
     shifted_span,
     shifted_notes,
     vec.new(),
@@ -128,7 +197,7 @@ pub fn format_package_diagnostic(
     )
     str.push(mut out, &note_str)
   }
-  for h in &diag.helps {
+  for h in &demangled_helps {
     str.push(mut out, "help: {h}\n")
   }
   out
@@ -571,6 +640,7 @@ fn shift_pattern(p: ast.Pattern, off: Int) -> ast.Pattern {
     ast.PkInt(v, suf) -> ast.PkInt(v, suf)
     ast.PkBool(v) -> ast.PkBool(v)
     ast.PkNil -> ast.PkNil
+    ast.PkString(s) -> ast.PkString(s)
     ast.PkConst(m, n) -> ast.PkConst(m, n)
     ast.PkRange(s, e, inc) -> {
       ast.PkRange(
@@ -924,7 +994,7 @@ fn parse_file(loader: mut Loader, file_path: StrView) -> Result(ParsedFile, Stri
   }
   let shifted = shift_module_spans(expanded, base_offset)
 
-  vec.push(mut loader.units, SourceUnit(filename, source, base_offset))
+  vec.push(mut loader.units, SourceUnit(filename, source, base_offset, 0, ""))
   Ok(ParsedFile(shifted))
 }
 
@@ -1027,12 +1097,24 @@ fn load_package_dir(
     return Err("error: package directory `{canon}` contains no `.elph` files")
   }
 
+  let start_unit = vec.len(&loader.units)
   let mut parsed_files: Vec(ParsedFile) = vec.with_capacity(vec.len(&elph_files))
   for f in &elph_files {
     vec.push(mut parsed_files, parse_file(mut loader, f)?)
   }
 
   let pkg_idx = alloc_package(mut loader, clone(&canon), parsed_files, is_root)?
+  let end_unit = vec.len(&loader.units)
+  let pkg_name = if is_root {
+    ""
+  } else {
+    let bn = path.basename(&canon)
+    if str.eq(bn, "/") { "" } else { str.to_string(bn) }
+  }
+  for ui in start_unit..<end_unit {
+    loader.units[ui].pkg_id = pkg_idx
+    loader.units[ui].pkg_name = clone(&pkg_name)
+  }
   resolve_package_imports(mut loader, pkg_idx)?
   let _ = map.remove(mut loader.visiting, &canon)
   Ok(pkg_idx)
@@ -1057,6 +1139,70 @@ fn load_single_file_root(loader: mut Loader, file_path: StrView) -> Result(Int, 
   Ok(pkg_idx)
 }
 
+fn compiler_exe_dir() -> Option(String) {
+  case fs.canonicalize("/proc/self/exe") {
+    Ok(p) -> {
+      let d = path.dirname(&p)
+      if str.is_empty(d) { None } else { Some(str.to_string(d)) }
+    }
+    Err(_) -> {
+      let args = os.args()
+      if vec.is_empty(&args) {
+        None
+      } else {
+        let d = path.dirname(&args[0])
+        if str.is_empty(d) { None } else { Some(str.to_string(d)) }
+      }
+    }
+  }
+}
+
+fn has_parent_segment(p: StrView) -> Bool {
+  let parts = str.split(p, "/")
+  for part in &parts {
+    if str.eq(part, "..") {
+      return True
+    }
+  }
+  False
+}
+
+fn resolve_import_target_dir(pkg_dir: StrView, imp: &ast.ImportDef) -> Result(String, span.Diagnostic) {
+  if str.starts_with(&imp.path, "std:") {
+    let sub = str.view(&imp.path, 4, str.len(&imp.path))
+    if str.is_empty(sub) || path.is_abs(sub) || has_parent_segment(sub) {
+      return Err(span.diag_new("invalid standard library import `{imp.path}`", imp.span))
+    }
+    let mut candidates: Vec(String) = vec.new()
+    case os.env_get("ELEPHANT_ROOT") {
+      Some(root) -> {
+        if !str.is_empty(&root) {
+          vec.push(mut candidates, path.join(&path.join(&root, "std"), sub))
+        }
+      }
+      None -> {}
+    }
+    case compiler_exe_dir() {
+      Some(exe_dir) -> {
+        vec.push(mut candidates, path.join(&path.join(&exe_dir, "std"), sub))
+      }
+      None -> {}
+    }
+    vec.push(mut candidates, path.join("std", sub))
+    for cand in &candidates {
+      if fs.is_dir(cand) {
+        return Ok(clone(cand))
+      }
+    }
+    return Err(span.diag_new("cannot find standard library package `std:{sub}`", imp.span))
+  }
+  let target = path.join(pkg_dir, &imp.path)
+  if !fs.is_dir(&target) {
+    return Err(span.diag_new("cannot find package directory `{imp.path}`", imp.span))
+  }
+  Ok(target)
+}
+
 fn resolve_package_imports(loader: mut Loader, pkg_idx: Int) -> Result(Nil, String) {
   let dir = clone(&loader.packages[pkg_idx].dir)
   let mut imports: Vec(ast.ImportDef) = vec.new()
@@ -1066,10 +1212,9 @@ fn resolve_package_imports(loader: mut Loader, pkg_idx: Int) -> Result(Nil, Stri
     }
   }
   for imp in &imports {
-    let target = path.join(&dir, &imp.path)
-    if !fs.is_dir(&target) {
-      let diag = span.diag_new("cannot find package directory `{imp.path}`", imp.span)
-      return Err(format_package_diagnostic(&loader.units, &diag))
+    let target = case resolve_import_target_dir(&dir, imp) {
+      Ok(t) -> t
+      Err(diag) -> return Err(format_package_diagnostic(&loader.units, &diag))
     }
     let canon_target = case fs.canonicalize(&target) {
       Ok(c) -> c
@@ -1812,6 +1957,7 @@ fn rewrite_pattern(
     ast.PkInt(v, suf) -> ast.PkInt(v, suf)
     ast.PkBool(v) -> ast.PkBool(v)
     ast.PkNil -> ast.PkNil
+    ast.PkString(s) -> ast.PkString(clone(s))
     ast.PkConst(module, name) -> {
       case module {
         Some(alias) -> {
@@ -1899,7 +2045,12 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
         let alias = case &imp.alias {
           Some(a) -> clone(a)
           None -> {
-            let base = path.basename(&imp.path)
+            let raw_name = if str.starts_with(&imp.path, "std:") {
+              str.view(&imp.path, 4, str.len(&imp.path))
+            } else {
+              str.as_view(&imp.path)
+            }
+            let base = path.basename(raw_name)
             if str.is_empty(base) || str.eq(base, ".") || str.eq(base, "..") || str.eq(base, "/") {
               return Err(rw_err(&loader, span.diag_new("invalid import path", imp.span)))
             }
@@ -1914,7 +2065,11 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
             ),
           )
         }
-        let target_canon = case fs.canonicalize(&path.join(&pkg_dir, &imp.path)) {
+        let target_dir = case resolve_import_target_dir(&pkg_dir, imp) {
+          Ok(t) -> t
+          Err(diag) -> return Err(rw_err(&loader, diag))
+        }
+        let target_canon = case fs.canonicalize(&target_dir) {
           Ok(c) -> c
           Err(e) -> return Err("error: failed to resolve import `{imp.path}`: {e}")
         }
@@ -2057,6 +2212,18 @@ test "package loader resolves imports visibility embeds and errors" {
   assert(str.contains(&rendered, "error: primary"))
   assert(str.contains(&rendered, "note: secondary"))
   assert(str.contains(&rendered, "help: fix hint"))
+
+  let mangle_diag = span.diag_new("type mismatch between P1_Boxed and p1_make", u0_sp)
+  let demangled = format_package_diagnostic(&loaded.units, &mangle_diag)
+  assert(str.contains(&demangled, "sub.Boxed"))
+  assert(str.contains(&demangled, "sub.make"))
+  assert(!str.contains(&demangled, "P1_Boxed"))
+  assert(!str.contains(&demangled, "p1_make"))
+
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:", u0_sp))))
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:/abs", u0_sp))))
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:../escape", u0_sp))))
+  assert(result.is_err(&resolve_import_target_dir(&base, &ast.ImportDef(None, "std:__missing_pkg__", u0_sp))))
 
   let priv_fn_dir = path.join(&base, "priv_fn")
   assert(result.is_ok(&fs.mkdir_all(&priv_fn_dir)))

@@ -202,6 +202,15 @@ pub fn check_pattern(
       unifier_unify(mut c.unifier, &types.TyNil, &resolved_exp, pat.span)?
       Ok(types.TypedPattern(types.TpkNil, types.TyNil, pat.span))
     }
+    ast.PkString(s) -> {
+      let pat_ty = if resolved_exp == types.TyStrView {
+        types.TyStrView
+      } else {
+        unifier_unify(mut c.unifier, &types.TyString, &resolved_exp, pat.span)?
+        types.TyString
+      }
+      Ok(types.TypedPattern(types.TpkString(clone(s)), pat_ty, pat.span))
+    }
     ast.PkConst(mod_opt, name) -> {
       case mod_opt {
         Some(pkg) -> {
@@ -441,9 +450,241 @@ pub fn check_const_pattern(
       unifier_unify(mut c.unifier, &types.TyNil, resolved_exp, sp)?
       Ok(types.TypedPattern(types.TpkNil, types.TyNil, sp))
     }
-    CvFloat(_, _) | CvString(_) -> {
+    CvString(s) -> {
+      if resolved_exp == types.TyStrView {
+        Ok(types.TypedPattern(types.TpkString(clone(s)), types.TyStrView, sp))
+      } else {
+        unifier_unify(mut c.unifier, &types.TyString, resolved_exp, sp)?
+        Ok(types.TypedPattern(types.TpkString(clone(s)), types.TyString, sp))
+      }
+    }
+    CvFloat(_, _) -> {
       let disp = types.type_display(&cty)
       Err(span.diag_new("constant `{name}` of type `{disp}` cannot be used in a pattern", sp))
+    }
+  }
+}
+
+fn expand_pat_or(pat: &types.TypedPattern, out: mut Vec(types.TypedPattern)) -> Nil {
+  case &pat.kind {
+    types.TpkOr(alts) -> {
+      for a in alts {
+        expand_pat_or(a, mut out)
+      }
+    }
+    _ -> vec.push(mut out, clone(pat))
+  }
+}
+
+fn expand_or_rows(rows: &Vec(Vec(types.TypedPattern))) -> Vec(Vec(types.TypedPattern)) {
+  let mut out: Vec(Vec(types.TypedPattern)) = vec.with_capacity(vec.len(rows))
+  for row in rows {
+    if vec.is_empty(row) {
+      vec.push(mut out, vec.new())
+      continue
+    }
+    let mut expanded: Vec(types.TypedPattern) = vec.new()
+    expand_pat_or(&row[0], mut expanded)
+    let rlen = vec.len(row)
+    for p0 in expanded {
+      let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(rlen)
+      vec.push(mut nrow, p0)
+      for i in 1..<rlen {
+        vec.push(mut nrow, clone(&row[i]))
+      }
+      vec.push(mut out, nrow)
+    }
+  }
+  out
+}
+
+fn pat_is_wildcard(pat: &types.TypedPattern) -> Bool {
+  case &pat.kind {
+    types.TpkWildcard | types.TpkVar(_, _, _) -> True
+    _ -> False
+  }
+}
+
+fn tail_col_tys(col_tys: &Vec(types.Type)) -> Vec(types.Type) {
+  let n = vec.len(col_tys)
+  let mut out: Vec(types.Type) = vec.with_capacity(if n > 0 { n - 1 } else { 0 })
+  for i in 1..<n {
+    vec.push(mut out, clone(&col_tys[i]))
+  }
+  out
+}
+
+fn append_row_tail(dst: mut Vec(types.TypedPattern), row: &Vec(types.TypedPattern)) -> Nil {
+  let n = vec.len(row)
+  for i in 1..<n {
+    vec.push(mut dst, clone(&row[i]))
+  }
+}
+
+fn specialize_adt_rows(
+  rows: &Vec(Vec(types.TypedPattern)),
+  vidx: Int,
+  n_fields: Int,
+  wild_ty: &types.Type,
+) -> Vec(Vec(types.TypedPattern)) {
+  let mut sub_rows: Vec(Vec(types.TypedPattern)) = vec.new()
+  for row in rows {
+    let rlen = vec.len(row)
+    case &row[0].kind {
+      types.TpkConstructor(_, _, cvidx, _, cargs, _) -> {
+        if cvidx == vidx {
+          let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(n_fields + rlen - 1)
+          let alen = vec.len(cargs)
+          for fi in 0..<n_fields {
+            if fi < alen {
+              vec.push(mut nrow, clone(&cargs[fi]))
+            } else {
+              vec.push(mut nrow, types.TypedPattern(types.TpkWildcard, clone(wild_ty), row[0].span))
+            }
+          }
+          append_row_tail(mut nrow, row)
+          vec.push(mut sub_rows, nrow)
+        }
+      }
+      types.TpkWildcard | types.TpkVar(_, _, _) -> {
+        let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(n_fields + rlen - 1)
+        for _ in 0..<n_fields {
+          vec.push(mut nrow, types.TypedPattern(types.TpkWildcard, clone(wild_ty), row[0].span))
+        }
+        append_row_tail(mut nrow, row)
+        vec.push(mut sub_rows, nrow)
+      }
+      _ -> {}
+    }
+  }
+  sub_rows
+}
+
+fn adt_variant_col_tys(
+  sig: &types.TypeSig,
+  type_args: &Vec(types.Type),
+  vidx: Int,
+  tail_tys: &Vec(types.Type),
+) -> Vec(types.Type) {
+  let fields = &sig.variants[vidx].fields
+  let nf = vec.len(fields)
+  let mut out: Vec(types.Type) = vec.with_capacity(nf + vec.len(tail_tys))
+  if vec.is_empty(&sig.type_params) {
+    for fi in 0..<nf {
+      vec.push(mut out, clone(&fields[fi]))
+    }
+  } else {
+    let sub = types.build_type_sub(&sig.type_params, type_args)
+    for fi in 0..<nf {
+      vec.push(mut out, types.substitute_type(&fields[fi], &sub))
+    }
+  }
+  for t in tail_tys {
+    vec.push(mut out, clone(t))
+  }
+  out
+}
+
+fn matrix_is_exhaustive(
+  matrix: &Vec(Vec(types.TypedPattern)),
+  col_tys: &Vec(types.Type),
+  env: &types.TypeEnv,
+) -> Bool {
+  if vec.is_empty(matrix) {
+    return False
+  }
+  if vec.is_empty(col_tys) {
+    return True
+  }
+  let rows = expand_or_rows(matrix)
+  let mut all_wild = True
+  for row in &rows {
+    if !pat_is_wildcard(&row[0]) {
+      all_wild = False
+      break
+    }
+  }
+  let tail_tys = tail_col_tys(col_tys)
+  if all_wild {
+    let mut def_rows: Vec(Vec(types.TypedPattern)) = vec.with_capacity(vec.len(&rows))
+    for row in &rows {
+      let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+      append_row_tail(mut nrow, row)
+      vec.push(mut def_rows, nrow)
+    }
+    return matrix_is_exhaustive(&def_rows, &tail_tys, env)
+  }
+
+  case &col_tys[0] {
+    types.TyBool -> {
+      let mut true_rows: Vec(Vec(types.TypedPattern)) = vec.new()
+      let mut false_rows: Vec(Vec(types.TypedPattern)) = vec.new()
+      for row in &rows {
+        case &row[0].kind {
+          types.TpkBool(val) -> {
+            let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+            append_row_tail(mut nrow, row)
+            if val {
+              vec.push(mut true_rows, nrow)
+            } else {
+              vec.push(mut false_rows, nrow)
+            }
+          }
+          types.TpkWildcard | types.TpkVar(_, _, _) -> {
+            let mut nrow_t: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+            append_row_tail(mut nrow_t, row)
+            vec.push(mut true_rows, nrow_t)
+            let mut nrow_f: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+            append_row_tail(mut nrow_f, row)
+            vec.push(mut false_rows, nrow_f)
+          }
+          _ -> {}
+        }
+      }
+      matrix_is_exhaustive(&true_rows, &tail_tys, env)
+        && matrix_is_exhaustive(&false_rows, &tail_tys, env)
+    }
+    types.TyNil -> {
+      let mut nil_rows: Vec(Vec(types.TypedPattern)) = vec.new()
+      for row in &rows {
+        case &row[0].kind {
+          types.TpkNil | types.TpkWildcard | types.TpkVar(_, _, _) -> {
+            let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+            append_row_tail(mut nrow, row)
+            vec.push(mut nil_rows, nrow)
+          }
+          _ -> {}
+        }
+      }
+      matrix_is_exhaustive(&nil_rows, &tail_tys, env)
+    }
+    types.TyAdt(name, type_args) -> {
+      case map.get_clone(&env.types, name) {
+        Some(sig) -> {
+          let n_vars = vec.len(&sig.variants)
+          for vidx in 0..<n_vars {
+            let n_fields = vec.len(&sig.variants[vidx].fields)
+            let sub_rows = specialize_adt_rows(&rows, vidx, n_fields, &col_tys[0])
+            let sub_tys = adt_variant_col_tys(&sig, type_args, vidx, &tail_tys)
+            if !matrix_is_exhaustive(&sub_rows, &sub_tys, env) {
+              return False
+            }
+          }
+          True
+        }
+        None -> True
+      }
+    }
+    _ -> {
+      let mut def_rows: Vec(Vec(types.TypedPattern)) = vec.new()
+      for row in &rows {
+        if pat_is_wildcard(&row[0]) {
+          let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
+          append_row_tail(mut nrow, row)
+          vec.push(mut def_rows, nrow)
+        }
+      }
+      matrix_is_exhaustive(&def_rows, &tail_tys, env)
     }
   }
 }
@@ -460,13 +701,17 @@ pub fn check_exhaustiveness(
       return Ok(Nil)
     }
   }
+  let mut matrix: Vec(Vec(types.TypedPattern)) = vec.with_capacity(vec.len(arms))
+  for a in arms {
+    let mut row: Vec(types.TypedPattern) = vec.with_capacity(1)
+    vec.push(mut row, clone(&a.pattern))
+    vec.push(mut matrix, row)
+  }
   case &r {
     types.TyBool -> {
-      let mut cov = BoolCoverage(False, False)
-      for a in arms {
-        mark_covered_bool(&a.pattern, mut cov)
-      }
-      if !cov.seen_true || !cov.seen_false {
+      let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
+      vec.push(mut col_tys, types.TyBool)
+      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
         return Err(
           span.diag_new("non-exhaustive `case` on `Bool`: missing `True` or `False`", sp),
         )
@@ -474,28 +719,26 @@ pub fn check_exhaustiveness(
       Ok(Nil)
     }
     types.TyNil -> {
-      for a in arms {
-        if has_nil_pattern(&a.pattern) {
-          return Ok(Nil)
-        }
+      let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
+      vec.push(mut col_tys, types.TyNil)
+      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
+        return Err(span.diag_new("non-exhaustive `case` on `Nil`", sp))
       }
-      Err(span.diag_new("non-exhaustive `case` on `Nil`", sp))
+      Ok(Nil)
     }
-    types.TyAdt(name, _) -> {
+    types.TyAdt(name, type_args) -> {
       case map.get_clone(&c.env.types, name) {
         Some(sig) -> {
+          let rows = expand_or_rows(&matrix)
+          let empty_tail: Vec(types.Type) = vec.new()
           let n_vars = vec.len(&sig.variants)
-          let mut covered: Vec(Bool) = vec.with_capacity(n_vars)
-          for _ in 0..<n_vars {
-            vec.push(mut covered, False)
-          }
-          for a in arms {
-            mark_covered_adt(&a.pattern, &c.env, mut covered)
-          }
           let mut missing: Vec(String) = vec.new()
-          for i in 0..<n_vars {
-            if !covered[i] {
-              vec.push(mut missing, clone(&sig.variants[i].name))
+          for vidx in 0..<n_vars {
+            let n_fields = vec.len(&sig.variants[vidx].fields)
+            let sub_rows = specialize_adt_rows(&rows, vidx, n_fields, &r)
+            let sub_tys = adt_variant_col_tys(&sig, type_args, vidx, &empty_tail)
+            if !matrix_is_exhaustive(&sub_rows, &sub_tys, &c.env) {
+              vec.push(mut missing, clone(&sig.variants[vidx].name))
             }
           }
           if !vec.is_empty(&missing) {
@@ -510,8 +753,15 @@ pub fn check_exhaustiveness(
       }
     }
     _ -> {
-      let disp = types.type_display(&r)
-      Err(span.diag_new("non-exhaustive `case` on `{disp}`: add a wildcard `_ -> ...` arm", sp))
+      let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
+      vec.push(mut col_tys, clone(&r))
+      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
+        let disp = types.type_display(&r)
+        return Err(
+          span.diag_new("non-exhaustive `case` on `{disp}`: add a wildcard `_ -> ...` arm", sp),
+        )
+      }
+      Ok(Nil)
     }
   }
 }

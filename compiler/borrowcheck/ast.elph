@@ -262,6 +262,8 @@ pub type CheckedCaseArm {
     pattern: CheckedPattern,
     body: CheckedExpr,
     end_drops: Vec(DropTarget),
+    restore_scrutinee: Bool,
+    mark_scrutinee_moved_on_exit: Bool,
     span: span.Span,
   )
 }
@@ -277,6 +279,7 @@ pub type CheckedPatternKind {
   CpkIntRange(start: ast.SignedInt, end: ast.SignedInt, inclusive: Bool)
   CpkBool(val: Bool)
   CpkNil
+  CpkString(val: String, drop_temp_id: Option(types.VarId))
   CpkOr(alts: Vec(CheckedPattern))
   CpkConstructor(
     type_name: String,
@@ -514,6 +517,114 @@ pub fn expr_diverges(expr: &CheckedExpr) -> Bool {
   }
 }
 
+fn checked_expr_has_unscoped_break(expr: &CheckedExpr) -> Bool {
+  case &expr.kind {
+    CekBreak(_) -> True
+    CekBlock(b) | CekThreadScope(b) -> checked_block_has_unscoped_break(b)
+    CekIf(c, tb, eb) -> {
+      if checked_expr_has_unscoped_break(c) || checked_block_has_unscoped_break(tb) {
+        return True
+      }
+      case eb {
+        Some(e) -> checked_expr_has_unscoped_break(e)
+        None -> False
+      }
+    }
+    CekCase(s, _, _, arms) -> {
+      if checked_expr_has_unscoped_break(s) {
+        return True
+      }
+      for arm in arms {
+        if checked_expr_has_unscoped_break(&arm.body) {
+          return True
+        }
+      }
+      False
+    }
+    CekUnary(_, inner)
+    | CekFieldAccess(inner, _, _, _)
+    | CekTry(inner, _, _, _)
+    | CekArrayRepeat(_, inner, _) -> checked_expr_has_unscoped_break(inner)
+    CekBinary(_, l, r, _, _, _, _) | CekIndex(l, r, _, _, _, _) -> {
+      checked_expr_has_unscoped_break(l) || checked_expr_has_unscoped_break(r)
+    }
+    CekArrayLit(_, elems) | CekConstructor(_, _, _, _, elems) -> {
+      for e in elems {
+        if checked_expr_has_unscoped_break(e) {
+          return True
+        }
+      }
+      False
+    }
+    CekCall(_, args) -> {
+      for a in args {
+        if checked_expr_has_unscoped_break(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    CekOwnedClosureCall(callee, _, _, args) -> {
+      if checked_expr_has_unscoped_break(callee) {
+        return True
+      }
+      for a in args {
+        if checked_expr_has_unscoped_break(&a.expr) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+fn checked_stmt_has_unscoped_break(stmt: &CheckedStmt) -> Bool {
+  case stmt {
+    CsLet(_, _, _, _, _, value, _) | CsExpr(value, _) -> checked_expr_has_unscoped_break(value)
+    CsAssign(_, _, _, steps, value, _, _, _, _) -> {
+      if checked_expr_has_unscoped_break(value) {
+        return True
+      }
+      for step in steps {
+        case step {
+          CpsIndex(index, _, _, _, _, _) -> {
+            if checked_expr_has_unscoped_break(index) {
+              return True
+            }
+          }
+          CpsField(_, _, _, _) -> {}
+        }
+      }
+      False
+    }
+    CsWhile(cond, _, _) -> checked_expr_has_unscoped_break(cond)
+    CsForRange(_, _, start, end, _, _, _) -> {
+      checked_expr_has_unscoped_break(start) || checked_expr_has_unscoped_break(end)
+    }
+    CsForVec(_, _, _, _, iter, _, _, _, _, _, _, _, _) -> checked_expr_has_unscoped_break(iter)
+  }
+}
+
+fn checked_block_has_unscoped_break(block: &CheckedBlock) -> Bool {
+  for s in &block.stmts {
+    if checked_stmt_has_unscoped_break(s) {
+      return True
+    }
+  }
+  case &block.tail {
+    Some(t) -> checked_expr_has_unscoped_break(t)
+    None -> False
+  }
+}
+
+fn checked_expr_is_true_lit(expr: &CheckedExpr) -> Bool {
+  case &expr.kind {
+    CekBool(v) -> v
+    _ -> False
+  }
+}
+
 pub fn stmt_diverges(stmt: &CheckedStmt) -> Bool {
   case stmt {
     CsLet(_, _, _, _, _, value, _) | CsExpr(value, _) -> expr_diverges(value)
@@ -533,7 +644,10 @@ pub fn stmt_diverges(stmt: &CheckedStmt) -> Bool {
       }
       False
     }
-    CsWhile(cond, _, _) -> expr_diverges(cond)
+    CsWhile(cond, body, _) -> {
+      expr_diverges(cond)
+        || (checked_expr_is_true_lit(cond) && !checked_block_has_unscoped_break(body))
+    }
     CsForRange(_, _, start, end, _, _, _) -> expr_diverges(start) || expr_diverges(end)
     CsForVec(_, _, _, _, iter, _, _, _, _, _, _, _, _) -> expr_diverges(iter)
   }

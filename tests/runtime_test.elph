@@ -713,3 +713,149 @@ test "never type annotations and os exit divergence" {
   }
   assert_eq(v4, 12)
 }
+
+const RT_GREET: String = "hello"
+
+type RtNestedOpt {
+  RtJust(opt: Option(Int))
+  RtNothing
+}
+
+type RtWildBox {
+  RtSpecial(x: Int)
+  RtOther(s: String)
+}
+
+test "scientific floats string patterns nested exhaustiveness wildcard move ref eq and never loop" {
+  let f1 = 1e15
+  let f2 = 1.5e-3
+  let f3 = 1e-9f32
+  let f4 = 1_000e+2
+  assert(f1 > 1e14)
+  assert(f2 > 0.0014 && f2 < 0.0016)
+  assert(f3 > 0.0f32 && f3 < 0.001f32)
+  assert_eq(f4, 100000.0)
+
+  let sv: StrView = "beta"
+  let sv_code = case sv {
+    "alpha" | "beta" -> 1
+    _ -> 2
+  }
+  assert_eq(sv_code, 1)
+
+  let owned_s = str.to_string("hello")
+  let owned_code = case owned_s {
+    RT_GREET -> 10
+    "world" -> 20
+    _ -> 30
+  }
+  assert_eq(owned_code, 10)
+
+  let opt_s: Option(String) = Some(str.to_string("yes"))
+  let opt_score = case opt_s {
+    Some("yes") -> 100
+    Some(other) -> str.len(&other)
+    None -> 0
+  }
+  assert_eq(opt_score, 100)
+
+  let nb1 = RtJust(Some(42))
+  let nb2 = RtJust(None)
+  let nb3 = RtNothing
+  let s1 = case nb1 {
+    RtJust(Some(v)) -> v
+    RtJust(None) -> 0
+    RtNothing -> -1
+  }
+  let s2 = case nb2 {
+    RtJust(Some(v)) -> v
+    RtJust(None) -> 0
+    RtNothing -> -1
+  }
+  let s3 = case nb3 {
+    RtJust(Some(v)) -> v
+    RtJust(None) -> 0
+    RtNothing -> -1
+  }
+  assert_eq(s1 + s2 + s3, 41)
+
+  let wb1 = RtOther(str.to_string("wild"))
+  let moved_wb1 = case wb1 {
+    RtSpecial(_) -> RtSpecial(0)
+    _ -> wb1
+  }
+  case &moved_wb1 {
+    RtOther(s) -> assert_eq(str.as_view(s), "wild")
+    RtSpecial(_) -> assert(False, "expected RtOther")
+  }
+
+  let wb_drop = RtOther(str.to_string("drop_me"))
+  let drop_res = case wb_drop {
+    RtSpecial(n) -> n
+    _ -> 42
+  }
+  assert_eq(drop_res, 42)
+
+  let cond_false = False
+  let wb_cond_keep = RtOther(str.to_string("cond_keep"))
+  case wb_cond_keep {
+    RtSpecial(_) -> {}
+    _ -> {
+      if cond_false {
+        let _moved = wb_cond_keep
+      }
+    }
+  }
+
+  let cond_true = True
+  let wb_cond_move = RtOther(str.to_string("cond_move"))
+  case wb_cond_move {
+    RtSpecial(_) -> {}
+    _ -> {
+      if cond_true {
+        let moved = wb_cond_move
+        case &moved {
+          RtOther(s) -> assert_eq(str.as_view(s), "cond_move")
+          RtSpecial(_) -> assert(False, "expected RtOther")
+        }
+      }
+    }
+  }
+
+  let mut cur = RtOther(str.to_string("loop0"))
+  let mut iter = 0
+  let mut total = 0
+  while iter < 2 {
+    cur = case cur {
+      RtSpecial(v) -> {
+        total += v
+        RtOther(str.to_string("next"))
+      }
+      _ -> {
+        let moved = cur
+        let _ = moved
+        RtSpecial(5)
+      }
+    }
+    iter += 1
+  }
+  assert_eq(total, 5)
+  case &cur {
+    RtOther(s) -> assert_eq(str.as_view(s), "next")
+    RtSpecial(_) -> assert(False, "expected RtOther after second iteration")
+  }
+
+  let eq_a = str.to_string("cmp")
+  let eq_b = str.to_string("cmp")
+  let eq_c = str.to_string("diff")
+  assert(&eq_a == eq_b)
+  assert(eq_a == &eq_b)
+  assert(&eq_a != eq_c)
+
+  let never_branch: Int = if False {
+    while True { }
+  } else {
+    77
+  }
+  assert_eq(never_branch, 77)
+}

@@ -8,6 +8,7 @@ pub fn emit_case(
   prog: &mono.MonoProgram,
   scrutinee: &borrowcheck.CheckedExpr,
   scrutinee_mode: ast.ParamMode,
+  scrutinee_moves_var: Option(types.VarId),
   arms: &Vec(borrowcheck.CheckedCaseArm),
   res_ty: &types.Type,
   drop_flags: &Map(Int, Nil),
@@ -113,6 +114,17 @@ pub fn emit_case(
       str.push(mut buf, "else if ({cond}) {{\n")
     }
 
+    if arms[idx].restore_scrutinee {
+      case scrutinee_moves_var {
+        Some(vid) -> {
+          if map.has(drop_flags, &vid.id) {
+            indent(mut buf, depth + 1)
+            str.push(mut buf, "v_{vid.id}__moved = false;\n")
+          }
+        }
+        None -> {}
+      }
+    }
     emit_pattern_binds(
       prog,
       &arms[idx].pattern,
@@ -128,6 +140,17 @@ pub fn emit_case(
       indent(mut buf, depth + 1)
       str.push(mut buf, "{res} = {body_val};\n")
       emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+      if arms[idx].mark_scrutinee_moved_on_exit {
+        case scrutinee_moves_var {
+          Some(vid) -> {
+            if map.has(drop_flags, &vid.id) {
+              indent(mut buf, depth + 1)
+              str.push(mut buf, "v_{vid.id}__moved = true;\n")
+            }
+          }
+          None -> {}
+        }
+      }
     }
 
     intersect_len_vars(mut joined, &g.proven_len_vars)
@@ -199,6 +222,18 @@ fn pattern_cond(
       let bs = if v { "true" } else { "false" }
       "({lhs} == {bs})"
     }
+    borrowcheck.CpkString(s, _) -> {
+      let lit = c_string_literal(s)
+      let n = str.len(s)
+      let sv = "((ElStrView){{ .data = {lit}, .len = (int64_t){n} }})"
+      if pat.ty == types.TyString {
+        let ptr_expr = if is_ptr { "{val_expr}" } else { "&({val_expr})" }
+        "el_str_view_eq(el_str_as_view({ptr_expr}), {sv})"
+      } else {
+        let sv_expr = if is_ptr { "(*({val_expr}))" } else { "({val_expr})" }
+        "el_str_view_eq({sv_expr}, {sv})"
+      }
+    }
     borrowcheck.CpkOr(alts) -> {
       let mut parts: Vec(String) = vec.with_capacity(vec.len(alts))
       for alt in alts {
@@ -240,7 +275,7 @@ fn pattern_cond(
 
 fn pattern_needs_binds(prog: &mono.MonoProgram, pat: &borrowcheck.CheckedPattern) -> Bool {
   case &pat.kind {
-    borrowcheck.CpkWildcard(drop_temp_id) -> {
+    borrowcheck.CpkWildcard(drop_temp_id) | borrowcheck.CpkString(_, drop_temp_id) -> {
       option.is_some(&drop_temp_id) && !types.is_copy(&prog.env, &pat.ty)
     }
     borrowcheck.CpkVar(_, _, _) -> True
@@ -317,7 +352,7 @@ fn emit_pattern_binds_inner(
   assign_only: Bool,
 ) -> Nil {
   case &pat.kind {
-    borrowcheck.CpkWildcard(drop_temp_id) -> {
+    borrowcheck.CpkWildcard(drop_temp_id) | borrowcheck.CpkString(_, drop_temp_id) -> {
       case drop_temp_id {
         Some(tid) -> {
           if !types.is_copy(&prog.env, &pat.ty) {

@@ -84,6 +84,79 @@ pub type Token {
   Token(kind: TokenKind, span: span.Span, newline_before: Bool)
 }
 
+pub fn token_kind_display(kind: &TokenKind) -> String {
+  case kind {
+    TkPub -> "`pub`"
+    TkFn -> "`fn`"
+    TkType -> "`type`"
+    TkConst -> "`const`"
+    TkImport -> "`import`"
+    TkLet -> "`let`"
+    TkMut -> "`mut`"
+    TkCase -> "`case`"
+    TkIf -> "`if`"
+    TkElse -> "`else`"
+    TkWhile -> "`while`"
+    TkFor -> "`for`"
+    TkIn -> "`in`"
+    TkDefer -> "`defer`"
+    TkBreak -> "`break`"
+    TkContinue -> "`continue`"
+    TkReturn -> "`return`"
+    TkSpawn -> "`spawn`"
+    TkTrue -> "`True`"
+    TkFalse -> "`False`"
+    TkNil -> "`Nil`"
+    TkIdent(name) -> "identifier `{name}`"
+    TkUpperIdent(name) -> "type or constructor `{name}`"
+    TkCharLit(_) -> "character literal"
+    TkIntLit(_, _) -> "integer literal"
+    TkFloatLit(_, _) -> "float literal"
+    TkStringLit(s) -> "string literal \"{s}\""
+    TkStringInterp(_) -> "interpolated string"
+    TkLParen -> "`(`"
+    TkRParen -> "`)`"
+    TkLBrace -> "`{{`"
+    TkRBrace -> "`}}`"
+    TkLBracket -> "`[`"
+    TkRBracket -> "`]`"
+    TkComma -> "`,`"
+    TkColon -> "`:`"
+    TkSemicolon -> "`;`"
+    TkDot -> "`.`"
+    TkDotDot -> "`..`"
+    TkDotDotLt -> "`..<`"
+    TkDotDotEq -> "`..=`"
+    TkArrow -> "`->`"
+    TkPipe -> "`|>`"
+    TkConcat -> "`<>`"
+    TkEqEq -> "`==`"
+    TkNotEq -> "`!=`"
+    TkLtEq -> "`<=`"
+    TkGtEq -> "`>=`"
+    TkLt -> "`<`"
+    TkGt -> "`>`"
+    TkAndAnd -> "`&&`"
+    TkOrOr -> "`||`"
+    TkPlus -> "`+`"
+    TkMinus -> "`-`"
+    TkStar -> "`*`"
+    TkSlash -> "`/`"
+    TkPercent -> "`%`"
+    TkBang -> "`!`"
+    TkQuestion -> "`?`"
+    TkAmp -> "`&`"
+    TkBar -> "`|`"
+    TkEq -> "`=`"
+    TkPlusEq -> "`+=`"
+    TkMinusEq -> "`-=`"
+    TkStarEq -> "`*=`"
+    TkSlashEq -> "`/=`"
+    TkPercentEq -> "`%=`"
+    TkEof -> "end of file"
+  }
+}
+
 type LexCursor {
   LexCursor(pos: Int, newline_before: Bool)
 }
@@ -296,9 +369,12 @@ fn scan_interp_expr(
   }
   if depth > 0 {
     return Err(
-      span.diag_new(
-        "unterminated interpolation `{{...}}` in string literal",
-        span.Span(open_pos, cur.pos),
+      span.diag_with_help(
+        span.diag_new(
+          "unterminated interpolation `{{...}}` in string literal",
+          span.Span(open_pos, cur.pos),
+        ),
+        "if you meant a literal `{{` in a string, escape it as `{{{{` or `\\{{`",
       ),
     )
   }
@@ -478,9 +554,12 @@ pub fn lex(source: StrView) -> Result(Vec(Token), span.Diagnostic) {
             newline_before = cur.newline_before
             if str.is_empty(str.trim(&raw)) {
               return Err(
-                span.diag_new(
-                  "empty interpolation `{{}}` in string literal",
-                  span.Span(open_pos, i),
+                span.diag_with_help(
+                  span.diag_new(
+                    "empty interpolation `{{}}` in string literal",
+                    span.Span(open_pos, i),
+                  ),
+                  "if you meant a literal `{{` in a string, escape it as `{{{{` or `\\{{`",
                 ),
               )
             }
@@ -658,12 +737,38 @@ pub fn lex(source: StrView) -> Result(Vec(Token), span.Diagnostic) {
         }
       }
 
-      let is_float = radix == 10 && i + 1 < len && source[i] == '.' && char.is_digit(source[i + 1])
-      if is_float {
+      let has_frac = radix == 10 && i + 1 < len && source[i] == '.' && char.is_digit(source[i + 1])
+      if has_frac {
         i += 1
         while i < len && (char.is_digit(source[i]) || source[i] == '_') {
           i += 1
         }
+      }
+      let mut has_exp = False
+      if radix == 10 && i < len && (source[i] == 'e' || source[i] == 'E') {
+        i += 1
+        if i < len && (source[i] == '+' || source[i] == '-') {
+          i += 1
+        }
+        let mut saw_exp_digit = False
+        while i < len && (char.is_digit(source[i]) || source[i] == '_') {
+          if char.is_digit(source[i]) {
+            saw_exp_digit = True
+          }
+          i += 1
+        }
+        if !saw_exp_digit {
+          return Err(
+            span.diag_new(
+              "expected exponent digits in float literal",
+              span.Span(start, i),
+            ),
+          )
+        }
+        has_exp = True
+      }
+      let is_float = has_frac || has_exp
+      if is_float {
         let raw = strip_underscores(str.view(source, start, i))
         let suffix = if i < len && is_ident_start(source[i]) {
           let suf_start = i
@@ -913,6 +1018,37 @@ test "lexer tokens operators numbers chars strings and interp" {
   assert(result.is_err(&lex("'é'")))
   assert(result.is_err(&lex("123u99")))
   assert(result.is_err(&lex("99999999999999999999999999999")))
+
+  assert_eq(token_kind_display(&TkSemicolon), "`;`")
+  assert_eq(token_kind_display(&TkPlus), "`+`")
+  assert_eq(token_kind_display(&TkEof), "end of file")
+  assert_eq(token_kind_display(&TkFn), "`fn`")
+  assert_eq(token_kind_display(&TkIntLit(42u64, None)), "integer literal")
+  assert_eq(token_kind_display(&TkStringLit("hi")), "string literal \"hi\"")
+
+  let sci_toks = case lex("1e15 1.5e-3 1e-9f32 1_000e+2") {
+    Ok(t) -> t
+    Err(d) -> {
+      assert(False, "failed to lex scientific floats: {d.message}")
+      vec.new()
+    }
+  }
+  let mut float_vals: Vec(Float) = vec.new()
+  for t in &sci_toks {
+    case &t.kind {
+      TkFloatLit(v, _) -> vec.push(mut float_vals, clone(v))
+      _ -> {}
+    }
+  }
+  assert_eq(vec.len(&float_vals), 4)
+  assert(float_vals[0] > 999999999999999.0 && float_vals[0] < 1000000000000001.0)
+  assert(float_vals[1] > 0.0014 && float_vals[1] < 0.0016)
+  assert(float_vals[2] > 0.0 && float_vals[2] < 0.000001)
+  assert_eq(float_vals[3], 100000.0)
+
+  assert(result.is_err(&lex("1e")))
+  assert(result.is_err(&lex("1e+")))
+  assert(result.is_err(&lex("1.5e-")))
 }
 
 test "lexer handles all examples and compiler sources" {

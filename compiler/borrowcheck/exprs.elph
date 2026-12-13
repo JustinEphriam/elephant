@@ -994,9 +994,14 @@ fn check_case_arm_inner(
   env: &types.TypeEnv,
   arm: &types.TypedCaseArm,
   scrutinee_borrowed: Bool,
+  allow_wildcard_scrutinee: Bool,
   arm_depth: Int,
 ) -> Result(CaseArmResult, span.Diagnostic) {
-  let cpat = bind_pattern(mut bc, env, &arm.pattern, scrutinee_borrowed)?
+  let cpat = if allow_wildcard_scrutinee {
+    CheckedPattern(CpkWildcard(None), clone(&arm.pattern.ty), arm.pattern.span)
+  } else {
+    bind_pattern(mut bc, env, &arm.pattern, scrutinee_borrowed)?
+  }
   let cbody = check_expr_move(mut bc, env, &arm.body)?
   let diverged = expr_diverges(&cbody)
   if !diverged {
@@ -1054,19 +1059,77 @@ fn check_case(
     push_scope(mut bc)
     bc.current_depth += 1
     let arm_depth = bc.current_depth
-    let res = check_case_arm_inner(mut bc, env, arm, is_borrowed, arm_depth)
+    let is_wild_move_arm = if !is_borrowed && option.is_some(&scrutinee_moves_var) {
+      case &arm.pattern.kind {
+        types.TpkWildcard -> True
+        _ -> False
+      }
+    } else {
+      False
+    }
+    let pre_assign_seq = if is_wild_move_arm {
+      case scrutinee_moves_var {
+        Some(vid) -> {
+          if map.has(&bc.vars, &vid.id) {
+            let seq = bc.vars[vid.id].assign_seq
+            bc.vars[vid.id].state = OsOwned
+            bc.vars[vid.id].unreassigned_path = None
+            seq
+          } else {
+            0
+          }
+        }
+        None -> 0
+      }
+    } else {
+      0
+    }
+    let res = check_case_arm_inner(mut bc, env, arm, is_borrowed, is_wild_move_arm, arm_depth)
     bc.current_depth -= 1
     case res {
       Ok(CaseArmResult(cpat, cbody, diverged)) -> {
-        let end_drops = if diverged {
+        let mut end_drops = if diverged {
           discard_diverged_scope(mut bc)
           vec.new()
         } else {
           pop_scope_drops(mut bc)
         }
+        let mut restore_scrutinee = False
+        let mut mark_moved_exit = False
+        if is_wild_move_arm {
+          case scrutinee_moves_var {
+            Some(vid) -> {
+              if map.has(&bc.vars, &vid.id) {
+                restore_scrutinee = True
+                let was_reassigned = bc.vars[vid.id].assign_seq != pre_assign_seq
+                if !was_reassigned {
+                  if !diverged {
+                    let st_snap = clone(&bc.vars[vid.id].state)
+                    case &st_snap {
+                      OsOwned -> {
+                        vec.push(mut end_drops, DropTarget(vid, clone(&scrutinee.ty), DkVar))
+                      }
+                      OsMaybeMoved(_) -> {
+                        map.set(mut bc.drop_flag_vars, vid.id, Nil)
+                        vec.push(mut end_drops, DropTarget(vid, clone(&scrutinee.ty), DkVar))
+                      }
+                      _ -> {}
+                    }
+                    mark_moved_exit = True
+                  }
+                  bc.vars[vid.id].state = OsMoved(scrutinee.span)
+                }
+              }
+            }
+            None -> {}
+          }
+        }
         let post_map = if diverged { None } else { Some(clone(&bc.vars)) }
         vec.push(mut post_states, BranchPostState(post_map, "this `case` arm", arm.span))
-        vec.push(mut arm_results, CheckedCaseArm(cpat, cbody, end_drops, arm.span))
+        vec.push(
+          mut arm_results,
+          CheckedCaseArm(cpat, cbody, end_drops, restore_scrutinee, mark_moved_exit, arm.span),
+        )
       }
       Err(e) -> {
         discard_diverged_scope(mut bc)

@@ -29,23 +29,20 @@
 
 ## 3. Elephant Idioms & Gotchas Learned
 - **Per-file imports**: Odin-style directory packages share one flat top-level namespace across files, but `import` declarations are per-file.
-- **No `case` on strings**: Pattern matching has no string literal patterns; use `if str.eq(...) else if ...`.
 - **String concat is `<>`**, not `++`.
 - **Cannot return `StrView`** from functions; return `String` or `Option(String)`.
-- **Local borrows & `==`**: Read-only scoped local `&` aliases (`let v = &place`) freeze their source until block end; `let v = mut x` and `&a == b` remain invalid (`case mut x` binds disjoint `mut` payload borrows in place).
+- **Local borrows & `mut`**: Read-only scoped local `&` aliases (`let v = &place`) freeze their source until block end; `let v = mut x` remains invalid (`case mut x` binds disjoint `mut` payload borrows in place).
 - **No partial field moves out of records**: Never move a Move field (`x.field`) out of a binding; destructure (`let Foo(a, b) = x`) or `clone(&x.field)`.
 - **No moving a scrutinee while borrowed by `case &x`**: Call `clone(&x)` inside the arm or match by value.
-- **No moving scrutinee variable in wildcard `_ ->` arms**: Match remaining leaf variants individually when transforming by value.
 - **Avoid conditional partial-move ambiguity**: Extract `Option(String)` via `case &expr.kind { ... }` before returning rather than destructuring `expr` under an `if cond` branch whose fallback arm leaves `expr` moved.
 - **`Box(T)` behavior**: `&Box(T)` auto-coerces to `&T` for concrete parameters (`f(x: &T)`), while unconstrained generic parameters (`clone(&b)`) preserve `Box(T)` so `clone(&b)` returns `Box(T)` directly; `b.field` / `b.field = val` / `&b.field` / `mut b.field` auto-deref through `Box(T)` (including nested `Box(Box(T))`).
 - **No `Option<&T>` or slice references**: Pass `&Option(T)` and `(items: &Vec(T), start_idx: Int, ...)`.
 - **Closure kinds**: Non-escaping borrowed closures use `fn(...)`; escaping heap closures use `Fn(...)`. Calling an `Fn` variable requires `let mut f` since calling borrows it as `mut`.
 - **Syntax details**: Statements are newline-delimited (no `;`), `thread.scope { ... }` takes no parentheses, and literal `{`/`}` inside string literals must be escaped as `{{`/`}}`.
 - **Moving out of `mut` / `Vec`**: Use `mem.replace(mut place, dummy)` and `option.take(mut vec[i])`.
-- **Exhaustiveness on nested `Option`**: After matching `Variant(Some(v))`, use `Variant(_)` instead of `Variant(None)`.
 - **Memoize recursive ADT type walks**: Mutually recursive ADTs (`CheckedExpr`/`CheckedBlock`/`CheckedStmt`/`DropTarget`) must memoize visited types across calls rather than removing from `visiting` on exit, or traversal becomes exponential.
 - **No `Option(StrView)` & `path.stem`/`path.basename` return `StrView`**: Use `""` sentinel `StrView` (or `Option(String)`), and convert `path.stem`/`path.basename` via `str.to_string(...)` when an owned `String` is needed.
-- **Float literals in C codegen**: `float.to_string` uses `%g` (6 sig digits); codegen uses full 16/15-digit `float.format` + scientific scaling so `nbody.elph` matches IEEE-754 double precision. Also remember the Elephant lexer rejects `1e15`/`e308` float suffixes without workarounds — use decimal literals (`1000000000000000.0`) and `v - v != 0.0` for `Inf`.
+- **Float formatting**: `float.to_string` uses `%g` (6 sig digits); codegen uses full 16/15-digit `float.format` + scientific scaling so `nbody.elph` matches IEEE-754 double precision. Use `v - v != 0.0` for `Inf`.
 
 ## 4. Post-Bootstrap Ergonomics Completed
 - **`Box(T)` auto-deref on field access** (`b.field`, `b.field = val`, `&b.field`, `mut b.field`)

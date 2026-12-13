@@ -413,6 +413,131 @@ test "cli negative compile diagnostics" {
   assert(diag_res.status != 0, "expected if-without-else mismatch error")
   assert(str.contains(&diag_res.stderr, "let _ ="), "expected `let _ =` help in:\n{diag_res.stderr}")
   assert(!str.contains(&diag_res.stderr, ";"), "unexpected `;` in:\n{diag_res.stderr}")
+
+  cli_assert_check_err(
+    &base,
+    "plus_plus",
+    "fn main() -> Nil {{\n  let mut x = 0\n  x++\n}}\n",
+    "`++`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "semicolon",
+    "fn main() -> Nil {{\n  let x = 1;\n}}\n",
+    "`;`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "thread_scope_parens",
+    "fn main() -> Nil {{\n  let _ = thread.scope(fn() {{ 1 }})\n}}\n",
+    "thread.scope {{",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "interp_brace",
+    "fn main() -> Nil {{\n  let _ = \"hi {{1 2}}\"\n}}\n",
+    "{{{{",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "non_exh_str",
+    "fn main() -> Nil {{\n  let s = \"a\"\n  let _ = case s {{\n    \"a\" -> 1\n  }}\n}}\n",
+    "non-exhaustive",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "non_exh_nested",
+    "type Boxed {{\n  Boxed(v: Option(Int))\n  Empty\n}}\nfn main() -> Nil {{\n  let b = Boxed(None)\n  let _ = case b {{\n    Boxed(Some(n)) -> n\n    Empty -> 0\n  }}\n}}\n",
+    "non-exhaustive",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "while_true_break_never",
+    "fn bad() -> Never {{\n  while True {{ break }}\n}}\nfn main() -> Nil {{ Nil }}\n",
+    "expected `Never`",
+  )
+}
+
+test "cli std import resolution and cross-package demangling" {
+  let base = cli_repo_base()
+  let elph = path.join(&base, "elephant")
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_std_pkg_test_{pid}")
+  let std_demo_dir = path.join(&work_dir, "std/demo")
+  let app_dir = path.join(&work_dir, "app")
+  let bad_app_dir = path.join(&work_dir, "bad_app")
+  let bad_sub_dir = path.join(&bad_app_dir, "sub")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+
+  assert(result.is_ok(&fs.mkdir_all(&std_demo_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&app_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&bad_sub_dir)))
+
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&std_demo_dir, "demo.elph"),
+        "pub fn greet() -> String {{ \"std-ok\" }}\n",
+      ),
+    ),
+  )
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&app_dir, "main.elph"),
+        "import \"std:demo\"\npub fn main() -> Nil {{ io.println(&demo.greet()) }}\n",
+      ),
+    ),
+  )
+
+  let mut std_args: Vec(String) = vec.new()
+  vec.push(mut std_args, "ELEPHANT_ROOT={work_dir}")
+  vec.push(mut std_args, clone(&elph))
+  vec.push(mut std_args, str.to_string("run"))
+  vec.push(mut std_args, clone(&app_dir))
+  let std_res = case os.exec_capture("env", vec.as_slice(&std_args)) {
+    Ok(out) -> out
+    Err(e) -> {
+      assert(False, "env elephant failed: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(std_res.status == 0, "std:demo failed: {std_res.stderr}")
+  assert(str.contains(&std_res.stdout, "std-ok"))
+
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&bad_sub_dir, "sub.elph"),
+        "pub type Item {{ Item(x: Int) }}\npub fn make() -> Item {{ Item(1) }}\n",
+      ),
+    ),
+  )
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &path.join(&bad_app_dir, "main.elph"),
+        "import \"sub\"\npub fn main() -> Int {{ sub.make() }}\n",
+      ),
+    ),
+  )
+
+  let mut bad_args: Vec(String) = vec.new()
+  vec.push(mut bad_args, str.to_string("check"))
+  vec.push(mut bad_args, clone(&bad_app_dir))
+  let bad_res = cli_exec_elephant(&base, &bad_args)
+  assert(bad_res.status != 0, "expected cross-package type error")
+  assert(str.contains(&bad_res.stderr, "sub.Item"), "expected demangled `sub.Item` in:\n{bad_res.stderr}")
+  assert(!str.contains(&bad_res.stderr, "P1_Item"), "unexpected mangled `P1_Item` in:\n{bad_res.stderr}")
 }
 
 test "cli sharded build populates and reuses object cache" {

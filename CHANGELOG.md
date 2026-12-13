@@ -34,6 +34,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 - `Never` usable in type annotations (`fn fail() -> Never`, `Result(Int, Never)`), with `os.exit(code: Int) -> Never`, invariant container/fn-type checks, and `Never` divergence propagation.
 - Fixed misleading type-mismatch diagnostics (removed `;` suggestion on `Nil` mismatch; updated `String` vs numeric/bool help to `int.to_string` and `"{{...}}"`).
 - Better diagnostics: move/borrow note chains, fix suggestions, inferred types in "cannot infer", typo suggestions, loop-move notes naming the skipping path.
+- Front-end ergonomics & correctness: scientific float literals (`1e15`, `1.5e-3`, `1e-9f32`, `1_000e+2`); string literal & `const String` patterns in `case`; Maranget pattern-matrix exhaustiveness across nested multi-variant patterns; owned `case` wildcard `_ ->` scrutinee move/drop/reassignment tracking; optional `&` on `==`/`!=` operands (`&a == b`); break-free `while True` divergence (`Never`); `import "std:<pkg>"` resolution (`$ELEPHANT_ROOT/std`, `<exe_dir>/std`, `./std`); human-readable parser token names and targeted hints (`;`, `++`, `thread.scope(...)`, interpolation `{`/`}`); demangled `sub.Type` / `sub.fn` names in cross-package diagnostics.
 - SPEC §10: patterns for keeping references out of structs.
 
 ## Runtime & Standard Library
