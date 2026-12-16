@@ -1,0 +1,471 @@
+import "std:fs"
+import "std:os"
+import "std:path"
+import "../pkg"
+import "../typecheck"
+import "../borrowcheck"
+import "../mono"
+import "../codegen_c"
+import "../ir"
+
+fn resolve_example_path(rel: StrView) -> String {
+  if fs.is_file(rel) {
+    return str.to_string(rel)
+  }
+  let up1 = path.join("..", rel)
+  if fs.is_file(&up1) {
+    return up1
+  }
+  let up2 = path.join("../..", rel)
+  if fs.is_file(&up2) {
+    return up2
+  }
+  case pkg.resolve_std_dir() {
+    Some(sd) -> path.join(&path.dirname(&sd), rel)
+    None -> str.to_string(rel)
+  }
+}
+
+fn compile_and_run_diff_path(
+  tag: StrView,
+  elph_path: StrView,
+  checked: Bool,
+  expected_status: Int,
+  required_substr: StrView,
+) -> Nil {
+  let loaded = case pkg.load_package_from_path(elph_path) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "{tag}: load_package failed: {e}")
+      return Nil
+    }
+  }
+  let tm = case typecheck.typecheck_module(&loaded.module) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "{tag}: typecheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "{tag}: borrowcheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "{tag}: mono failed: {d.message}")
+      return Nil
+    }
+  }
+
+  let mode = if checked { codegen_c.BmChecked } else { codegen_c.BmRelease }
+  let c_src = codegen_c.generate_c_with_options(&mp, &loaded.units, mode)
+  let ir_mod = case ir.lower_program(&mp, checked) {
+    Ok(m) -> m
+    Err(e) -> {
+      assert(False, "{tag}: lower_program failed: {e}")
+      return Nil
+    }
+  }
+  case ir.verify_module(&ir_mod) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "{tag}: verify_module failed: {e}")
+  }
+  let asm_src = emit_module(&ir_mod)
+  let rt_a = case ir.ensure_runtime_archive(False) {
+    Ok(p) -> p
+    Err(e) -> {
+      assert(False, "{tag}: ensure_runtime_archive failed: {e}")
+      return Nil
+    }
+  }
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_x64_diff_{tag}_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  case fs.mkdir_all(&work_dir) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "{tag}: mkdir_all failed: {e}")
+  }
+
+  let c_path = path.join(&work_dir, "c_prog.c")
+  let c_bin = path.join(&work_dir, "c_prog")
+  case fs.write_file(&c_path, &c_src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "{tag}: write c failed: {e}")
+  }
+  let mut cc_args: Vec(String) = vec.new()
+  vec.push(mut cc_args, "-std=c11")
+  vec.push(mut cc_args, "-O0")
+  vec.push(mut cc_args, "-pthread")
+  vec.push(mut cc_args, c_path)
+  vec.push(mut cc_args, "-o")
+  vec.push(mut cc_args, clone(&c_bin))
+  vec.push(mut cc_args, "-lm")
+  case os.exec("cc", vec.as_slice(&cc_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "{tag}: cc failed: {e}")
+  }
+
+  let s_path = path.join(&work_dir, "n_prog.s")
+  let o_path = path.join(&work_dir, "n_prog.o")
+  let n_bin = path.join(&work_dir, "n_prog")
+  case fs.write_file(&s_path, &asm_src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "{tag}: write asm failed: {e}")
+  }
+  let mut as_args: Vec(String) = vec.new()
+  vec.push(mut as_args, "--64")
+  vec.push(mut as_args, s_path)
+  vec.push(mut as_args, "-o")
+  vec.push(mut as_args, clone(&o_path))
+  case os.exec("as", vec.as_slice(&as_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "{tag}: as failed: {e}")
+  }
+
+  let mut lnk_args: Vec(String) = vec.new()
+  vec.push(mut lnk_args, "-pthread")
+  vec.push(mut lnk_args, o_path)
+  vec.push(mut lnk_args, rt_a)
+  vec.push(mut lnk_args, "-o")
+  vec.push(mut lnk_args, clone(&n_bin))
+  vec.push(mut lnk_args, "-lm")
+  case os.exec("cc", vec.as_slice(&lnk_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "{tag}: native link failed: {e}")
+  }
+
+  let empty: Vec(String) = vec.new()
+  let c_out = case os.exec_capture(&c_bin, vec.as_slice(&empty)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "{tag}: run c_bin failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  let n_out = case os.exec_capture(&n_bin, vec.as_slice(&empty)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "{tag}: run n_bin failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(c_out.status, expected_status)
+  assert_eq(n_out.status, expected_status)
+  assert_eq(&n_out.stdout, &c_out.stdout)
+  if expected_status == 0 {
+    assert_eq(&n_out.stderr, &c_out.stderr)
+  } else {
+    assert(
+      str.contains(&n_out.stderr, required_substr),
+      "{tag}: native stderr missing `{required_substr}`: {n_out.stderr}",
+    )
+  }
+  if !str.is_empty(required_substr) && expected_status == 0 {
+    assert(
+      str.contains(&n_out.stdout, required_substr),
+      "{tag}: native stdout missing `{required_substr}`: {n_out.stdout}",
+    )
+  }
+}
+
+fn compile_and_run_diff_src(
+  tag: StrView,
+  src: StrView,
+  checked: Bool,
+  expected_status: Int,
+  required_substr: StrView,
+) -> Nil {
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let src_path = path.join(&td, "elph_x64_src_{tag}_{pid}.elph")
+  defer {
+    let _ = fs.remove(&src_path)
+  }
+  case fs.write_file(&src_path, src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "{tag}: write src failed: {e}")
+  }
+  compile_and_run_diff_path(tag, &src_path, checked, expected_status, required_substr)
+}
+
+test "codegen x64 hello example differential" {
+  let hp = resolve_example_path("examples/hello.elph")
+  compile_and_run_diff_path("hello", &hp, True, 0, "Hello, Elephant!")
+}
+
+test "codegen x64 integer arithmetic widths bitwise casts and panics" {
+  let src = "import \"std:io\"
+pub fn main() -> Nil {{
+  let a: I8 = -10i8
+  let b: I8 = 3i8
+  let c: I16 = -300i16
+  let d: I32 = 100000i32
+  let e: U8 = 200u8
+  let f: U16 = 50000u16
+  let g: U32 = 3000000000u32
+  let h: U64 = 10000000000000000000u64
+  io.println_int(int(a + b) + int(a - b) + int(a * b) + int(a / b) + int(a % b))
+  io.println_int(int(c / 7i16) + int(d % 97i32))
+  io.println_int(int(e + 10u8) + int(f - 1000u16) + int(g / 3u32))
+  let h2 = bit.xor(bit.shr(h, 3), bit.shl(1u64, 62))
+  io.println(u64.to_string(h2))
+  io.println_int(bit.and(0xff, 0x3c) + bit.or(0x0a, 0x05) + bit.not(0))
+  let neg_min: I8 = -128i8
+  io.println_int(int(neg_min / 2i8))
+}}
+"
+  compile_and_run_diff_src("ints", src, True, 0, "1000049210")
+
+  let ovf_src = "fn main() -> Nil {{
+  let mut x: I8 = 120i8
+  x = x + 20i8
+}}
+"
+  compile_and_run_diff_src("ovf_panic", ovf_src, True, 1, "elephant panic")
+
+  let div0_src = "fn main() -> Nil {{
+  let mut y = 0
+  let _ = 10 / y
+}}
+"
+  compile_and_run_diff_src("div0_panic", div0_src, True, 1, "elephant panic")
+}
+
+test "codegen x64 floats f64 f32 comparisons nan and int conversions" {
+  let src = "import \"std:io\"
+pub fn main() -> Nil {{
+  let x = 3.5
+  let y = -1.25
+  io.println(float.to_string(x + y))
+  io.println(float.to_string(x * y / 2.0))
+  io.println(float.to_string(-y))
+  let f1: F32 = f32(2.5)
+  let f2: F32 = f32(-0.5)
+  io.println(float.to_string(f64(f1 + f2) + f64(f1 * f2)))
+  assert(x > y && y < x && x >= 3.5 && y <= -1.25)
+  assert(f1 > f2 && f2 < f1)
+  let nan = 0.0 / 0.0
+  assert(!(nan == nan))
+  assert(nan != nan)
+  assert(!(nan < 0.0) && !(nan > 0.0))
+  let u_big: U64 = 10000000000000000000u64
+  let flt_big = f64(u_big)
+  assert(flt_big > 9.0e18)
+  let back_u: U64 = u64(flt_big)
+  assert(back_u > 9000000000000000000u64)
+  io.println(\"flt_ok\")
+}}
+"
+  compile_and_run_diff_src("floats", src, True, 0, "flt_ok")
+}
+
+test "codegen x64 control flow loops and early return drops" {
+  let src = "import \"std:io\"
+fn early(n: Int) -> String {{
+  let s = \"keep_\" <> int.to_string(n)
+  let tmp = \"drop_\" <> int.to_string(n)
+  if n > 0 {{
+    return s
+  }}
+  tmp
+}}
+
+pub fn main() -> Nil {{
+  let mut acc = 0
+  for i in 0..<10 {{
+    if i == 2 {{
+      continue
+    }}
+    if i == 7 {{
+      break
+    }}
+    acc += i
+  }}
+  let mut inc = 0
+  for j in 1..=5 {{
+    inc += j
+  }}
+  let mut w = 4
+  let mut wsum = 0
+  while w > 0 {{
+    wsum += w
+    w -= 1
+  }}
+  let ok_sc = (acc == 19) && (inc == 15) && (wsum == 10)
+  let cond_s = if ok_sc {{ early(42) }} else {{ early(0) }}
+  io.println(\"{{acc}}:{{inc}}:{{wsum}}:{{cond_s}}\")
+}}
+"
+  compile_and_run_diff_src("ctrl", src, True, 0, "19:15:10:keep_42")
+}
+
+test "codegen x64 recursion and sysv amd64 abi stress" {
+  let src = "import \"std:io\"
+type PairF {{
+  PairF(a: Float, b: Float)
+}}
+
+type Mixed16 {{
+  Mixed16(i: I32, x: F32, y: F32)
+}}
+
+type Big4 {{
+  Big4(a: Int, b: Int, c: Int, d: Int)
+}}
+
+fn fib(n: Int) -> Int {{
+  if n <= 1 {{ n }} else {{ fib(n - 1) + fib(n - 2) }}
+}}
+
+fn many_gp(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {{
+  a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}}
+
+fn many_fp(
+  a: Float,
+  b: Float,
+  c: Float,
+  d: Float,
+  e: Float,
+  f: Float,
+  g: Float,
+  h: Float,
+  i: Float,
+  j: Float,
+) -> Float {{
+  a + b + c + d + e + f + g + h + i * 2.0 + j * 3.0
+}}
+
+fn make_pair_f(x: Float, y: Float) -> PairF {{
+  PairF(x + 1.0, y + 2.0)
+}}
+
+fn sum_pair_f(p: PairF) -> Float {{
+  p.a + p.b
+}}
+
+fn make_mixed(i: I32, x: F32, y: F32) -> Mixed16 {{
+  Mixed16(i + 1i32, x, y)
+}}
+
+fn sum_mixed(m: Mixed16) -> Float {{
+  f64(m.i) + f64(m.x) + f64(m.y)
+}}
+
+fn make_big(x: Int) -> Big4 {{
+  Big4(x, x + 1, x + 2, x + 3)
+}}
+
+fn take_big(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, big: Big4, tail: Int) -> Int {{
+  a + b + c + d + e + f + big.a + big.b + big.c + big.d + tail
+}}
+
+pub fn main() -> Nil {{
+  io.println_int(fib(10))
+  io.println_int(many_gp(1, 2, 3, 4, 5, 6, 7, 8))
+  io.println(float.to_string(many_fp(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0)))
+  let pf = make_pair_f(3.0, 4.0)
+  io.println(float.to_string(sum_pair_f(pf)))
+  let mx = make_mixed(10i32, f32(2.5), f32(1.5))
+  io.println(float.to_string(sum_mixed(mx)))
+  let bg = make_big(10)
+  io.println_int(take_big(1, 2, 3, 4, 5, 6, bg, 100))
+}}
+"
+  compile_and_run_diff_src("abi", src, True, 0, "167")
+}
+
+test "codegen x64 adts enums tagged unions and nested case" {
+  let src = "import \"std:io\"
+type Color {{
+  Red
+  Green
+  Blue
+}}
+
+type Expr {{
+  Num(n: Int)
+  Tag(name: String, val: Option(Int))
+  Pair(a: Box(Expr), b: Box(Expr))
+}}
+
+fn eval(e: &Expr) -> Int {{
+  case e {{
+    Num(0..=5) -> 100
+    Num(n) -> n
+    Tag(_, Some(v)) -> v
+    Tag(_, None) -> -1
+    Pair(a, b) -> eval(a) + eval(b)
+  }}
+}}
+
+fn color_code(c: Color) -> Int {{
+  case c {{
+    Red | Green -> 1
+    Blue -> 2
+  }}
+}}
+
+pub fn main() -> Nil {{
+  let mut tree = Pair(
+    box.new(Tag(str.to_string(\"x\"), Some(42))),
+    box.new(Pair(box.new(Num(3)), box.new(Num(10)))),
+  )
+  let mut x = Some(7)
+  case mut x {{
+    Some(v) -> v = v + 5
+    None -> {{}}
+  }}
+  let xv = option.unwrap_or(x, 0)
+  let r: Result(Int, String) = Ok(9)
+  let rv = result.unwrap_or(r, 0)
+  io.println_int(eval(&tree) + color_code(Blue) + xv + rv)
+}}
+"
+  compile_and_run_diff_src("adts", src, True, 0, "175")
+}
+
+test "codegen x64 string vec array box and std io" {
+  let src = "import \"std:io\"
+pub fn main() -> Nil {{
+  let mut words: Vec(String) = vec.new()
+  vec.push(mut words, str.to_string(\"alpha\"))
+  vec.push(mut words, str.to_string(\"beta\"))
+  vec.push(mut words, str.to_string(\"gamma\"))
+  words[1] = \"BETA\"
+  let cloned = clone(&words)
+  assert_eq(&words, &cloned)
+
+  let mut joined = str.to_string(\"\")
+  for w in &words {{
+    str.push(mut joined, w)
+    str.push_byte(mut joined, ',')
+  }}
+  let mut owned_sum = 0
+  for w in cloned {{
+    owned_sum += str.len(&w)
+    if str.eq(&w, \"BETA\") {{
+      break
+    }}
+  }}
+  let arr: [Int; 3] = [10, 20, 30]
+  let mut arr_sum = 0
+  for v in &arr {{
+    arr_sum += v
+  }}
+  let b = box.new(str.to_string(\"boxed\"))
+  let mut p_opt = vec.pop(mut words)
+  let popped = option.unwrap_or(p_opt, str.to_string(\"\"))
+  io.println(\"{{joined}}{{owned_sum}}:{{arr_sum}}:{{b}}:{{popped}}\")
+}}
+"
+  compile_and_run_diff_src("containers", src, True, 0, "alpha,BETA,gamma,9:60:Box(\"boxed\"):gamma")
+}

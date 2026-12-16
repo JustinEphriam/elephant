@@ -1,6 +1,10 @@
 #ifndef EL_STD_RAND_RT_H
 #define EL_STD_RAND_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -10,18 +14,18 @@
 #include <string.h>
 #include <unistd.h>
 
-static inline uint64_t el_std_rand_rotl(uint64_t x, int k) {
+EL_RT_FN uint64_t el_std_rand_rotl(uint64_t x, int k) {
     return (x << k) | (x >> (64 - k));
 }
 
-static inline uint64_t el_std_rand_splitmix64(uint64_t* state) {
+EL_RT_FN uint64_t el_std_rand_splitmix64(uint64_t* state) {
     uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
     z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
     return z ^ (z >> 31);
 }
 
-static inline uint64_t el_std_rand_xoshiro_next(uint64_t* s0, uint64_t* s1, uint64_t* s2, uint64_t* s3) {
+EL_RT_FN uint64_t el_std_rand_xoshiro_next(uint64_t* s0, uint64_t* s1, uint64_t* s2, uint64_t* s3) {
     uint64_t a = *s0;
     uint64_t b = *s1;
     uint64_t c = *s2;
@@ -41,7 +45,7 @@ static inline uint64_t el_std_rand_xoshiro_next(uint64_t* s0, uint64_t* s1, uint
     return result;
 }
 
-static inline int64_t el_std_rand_int_range(
+EL_RT_FN int64_t el_std_rand_int_range(
     uint64_t* s0,
     uint64_t* s1,
     uint64_t* s2,
@@ -59,15 +63,15 @@ static inline int64_t el_std_rand_int_range(
     return (int64_t)((uint64_t)lo + off);
 }
 
-static inline double el_std_rand_u64_to_f01(uint64_t x) {
+EL_RT_FN double el_std_rand_u64_to_f01(uint64_t x) {
     return (double)(x >> 11) * (1.0 / 9007199254740992.0);
 }
 
-static inline void el_std_rand_free(void* p) {
+EL_RT_FN void el_std_rand_free(void* p) {
     free(p);
 }
 
-static inline bool el_std_rand_os_seed(uint64_t* out_seed, void* out_meta) {
+EL_RT_FN bool el_std_rand_os_seed(uint64_t* out_seed, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) {

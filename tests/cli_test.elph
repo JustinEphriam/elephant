@@ -1075,3 +1075,75 @@ test "cli c ffi negative diagnostics" {
     "pointer type",
   )
 }
+
+test "cli backend and ir flags" {
+  let base = cli_repo_base()
+  let empty: Vec(String) = vec.new()
+
+  let mut c_flags: Vec(String) = vec.new()
+  vec.push(mut c_flags, str.to_string("--backend=c"))
+  cli_run_example(&base, "examples/hello.elph", &c_flags, &empty, "Hello, Elephant!")
+
+  let mut nat_flags: Vec(String) = vec.new()
+  vec.push(mut nat_flags, str.to_string("--backend=native"))
+  cli_run_example(&base, "examples/hello.elph", &nat_flags, &empty, "Hello, Elephant!")
+  cli_run_example(&base, "examples/hello.elph", &nat_flags, &empty, "Target still owned: Elephant")
+
+  let hello = path.join(&base, "examples/hello.elph")
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let stem_out = path.join(&td, "elph_cli_emit_{pid}")
+  let ir_out = "{stem_out}.ir"
+  let asm_out = "{stem_out}.s"
+  defer {
+    let _ = fs.remove(&ir_out)
+    let _ = fs.remove(&asm_out)
+  }
+
+  let mut ir_args: Vec(String) = vec.new()
+  vec.push(mut ir_args, str.to_string("build"))
+  vec.push(mut ir_args, clone(&hello))
+  vec.push(mut ir_args, str.to_string("--emit-ir"))
+  vec.push(mut ir_args, str.to_string("-o"))
+  vec.push(mut ir_args, clone(&stem_out))
+  let ir_res = cli_exec_elephant(&base, &ir_args)
+  assert_eq(ir_res.status, 0)
+  let ir_txt = case fs.read_file(&ir_out) {
+    Ok(s) -> s
+    Err(e) -> {
+      assert(False, "failed to read {ir_out}: {e}")
+      str.to_string("")
+    }
+  }
+  assert(str.contains(&ir_txt, "fn @el_fn_main"))
+  assert(str.contains(&ir_txt, "fn @main"))
+
+  let mut asm_args: Vec(String) = vec.new()
+  vec.push(mut asm_args, str.to_string("build"))
+  vec.push(mut asm_args, clone(&hello))
+  vec.push(mut asm_args, str.to_string("--emit-asm"))
+  vec.push(mut asm_args, str.to_string("-o"))
+  vec.push(mut asm_args, stem_out)
+  let asm_res = cli_exec_elephant(&base, &asm_args)
+  assert_eq(asm_res.status, 0)
+  let asm_txt = case fs.read_file(&asm_out) {
+    Ok(s) -> s
+    Err(e) -> {
+      assert(False, "failed to read {asm_out}: {e}")
+      str.to_string("")
+    }
+  }
+  assert(str.contains(&asm_txt, ".intel_syntax noprefix"))
+  assert(str.contains(&asm_txt, "el_fn_main:"))
+
+  let mut bogus_args: Vec(String) = vec.new()
+  vec.push(mut bogus_args, str.to_string("build"))
+  vec.push(mut bogus_args, hello)
+  vec.push(mut bogus_args, str.to_string("--backend=bogus"))
+  let bogus_res = cli_exec_elephant(&base, &bogus_args)
+  assert(bogus_res.status != 0)
+  assert(
+    str.contains(&bogus_res.stderr, "unknown backend"),
+    "expected unknown backend error, got: {bogus_res.stderr}",
+  )
+}

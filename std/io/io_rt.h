@@ -1,6 +1,10 @@
 #ifndef EL_STD_IO_RT_H
 #define EL_STD_IO_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline void el_std_io_write(int64_t is_err, void* ptr, int64_t len, bool newline) {
+EL_RT_FN void el_std_io_write(int64_t is_err, void* ptr, int64_t len, bool newline) {
     FILE* f = is_err ? stderr : stdout;
     if (ptr && len > 0) {
         fwrite(ptr, 1, (size_t)len, f);
@@ -19,15 +23,15 @@ static inline void el_std_io_write(int64_t is_err, void* ptr, int64_t len, bool 
     fflush(f);
 }
 
-static inline void el_std_io_flush(int64_t is_err) {
+EL_RT_FN void el_std_io_flush(int64_t is_err) {
     fflush(is_err ? stderr : stdout);
 }
 
-static inline void el_std_io_free(void* p) {
+EL_RT_FN void el_std_io_free(void* p) {
     free(p);
 }
 
-static inline char* el_std_io_dup_cstr(const char* s, int64_t* out_len) {
+EL_RT_FN char* el_std_io_dup_cstr(const char* s, int64_t* out_len) {
     size_t n = strlen(s);
     char* buf = (char*)malloc(n + 1);
     if (!buf) {
@@ -40,7 +44,7 @@ static inline char* el_std_io_dup_cstr(const char* s, int64_t* out_len) {
     return buf;
 }
 
-static inline bool el_std_io_read_line(void* out_meta) {
+EL_RT_FN bool el_std_io_read_line(void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     size_t cap = 64;
     size_t len = 0;
@@ -75,7 +79,7 @@ static inline bool el_std_io_read_line(void* out_meta) {
     return true;
 }
 
-static inline bool el_std_io_read_all_stdin(void* out_meta) {
+EL_RT_FN bool el_std_io_read_all_stdin(void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     size_t cap = 4096;
     size_t len = 0;

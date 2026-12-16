@@ -10,6 +10,13 @@ import "./typecheck"
 import "./borrowcheck"
 import "./mono"
 import "./codegen_c"
+import "./ir"
+import "./codegen_x64"
+
+type Backend {
+  BackendC
+  BackendNative
+}
 
 type CheckedLoaded {
   CheckedLoaded(module: borrowcheck.CheckedModule, units: Vec(pkg.SourceUnit))
@@ -86,6 +93,43 @@ fn try_parse_c_flag(
   Ok(False)
 }
 
+fn try_parse_backend_flag(
+  args: &Vec(String),
+  i: mut Int,
+  backend: mut Backend,
+) -> Result(Bool, String) {
+  let nargs = vec.len(args)
+  let a = &args[i]
+  if str.eq(a, "--backend") {
+    i += 1
+    if i >= nargs {
+      return Err("error: expected `c` or `native` after `--backend`")
+    }
+    let val = &args[i]
+    if str.eq(val, "c") {
+      backend = BackendC
+    } else if str.eq(val, "native") {
+      backend = BackendNative
+    } else {
+      return Err("error: unknown backend `{val}`; expected `c` or `native`")
+    }
+    i += 1
+    return Ok(True)
+  } else if str.starts_with(a, "--backend=") {
+    let val = str.view(a, 10, str.len(a))
+    if str.eq(val, "c") {
+      backend = BackendC
+    } else if str.eq(val, "native") {
+      backend = BackendNative
+    } else {
+      return Err("error: unknown backend `{val}`; expected `c` or `native`")
+    }
+    i += 1
+    return Ok(True)
+  }
+  Ok(False)
+}
+
 fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
   let loaded = case pkg.load_package_from_path(input_path) {
     Ok(l) -> l
@@ -136,9 +180,9 @@ fn print_usage() -> Nil {
   io.eprintln("")
   io.eprintln("Usage:")
   io.eprintln("  elephant check <file.elph | dir>")
-  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>]")
-  io.eprintln("  elephant run <file.elph | dir> [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
-  io.eprintln("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
+  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--backend <c|native>] [--emit-c] [--emit-ir] [--emit-asm] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>]")
+  io.eprintln("  elephant run <file.elph | dir> [--backend <c|native>] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
+  io.eprintln("  elephant test [file.elph | dir] [--backend <c|native>] [--asan] [--all] [--checked | --release] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
 }
 
 fn rotl64(x: U64, k: Int) -> U64 {
@@ -655,7 +699,79 @@ fn compile_program_to_binary(
   compile_sharded_c_to_binary(&sharded, bin_path, mode, asan, &mp.externs, c_opts)
 }
 
-fn with_c_extension(p: StrView) -> String {
+fn compile_native_to_binary(
+  mp: &mono.MonoProgram,
+  bin_path: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+  c_opts: &CBuildOptions,
+) -> Result(Nil, String) {
+  let ir_mod = ir.lower_program(mp, mode != codegen_c.BmRelease)?
+  ir.verify_module(&ir_mod)?
+  let asm = codegen_x64.emit_module(&ir_mod)
+  let rt_archive = ir.ensure_runtime_archive(asan)?
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elephant_native_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  case fs.mkdir_all(&work_dir) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to create native work dir `{work_dir}`: {e}")
+  }
+
+  let s_path = path.join(&work_dir, "prog.s")
+  let o_path = path.join(&work_dir, "prog.o")
+  case fs.write_file(&s_path, &asm) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write assembly `{s_path}`: {e}")
+  }
+
+  let mut as_args: Vec(String) = vec.with_capacity(4)
+  vec.push(mut as_args, "--64")
+  vec.push(mut as_args, s_path)
+  vec.push(mut as_args, "-o")
+  vec.push(mut as_args, clone(&o_path))
+  case os.exec("as", vec.as_slice(&as_args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("assembler `as` failed with exit status: {code}")
+      }
+    }
+    Err(e) -> return Err("failed to invoke assembler `as`: {e}")
+  }
+
+  let cc = resolve_cc()
+  let mut link_args: Vec(String) = vec.new()
+  vec.push(mut link_args, "-pthread")
+  if asan {
+    vec.push(mut link_args, "-fsanitize=address")
+  }
+  vec.push(mut link_args, o_path)
+  if !vec.is_empty(&mp.externs.sources) {
+    let ext_objs = compile_extern_sources(&cc, &mp.externs.sources, &work_dir, mode, asan, c_opts)?
+    for eo in ext_objs {
+      vec.push(mut link_args, eo)
+    }
+  }
+  vec.push(mut link_args, rt_archive)
+  vec.push(mut link_args, "-o")
+  vec.push(mut link_args, str.to_string(bin_path))
+  append_link_flags(mut link_args, &mp.externs, c_opts)
+
+  case os.exec(&cc, vec.as_slice(&link_args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("linker `{cc}` failed with exit status: {code}")
+      }
+      Ok(Nil)
+    }
+    Err(e) -> Err("failed to invoke linker `{cc}`: {e}")
+  }
+}
+
+fn with_extension(p: StrView, ext: StrView) -> String {
   let n = str.len(p)
   let mut dot_idx = -1
   let mut i = n
@@ -674,9 +790,9 @@ fn with_c_extension(p: StrView) -> String {
   }
   if dot_idx >= 0 {
     let prefix = str.view(p, 0, dot_idx)
-    "{prefix}.c"
+    "{prefix}{ext}"
   } else {
-    "{p}.c"
+    "{p}{ext}"
   }
 }
 
@@ -697,12 +813,21 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   let mut asan = False
   let mut include_imports = False
   let mut mode = codegen_c.BmChecked
+  let mut backend = BackendC
   let mut filter: Option(String) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut i = 2
   while i < nargs {
     case try_parse_c_flag(args, mut i, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
+    case try_parse_backend_flag(args, mut i, mut backend) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -747,6 +872,11 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
       input_path = Some(clone(&args[i]))
     }
     i += 1
+  }
+
+  if backend == BackendNative {
+    io.eprintln("error: native backend test runner is not implemented yet (planned for Milestone 2); use --backend=c")
+    os.exit(1)
   }
 
   let target = option.unwrap_or(input_path, ".")
@@ -799,13 +929,24 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
 fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut out_path: Option(String) = None
   let mut emit_c = False
+  let mut emit_ir = False
+  let mut emit_asm = False
   let mut asan = False
   let mut mode = codegen_c.BmChecked
+  let mut backend = BackendC
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut i = 3
   while i < nargs {
     case try_parse_c_flag(args, mut i, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
+    case try_parse_backend_flag(args, mut i, mut backend) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -822,6 +963,10 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
       out_path = Some(clone(&args[i]))
     } else if str.eq(&args[i], "--emit-c") {
       emit_c = True
+    } else if str.eq(&args[i], "--emit-ir") {
+      emit_ir = True
+    } else if str.eq(&args[i], "--emit-asm") {
+      emit_asm = True
     } else if str.eq(&args[i], "--asan") {
       asan = True
     } else if str.eq(&args[i], "--checked") {
@@ -853,9 +998,69 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     None -> clone(&stem)
   }
 
+  if emit_ir {
+    let ir_mod = case ir.lower_program(&ml.prog, mode != codegen_c.BmRelease) {
+      Ok(m) -> m
+      Err(e) -> {
+        io.eprintln("error: {e}")
+        os.exit(1)
+        return Nil
+      }
+    }
+    case ir.verify_module(&ir_mod) {
+      Ok(_) -> {}
+      Err(e) -> {
+        io.eprintln("error: {e}")
+        os.exit(1)
+      }
+    }
+    let ir_text = ir.print_module(&ir_mod)
+    let ir_out = with_extension(&bin_path, ".ir")
+    case fs.write_file(&ir_out, &ir_text) {
+      Ok(_) -> {
+        io.println("Wrote {ir_out}")
+        return Nil
+      }
+      Err(e) -> {
+        io.eprintln("error: failed to write {ir_out}: {e}")
+        os.exit(1)
+      }
+    }
+  }
+
+  if emit_asm {
+    let ir_mod = case ir.lower_program(&ml.prog, mode != codegen_c.BmRelease) {
+      Ok(m) -> m
+      Err(e) -> {
+        io.eprintln("error: {e}")
+        os.exit(1)
+        return Nil
+      }
+    }
+    case ir.verify_module(&ir_mod) {
+      Ok(_) -> {}
+      Err(e) -> {
+        io.eprintln("error: {e}")
+        os.exit(1)
+      }
+    }
+    let asm_text = codegen_x64.emit_module(&ir_mod)
+    let asm_out = with_extension(&bin_path, ".s")
+    case fs.write_file(&asm_out, &asm_text) {
+      Ok(_) -> {
+        io.println("Wrote {asm_out}")
+        return Nil
+      }
+      Err(e) -> {
+        io.eprintln("error: failed to write {asm_out}: {e}")
+        os.exit(1)
+      }
+    }
+  }
+
   if emit_c {
     let c_source = codegen_c.generate_c_with_options(&ml.prog, &ml.units, mode)
-    let c_out = with_c_extension(&bin_path)
+    let c_out = with_extension(&bin_path, ".c")
     case fs.write_file(&c_out, &c_source) {
       Ok(_) -> {
         io.println("Wrote {c_out}")
@@ -868,7 +1073,12 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
 
-  case compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan, &c_opts) {
+  let build_res = if backend == BackendNative {
+    compile_native_to_binary(&ml.prog, &bin_path, mode, asan, &c_opts)
+  } else {
+    compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan, &c_opts)
+  }
+  case build_res {
     Ok(_) -> io.println("Built {bin_path}")
     Err(e) -> {
       io.eprintln("error: {e}")
@@ -880,11 +1090,20 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
 fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut mode = codegen_c.BmChecked
   let mut asan = False
+  let mut backend = BackendC
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut idx = 3
   while idx < nargs {
     case try_parse_c_flag(args, mut idx, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
+    case try_parse_backend_flag(args, mut idx, mut backend) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -933,7 +1152,12 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
   let tmp_bin = path.join(&tmp_dir, "prog")
-  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts) {
+  let run_bld_res = if backend == BackendNative {
+    compile_native_to_binary(&ml.prog, &tmp_bin, mode, asan, &c_opts)
+  } else {
+    compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
+  }
+  case run_bld_res {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)

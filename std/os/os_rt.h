@@ -1,6 +1,10 @@
 #ifndef EL_STD_OS_RT_H
 #define EL_STD_OS_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -13,11 +17,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static inline void el_std_os_free(void* p) {
+EL_RT_FN void el_std_os_free(void* p) {
     free(p);
 }
 
-static inline char* el_std_os_dup_cstr(const char* s, int64_t* out_len) {
+EL_RT_FN char* el_std_os_dup_cstr(const char* s, int64_t* out_len) {
     size_t n = strlen(s);
     char* buf = (char*)malloc(n + 1);
     if (!buf) {
@@ -30,14 +34,14 @@ static inline char* el_std_os_dup_cstr(const char* s, int64_t* out_len) {
     return buf;
 }
 
-static inline void el_std_os_set_err(uint64_t* meta, const char* msg) {
+EL_RT_FN void el_std_os_set_err(uint64_t* meta, const char* msg) {
     int64_t elen = 0;
     char* ebuf = el_std_os_dup_cstr(msg, &elen);
     meta[0] = (uint64_t)(uintptr_t)ebuf;
     meta[1] = (uint64_t)elen;
 }
 
-static inline char* el_std_os_to_cstr(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
+EL_RT_FN char* el_std_os_to_cstr(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
     if (len < 0) return NULL;
     if (len == 0) {
         if (stack_cap == 0) return NULL;
@@ -56,16 +60,16 @@ static inline char* el_std_os_to_cstr(const void* ptr, int64_t len, char* stack_
     return buf;
 }
 
-static inline int64_t el_std_os_argc(void) {
+EL_RT_FN int64_t el_std_os_argc(void) {
     return (int64_t)el_argc;
 }
 
-static inline const char* el_std_os_argv(int64_t idx) {
+EL_RT_FN const char* el_std_os_argv(int64_t idx) {
     if (idx < 0 || idx >= (int64_t)el_argc || !el_argv) return NULL;
     return el_argv[idx];
 }
 
-static inline void el_std_os_free_argv(char** exec_argv, size_t count) {
+EL_RT_FN void el_std_os_free_argv(char** exec_argv, size_t count) {
     if (!exec_argv) return;
     for (size_t i = 0; i < count; i++) {
         free(exec_argv[i]);
@@ -73,7 +77,7 @@ static inline void el_std_os_free_argv(char** exec_argv, size_t count) {
     free(exec_argv);
 }
 
-static inline char** el_std_os_build_argv(
+EL_RT_FN char** el_std_os_build_argv(
     const char* cmd_cstr,
     void* arg_ptrs,
     void* arg_lens,
@@ -119,7 +123,7 @@ static inline char** el_std_os_build_argv(
     return exec_argv;
 }
 
-static inline bool el_std_os_exec(
+EL_RT_FN bool el_std_os_exec(
     void* cmd_ptr,
     int64_t cmd_len,
     void* arg_ptrs,
@@ -175,7 +179,7 @@ typedef struct {
     size_t cap;
 } ElStdOsBuf;
 
-static inline void el_std_os_buf_push(ElStdOsBuf* b, const char* chunk, size_t n) {
+EL_RT_FN void el_std_os_buf_push(ElStdOsBuf* b, const char* chunk, size_t n) {
     if (n == 0) return;
     if (b->len + n + 1 > b->cap) {
         size_t next_cap = b->cap == 0 ? 4096 : b->cap * 2;
@@ -193,7 +197,7 @@ static inline void el_std_os_buf_push(ElStdOsBuf* b, const char* chunk, size_t n
     b->data[b->len] = '\0';
 }
 
-static inline void el_std_os_drain_fd(int fd, ElStdOsBuf* out, bool* open_flag) {
+EL_RT_FN void el_std_os_drain_fd(int fd, ElStdOsBuf* out, bool* open_flag) {
     char tmp[4096];
     for (;;) {
         ssize_t n = read(fd, tmp, sizeof(tmp));
@@ -211,7 +215,7 @@ static inline void el_std_os_drain_fd(int fd, ElStdOsBuf* out, bool* open_flag) 
     }
 }
 
-static inline bool el_std_os_exec_capture(
+EL_RT_FN bool el_std_os_exec_capture(
     void* cmd_ptr,
     int64_t cmd_len,
     void* arg_ptrs,
@@ -356,7 +360,7 @@ static inline bool el_std_os_exec_capture(
     return true;
 }
 
-static inline bool el_std_os_env_get(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_os_env_get(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[256];
     char* cp = el_std_os_to_cstr(p, plen, sbuf, sizeof(sbuf));
@@ -371,7 +375,7 @@ static inline bool el_std_os_env_get(void* p, int64_t plen, void* out_meta) {
     return true;
 }
 
-static inline bool el_std_os_env_set(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
+EL_RT_FN bool el_std_os_env_set(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char s1[256];
     char s2[512];
@@ -393,7 +397,7 @@ static inline bool el_std_os_env_set(void* p1, int64_t l1, void* p2, int64_t l2,
     return ok;
 }
 
-static inline bool el_std_os_env_remove(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_os_env_remove(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[256];
     char* k = el_std_os_to_cstr(p, plen, sbuf, sizeof(sbuf));
@@ -407,7 +411,7 @@ static inline bool el_std_os_env_remove(void* p, int64_t plen, void* out_meta) {
     return ok;
 }
 
-static inline bool el_std_os_cwd(void* out_meta) {
+EL_RT_FN bool el_std_os_cwd(void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     size_t cap = 512;
     char* buf = (char*)malloc(cap);
@@ -436,7 +440,7 @@ static inline bool el_std_os_cwd(void* out_meta) {
     return true;
 }
 
-static inline bool el_std_os_set_cwd(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_os_set_cwd(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_os_to_cstr(p, plen, sbuf, sizeof(sbuf));
@@ -450,23 +454,23 @@ static inline bool el_std_os_set_cwd(void* p, int64_t plen, void* out_meta) {
     return ok;
 }
 
-static inline const char* el_std_os_temp_dir(void) {
+EL_RT_FN const char* el_std_os_temp_dir(void) {
     const char* td = getenv("TMPDIR");
     if (!td || !*td) return "/tmp";
     return td;
 }
 
-static inline int64_t el_std_os_pid(void) {
+EL_RT_FN int64_t el_std_os_pid(void) {
     return (int64_t)getpid();
 }
 
-static inline void el_std_os_exit(int64_t code) {
+EL_RT_FN void el_std_os_exit(int64_t code) {
     exit((int)code);
 }
 
 extern char** environ;
 
-static inline int64_t el_std_os_env_count(void) {
+EL_RT_FN int64_t el_std_os_env_count(void) {
     if (!environ) return 0;
     int64_t n = 0;
     while (environ[n] != NULL) {
@@ -475,7 +479,7 @@ static inline int64_t el_std_os_env_count(void) {
     return n;
 }
 
-static inline const char* el_std_os_env_at(int64_t idx) {
+EL_RT_FN const char* el_std_os_env_at(int64_t idx) {
     if (!environ || idx < 0) return NULL;
     return environ[idx];
 }

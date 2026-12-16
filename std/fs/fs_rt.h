@@ -1,6 +1,10 @@
 #ifndef EL_STD_FS_RT_H
 #define EL_STD_FS_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,17 +23,17 @@ struct ElStdFsDir {
     size_t path_len;
 };
 
-static inline void el_std_fs_free(void* p) {
+EL_RT_FN void el_std_fs_free(void* p) {
     free(p);
 }
 
-static inline void el_std_fs_memcpy(void* dst, void* src, int64_t n) {
+EL_RT_FN void el_std_fs_memcpy(void* dst, void* src, int64_t n) {
     if (dst && src && n > 0) {
         memcpy(dst, src, (size_t)n);
     }
 }
 
-static inline char* el_std_fs_dup_cstr(const char* s, int64_t* out_len) {
+EL_RT_FN char* el_std_fs_dup_cstr(const char* s, int64_t* out_len) {
     size_t n = strlen(s);
     char* buf = (char*)malloc(n + 1);
     if (!buf) {
@@ -42,14 +46,14 @@ static inline char* el_std_fs_dup_cstr(const char* s, int64_t* out_len) {
     return buf;
 }
 
-static inline void el_std_fs_set_err(uint64_t* meta, const char* msg) {
+EL_RT_FN void el_std_fs_set_err(uint64_t* meta, const char* msg) {
     int64_t elen = 0;
     char* ebuf = el_std_fs_dup_cstr(msg, &elen);
     meta[0] = (uint64_t)(uintptr_t)ebuf;
     meta[1] = (uint64_t)elen;
 }
 
-static inline char* el_std_fs_to_cpath(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
+EL_RT_FN char* el_std_fs_to_cpath(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
     if (len < 0) return NULL;
     if (len == 0) {
         if (stack_cap == 0) return NULL;
@@ -68,7 +72,7 @@ static inline char* el_std_fs_to_cpath(const void* ptr, int64_t len, char* stack
     return buf;
 }
 
-static inline bool el_std_fs_exists(void* p, int64_t plen) {
+EL_RT_FN bool el_std_fs_exists(void* p, int64_t plen) {
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
     if (!cp) return false;
@@ -77,7 +81,7 @@ static inline bool el_std_fs_exists(void* p, int64_t plen) {
     return ok;
 }
 
-static inline bool el_std_fs_is_dir(void* p, int64_t plen) {
+EL_RT_FN bool el_std_fs_is_dir(void* p, int64_t plen) {
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
     if (!cp) return false;
@@ -87,7 +91,7 @@ static inline bool el_std_fs_is_dir(void* p, int64_t plen) {
     return ok;
 }
 
-static inline bool el_std_fs_is_file(void* p, int64_t plen) {
+EL_RT_FN bool el_std_fs_is_file(void* p, int64_t plen) {
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
     if (!cp) return false;
@@ -97,7 +101,7 @@ static inline bool el_std_fs_is_file(void* p, int64_t plen) {
     return ok;
 }
 
-static inline bool el_std_fs_is_real_dir(void* p, int64_t plen) {
+EL_RT_FN bool el_std_fs_is_real_dir(void* p, int64_t plen) {
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
     if (!cp) return false;
@@ -107,7 +111,7 @@ static inline bool el_std_fs_is_real_dir(void* p, int64_t plen) {
     return ok;
 }
 
-static inline bool el_std_fs_file_size(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_size(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -127,7 +131,7 @@ static inline bool el_std_fs_file_size(void* p, int64_t plen, void* out_meta) {
     return true;
 }
 
-static inline bool el_std_fs_read_file(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_read_file(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -184,7 +188,7 @@ static inline bool el_std_fs_read_file(void* p, int64_t plen, void* out_meta) {
     return true;
 }
 
-static inline bool el_std_fs_write_file(void* p, int64_t plen, void* c, int64_t clen, void* out_meta) {
+EL_RT_FN bool el_std_fs_write_file(void* p, int64_t plen, void* c, int64_t clen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -213,7 +217,7 @@ static inline bool el_std_fs_write_file(void* p, int64_t plen, void* c, int64_t 
     return true;
 }
 
-static inline bool el_std_fs_append_file(void* p, int64_t plen, void* c, int64_t clen, void* out_meta) {
+EL_RT_FN bool el_std_fs_append_file(void* p, int64_t plen, void* c, int64_t clen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -248,7 +252,7 @@ static inline bool el_std_fs_append_file(void* p, int64_t plen, void* c, int64_t
     return true;
 }
 
-static inline bool el_std_fs_mkdir(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_mkdir(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -262,7 +266,7 @@ static inline bool el_std_fs_mkdir(void* p, int64_t plen, void* out_meta) {
     return ok;
 }
 
-static inline bool el_std_fs_mkdir_all(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_mkdir_all(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (plen <= 0) return true;
     char sbuf[512];
@@ -307,7 +311,7 @@ static inline bool el_std_fs_mkdir_all(void* p, int64_t plen, void* out_meta) {
     return true;
 }
 
-static inline bool el_std_fs_remove(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_remove(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -324,7 +328,7 @@ static inline bool el_std_fs_remove(void* p, int64_t plen, void* out_meta) {
     return ok;
 }
 
-static inline bool el_std_fs_remove_all_cstr(const char* cp, uint64_t* meta) {
+EL_RT_FN bool el_std_fs_remove_all_cstr(const char* cp, uint64_t* meta) {
     struct stat st;
     if (lstat(cp, &st) != 0) {
         el_std_fs_set_err(meta, strerror(errno));
@@ -372,7 +376,7 @@ static inline bool el_std_fs_remove_all_cstr(const char* cp, uint64_t* meta) {
     return true;
 }
 
-static inline bool el_std_fs_remove_all(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_remove_all(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -385,7 +389,7 @@ static inline bool el_std_fs_remove_all(void* p, int64_t plen, void* out_meta) {
     return ok;
 }
 
-static inline bool el_std_fs_rename(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
+EL_RT_FN bool el_std_fs_rename(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char s1[512];
     char s2[512];
@@ -407,7 +411,7 @@ static inline bool el_std_fs_rename(void* p1, int64_t l1, void* p2, int64_t l2, 
     return ok;
 }
 
-static inline bool el_std_fs_canonicalize(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_canonicalize(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -426,7 +430,7 @@ static inline bool el_std_fs_canonicalize(void* p, int64_t plen, void* out_meta)
     return true;
 }
 
-static inline bool el_std_fs_copy(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
+EL_RT_FN bool el_std_fs_copy(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char s1[512];
     char s2[512];
@@ -494,7 +498,7 @@ static inline bool el_std_fs_copy(void* p1, int64_t l1, void* p2, int64_t l2, vo
     return true;
 }
 
-static inline struct ElStdFsDir* el_std_fs_dir_open(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN struct ElStdFsDir* el_std_fs_dir_open(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -532,7 +536,7 @@ static inline struct ElStdFsDir* el_std_fs_dir_open(void* p, int64_t plen, void*
     return it;
 }
 
-static inline bool el_std_fs_dirent_is_dir(const char* dir_path, size_t dir_len, const struct dirent* ent) {
+EL_RT_FN bool el_std_fs_dirent_is_dir(const char* dir_path, size_t dir_len, const struct dirent* ent) {
 #ifdef DT_DIR
     if (ent->d_type == DT_DIR) return true;
     if (ent->d_type != DT_UNKNOWN) return false;
@@ -555,7 +559,7 @@ static inline bool el_std_fs_dirent_is_dir(const char* dir_path, size_t dir_len,
     return is_d;
 }
 
-static inline int64_t el_std_fs_dir_next(struct ElStdFsDir* it, void* out_meta) {
+EL_RT_FN int64_t el_std_fs_dir_next(struct ElStdFsDir* it, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct dirent* ent;
     while ((ent = readdir(it->d)) != NULL) {
@@ -567,14 +571,14 @@ static inline int64_t el_std_fs_dir_next(struct ElStdFsDir* it, void* out_meta) 
     return 0;
 }
 
-static inline void el_std_fs_dir_close(struct ElStdFsDir* it) {
+EL_RT_FN void el_std_fs_dir_close(struct ElStdFsDir* it) {
     if (!it) return;
     closedir(it->d);
     free(it->path);
     free(it);
 }
 
-static inline bool el_std_fs_file_open(void* p, int64_t plen, int64_t mode, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_open(void* p, int64_t plen, int64_t mode, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -600,7 +604,7 @@ static inline bool el_std_fs_file_open(void* p, int64_t plen, int64_t mode, void
     return true;
 }
 
-static inline bool el_std_fs_file_read(int64_t fd, void* buf, int64_t cap, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_read(int64_t fd, void* buf, int64_t cap, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (cap <= 0 || !buf) {
         meta[0] = 0;
@@ -618,7 +622,7 @@ static inline bool el_std_fs_file_read(int64_t fd, void* buf, int64_t cap, void*
     }
 }
 
-static inline bool el_std_fs_file_write(int64_t fd, void* buf, int64_t len, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_write(int64_t fd, void* buf, int64_t len, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (len <= 0 || !buf) {
         meta[0] = 0;
@@ -636,7 +640,7 @@ static inline bool el_std_fs_file_write(int64_t fd, void* buf, int64_t len, void
     }
 }
 
-static inline bool el_std_fs_file_seek(int64_t fd, int64_t offset, int64_t whence_id, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_seek(int64_t fd, int64_t offset, int64_t whence_id, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     int whence = SEEK_SET;
     if (whence_id == 0) {
@@ -658,7 +662,7 @@ static inline bool el_std_fs_file_seek(int64_t fd, int64_t offset, int64_t whenc
     return true;
 }
 
-static inline bool el_std_fs_file_sync(int64_t fd, void* out_meta) {
+EL_RT_FN bool el_std_fs_file_sync(int64_t fd, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (fsync((int)fd) != 0) {
         el_std_fs_set_err(meta, strerror(errno));
@@ -667,13 +671,13 @@ static inline bool el_std_fs_file_sync(int64_t fd, void* out_meta) {
     return true;
 }
 
-static inline void el_std_fs_file_close(int64_t fd) {
+EL_RT_FN void el_std_fs_file_close(int64_t fd) {
     if (fd >= 0) {
         close((int)fd);
     }
 }
 
-static inline bool el_std_fs_symlink(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
+EL_RT_FN bool el_std_fs_symlink(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char s1[512];
     char s2[512];
@@ -695,7 +699,7 @@ static inline bool el_std_fs_symlink(void* p1, int64_t l1, void* p2, int64_t l2,
     return ok;
 }
 
-static inline bool el_std_fs_read_link(void* p, int64_t plen, void* out_meta) {
+EL_RT_FN bool el_std_fs_read_link(void* p, int64_t plen, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
@@ -738,7 +742,7 @@ static inline bool el_std_fs_read_link(void* p, int64_t plen, void* out_meta) {
     }
 }
 
-static inline bool el_std_fs_is_symlink(void* p, int64_t plen) {
+EL_RT_FN bool el_std_fs_is_symlink(void* p, int64_t plen) {
     char sbuf[512];
     char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
     if (!cp) return false;

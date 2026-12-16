@@ -1,0 +1,396 @@
+import "std:fs"
+import "std:os"
+import "std:path"
+import "../pkg"
+
+const RT_CORE_H = embed_str("../../runtime/elephant_rt.h")
+const RT_STD_FS_H = embed_str("../../std/fs/fs_rt.h")
+const RT_STD_HASH_H = embed_str("../../std/hash/hash_rt.h")
+const RT_STD_IO_H = embed_str("../../std/io/io_rt.h")
+const RT_STD_MATH_H = embed_str("../../std/math/math_rt.h")
+const RT_STD_NET_H = embed_str("../../std/net/net_rt.h")
+const RT_STD_OS_H = embed_str("../../std/os/os_rt.h")
+const RT_STD_RAND_H = embed_str("../../std/rand/rand_rt.h")
+const RT_STD_TIME_H = embed_str("../../std/time/time_rt.h")
+
+type RtHash128 {
+  RtHash128(lo: U64, hi: U64)
+}
+
+type RtTuSpec {
+  RtTuSpec(c_name: String, h_name: String, h_src: String, c_src: String, obj_name: String)
+}
+
+fn rotl64(x: U64, k: Int) -> U64 {
+  bit.or(bit.shl(x, k), bit.shr(x, 64 - k))
+}
+
+fn hash128_init() -> RtHash128 {
+  RtHash128(0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64)
+}
+
+fn hash128_mix(lo: U64, hi: U64) -> RtHash128 {
+  let mut a = bit.xor(lo, bit.shr(hi, 17))
+  let mut b = bit.xor(hi, rotl64(a, 29))
+  a = bit.xor(a, bit.shl(b, 13))
+  a = bit.xor(a, bit.shr(a, 7))
+  b = bit.xor(b, rotl64(a, 43))
+  b = bit.xor(b, bit.shr(b, 19))
+  a = bit.xor(a, bit.shl(b, 11))
+  RtHash128(a, b)
+}
+
+fn hash128_update(h: RtHash128, s: StrView) -> RtHash128 {
+  let n = str.len(s)
+  let mut lo = h.lo
+  let mut hi = h.hi
+  for i in 0..<n {
+    lo = bit.xor(lo, u64(s[i] + 1))
+    lo = bit.xor(rotl64(lo, 11), bit.shr(lo, 7))
+    hi = bit.xor(rotl64(hi, 19), lo)
+  }
+  lo = bit.xor(lo, u64(n))
+  hi = bit.xor(hi, rotl64(lo, 31))
+  hash128_mix(lo, hi)
+}
+
+fn hash128_finalize(h: RtHash128) -> RtHash128 {
+  let mut cur = h
+  for _ in 0..<4 {
+    cur = hash128_mix(cur.lo, cur.hi)
+  }
+  cur
+}
+
+fn hash128_key(h: RtHash128) -> String {
+  let s1 = u64.to_string(h.lo)
+  let s2 = u64.to_string(h.hi)
+  "{s1}_{s2}"
+}
+
+fn resolve_cc() -> String {
+  case os.env_get("CC") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        return v
+      }
+    }
+    None -> {}
+  }
+  str.to_string("cc")
+}
+
+fn resolve_cache_dir() -> Option(String) {
+  case os.env_get("ELEPHANT_NO_CACHE") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        return None
+      }
+    }
+    None -> {}
+  }
+  case os.env_get("ELEPHANT_CACHE_DIR") {
+    Some(v) -> {
+      if str.len(&v) > 0 {
+        return Some(v)
+      }
+    }
+    None -> {}
+  }
+  Some(path.join(&os.temp_dir(), "elephant_obj_cache"))
+}
+
+fn load_std_header(
+  std_dir: &Option(String),
+  subpkg: StrView,
+  fname: StrView,
+  fallback: StrView,
+) -> String {
+  case std_dir {
+    Some(d) -> {
+      let hp = path.join(&path.join(d, subpkg), fname)
+      case fs.read_file(&hp) {
+        Ok(s) -> return s
+        Err(_) -> {}
+      }
+    }
+    None -> {}
+  }
+  str.to_string(fallback)
+}
+
+fn std_tu_c_source(hdr_name: StrView, extra_decls: StrView) -> String {
+  "#ifndef _DEFAULT_SOURCE\n#define _DEFAULT_SOURCE\n#endif\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#define EL_RT_FN\n{extra_decls}#include \"{hdr_name}\"\n"
+}
+
+fn compile_rt_tu(
+  cc: StrView,
+  work_dir: StrView,
+  tu: &RtTuSpec,
+  asan: Bool,
+) -> Result(String, String) {
+  let h_path = path.join(work_dir, &tu.h_name)
+  case fs.write_file(&h_path, &tu.h_src) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write runtime header `{h_path}`: {e}")
+  }
+  let c_path = path.join(work_dir, &tu.c_name)
+  case fs.write_file(&c_path, &tu.c_src) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write runtime source `{c_path}`: {e}")
+  }
+  let obj_path = path.join(work_dir, &tu.obj_name)
+  let mut args: Vec(String) = vec.new()
+  vec.push(mut args, "-std=c11")
+  if asan {
+    vec.push(mut args, "-O1")
+    vec.push(mut args, "-g")
+    vec.push(mut args, "-fsanitize=address")
+    vec.push(mut args, "-fno-omit-frame-pointer")
+  } else {
+    vec.push(mut args, "-O2")
+  }
+  vec.push(mut args, "-Wall")
+  vec.push(mut args, "-Wextra")
+  vec.push(mut args, "-Werror")
+  vec.push(mut args, "-Wno-unused-parameter")
+  vec.push(mut args, "-Wno-unused-variable")
+  vec.push(mut args, "-pthread")
+  vec.push(mut args, "-I")
+  vec.push(mut args, str.to_string(work_dir))
+  vec.push(mut args, "-c")
+  vec.push(mut args, c_path)
+  vec.push(mut args, "-o")
+  vec.push(mut args, clone(&obj_path))
+  case os.exec(cc, vec.as_slice(&args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("C compiler `{cc}` failed compiling `{tu.c_name}` with exit status: {code}")
+      }
+      Ok(obj_path)
+    }
+    Err(e) -> Err("failed to invoke C compiler `{cc}` on `{tu.c_name}`: {e}")
+  }
+}
+
+pub fn ensure_runtime_archive(asan: Bool) -> Result(String, String) {
+  let cc = resolve_cc()
+  let opt_flag = if asan { "-O1" } else { "-O2" }
+  let asan_flag = if asan { "asan" } else { "noasan" }
+  let std_dir = pkg.resolve_std_dir()
+
+  let fs_h = load_std_header(&std_dir, "fs", "fs_rt.h", RT_STD_FS_H)
+  let hash_h = load_std_header(&std_dir, "hash", "hash_rt.h", RT_STD_HASH_H)
+  let io_h = load_std_header(&std_dir, "io", "io_rt.h", RT_STD_IO_H)
+  let math_h = load_std_header(&std_dir, "math", "math_rt.h", RT_STD_MATH_H)
+  let net_h = load_std_header(&std_dir, "net", "net_rt.h", RT_STD_NET_H)
+  let os_h = load_std_header(&std_dir, "os", "os_rt.h", RT_STD_OS_H)
+  let rand_h = load_std_header(&std_dir, "rand", "rand_rt.h", RT_STD_RAND_H)
+  let time_h = load_std_header(&std_dir, "time", "time_rt.h", RT_STD_TIME_H)
+
+  let sig = "elph-rt-archive-v1|{cc}|{opt_flag}|{asan_flag}"
+  let mut hh = hash128_init()
+  hh = hash128_update(hh, &sig)
+  hh = hash128_update(hh, "|core:")
+  hh = hash128_update(hh, RT_CORE_H)
+  hh = hash128_update(hh, "|fs:")
+  hh = hash128_update(hh, &fs_h)
+  hh = hash128_update(hh, "|hash:")
+  hh = hash128_update(hh, &hash_h)
+  hh = hash128_update(hh, "|io:")
+  hh = hash128_update(hh, &io_h)
+  hh = hash128_update(hh, "|math:")
+  hh = hash128_update(hh, &math_h)
+  hh = hash128_update(hh, "|net:")
+  hh = hash128_update(hh, &net_h)
+  hh = hash128_update(hh, "|os:")
+  hh = hash128_update(hh, &os_h)
+  hh = hash128_update(hh, "|rand:")
+  hh = hash128_update(hh, &rand_h)
+  hh = hash128_update(hh, "|time:")
+  hh = hash128_update(hh, &time_h)
+  let key = hash128_key(hash128_finalize(hh))
+
+  let mut cache_dir_opt = resolve_cache_dir()
+  let cache_ok = case &cache_dir_opt {
+    Some(cdir) -> result.is_ok(&fs.mkdir_all(cdir))
+    None -> False
+  }
+  if !cache_ok {
+    cache_dir_opt = None
+  }
+
+  case &cache_dir_opt {
+    Some(cdir) -> {
+      let final_a = path.join(cdir, "libelephant_rt_{key}.a")
+      if fs.is_file(&final_a) {
+        return Ok(final_a)
+      }
+    }
+    None -> {}
+  }
+
+  let pid = os.pid()
+  let td = os.temp_dir()
+  let work_dir = path.join(&td, "elephant_rt_build_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  case fs.mkdir_all(&work_dir) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to create runtime build dir `{work_dir}`: {e}")
+  }
+
+  let mut tus: Vec(RtTuSpec) = vec.with_capacity(9)
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("elephant_rt.c"),
+      str.to_string("elephant_rt.h"),
+      str.to_string(RT_CORE_H),
+      str.to_string("#define EL_RT_FN\n#include \"elephant_rt.h\"\n"),
+      str.to_string("elephant_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_fs_rt.c"),
+      str.to_string("fs_rt.h"),
+      fs_h,
+      std_tu_c_source("fs_rt.h", ""),
+      str.to_string("std_fs_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_hash_rt.c"),
+      str.to_string("hash_rt.h"),
+      hash_h,
+      std_tu_c_source("hash_rt.h", ""),
+      str.to_string("std_hash_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_io_rt.c"),
+      str.to_string("io_rt.h"),
+      io_h,
+      std_tu_c_source("io_rt.h", ""),
+      str.to_string("std_io_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_math_rt.c"),
+      str.to_string("math_rt.h"),
+      math_h,
+      std_tu_c_source("math_rt.h", ""),
+      str.to_string("std_math_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_net_rt.c"),
+      str.to_string("net_rt.h"),
+      net_h,
+      std_tu_c_source("net_rt.h", ""),
+      str.to_string("std_net_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_os_rt.c"),
+      str.to_string("os_rt.h"),
+      os_h,
+      std_tu_c_source("os_rt.h", "extern int el_argc;\nextern char** el_argv;\n"),
+      str.to_string("std_os_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_rand_rt.c"),
+      str.to_string("rand_rt.h"),
+      rand_h,
+      std_tu_c_source("rand_rt.h", ""),
+      str.to_string("std_rand_rt.o"),
+    ),
+  )
+  vec.push(
+    mut tus,
+    RtTuSpec(
+      str.to_string("std_time_rt.c"),
+      str.to_string("time_rt.h"),
+      time_h,
+      std_tu_c_source("time_rt.h", ""),
+      str.to_string("std_time_rt.o"),
+    ),
+  )
+
+  let ntus = vec.len(&tus)
+  let results = thread.scope {
+    let mut handles: Vec(Thread(Result(String, String))) = vec.with_capacity(ntus)
+    for ti in 0..<ntus {
+      let h = spawn {
+        compile_rt_tu(&cc, &work_dir, &tus[ti], asan)
+      }
+      vec.push(mut handles, h)
+    }
+    let mut out: Vec(Result(String, String)) = vec.with_capacity(ntus)
+    for h in handles {
+      vec.push(mut out, thread.join(h))
+    }
+    out
+  }
+  let mut objs: Vec(String) = vec.with_capacity(ntus)
+  for r in results {
+    vec.push(mut objs, r?)
+  }
+
+  let tmp_a = case &cache_dir_opt {
+    Some(cdir) -> path.join(cdir, "libelephant_rt_{key}.a.tmp.{pid}")
+    None -> path.join(&td, "libelephant_rt_{pid}.a")
+  }
+  let mut ar_args: Vec(String) = vec.with_capacity(2 + ntus)
+  vec.push(mut ar_args, "rcs")
+  vec.push(mut ar_args, clone(&tmp_a))
+  for obj in objs {
+    vec.push(mut ar_args, obj)
+  }
+  case os.exec("ar", vec.as_slice(&ar_args)) {
+    Ok(code) -> {
+      if code != 0 {
+        let _ = fs.remove(&tmp_a)
+        return Err("archiver `ar` failed creating `{tmp_a}` with exit status: {code}")
+      }
+    }
+    Err(e) -> {
+      let _ = fs.remove(&tmp_a)
+      return Err("failed to invoke `ar`: {e}")
+    }
+  }
+
+  case &cache_dir_opt {
+    Some(cdir) -> {
+      let final_a = path.join(cdir, "libelephant_rt_{key}.a")
+      case fs.rename(&tmp_a, &final_a) {
+        Ok(_) -> Ok(final_a)
+        Err(e) -> {
+          let _ = fs.remove(&tmp_a)
+          if fs.is_file(&final_a) {
+            Ok(final_a)
+          } else {
+            Err("failed to store cached runtime archive `{final_a}`: {e}")
+          }
+        }
+      }
+    }
+    None -> Ok(tmp_a)
+  }
+}

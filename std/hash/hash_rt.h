@@ -1,10 +1,14 @@
 #ifndef EL_STD_HASH_RT_H
 #define EL_STD_HASH_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 
-static inline uint64_t el_std_hash_fnv1a_64(void* ptr, int64_t len) {
+EL_RT_FN uint64_t el_std_hash_fnv1a_64(void* ptr, int64_t len) {
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     const unsigned char* data = (const unsigned char*)ptr;
     if (data && len > 0) {
@@ -16,7 +20,7 @@ static inline uint64_t el_std_hash_fnv1a_64(void* ptr, int64_t len) {
     return h;
 }
 
-static inline uint32_t el_std_hash_crc32(void* ptr, int64_t len) {
+EL_RT_FN uint32_t el_std_hash_crc32(void* ptr, int64_t len) {
     uint32_t crc = UINT32_C(0xffffffff);
     const unsigned char* data = (const unsigned char*)ptr;
     if (data && len > 0) {
@@ -31,11 +35,11 @@ static inline uint32_t el_std_hash_crc32(void* ptr, int64_t len) {
     return ~crc;
 }
 
-static inline uint32_t el_std_hash_rotr32(uint32_t x, int n) {
+EL_RT_FN uint32_t el_std_hash_rotr32(uint32_t x, int n) {
     return (x >> n) | (x << (32 - n));
 }
 
-static inline void el_std_hash_sha256_block(uint32_t state[8], const uint8_t block[64]) {
+EL_RT_FN void el_std_hash_sha256_block(uint32_t state[8], const uint8_t block[64]) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
         0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
@@ -98,7 +102,7 @@ static inline void el_std_hash_sha256_block(uint32_t state[8], const uint8_t blo
     state[7] += h;
 }
 
-static inline void el_std_hash_sha256(void* ptr, int64_t len, void* out32) {
+EL_RT_FN void el_std_hash_sha256(void* ptr, int64_t len, void* out32) {
     uint32_t state[8] = {
         0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U

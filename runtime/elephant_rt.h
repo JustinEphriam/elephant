@@ -1,6 +1,10 @@
 #ifndef ELEPHANT_RT_H
 #define ELEPHANT_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
@@ -34,16 +38,21 @@ int el_argc = 0;
 char** el_argv = NULL;
 #endif
 
+EL_RT_FN void el_init_args(int argc, char** argv) {
+    el_argc = argc;
+    el_argv = argv;
+}
+
 typedef struct {
     uint8_t _unused;
 } ElNil;
 
-static inline ElNil el_nil(void) {
+EL_RT_FN ElNil el_nil(void) {
     ElNil n = {0};
     return n;
 }
 
-static inline void el_panic(const char* msg) {
+EL_RT_FN void el_panic(const char* msg) {
     fprintf(stderr, "elephant panic: %s\n", msg);
     exit(1);
 }
@@ -62,12 +71,12 @@ typedef struct {
 typedef void* ElRawPtr;
 typedef const char* ElCStr;
 
-static inline ElStrView el_str_as_view(const ElString* s) {
+EL_RT_FN ElStrView el_str_as_view(const ElString* s) {
     ElStrView v = { s->len > 0 ? s->data : NULL, (int64_t)s->len };
     return v;
 }
 
-static inline ElString el_string_from_cstr(const char* s) {
+EL_RT_FN ElString el_string_from_cstr(const char* s) {
     size_t len = strlen(s);
     size_t cap = len + 1;
     char* buf = (char*)malloc(cap);
@@ -77,7 +86,7 @@ static inline ElString el_string_from_cstr(const char* s) {
     return out;
 }
 
-static inline ElString el_string_from_bytes(const char* s, size_t len) {
+EL_RT_FN ElString el_string_from_bytes(const char* s, size_t len) {
     size_t cap = len + 1;
     char* buf = (char*)malloc(cap);
     if (!buf) el_panic("out of memory");
@@ -87,7 +96,7 @@ static inline ElString el_string_from_bytes(const char* s, size_t len) {
     return out;
 }
 
-static inline void el_string_drop(ElString* s) {
+EL_RT_FN void el_string_drop(ElString* s) {
     if (s && s->data) {
         free(s->data);
         s->data = NULL;
@@ -96,7 +105,7 @@ static inline void el_string_drop(ElString* s) {
     }
 }
 
-static inline ElString el_string_clone(const ElString* s) {
+EL_RT_FN ElString el_string_clone(const ElString* s) {
     size_t cap = s->len + 1;
     char* buf = (char*)malloc(cap);
     if (!buf) el_panic("out of memory");
@@ -108,13 +117,13 @@ static inline ElString el_string_clone(const ElString* s) {
     return out;
 }
 
-static inline bool el_string_eq(const ElString* a, const ElString* b) {
+EL_RT_FN bool el_string_eq(const ElString* a, const ElString* b) {
     if (a->len != b->len) return false;
     if (a->len == 0) return true;
     return memcmp(a->data, b->data, a->len) == 0;
 }
 
-static inline ElNil el_string_push(ElString* s, ElStrView suffix) {
+EL_RT_FN ElNil el_string_push(ElString* s, ElStrView suffix) {
     if (suffix.len <= 0) return el_nil();
     size_t slen = (size_t)suffix.len;
     size_t new_len = s->len + slen;
@@ -132,7 +141,7 @@ static inline ElNil el_string_push(ElString* s, ElStrView suffix) {
     return el_nil();
 }
 
-static inline ElNil el_string_push_byte(ElString* s, int64_t b) {
+EL_RT_FN ElNil el_string_push_byte(ElString* s, int64_t b) {
     size_t new_len = s->len + 1;
     if (new_len + 1 > s->cap) {
         size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
@@ -148,7 +157,7 @@ static inline ElNil el_string_push_byte(ElString* s, int64_t b) {
     return el_nil();
 }
 
-static inline uint64_t el_string_hash(const ElString* s) {
+EL_RT_FN uint64_t el_string_hash(const ElString* s) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < s->len; i++) {
         h ^= (uint8_t)s->data[i];
@@ -157,27 +166,27 @@ static inline uint64_t el_string_hash(const ElString* s) {
     return h;
 }
 
-static inline uint64_t el_u64_hash(uint64_t x) {
+EL_RT_FN uint64_t el_u64_hash(uint64_t x) {
     uint64_t z = x + 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
 
-static inline uint64_t el_int_hash(int64_t x) {
+EL_RT_FN uint64_t el_int_hash(int64_t x) {
     return el_u64_hash((uint64_t)x);
 }
 
-static inline uint64_t el_bool_hash(bool b) {
+EL_RT_FN uint64_t el_bool_hash(bool b) {
     return el_u64_hash(b ? 1ULL : 0ULL);
 }
 
-static inline uint64_t el_hash_combine(uint64_t seed, uint64_t val) {
+EL_RT_FN uint64_t el_hash_combine(uint64_t seed, uint64_t val) {
     uint64_t x = val + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
     return seed ^ x;
 }
 
-static inline void el_assert_fail(const char* file, int64_t line, ElStrView msg) {
+EL_RT_FN void el_assert_fail(const char* file, int64_t line, ElStrView msg) {
     if (msg.data && msg.len > 0) {
         fprintf(stderr, "assertion failed at %s:%lld: %.*s\n", file, (long long)line, (int)msg.len, msg.data);
     } else {
@@ -187,7 +196,7 @@ static inline void el_assert_fail(const char* file, int64_t line, ElStrView msg)
     _exit(1);
 }
 
-static inline void el_assert_eq_fail(
+EL_RT_FN void el_assert_eq_fail(
     const char* file,
     int64_t line,
     bool expect_eq,
@@ -209,46 +218,46 @@ static inline void el_assert_eq_fail(
     _exit(1);
 }
 
-static inline ElString el_int_to_string(int64_t n) {
+EL_RT_FN ElString el_int_to_string(int64_t n) {
     char buf[32];
     int written = snprintf(buf, sizeof(buf), "%lld", (long long)n);
     if (written < 0) el_panic("snprintf failed");
     return el_string_from_cstr(buf);
 }
 
-static inline ElString el_u64_to_string(uint64_t n) {
+EL_RT_FN ElString el_u64_to_string(uint64_t n) {
     char buf[32];
     int written = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
     if (written < 0) el_panic("snprintf failed");
     return el_string_from_cstr(buf);
 }
 
-static inline uint64_t el_check_shift_s(int64_t s, uint64_t width) {
+EL_RT_FN uint64_t el_check_shift_s(int64_t s, uint64_t width) {
     if (s < 0 || (uint64_t)s >= width) {
         el_panic("shift count out of range");
     }
     return (uint64_t)s;
 }
 
-static inline uint64_t el_check_shift_u(uint64_t s, uint64_t width) {
+EL_RT_FN uint64_t el_check_shift_u(uint64_t s, uint64_t width) {
     if (s >= width) {
         el_panic("shift count out of range");
     }
     return s;
 }
 
-static inline ElString el_float_to_string(double f) {
+EL_RT_FN ElString el_float_to_string(double f) {
     char buf[64];
     int written = snprintf(buf, sizeof(buf), "%g", f);
     if (written < 0) el_panic("snprintf failed");
     return el_string_from_cstr(buf);
 }
 
-static inline ElString el_bool_to_string(bool b) {
+EL_RT_FN ElString el_bool_to_string(bool b) {
     return el_string_from_cstr(b ? "True" : "False");
 }
 
-static inline bool el_parse_int_raw(ElStrView v, int64_t* out) {
+EL_RT_FN bool el_parse_int_raw(ElStrView v, int64_t* out) {
     if (!v.data || v.len <= 0) return false;
     if (memchr(v.data, '\0', (size_t)v.len) != NULL) return false;
     char stack_buf[128];
@@ -268,7 +277,7 @@ static inline bool el_parse_int_raw(ElStrView v, int64_t* out) {
     return ok;
 }
 
-static inline bool el_parse_float_raw(ElStrView v, double* out) {
+EL_RT_FN bool el_parse_float_raw(ElStrView v, double* out) {
     if (!v.data || v.len <= 0) return false;
     if (memchr(v.data, '\0', (size_t)v.len) != NULL) return false;
     char stack_buf[128];
@@ -288,11 +297,11 @@ static inline bool el_parse_float_raw(ElStrView v, double* out) {
     return ok;
 }
 
-static inline double el_int_to_float(int64_t n) {
+EL_RT_FN double el_int_to_float(int64_t n) {
     return (double)n;
 }
 
-static inline ElString el_float_format(double f, int64_t decimals) {
+EL_RT_FN ElString el_float_format(double f, int64_t decimals) {
     int d = decimals < 0 ? 0 : (decimals > 16 ? 16 : (int)decimals);
     char buf[128];
     int written = snprintf(buf, sizeof(buf), "%.*f", d, f);
@@ -300,12 +309,12 @@ static inline ElString el_float_format(double f, int64_t decimals) {
     return el_string_from_cstr(buf);
 }
 
-static inline int64_t el_thread_cpu_count(void) {
+EL_RT_FN int64_t el_thread_cpu_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int64_t)n : 1;
 }
 
-static inline ElString el_string_with_capacity(int64_t cap) {
+EL_RT_FN ElString el_string_with_capacity(int64_t cap) {
     size_t c = cap > 0 ? (size_t)cap + 1 : 16;
     char* buf = (char*)malloc(c);
     if (!buf) el_panic("out of memory");
@@ -314,13 +323,13 @@ static inline ElString el_string_with_capacity(int64_t cap) {
     return out;
 }
 
-static inline ElNil el_string_clear(ElString* s) {
+EL_RT_FN ElNil el_string_clear(ElString* s) {
     s->len = 0;
     if (s->data) s->data[0] = '\0';
     return el_nil();
 }
 
-static inline ElNil el_string_reserve(ElString* s, int64_t additional) {
+EL_RT_FN ElNil el_string_reserve(ElString* s, int64_t additional) {
     if (additional <= 0) return el_nil();
     size_t add = (size_t)additional;
     if (add > SIZE_MAX - s->len - 1) el_panic("out of memory");
@@ -344,7 +353,7 @@ static inline ElNil el_string_reserve(ElString* s, int64_t additional) {
     return el_nil();
 }
 
-static inline int64_t el_string_capacity(const ElString* s) {
+EL_RT_FN int64_t el_string_capacity(const ElString* s) {
     return s->cap > 0 ? (int64_t)(s->cap - 1) : 0;
 }
 
@@ -359,7 +368,7 @@ typedef struct {
     ElWaitGroupInner* inner;
 } ElWaitGroup;
 
-static inline ElWaitGroup el_wg_new(void) {
+EL_RT_FN ElWaitGroup el_wg_new(void) {
     ElWaitGroupInner* inner = (ElWaitGroupInner*)malloc(sizeof(ElWaitGroupInner));
     if (!inner) el_panic("out of memory");
     pthread_mutex_init(&inner->mu, NULL);
@@ -370,7 +379,7 @@ static inline ElWaitGroup el_wg_new(void) {
     return w;
 }
 
-static inline void el_wg_drop(ElWaitGroup* p) {
+EL_RT_FN void el_wg_drop(ElWaitGroup* p) {
     if (!p || !p->inner) return;
     ElWaitGroupInner* inner = p->inner;
     p->inner = NULL;
@@ -385,7 +394,7 @@ static inline void el_wg_drop(ElWaitGroup* p) {
     }
 }
 
-static inline ElWaitGroup el_wg_clone(const ElWaitGroup* p) {
+EL_RT_FN ElWaitGroup el_wg_clone(const ElWaitGroup* p) {
     ElWaitGroupInner* inner = p->inner;
     if (inner) {
         pthread_mutex_lock(&inner->mu);
@@ -396,7 +405,7 @@ static inline ElWaitGroup el_wg_clone(const ElWaitGroup* p) {
     return w;
 }
 
-static inline ElNil el_wg_add(const ElWaitGroup* w, int64_t delta) {
+EL_RT_FN ElNil el_wg_add(const ElWaitGroup* w, int64_t delta) {
     ElWaitGroupInner* inner = w->inner;
     pthread_mutex_lock(&inner->mu);
     inner->count += delta;
@@ -411,11 +420,11 @@ static inline ElNil el_wg_add(const ElWaitGroup* w, int64_t delta) {
     return el_nil();
 }
 
-static inline ElNil el_wg_done(const ElWaitGroup* w) {
+EL_RT_FN ElNil el_wg_done(const ElWaitGroup* w) {
     return el_wg_add(w, -1);
 }
 
-static inline ElNil el_wg_wait(const ElWaitGroup* w) {
+EL_RT_FN ElNil el_wg_wait(const ElWaitGroup* w) {
     ElWaitGroupInner* inner = w->inner;
     pthread_mutex_lock(&inner->mu);
     while (inner->count > 0) {
@@ -425,7 +434,7 @@ static inline ElNil el_wg_wait(const ElWaitGroup* w) {
     return el_nil();
 }
 
-static inline void el_string_push_cstr(ElString* s, const char* cstr) {
+EL_RT_FN void el_string_push_cstr(ElString* s, const char* cstr) {
     size_t clen = strlen(cstr);
     if (clen == 0) return;
     size_t new_len = s->len + clen;
@@ -442,40 +451,40 @@ static inline void el_string_push_cstr(ElString* s, const char* cstr) {
     s->data[s->len] = '\0';
 }
 
-static inline void el_debug_append_int(ElString* out, int64_t n) {
+EL_RT_FN void el_debug_append_int(ElString* out, int64_t n) {
     char buf[32];
     int written = snprintf(buf, sizeof(buf), "%lld", (long long)n);
     if (written < 0) el_panic("snprintf failed");
     el_string_push_cstr(out, buf);
 }
 
-static inline void el_debug_append_u64(ElString* out, uint64_t n) {
+EL_RT_FN void el_debug_append_u64(ElString* out, uint64_t n) {
     char buf[32];
     int written = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
     if (written < 0) el_panic("snprintf failed");
     el_string_push_cstr(out, buf);
 }
 
-static inline void el_debug_append_float(ElString* out, double f) {
+EL_RT_FN void el_debug_append_float(ElString* out, double f) {
     char buf[64];
     int written = snprintf(buf, sizeof(buf), "%g", f);
     if (written < 0) el_panic("snprintf failed");
     el_string_push_cstr(out, buf);
 }
 
-static inline void el_debug_append_f32(ElString* out, float f) {
+EL_RT_FN void el_debug_append_f32(ElString* out, float f) {
     el_debug_append_float(out, (double)f);
 }
 
-static inline void el_debug_append_bool(ElString* out, bool b) {
+EL_RT_FN void el_debug_append_bool(ElString* out, bool b) {
     el_string_push_cstr(out, b ? "True" : "False");
 }
 
-static inline void el_debug_append_nil(ElString* out) {
+EL_RT_FN void el_debug_append_nil(ElString* out) {
     el_string_push_cstr(out, "Nil");
 }
 
-static inline void el_debug_append_string(ElString* out, const ElString* s) {
+EL_RT_FN void el_debug_append_string(ElString* out, const ElString* s) {
     el_string_push_byte(out, '"');
     if (s && s->data) {
         for (size_t i = 0; i < s->len; i++) {
@@ -493,47 +502,47 @@ static inline void el_debug_append_string(ElString* out, const ElString* s) {
     el_string_push_byte(out, '"');
 }
 
-static inline ElString el_debug_int(const int64_t* p) {
+EL_RT_FN ElString el_debug_int(const int64_t* p) {
     return el_int_to_string(*p);
 }
 
-static inline ElString el_debug_u64(const uint64_t* p) {
+EL_RT_FN ElString el_debug_u64(const uint64_t* p) {
     return el_u64_to_string(*p);
 }
 
-static inline ElString el_debug_float(const double* p) {
+EL_RT_FN ElString el_debug_float(const double* p) {
     return el_float_to_string(*p);
 }
 
-static inline ElString el_debug_f32(const float* p) {
+EL_RT_FN ElString el_debug_f32(const float* p) {
     return el_float_to_string((double)(*p));
 }
 
-static inline ElString el_debug_bool(const bool* p) {
+EL_RT_FN ElString el_debug_bool(const bool* p) {
     return el_bool_to_string(*p);
 }
 
-static inline ElString el_debug_nil(const ElNil* p) {
+EL_RT_FN ElString el_debug_nil(const ElNil* p) {
     (void)p;
     return el_string_from_cstr("Nil");
 }
 
-static inline ElString el_debug_string(const ElString* s) {
+EL_RT_FN ElString el_debug_string(const ElString* s) {
     ElString out = { NULL, 0, 0 };
     el_debug_append_string(&out, s);
     return out;
 }
 
-static inline ElString el_debug_wg(const ElWaitGroup* p) {
+EL_RT_FN ElString el_debug_wg(const ElWaitGroup* p) {
     (void)p;
     return el_string_from_cstr("<WaitGroup>");
 }
 
-static inline uint64_t el_ptr_hash(const void* p) {
+EL_RT_FN uint64_t el_ptr_hash(const void* p) {
     return el_u64_hash((uint64_t)(uintptr_t)p);
 }
 
-static inline void el_debug_append_ptr(ElString* out, const char* label, const void* p) {
+EL_RT_FN void el_debug_append_ptr(ElString* out, const char* label, const void* p) {
     char buf[96];
     if (p == NULL) {
         snprintf(buf, sizeof(buf), "<%s:null>", label);
@@ -543,40 +552,40 @@ static inline void el_debug_append_ptr(ElString* out, const char* label, const v
     el_string_push_cstr(out, buf);
 }
 
-static inline ElString el_debug_ptr(const char* label, const void* p) {
+EL_RT_FN ElString el_debug_ptr(const char* label, const void* p) {
     ElString out = { NULL, 0, 0 };
     el_debug_append_ptr(&out, label, p);
     return out;
 }
 
-static inline ElCStr el_str_as_cstr(const ElString* s) {
+EL_RT_FN ElCStr el_str_as_cstr(const ElString* s) {
     return (s && s->data) ? (ElCStr)s->data : "";
 }
 
-static inline int64_t el_cstr_len(ElCStr s) {
+EL_RT_FN int64_t el_cstr_len(ElCStr s) {
     if (!s) el_panic("ffi.cstr_len called on null CStr");
     return (int64_t)strlen(s);
 }
 
-static inline ElString el_cstr_to_string(ElCStr s) {
+EL_RT_FN ElString el_cstr_to_string(ElCStr s) {
     if (!s) el_panic("ffi.cstr_to_string called on null CStr");
     return el_string_from_cstr(s);
 }
 
-static inline ElString el_bytes_to_string(ElRawPtr p, int64_t len) {
+EL_RT_FN ElString el_bytes_to_string(ElRawPtr p, int64_t len) {
     if (len < 0) el_panic("ffi.bytes_to_string negative length");
     if (len == 0) return el_string_from_bytes("", 0);
     if (!p) el_panic("ffi.bytes_to_string called on null pointer");
     return el_string_from_bytes((const char*)p, (size_t)len);
 }
 
-static inline ElRawPtr el_ptr_add(ElRawPtr p, int64_t offset) {
+EL_RT_FN ElRawPtr el_ptr_add(ElRawPtr p, int64_t offset) {
     if (!p && offset != 0) el_panic("ffi.ptr_add called on null pointer");
     if (!p) return NULL;
     return (ElRawPtr)((uint8_t*)p + offset);
 }
 
-static inline ElNil el_echo_finish(ElString s) {
+EL_RT_FN ElNil el_echo_finish(ElString s) {
     if (s.data && s.len > 0) {
         fwrite(s.data, 1, s.len, stdout);
     }
@@ -586,12 +595,12 @@ static inline ElNil el_echo_finish(ElString s) {
     return el_nil();
 }
 
-static inline int64_t el_string_byte_at_checked(const ElString* s, int64_t idx) {
+EL_RT_FN int64_t el_string_byte_at_checked(const ElString* s, int64_t idx) {
     if (idx < 0 || (size_t)idx >= s->len) el_panic("string index out of bounds");
     return (int64_t)(unsigned char)s->data[idx];
 }
 
-static inline ElString el_str_view_concat(ElStrView a, ElStrView b) {
+EL_RT_FN ElString el_str_view_concat(ElStrView a, ElStrView b) {
     size_t alen = a.len > 0 ? (size_t)a.len : 0;
     size_t blen = b.len > 0 ? (size_t)b.len : 0;
     size_t len = alen + blen;
@@ -605,7 +614,7 @@ static inline ElString el_str_view_concat(ElStrView a, ElStrView b) {
     return out;
 }
 
-static inline ElStrView el_str_view_slice(ElStrView v, int64_t start, int64_t end) {
+EL_RT_FN ElStrView el_str_view_slice(ElStrView v, int64_t start, int64_t end) {
     if (start < 0 || end < start || end > v.len) {
         el_panic("str.view out of bounds");
     }
@@ -614,26 +623,26 @@ static inline ElStrView el_str_view_slice(ElStrView v, int64_t start, int64_t en
     return out;
 }
 
-static inline int64_t el_str_view_len(ElStrView v) {
+EL_RT_FN int64_t el_str_view_len(ElStrView v) {
     return v.len;
 }
 
-static inline bool el_str_view_is_empty(ElStrView v) {
+EL_RT_FN bool el_str_view_is_empty(ElStrView v) {
     return v.len == 0;
 }
 
-static inline int64_t el_str_view_byte_at_checked(ElStrView v, int64_t idx) {
+EL_RT_FN int64_t el_str_view_byte_at_checked(ElStrView v, int64_t idx) {
     if (idx < 0 || idx >= v.len) el_panic("str view index out of bounds");
     return (int64_t)(unsigned char)v.data[idx];
 }
 
-static inline bool el_str_view_eq(ElStrView a, ElStrView b) {
+EL_RT_FN bool el_str_view_eq(ElStrView a, ElStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0) return true;
     return memcmp(a.data, b.data, (size_t)a.len) == 0;
 }
 
-static inline int64_t el_str_view_cmp(ElStrView a, ElStrView b) {
+EL_RT_FN int64_t el_str_view_cmp(ElStrView a, ElStrView b) {
     int64_t n = a.len < b.len ? a.len : b.len;
     if (n > 0) {
         int c = memcmp(a.data, b.data, (size_t)n);
@@ -643,11 +652,11 @@ static inline int64_t el_str_view_cmp(ElStrView a, ElStrView b) {
     return a.len < b.len ? -1 : 1;
 }
 
-static inline bool el_is_space_byte(char c) {
+EL_RT_FN bool el_is_space_byte(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
-static inline ElStrView el_str_view_trim(ElStrView v) {
+EL_RT_FN ElStrView el_str_view_trim(ElStrView v) {
     int64_t start = 0;
     int64_t end = v.len;
     while (start < end && el_is_space_byte(v.data[start])) start++;
@@ -656,19 +665,19 @@ static inline ElStrView el_str_view_trim(ElStrView v) {
     return out;
 }
 
-static inline bool el_str_view_starts_with(ElStrView v, ElStrView p) {
+EL_RT_FN bool el_str_view_starts_with(ElStrView v, ElStrView p) {
     if (v.len < p.len) return false;
     if (p.len == 0) return true;
     return memcmp(v.data, p.data, (size_t)p.len) == 0;
 }
 
-static inline bool el_str_view_ends_with(ElStrView v, ElStrView suffix) {
+EL_RT_FN bool el_str_view_ends_with(ElStrView v, ElStrView suffix) {
     if (v.len < suffix.len) return false;
     if (suffix.len == 0) return true;
     return memcmp(v.data + (v.len - suffix.len), suffix.data, (size_t)suffix.len) == 0;
 }
 
-static inline int64_t el_str_view_count_byte(ElStrView v, int64_t b) {
+EL_RT_FN int64_t el_str_view_count_byte(ElStrView v, int64_t b) {
     if (!v.data || v.len <= 0) return 0;
     unsigned char target = (unsigned char)(b & 0xFF);
     int64_t count = 0;
@@ -678,14 +687,14 @@ static inline int64_t el_str_view_count_byte(ElStrView v, int64_t b) {
     return count;
 }
 
-static inline int64_t el_str_view_find_byte_raw(ElStrView v, int64_t byte, int64_t from) {
+EL_RT_FN int64_t el_str_view_find_byte_raw(ElStrView v, int64_t byte, int64_t from) {
     if (from < 0 || !v.data || from >= v.len) return -1;
     const void* found = memchr(v.data + from, (int)(byte & 0xFF), (size_t)(v.len - from));
     if (!found) return -1;
     return (int64_t)((const char*)found - v.data);
 }
 
-static inline int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, int64_t from) {
+EL_RT_FN int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, int64_t from) {
     if (from < 0) return -1;
     if (needle.len == 0) return from <= v.len ? from : -1;
     if (!v.data || !needle.data || from > v.len - needle.len) return -1;
@@ -704,7 +713,7 @@ static inline int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, in
     return -1;
 }
 
-static inline int64_t el_str_view_rfind_byte_raw(ElStrView v, int64_t byte) {
+EL_RT_FN int64_t el_str_view_rfind_byte_raw(ElStrView v, int64_t byte) {
     if (!v.data || v.len <= 0) return -1;
     unsigned char target = (unsigned char)(byte & 0xFF);
     for (int64_t i = v.len - 1; i >= 0; i--) {
@@ -713,7 +722,7 @@ static inline int64_t el_str_view_rfind_byte_raw(ElStrView v, int64_t byte) {
     return -1;
 }
 
-static inline int64_t el_str_view_rfind_sub_raw(ElStrView v, ElStrView needle) {
+EL_RT_FN int64_t el_str_view_rfind_sub_raw(ElStrView v, ElStrView needle) {
     if (needle.len == 0) return v.len;
     if (!v.data || !needle.data || needle.len > v.len) return -1;
     unsigned char first = (unsigned char)needle.data[0];
@@ -726,7 +735,7 @@ static inline int64_t el_str_view_rfind_sub_raw(ElStrView v, ElStrView needle) {
     return -1;
 }
 
-static inline ElString el_str_view_to_lower(ElStrView v) {
+EL_RT_FN ElString el_str_view_to_lower(ElStrView v) {
     size_t len = v.len > 0 ? (size_t)v.len : 0;
     char* buf = (char*)malloc(len + 1);
     if (!buf) el_panic("out of memory");
@@ -740,7 +749,7 @@ static inline ElString el_str_view_to_lower(ElStrView v) {
     return out;
 }
 
-static inline ElString el_str_view_to_string(ElStrView v) {
+EL_RT_FN ElString el_str_view_to_string(ElStrView v) {
     size_t len = v.len > 0 ? (size_t)v.len : 0;
     char* buf = (char*)malloc(len + 1);
     if (!buf) el_panic("out of memory");
@@ -750,7 +759,7 @@ static inline ElString el_str_view_to_string(ElStrView v) {
     return out;
 }
 
-static inline ElString el_str_view_to_upper(ElStrView v) {
+EL_RT_FN ElString el_str_view_to_upper(ElStrView v) {
     size_t len = v.len > 0 ? (size_t)v.len : 0;
     char* buf = (char*)malloc(len + 1);
     if (!buf) el_panic("out of memory");
@@ -764,11 +773,11 @@ static inline ElString el_str_view_to_upper(ElStrView v) {
     return out;
 }
 
-static inline bool el_str_view_contains(ElStrView s, ElStrView needle) {
+EL_RT_FN bool el_str_view_contains(ElStrView s, ElStrView needle) {
     return el_str_view_find_sub_raw(s, needle, 0) >= 0;
 }
 
-static inline ElString el_str_view_replace(ElStrView s, ElStrView from, ElStrView to) {
+EL_RT_FN ElString el_str_view_replace(ElStrView s, ElStrView from, ElStrView to) {
     if (from.len <= 0 || s.len < from.len) {
         return el_str_view_to_string(s);
     }
@@ -796,35 +805,35 @@ static inline ElString el_str_view_replace(ElStrView s, ElStrView from, ElStrVie
     return out;
 }
 
-static inline ElStrView el_str_view_trim_start(ElStrView v) {
+EL_RT_FN ElStrView el_str_view_trim_start(ElStrView v) {
     int64_t start = 0;
     while (start < v.len && el_is_space_byte(v.data[start])) start++;
     ElStrView out = { start < v.len ? v.data + start : NULL, v.len - start };
     return out;
 }
 
-static inline ElStrView el_str_view_trim_end(ElStrView v) {
+EL_RT_FN ElStrView el_str_view_trim_end(ElStrView v) {
     int64_t end = v.len;
     while (end > 0 && el_is_space_byte(v.data[end - 1])) end--;
     ElStrView out = { end > 0 ? v.data : NULL, end };
     return out;
 }
 
-static inline ElStrView el_str_view_strip_prefix(ElStrView v, ElStrView prefix) {
+EL_RT_FN ElStrView el_str_view_strip_prefix(ElStrView v, ElStrView prefix) {
     if (!el_str_view_starts_with(v, prefix)) return v;
     int64_t rem = v.len - prefix.len;
     ElStrView out = { rem > 0 ? v.data + prefix.len : NULL, rem };
     return out;
 }
 
-static inline ElStrView el_str_view_strip_suffix(ElStrView v, ElStrView suffix) {
+EL_RT_FN ElStrView el_str_view_strip_suffix(ElStrView v, ElStrView suffix) {
     if (!el_str_view_ends_with(v, suffix)) return v;
     int64_t rem = v.len - suffix.len;
     ElStrView out = { rem > 0 ? v.data : NULL, rem };
     return out;
 }
 
-static inline ElString el_str_view_repeat(ElStrView v, int64_t count) {
+EL_RT_FN ElString el_str_view_repeat(ElStrView v, int64_t count) {
     if (count < 0) el_panic("str.repeat count cannot be negative");
     if (count == 0 || v.len <= 0) return el_string_from_cstr("");
     size_t ulen = (size_t)v.len;
@@ -841,7 +850,7 @@ static inline ElString el_str_view_repeat(ElStrView v, int64_t count) {
     return out;
 }
 
-static inline ElString el_str_join_raw(const ElString* items, size_t count, ElStrView sep) {
+EL_RT_FN ElString el_str_join_raw(const ElString* items, size_t count, ElStrView sep) {
     if (count == 0) return el_string_from_cstr("");
     size_t slen = sep.len > 0 ? (size_t)sep.len : 0;
     size_t total = 0;
@@ -871,22 +880,22 @@ static inline ElString el_str_join_raw(const ElString* items, size_t count, ElSt
     return out;
 }
 
-static inline ElNil el_str_push_int(ElString* s, int64_t n) {
+EL_RT_FN ElNil el_str_push_int(ElString* s, int64_t n) {
     el_debug_append_int(s, n);
     return el_nil();
 }
 
-static inline ElNil el_str_push_u64(ElString* s, uint64_t n) {
+EL_RT_FN ElNil el_str_push_u64(ElString* s, uint64_t n) {
     el_debug_append_u64(s, n);
     return el_nil();
 }
 
-static inline ElNil el_str_push_float(ElString* s, double f) {
+EL_RT_FN ElNil el_str_push_float(ElString* s, double f) {
     el_debug_append_float(s, f);
     return el_nil();
 }
 
-static inline ElNil el_str_push_repeat(ElString* s, int64_t b, int64_t count) {
+EL_RT_FN ElNil el_str_push_repeat(ElString* s, int64_t b, int64_t count) {
     if (count < 0) el_panic("str.push_repeat count cannot be negative");
     if (count == 0) return el_nil();
     size_t ucount = (size_t)count;
@@ -912,34 +921,34 @@ static inline ElNil el_str_push_repeat(ElString* s, int64_t b, int64_t count) {
     return el_nil();
 }
 
-static inline int64_t el_int_min(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_int_min(int64_t a, int64_t b) {
     return a < b ? a : b;
 }
 
-static inline int64_t el_int_max(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_int_max(int64_t a, int64_t b) {
     return a > b ? a : b;
 }
 
-static inline int64_t el_int_abs(int64_t x) {
+EL_RT_FN int64_t el_int_abs(int64_t x) {
     if (x == INT64_MIN) el_panic("integer overflow");
     return x < 0 ? -x : x;
 }
 
-static inline int64_t el_int_clamp(int64_t x, int64_t lo, int64_t hi) {
+EL_RT_FN int64_t el_int_clamp(int64_t x, int64_t lo, int64_t hi) {
     if (lo > hi) el_panic("int.clamp min > max");
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
 
-static inline int el_digit_value(unsigned char c) {
+EL_RT_FN int el_digit_value(unsigned char c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 10);
     if (c >= 'A' && c <= 'Z') return (int)(c - 'A' + 10);
     return -1;
 }
 
-static inline bool el_parse_u64_radix_raw(ElStrView v, int64_t radix, uint64_t limit, uint64_t* out) {
+EL_RT_FN bool el_parse_u64_radix_raw(ElStrView v, int64_t radix, uint64_t limit, uint64_t* out) {
     if (radix < 2 || radix > 36 || !v.data || v.len <= 0) return false;
     uint64_t r = (uint64_t)radix;
     uint64_t acc = 0;
@@ -954,11 +963,11 @@ static inline bool el_parse_u64_radix_raw(ElStrView v, int64_t radix, uint64_t l
     return true;
 }
 
-static inline bool el_parse_u64_raw(ElStrView v, uint64_t* out) {
+EL_RT_FN bool el_parse_u64_raw(ElStrView v, uint64_t* out) {
     return el_parse_u64_radix_raw(v, 10, UINT64_MAX, out);
 }
 
-static inline bool el_parse_u64_hex_raw(ElStrView v, uint64_t* out) {
+EL_RT_FN bool el_parse_u64_hex_raw(ElStrView v, uint64_t* out) {
     if (!v.data || v.len <= 0) return false;
     if (v.len >= 2 && v.data[0] == '0' && (v.data[1] == 'x' || v.data[1] == 'X')) {
         v.data += 2;
@@ -967,7 +976,7 @@ static inline bool el_parse_u64_hex_raw(ElStrView v, uint64_t* out) {
     return el_parse_u64_radix_raw(v, 16, UINT64_MAX, out);
 }
 
-static inline bool el_parse_int_radix_raw(ElStrView v, int64_t radix, int64_t* out) {
+EL_RT_FN bool el_parse_int_radix_raw(ElStrView v, int64_t radix, int64_t* out) {
     if (radix < 2 || radix > 36 || !v.data || v.len <= 0) return false;
     bool neg = false;
     if (v.data[0] == '-') {
@@ -987,7 +996,7 @@ static inline bool el_parse_int_radix_raw(ElStrView v, int64_t radix, int64_t* o
     return true;
 }
 
-static inline bool el_parse_hex_raw(ElStrView v, int64_t* out) {
+EL_RT_FN bool el_parse_hex_raw(ElStrView v, int64_t* out) {
     if (!v.data || v.len <= 0) return false;
     bool neg = false;
     if (v.data[0] == '-') {
@@ -1011,34 +1020,34 @@ static inline bool el_parse_hex_raw(ElStrView v, int64_t* out) {
     return true;
 }
 
-static inline double el_float_min(double a, double b) {
+EL_RT_FN double el_float_min(double a, double b) {
     if (a != a) return b;
     if (b != b) return a;
     return a < b ? a : b;
 }
 
-static inline double el_float_max(double a, double b) {
+EL_RT_FN double el_float_max(double a, double b) {
     if (a != a) return b;
     if (b != b) return a;
     return a > b ? a : b;
 }
 
-static inline double el_float_abs(double x) {
+EL_RT_FN double el_float_abs(double x) {
     return x < 0.0 ? -x : (x == 0.0 ? 0.0 : x);
 }
 
-static inline double el_float_clamp(double x, double lo, double hi) {
+EL_RT_FN double el_float_clamp(double x, double lo, double hi) {
     if (lo > hi) el_panic("float.clamp min > max");
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
 
-static inline double el_float_sqrt(double x) {
+EL_RT_FN double el_float_sqrt(double x) {
     return sqrt(x);
 }
 
-static inline void el_str_view_debug_into(ElString* out, const ElStrView* v) {
+EL_RT_FN void el_str_view_debug_into(ElString* out, const ElStrView* v) {
     el_string_push_byte(out, '"');
     if (v && v->data) {
         for (int64_t i = 0; i < v->len; i++) {
@@ -1056,7 +1065,7 @@ static inline void el_str_view_debug_into(ElString* out, const ElStrView* v) {
     el_string_push_byte(out, '"');
 }
 
-static inline ElString el_str_view_debug(const ElStrView* v) {
+EL_RT_FN ElString el_str_view_debug(const ElStrView* v) {
     ElString out = { NULL, 0, 0 };
     el_str_view_debug_into(&out, v);
     return out;
@@ -1128,14 +1137,14 @@ static pthread_mutex_t el_arena_id_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t el_arena_id_counter = 0;
 #endif
 
-static inline uint64_t el_arena_next_id(void) {
+EL_RT_FN uint64_t el_arena_next_id(void) {
     pthread_mutex_lock(&el_arena_id_mu);
     uint64_t id = ++el_arena_id_counter;
     pthread_mutex_unlock(&el_arena_id_mu);
     return id;
 }
 
-static inline size_t el_arena_align_up(size_t n, size_t align) {
+EL_RT_FN size_t el_arena_align_up(size_t n, size_t align) {
     if (align <= 1) return n;
     size_t rem = n % align;
     if (rem == 0) return n;
@@ -1144,7 +1153,7 @@ static inline size_t el_arena_align_up(size_t n, size_t align) {
     return n + add;
 }
 
-static inline bool el_arena_is_valid_scope(
+EL_RT_FN bool el_arena_is_valid_scope(
     const ElArena* a,
     uint64_t arena_id,
     uint64_t gen,
@@ -1153,7 +1162,7 @@ static inline bool el_arena_is_valid_scope(
     return a && a->id != 0 && arena_id == a->id && depth <= a->depth && a->scope_gens && a->scope_gens[depth] == gen;
 }
 
-static inline void el_arena_run_drops(ElArena* a, size_t target_len) {
+EL_RT_FN void el_arena_run_drops(ElArena* a, size_t target_len) {
     while (a->drop_len > target_len) {
         ElArenaDrop d = a->drops[a->drop_len - 1];
         a->drop_len--;
@@ -1163,7 +1172,7 @@ static inline void el_arena_run_drops(ElArena* a, size_t target_len) {
     }
 }
 
-static inline void el_arena_register_drop(
+EL_RT_FN void el_arena_register_drop(
     ElArena* a,
     void (*drop_fn)(void*),
     void* ptr,
@@ -1181,7 +1190,7 @@ static inline void el_arena_register_drop(
     a->drops[a->drop_len++] = (ElArenaDrop){ drop_fn, ptr, count, stride };
 }
 
-static inline void el_arena_push_chunk(ElArena* a, size_t cap) {
+EL_RT_FN void el_arena_push_chunk(ElArena* a, size_t cap) {
     uint8_t* data = cap > 0 ? (uint8_t*)malloc(cap) : NULL;
     if (cap > 0 && !data) el_panic("out of memory");
     if (a->chunk_len == a->chunk_cap) {
@@ -1195,7 +1204,7 @@ static inline void el_arena_push_chunk(ElArena* a, size_t cap) {
     a->bytes_allocated += cap;
 }
 
-static inline ElArena el_arena_init_base(size_t default_cap, bool fixed) {
+EL_RT_FN ElArena el_arena_init_base(size_t default_cap, bool fixed) {
     ElArena a;
     memset(&a, 0, sizeof(a));
     a.scope_gen_cap = 16;
@@ -1211,11 +1220,11 @@ static inline ElArena el_arena_init_base(size_t default_cap, bool fixed) {
     return a;
 }
 
-static inline ElArena el_arena_new(void) {
+EL_RT_FN ElArena el_arena_new(void) {
     return el_arena_init_base(65536, false);
 }
 
-static inline ElArena el_arena_with_capacity(int64_t bytes) {
+EL_RT_FN ElArena el_arena_with_capacity(int64_t bytes) {
     if (bytes < 0) el_panic("arena.with_capacity negative size");
     if (bytes == 0) return el_arena_init_base(65536, false);
     ElArena a = el_arena_init_base((size_t)bytes, false);
@@ -1223,14 +1232,14 @@ static inline ElArena el_arena_with_capacity(int64_t bytes) {
     return a;
 }
 
-static inline ElArena el_arena_fixed(int64_t bytes) {
+EL_RT_FN ElArena el_arena_fixed(int64_t bytes) {
     if (bytes < 0) el_panic("arena.fixed negative size");
     ElArena a = el_arena_init_base((size_t)bytes, true);
     el_arena_push_chunk(&a, (size_t)bytes);
     return a;
 }
 
-static inline void* el_arena_try_alloc_raw(ElArena* a, size_t size, size_t align) {
+EL_RT_FN void* el_arena_try_alloc_raw(ElArena* a, size_t size, size_t align) {
     if (!a || a->id == 0 || size == 0) return NULL;
     if (align == 0) align = 1;
     if (a->chunk_len == 0) {
@@ -1273,14 +1282,14 @@ static inline void* el_arena_try_alloc_raw(ElArena* a, size_t size, size_t align
     return nc->data;
 }
 
-static inline void* el_arena_alloc_raw(ElArena* a, size_t size, size_t align) {
+EL_RT_FN void* el_arena_alloc_raw(ElArena* a, size_t size, size_t align) {
     if (size == 0) return NULL;
     void* p = el_arena_try_alloc_raw(a, size, align);
     if (!p) el_panic("arena out of memory (fixed capacity exceeded)");
     return p;
 }
 
-static inline void el_arena_drop(ElArena* a) {
+EL_RT_FN void el_arena_drop(ElArena* a) {
     if (!a || a->id == 0) return;
     el_arena_run_drops(a, 0);
     for (size_t i = 0; i < a->chunk_len; i++) {
@@ -1293,7 +1302,7 @@ static inline void el_arena_drop(ElArena* a) {
     memset(a, 0, sizeof(*a));
 }
 
-static inline ElArena el_arena_clone(const ElArena* a) {
+EL_RT_FN ElArena el_arena_clone(const ElArena* a) {
     (void)a;
     el_panic("cannot clone Arena");
     ElArena z;
@@ -1301,7 +1310,7 @@ static inline ElArena el_arena_clone(const ElArena* a) {
     return z;
 }
 
-static inline ElArenaMark el_arena_mark(ElArena* a) {
+EL_RT_FN ElArenaMark el_arena_mark(ElArena* a) {
     if (!a || a->id == 0) el_panic("invalid arena");
     if (a->cp_len == a->cp_cap) {
         size_t new_cap = a->cp_cap == 0 ? 8 : a->cp_cap * 2;
@@ -1333,7 +1342,7 @@ static inline ElArenaMark el_arena_mark(ElArena* a) {
     return (ElArenaMark){ a->id, g, a->depth };
 }
 
-static inline ElNil el_arena_rewind(ElArena* a, ElArenaMark mark) {
+EL_RT_FN ElNil el_arena_rewind(ElArena* a, ElArenaMark mark) {
     if (mark.depth == 0 || !el_arena_is_valid_scope(a, mark.arena_id, mark.gen, mark.depth)) {
         el_panic("stale or invalid arena mark");
     }
@@ -1352,7 +1361,7 @@ static inline ElNil el_arena_rewind(ElArena* a, ElArenaMark mark) {
     return el_nil();
 }
 
-static inline ElNil el_arena_reset(ElArena* a) {
+EL_RT_FN ElNil el_arena_reset(ElArena* a) {
     if (!a || a->id == 0) el_panic("invalid arena");
     el_arena_run_drops(a, 0);
     for (size_t i = 0; i < a->chunk_len; i++) {
@@ -1366,7 +1375,7 @@ static inline ElNil el_arena_reset(ElArena* a) {
     return el_nil();
 }
 
-static inline ElNil el_arena_clear(ElArena* a) {
+EL_RT_FN ElNil el_arena_clear(ElArena* a) {
     if (!a || a->id == 0) el_panic("invalid arena");
     el_arena_run_drops(a, 0);
     if (!a->fixed && a->chunk_len > 1) {
@@ -1387,19 +1396,19 @@ static inline ElNil el_arena_clear(ElArena* a) {
     return el_nil();
 }
 
-static inline int64_t el_arena_bytes_used(const ElArena* a) {
+EL_RT_FN int64_t el_arena_bytes_used(const ElArena* a) {
     return a ? (int64_t)a->bytes_used : 0;
 }
 
-static inline int64_t el_arena_bytes_allocated(const ElArena* a) {
+EL_RT_FN int64_t el_arena_bytes_allocated(const ElArena* a) {
     return a ? (int64_t)a->bytes_allocated : 0;
 }
 
-static inline int64_t el_arena_chunk_count(const ElArena* a) {
+EL_RT_FN int64_t el_arena_chunk_count(const ElArena* a) {
     return a ? (int64_t)a->chunk_len : 0;
 }
 
-static inline bool el_arena_try_alloc_str_raw(ElArena* a, ElStrView s, ElArenaStr* out) {
+EL_RT_FN bool el_arena_try_alloc_str_raw(ElArena* a, ElStrView s, ElArenaStr* out) {
     if (!a || a->id == 0) return false;
     if (s.len <= 0) {
         *out = (ElArenaStr){ "", 0, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
@@ -1414,7 +1423,7 @@ static inline bool el_arena_try_alloc_str_raw(ElArena* a, ElStrView s, ElArenaSt
     return true;
 }
 
-static inline ElArenaStr el_arena_alloc_str(ElArena* a, ElStrView s) {
+EL_RT_FN ElArenaStr el_arena_alloc_str(ElArena* a, ElStrView s) {
     ElArenaStr out;
     if (!el_arena_try_alloc_str_raw(a, s, &out)) {
         el_panic("arena out of memory (fixed capacity exceeded)");
@@ -1422,7 +1431,7 @@ static inline ElArenaStr el_arena_alloc_str(ElArena* a, ElStrView s) {
     return out;
 }
 
-static inline ElArenaStr el_arena_concat_str(ElArena* a, ElStrView left, ElStrView right) {
+EL_RT_FN ElArenaStr el_arena_concat_str(ElArena* a, ElStrView left, ElStrView right) {
     if (!a || a->id == 0) el_panic("invalid arena");
     size_t llen = left.len > 0 ? (size_t)left.len : 0;
     size_t rlen = right.len > 0 ? (size_t)right.len : 0;
@@ -1438,30 +1447,30 @@ static inline ElArenaStr el_arena_concat_str(ElArena* a, ElStrView left, ElStrVi
     return (ElArenaStr){ dst, (int64_t)total, a->id, a->scope_gens[a->depth], a->depth, ++a->next_seq };
 }
 
-static inline ElStrView el_arena_str_view(const ElArena* a, ElArenaStr s) {
+EL_RT_FN ElStrView el_arena_str_view(const ElArena* a, ElArenaStr s) {
     if (!el_arena_is_valid_scope(a, s.arena_id, s.gen, s.depth)) {
         el_panic("stale or invalid arena string");
     }
     return (ElStrView){ s.len > 0 ? s.ptr : NULL, s.len };
 }
 
-static inline void el_arena_debug_into(ElString* out, const ElArena* a) {
+EL_RT_FN void el_arena_debug_into(ElString* out, const ElArena* a) {
     (void)a;
     el_string_push_cstr(out, "<Arena>");
 }
 
-static inline ElString el_arena_debug(const ElArena* a) {
+EL_RT_FN ElString el_arena_debug(const ElArena* a) {
     ElString out = { NULL, 0, 0 };
     el_arena_debug_into(&out, a);
     return out;
 }
 
-static inline bool el_arena_str_eq(const ElArenaStr* a, const ElArenaStr* b) {
+EL_RT_FN bool el_arena_str_eq(const ElArenaStr* a, const ElArenaStr* b) {
     bool same_buf = a->len == 0 ? b->len == 0 : (a->len == b->len && a->ptr == b->ptr);
     return same_buf && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;
 }
 
-static inline uint64_t el_arena_str_hash(const ElArenaStr* s) {
+EL_RT_FN uint64_t el_arena_str_hash(const ElArenaStr* s) {
     uint64_t h = el_u64_hash(s->len == 0 ? 0ULL : (uint64_t)(uintptr_t)s->ptr);
     h = el_hash_combine(h, el_int_hash(s->len));
     h = el_hash_combine(h, el_u64_hash(s->arena_id));
@@ -1469,7 +1478,7 @@ static inline uint64_t el_arena_str_hash(const ElArenaStr* s) {
     return el_hash_combine(h, el_u64_hash((uint64_t)s->depth));
 }
 
-static inline void el_arena_str_debug_into(ElString* out, const ElArenaStr* s) {
+EL_RT_FN void el_arena_str_debug_into(ElString* out, const ElArenaStr* s) {
     if (!s) {
         el_string_push_cstr(out, "ArenaStr(0:0)");
         return;
@@ -1481,23 +1490,23 @@ static inline void el_arena_str_debug_into(ElString* out, const ElArenaStr* s) {
     el_string_push_cstr(out, ")");
 }
 
-static inline ElString el_arena_str_debug(const ElArenaStr* s) {
+EL_RT_FN ElString el_arena_str_debug(const ElArenaStr* s) {
     ElString out = { NULL, 0, 0 };
     el_arena_str_debug_into(&out, s);
     return out;
 }
 
-static inline bool el_arena_mark_eq(const ElArenaMark* a, const ElArenaMark* b) {
+EL_RT_FN bool el_arena_mark_eq(const ElArenaMark* a, const ElArenaMark* b) {
     return a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;
 }
 
-static inline uint64_t el_arena_mark_hash(const ElArenaMark* m) {
+EL_RT_FN uint64_t el_arena_mark_hash(const ElArenaMark* m) {
     uint64_t h = el_u64_hash(m->arena_id);
     h = el_hash_combine(h, el_u64_hash(m->gen));
     return el_hash_combine(h, el_u64_hash((uint64_t)m->depth));
 }
 
-static inline void el_arena_mark_debug_into(ElString* out, const ElArenaMark* m) {
+EL_RT_FN void el_arena_mark_debug_into(ElString* out, const ElArenaMark* m) {
     if (!m) {
         el_string_push_cstr(out, "ArenaMark(0:0)");
         return;
@@ -1509,115 +1518,115 @@ static inline void el_arena_mark_debug_into(ElString* out, const ElArenaMark* m)
     el_string_push_cstr(out, ")");
 }
 
-static inline ElString el_arena_mark_debug(const ElArenaMark* m) {
+EL_RT_FN ElString el_arena_mark_debug(const ElArenaMark* m) {
     ElString out = { NULL, 0, 0 };
     el_arena_mark_debug_into(&out, m);
     return out;
 }
 
-static inline int8_t el_add_i8(int8_t a, int8_t b) {
+EL_RT_FN int8_t el_add_i8(int8_t a, int8_t b) {
     int64_t r = (int64_t)a + (int64_t)b;
     if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
     return (int8_t)r;
 }
-static inline int8_t el_sub_i8(int8_t a, int8_t b) {
+EL_RT_FN int8_t el_sub_i8(int8_t a, int8_t b) {
     int64_t r = (int64_t)a - (int64_t)b;
     if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
     return (int8_t)r;
 }
-static inline int8_t el_mul_i8(int8_t a, int8_t b) {
+EL_RT_FN int8_t el_mul_i8(int8_t a, int8_t b) {
     int64_t r = (int64_t)a * (int64_t)b;
     if (r < INT8_MIN || r > INT8_MAX) el_panic("integer overflow");
     return (int8_t)r;
 }
-static inline int8_t el_div_i8(int8_t a, int8_t b) {
+EL_RT_FN int8_t el_div_i8(int8_t a, int8_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT8_MIN && b == -1) el_panic("integer overflow");
     return (int8_t)(a / b);
 }
-static inline int8_t el_mod_i8(int8_t a, int8_t b) {
+EL_RT_FN int8_t el_mod_i8(int8_t a, int8_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT8_MIN && b == -1) el_panic("integer overflow");
     return (int8_t)(a % b);
 }
-static inline int8_t el_neg_i8(int8_t a) {
+EL_RT_FN int8_t el_neg_i8(int8_t a) {
     if (a == INT8_MIN) el_panic("integer overflow");
     return (int8_t)(-a);
 }
 
-static inline int16_t el_add_i16(int16_t a, int16_t b) {
+EL_RT_FN int16_t el_add_i16(int16_t a, int16_t b) {
     int64_t r = (int64_t)a + (int64_t)b;
     if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
     return (int16_t)r;
 }
-static inline int16_t el_sub_i16(int16_t a, int16_t b) {
+EL_RT_FN int16_t el_sub_i16(int16_t a, int16_t b) {
     int64_t r = (int64_t)a - (int64_t)b;
     if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
     return (int16_t)r;
 }
-static inline int16_t el_mul_i16(int16_t a, int16_t b) {
+EL_RT_FN int16_t el_mul_i16(int16_t a, int16_t b) {
     int64_t r = (int64_t)a * (int64_t)b;
     if (r < INT16_MIN || r > INT16_MAX) el_panic("integer overflow");
     return (int16_t)r;
 }
-static inline int16_t el_div_i16(int16_t a, int16_t b) {
+EL_RT_FN int16_t el_div_i16(int16_t a, int16_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT16_MIN && b == -1) el_panic("integer overflow");
     return (int16_t)(a / b);
 }
-static inline int16_t el_mod_i16(int16_t a, int16_t b) {
+EL_RT_FN int16_t el_mod_i16(int16_t a, int16_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT16_MIN && b == -1) el_panic("integer overflow");
     return (int16_t)(a % b);
 }
-static inline int16_t el_neg_i16(int16_t a) {
+EL_RT_FN int16_t el_neg_i16(int16_t a) {
     if (a == INT16_MIN) el_panic("integer overflow");
     return (int16_t)(-a);
 }
 
-static inline int32_t el_add_i32(int32_t a, int32_t b) {
+EL_RT_FN int32_t el_add_i32(int32_t a, int32_t b) {
     int64_t r = (int64_t)a + (int64_t)b;
     if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
     return (int32_t)r;
 }
-static inline int32_t el_sub_i32(int32_t a, int32_t b) {
+EL_RT_FN int32_t el_sub_i32(int32_t a, int32_t b) {
     int64_t r = (int64_t)a - (int64_t)b;
     if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
     return (int32_t)r;
 }
-static inline int32_t el_mul_i32(int32_t a, int32_t b) {
+EL_RT_FN int32_t el_mul_i32(int32_t a, int32_t b) {
     int64_t r = (int64_t)a * (int64_t)b;
     if (r < INT32_MIN || r > INT32_MAX) el_panic("integer overflow");
     return (int32_t)r;
 }
-static inline int32_t el_div_i32(int32_t a, int32_t b) {
+EL_RT_FN int32_t el_div_i32(int32_t a, int32_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT32_MIN && b == -1) el_panic("integer overflow");
     return a / b;
 }
-static inline int32_t el_mod_i32(int32_t a, int32_t b) {
+EL_RT_FN int32_t el_mod_i32(int32_t a, int32_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT32_MIN && b == -1) el_panic("integer overflow");
     return a % b;
 }
-static inline int32_t el_neg_i32(int32_t a) {
+EL_RT_FN int32_t el_neg_i32(int32_t a) {
     if (a == INT32_MIN) el_panic("integer overflow");
     return -a;
 }
 
-static inline int64_t el_add_i64(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_add_i64(int64_t a, int64_t b) {
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
         el_panic("integer overflow");
     }
     return a + b;
 }
-static inline int64_t el_sub_i64(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_sub_i64(int64_t a, int64_t b) {
     if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
         el_panic("integer overflow");
     }
     return a - b;
 }
-static inline int64_t el_mul_i64(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_mul_i64(int64_t a, int64_t b) {
     if (a > 0) {
         if (b > 0) {
             if (a > INT64_MAX / b) el_panic("integer overflow");
@@ -1633,107 +1642,107 @@ static inline int64_t el_mul_i64(int64_t a, int64_t b) {
     }
     return a * b;
 }
-static inline int64_t el_div_i64(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_div_i64(int64_t a, int64_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT64_MIN && b == -1) el_panic("integer overflow");
     return a / b;
 }
-static inline int64_t el_mod_i64(int64_t a, int64_t b) {
+EL_RT_FN int64_t el_mod_i64(int64_t a, int64_t b) {
     if (b == 0) el_panic("division by zero");
     if (a == INT64_MIN && b == -1) el_panic("integer overflow");
     return a % b;
 }
-static inline int64_t el_neg_i64(int64_t a) {
+EL_RT_FN int64_t el_neg_i64(int64_t a) {
     if (a == INT64_MIN) el_panic("integer overflow");
     return -a;
 }
 
-static inline uint8_t el_add_u8(uint8_t a, uint8_t b) {
+EL_RT_FN uint8_t el_add_u8(uint8_t a, uint8_t b) {
     uint64_t r = (uint64_t)a + (uint64_t)b;
     if (r > UINT8_MAX) el_panic("integer overflow");
     return (uint8_t)r;
 }
-static inline uint8_t el_sub_u8(uint8_t a, uint8_t b) {
+EL_RT_FN uint8_t el_sub_u8(uint8_t a, uint8_t b) {
     if (a < b) el_panic("integer overflow");
     return (uint8_t)(a - b);
 }
-static inline uint8_t el_mul_u8(uint8_t a, uint8_t b) {
+EL_RT_FN uint8_t el_mul_u8(uint8_t a, uint8_t b) {
     uint64_t r = (uint64_t)a * (uint64_t)b;
     if (r > UINT8_MAX) el_panic("integer overflow");
     return (uint8_t)r;
 }
-static inline uint8_t el_div_u8(uint8_t a, uint8_t b) {
+EL_RT_FN uint8_t el_div_u8(uint8_t a, uint8_t b) {
     if (b == 0) el_panic("division by zero");
     return (uint8_t)(a / b);
 }
-static inline uint8_t el_mod_u8(uint8_t a, uint8_t b) {
+EL_RT_FN uint8_t el_mod_u8(uint8_t a, uint8_t b) {
     if (b == 0) el_panic("division by zero");
     return (uint8_t)(a % b);
 }
 
-static inline uint16_t el_add_u16(uint16_t a, uint16_t b) {
+EL_RT_FN uint16_t el_add_u16(uint16_t a, uint16_t b) {
     uint64_t r = (uint64_t)a + (uint64_t)b;
     if (r > UINT16_MAX) el_panic("integer overflow");
     return (uint16_t)r;
 }
-static inline uint16_t el_sub_u16(uint16_t a, uint16_t b) {
+EL_RT_FN uint16_t el_sub_u16(uint16_t a, uint16_t b) {
     if (a < b) el_panic("integer overflow");
     return (uint16_t)(a - b);
 }
-static inline uint16_t el_mul_u16(uint16_t a, uint16_t b) {
+EL_RT_FN uint16_t el_mul_u16(uint16_t a, uint16_t b) {
     uint64_t r = (uint64_t)a * (uint64_t)b;
     if (r > UINT16_MAX) el_panic("integer overflow");
     return (uint16_t)r;
 }
-static inline uint16_t el_div_u16(uint16_t a, uint16_t b) {
+EL_RT_FN uint16_t el_div_u16(uint16_t a, uint16_t b) {
     if (b == 0) el_panic("division by zero");
     return (uint16_t)(a / b);
 }
-static inline uint16_t el_mod_u16(uint16_t a, uint16_t b) {
+EL_RT_FN uint16_t el_mod_u16(uint16_t a, uint16_t b) {
     if (b == 0) el_panic("division by zero");
     return (uint16_t)(a % b);
 }
 
-static inline uint32_t el_add_u32(uint32_t a, uint32_t b) {
+EL_RT_FN uint32_t el_add_u32(uint32_t a, uint32_t b) {
     uint64_t r = (uint64_t)a + (uint64_t)b;
     if (r > UINT32_MAX) el_panic("integer overflow");
     return (uint32_t)r;
 }
-static inline uint32_t el_sub_u32(uint32_t a, uint32_t b) {
+EL_RT_FN uint32_t el_sub_u32(uint32_t a, uint32_t b) {
     if (a < b) el_panic("integer overflow");
     return (uint32_t)(a - b);
 }
-static inline uint32_t el_mul_u32(uint32_t a, uint32_t b) {
+EL_RT_FN uint32_t el_mul_u32(uint32_t a, uint32_t b) {
     uint64_t r = (uint64_t)a * (uint64_t)b;
     if (r > UINT32_MAX) el_panic("integer overflow");
     return (uint32_t)r;
 }
-static inline uint32_t el_div_u32(uint32_t a, uint32_t b) {
+EL_RT_FN uint32_t el_div_u32(uint32_t a, uint32_t b) {
     if (b == 0) el_panic("division by zero");
     return a / b;
 }
-static inline uint32_t el_mod_u32(uint32_t a, uint32_t b) {
+EL_RT_FN uint32_t el_mod_u32(uint32_t a, uint32_t b) {
     if (b == 0) el_panic("division by zero");
     return a % b;
 }
 
-static inline uint64_t el_add_u64(uint64_t a, uint64_t b) {
+EL_RT_FN uint64_t el_add_u64(uint64_t a, uint64_t b) {
     if (b > UINT64_MAX - a) el_panic("integer overflow");
     return a + b;
 }
-static inline uint64_t el_sub_u64(uint64_t a, uint64_t b) {
+EL_RT_FN uint64_t el_sub_u64(uint64_t a, uint64_t b) {
     if (a < b) el_panic("integer overflow");
     return a - b;
 }
-static inline uint64_t el_mul_u64(uint64_t a, uint64_t b) {
+EL_RT_FN uint64_t el_mul_u64(uint64_t a, uint64_t b) {
     if (a != 0 && b > UINT64_MAX / a) el_panic("integer overflow");
     return a * b;
 }
-static inline uint64_t el_div_u64(uint64_t a, uint64_t b) {
+EL_RT_FN uint64_t el_div_u64(uint64_t a, uint64_t b) {
     if (b == 0) el_panic("division by zero");
     return a / b;
 }
-static inline uint64_t el_mod_u64(uint64_t a, uint64_t b) {
+EL_RT_FN uint64_t el_mod_u64(uint64_t a, uint64_t b) {
     if (b == 0) el_panic("division by zero");
     return a % b;
 }

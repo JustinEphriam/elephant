@@ -1,0 +1,400 @@
+import "../types"
+
+pub type RegClass {
+  RcNone
+  RcInt
+  RcSse
+}
+
+pub type AbiClass {
+  AbiOneReg(reg: RegClass)
+  AbiTwoReg(lo: RegClass, hi: RegClass)
+  AbiMemory
+}
+
+pub type VariantLayout {
+  VariantLayout(size: Int, align: Int, field_offsets: Vec(Int))
+}
+
+pub type TypeLayout {
+  TypeLayout(
+    size: Int,
+    align: Int,
+    field_offsets: Vec(Int),
+    tag_offset: Int,
+    tag_size: Int,
+    payload_offset: Int,
+    variants: Vec(VariantLayout),
+  )
+}
+
+pub fn align_up(offset: Int, align: Int) -> Int {
+  if align <= 1 {
+    return offset
+  }
+  let rem = offset % align
+  if rem == 0 {
+    offset
+  } else {
+    offset + (align - rem)
+  }
+}
+
+fn max_int(a: Int, b: Int) -> Int {
+  if a >= b { a } else { b }
+}
+
+fn simple_layout(size: Int, align: Int) -> TypeLayout {
+  TypeLayout(size, align, vec.new(), 0, 0, 0, vec.new())
+}
+
+fn fields_layout(size: Int, align: Int, offs: Vec(Int)) -> TypeLayout {
+  TypeLayout(size, align, offs, 0, 0, 0, vec.new())
+}
+
+fn uniform_offsets(count: Int, stride: Int) -> Vec(Int) {
+  let mut out: Vec(Int) = vec.with_capacity(count)
+  for i in 0..<count {
+    vec.push(mut out, i * stride)
+  }
+  out
+}
+
+fn adt_layout(
+  env: &types.TypeEnv,
+  name: &String,
+  args: &Vec(types.Type),
+  depth: Int,
+) -> TypeLayout {
+  if depth > 64 {
+    return simple_layout(8, 8)
+  }
+  case map.with(&env.types, name, fn(sig) {
+    let mut sub: Map(String, types.Type) = map.new()
+    let tp_len = vec.len(&sig.type_params)
+    let arg_len = vec.len(args)
+    let count = if tp_len < arg_len { tp_len } else { arg_len }
+    for i in 0..<count {
+      map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+    }
+    let vlen = vec.len(&sig.variants)
+    if vlen == 0 {
+      return simple_layout(1, 1)
+    }
+    if vlen == 1 {
+      let flen = vec.len(&sig.variants[0].fields)
+      if flen == 0 {
+        let mut vs: Vec(VariantLayout) = vec.with_capacity(1)
+        vec.push(mut vs, VariantLayout(1, 1, vec.new()))
+        return TypeLayout(1, 1, vec.new(), 0, 0, 0, vs)
+      }
+      let mut offs: Vec(Int) = vec.with_capacity(flen)
+      let mut off = 0
+      let mut max_align = 1
+      for i in 0..<flen {
+        let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
+        let fl = layout_of_inner(env, &cf, depth + 1)
+        off = align_up(off, fl.align)
+        vec.push(mut offs, off)
+        off += fl.size
+        max_align = max_int(max_align, fl.align)
+      }
+      let total = align_up(off, max_align)
+      let mut vs: Vec(VariantLayout) = vec.with_capacity(1)
+      vec.push(mut vs, VariantLayout(total, max_align, clone(&offs)))
+      return TypeLayout(total, max_align, offs, 0, 0, 0, vs)
+    }
+    let mut has_any = False
+    for v in &sig.variants {
+      if !vec.is_empty(&v.fields) {
+        has_any = True
+        break
+      }
+    }
+    if !has_any {
+      let mut vs: Vec(VariantLayout) = vec.with_capacity(vlen)
+      for _ in 0..<vlen {
+        vec.push(mut vs, VariantLayout(0, 1, vec.new()))
+      }
+      return TypeLayout(4, 4, vec.new(), 0, 4, 0, vs)
+    }
+    let mut rel_sizes: Vec(Int) = vec.with_capacity(vlen)
+    let mut rel_aligns: Vec(Int) = vec.with_capacity(vlen)
+    let mut rel_offs_list: Vec(Vec(Int)) = vec.with_capacity(vlen)
+    let mut u_align = 1
+    let mut max_v_size = 0
+    for vi in 0..<vlen {
+      let flen = vec.len(&sig.variants[vi].fields)
+      if flen == 0 {
+        vec.push(mut rel_sizes, 0)
+        vec.push(mut rel_aligns, 1)
+        vec.push(mut rel_offs_list, vec.new())
+      } else {
+        let mut v_offs: Vec(Int) = vec.with_capacity(flen)
+        let mut v_off = 0
+        let mut v_align = 1
+        for fi in 0..<flen {
+          let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+          let fl = layout_of_inner(env, &cf, depth + 1)
+          v_off = align_up(v_off, fl.align)
+          vec.push(mut v_offs, v_off)
+          v_off += fl.size
+          v_align = max_int(v_align, fl.align)
+        }
+        let v_size = align_up(v_off, v_align)
+        u_align = max_int(u_align, v_align)
+        max_v_size = max_int(max_v_size, v_size)
+        vec.push(mut rel_sizes, v_size)
+        vec.push(mut rel_aligns, v_align)
+        vec.push(mut rel_offs_list, v_offs)
+      }
+    }
+    let u_size = align_up(max_v_size, u_align)
+    let payload_off = align_up(4, u_align)
+    let total_align = max_int(4, u_align)
+    let total_size = align_up(payload_off + u_size, total_align)
+    let mut vs: Vec(VariantLayout) = vec.with_capacity(vlen)
+    for vi in 0..<vlen {
+      let r_len = vec.len(&rel_offs_list[vi])
+      let mut abs_offs: Vec(Int) = vec.with_capacity(r_len)
+      for fi in 0..<r_len {
+        vec.push(mut abs_offs, payload_off + rel_offs_list[vi][fi])
+      }
+      vec.push(mut vs, VariantLayout(rel_sizes[vi], rel_aligns[vi], abs_offs))
+    }
+    TypeLayout(total_size, total_align, vec.new(), 0, 4, payload_off, vs)
+  }) {
+    Some(lay) -> lay
+    None -> simple_layout(8, 8)
+  }
+}
+
+fn layout_of_inner(env: &types.TypeEnv, ty: &types.Type, depth: Int) -> TypeLayout {
+  if depth > 64 {
+    return simple_layout(8, 8)
+  }
+  case ty {
+    types.TyI8 | types.TyU8 | types.TyBool | types.TyNil | types.TyNever -> simple_layout(1, 1)
+    types.TyI16 | types.TyU16 -> simple_layout(2, 2)
+    types.TyI32 | types.TyU32 | types.TyF32 -> simple_layout(4, 4)
+    types.TyInt
+    | types.TyU64
+    | types.TyFloat
+    | types.TyRawPtr
+    | types.TyCStr
+    | types.TyExtern(_, _)
+    | types.TyBox(_)
+    | types.TyMutex(_)
+    | types.TyThread(_)
+    | types.TyChan(_)
+    | types.TyWaitGroup -> simple_layout(8, 8)
+    types.TyString | types.TyVec(_) -> fields_layout(24, 8, uniform_offsets(3, 8))
+    types.TyStrView | types.TySlice(_) | types.TyFn(_, _) -> {
+      fields_layout(16, 8, uniform_offsets(2, 8))
+    }
+    types.TyOwnedFn(_, _) -> fields_layout(32, 8, uniform_offsets(4, 8))
+    types.TyMap(_, _) -> fields_layout(48, 8, uniform_offsets(6, 8))
+    types.TyPool(_) -> fields_layout(72, 8, uniform_offsets(9, 8))
+    types.TyHandle(_) -> {
+      let mut offs: Vec(Int) = vec.with_capacity(2)
+      vec.push(mut offs, 0)
+      vec.push(mut offs, 4)
+      fields_layout(8, 4, offs)
+    }
+    types.TyArena -> {
+      let mut offs: Vec(Int) = vec.with_capacity(20)
+      vec.push(mut offs, 0)
+      vec.push(mut offs, 8)
+      vec.push(mut offs, 16)
+      vec.push(mut offs, 24)
+      vec.push(mut offs, 32)
+      vec.push(mut offs, 40)
+      vec.push(mut offs, 48)
+      vec.push(mut offs, 56)
+      vec.push(mut offs, 64)
+      vec.push(mut offs, 72)
+      vec.push(mut offs, 80)
+      vec.push(mut offs, 88)
+      vec.push(mut offs, 92)
+      vec.push(mut offs, 96)
+      vec.push(mut offs, 104)
+      vec.push(mut offs, 112)
+      vec.push(mut offs, 120)
+      vec.push(mut offs, 128)
+      vec.push(mut offs, 136)
+      vec.push(mut offs, 144)
+      fields_layout(152, 8, offs)
+    }
+    types.TyArenaRef(_) -> {
+      let mut offs: Vec(Int) = vec.with_capacity(5)
+      vec.push(mut offs, 0)
+      vec.push(mut offs, 8)
+      vec.push(mut offs, 16)
+      vec.push(mut offs, 24)
+      vec.push(mut offs, 28)
+      fields_layout(32, 8, offs)
+    }
+    types.TyArenaSlice(_) | types.TyArenaStr -> {
+      let mut offs: Vec(Int) = vec.with_capacity(6)
+      vec.push(mut offs, 0)
+      vec.push(mut offs, 8)
+      vec.push(mut offs, 16)
+      vec.push(mut offs, 24)
+      vec.push(mut offs, 32)
+      vec.push(mut offs, 36)
+      fields_layout(40, 8, offs)
+    }
+    types.TyArenaMark -> fields_layout(24, 8, uniform_offsets(3, 8))
+    types.TyArray(inner, len) -> {
+      let elem = layout_of_inner(env, inner, depth + 1)
+      let size = if len <= 0 { 0 } else { elem.size * len }
+      simple_layout(size, elem.align)
+    }
+    types.TyAdt(name, args) -> adt_layout(env, name, args, depth)
+    types.TyParam(_) | types.TyVar(_) -> simple_layout(8, 8)
+  }
+}
+
+pub fn layout_of(env: &types.TypeEnv, ty: &types.Type) -> TypeLayout {
+  layout_of_inner(env, ty, 0)
+}
+
+pub fn size_of(env: &types.TypeEnv, ty: &types.Type) -> Int {
+  layout_of_inner(env, ty, 0).size
+}
+
+pub fn align_of(env: &types.TypeEnv, ty: &types.Type) -> Int {
+  layout_of_inner(env, ty, 0).align
+}
+
+fn merge_reg_class(a: RegClass, b: RegClass) -> RegClass {
+  case a {
+    RcNone -> b
+    RcInt -> RcInt
+    RcSse -> {
+      case b {
+        RcInt -> RcInt
+        _ -> RcSse
+      }
+    }
+  }
+}
+
+fn record_eightbyte(eb: mut [RegClass; 2], byte_off: Int, rc: RegClass) -> Nil {
+  let idx = byte_off / 8
+  if idx >= 0 && idx < 2 {
+    eb[idx] = merge_reg_class(eb[idx], rc)
+  }
+}
+
+fn classify_into(
+  env: &types.TypeEnv,
+  ty: &types.Type,
+  base_off: Int,
+  eb: mut [RegClass; 2],
+  depth: Int,
+) -> Nil {
+  if depth > 64 {
+    return Nil
+  }
+  case ty {
+    types.TyFloat | types.TyF32 -> record_eightbyte(mut eb, base_off, RcSse)
+    types.TyI8
+    | types.TyI16
+    | types.TyI32
+    | types.TyInt
+    | types.TyU8
+    | types.TyU16
+    | types.TyU32
+    | types.TyU64
+    | types.TyBool
+    | types.TyNil
+    | types.TyNever
+    | types.TyRawPtr
+    | types.TyCStr
+    | types.TyExtern(_, _)
+    | types.TyBox(_)
+    | types.TyMutex(_)
+    | types.TyThread(_)
+    | types.TyChan(_)
+    | types.TyWaitGroup -> record_eightbyte(mut eb, base_off, RcInt)
+    types.TyHandle(_) -> {
+      record_eightbyte(mut eb, base_off, RcInt)
+      record_eightbyte(mut eb, base_off + 4, RcInt)
+    }
+    types.TyStrView | types.TySlice(_) | types.TyFn(_, _) -> {
+      record_eightbyte(mut eb, base_off, RcInt)
+      record_eightbyte(mut eb, base_off + 8, RcInt)
+    }
+    types.TyArray(inner, len) -> {
+      let elem_size = layout_of_inner(env, inner, depth + 1).size
+      for i in 0..<len {
+        classify_into(env, inner, base_off + i * elem_size, mut eb, depth + 1)
+      }
+    }
+    types.TyAdt(name, args) -> {
+      let lay = adt_layout(env, name, args, depth)
+      let _ = map.with(&env.types, name, fn(sig) {
+        let mut sub: Map(String, types.Type) = map.new()
+        let tp_len = vec.len(&sig.type_params)
+        let arg_len = vec.len(args)
+        let count = if tp_len < arg_len { tp_len } else { arg_len }
+        for i in 0..<count {
+          map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+        }
+        let vlen = vec.len(&sig.variants)
+        if vlen == 1 {
+          let flen = vec.len(&sig.variants[0].fields)
+          for fi in 0..<flen {
+            let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+            classify_into(env, &cf, base_off + lay.field_offsets[fi], mut eb, depth + 1)
+          }
+        } else {
+          record_eightbyte(mut eb, base_off, RcInt)
+          for vi in 0..<vlen {
+            let flen = vec.len(&sig.variants[vi].fields)
+            for fi in 0..<flen {
+              let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+              classify_into(
+                env,
+                &cf,
+                base_off + lay.variants[vi].field_offsets[fi],
+                mut eb,
+                depth + 1,
+              )
+            }
+          }
+        }
+        Nil
+      })
+    }
+    _ -> record_eightbyte(mut eb, base_off, RcInt)
+  }
+}
+
+pub fn abi_classify(env: &types.TypeEnv, ty: &types.Type) -> AbiClass {
+  let lay = layout_of_inner(env, ty, 0)
+  if lay.size > 16 {
+    return AbiMemory
+  }
+  let mut eb: [RegClass; 2] = [RcNone, RcNone]
+  classify_into(env, ty, 0, mut eb, 0)
+  if eb[0] == RcNone {
+    eb[0] = RcInt
+  }
+  if lay.size <= 8 {
+    AbiOneReg(eb[0])
+  } else {
+    if eb[1] == RcNone {
+      eb[1] = RcInt
+    }
+    AbiTwoReg(eb[0], eb[1])
+  }
+}
+
+pub fn abi_needs_sret(env: &types.TypeEnv, ty: &types.Type) -> Bool {
+  case abi_classify(env, ty) {
+    AbiMemory -> True
+    _ -> False
+  }
+}

@@ -1,6 +1,10 @@
 #ifndef EL_STD_NET_RT_H
 #define EL_STD_NET_RT_H
 
+#ifndef EL_RT_FN
+#define EL_RT_FN static inline
+#endif
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -15,11 +19,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-static inline void el_std_net_free(void* p) {
+EL_RT_FN void el_std_net_free(void* p) {
     free(p);
 }
 
-static inline void el_std_net_set_err(uint64_t* meta, const char* msg) {
+EL_RT_FN void el_std_net_set_err(uint64_t* meta, const char* msg) {
     size_t n = strlen(msg);
     char* buf = (char*)malloc(n + 1);
     if (!buf) {
@@ -32,7 +36,7 @@ static inline void el_std_net_set_err(uint64_t* meta, const char* msg) {
     meta[1] = (uint64_t)n;
 }
 
-static inline char* el_std_net_to_cstr(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
+EL_RT_FN char* el_std_net_to_cstr(const void* ptr, int64_t len, char* stack_buf, size_t stack_cap) {
     if (len < 0) return NULL;
     if (len == 0) {
         if (stack_cap == 0) return NULL;
@@ -51,7 +55,7 @@ static inline char* el_std_net_to_cstr(const void* ptr, int64_t len, char* stack
     return buf;
 }
 
-static inline bool el_std_net_resolve(
+EL_RT_FN bool el_std_net_resolve(
     void* host_ptr,
     int64_t host_len,
     int64_t port,
@@ -87,7 +91,7 @@ static inline bool el_std_net_resolve(
     return true;
 }
 
-static inline bool el_std_net_tcp_listen(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
+EL_RT_FN bool el_std_net_tcp_listen(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct addrinfo* res = NULL;
     if (!el_std_net_resolve(host_ptr, host_len, port, SOCK_STREAM, AI_PASSIVE, &res, meta)) {
@@ -119,7 +123,7 @@ static inline bool el_std_net_tcp_listen(void* host_ptr, int64_t host_len, int64
     return true;
 }
 
-static inline bool el_std_net_local_port(int64_t fd, void* out_meta) {
+EL_RT_FN bool el_std_net_local_port(int64_t fd, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
@@ -142,7 +146,7 @@ static inline bool el_std_net_local_port(int64_t fd, void* out_meta) {
     return true;
 }
 
-static inline bool el_std_net_tcp_accept(int64_t listener_fd, void* out_meta) {
+EL_RT_FN bool el_std_net_tcp_accept(int64_t listener_fd, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     for (;;) {
         int client = accept((int)listener_fd, NULL, NULL);
@@ -156,7 +160,7 @@ static inline bool el_std_net_tcp_accept(int64_t listener_fd, void* out_meta) {
     }
 }
 
-static inline bool el_std_net_tcp_connect(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
+EL_RT_FN bool el_std_net_tcp_connect(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct addrinfo* res = NULL;
     if (!el_std_net_resolve(host_ptr, host_len, port, SOCK_STREAM, 0, &res, meta)) {
@@ -190,7 +194,7 @@ static inline bool el_std_net_tcp_connect(void* host_ptr, int64_t host_len, int6
     return true;
 }
 
-static inline bool el_std_net_tcp_read(int64_t fd, void* buf, int64_t cap, void* out_meta) {
+EL_RT_FN bool el_std_net_tcp_read(int64_t fd, void* buf, int64_t cap, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (cap <= 0 || !buf) {
         meta[0] = 0;
@@ -208,7 +212,7 @@ static inline bool el_std_net_tcp_read(int64_t fd, void* buf, int64_t cap, void*
     }
 }
 
-static inline bool el_std_net_tcp_write(int64_t fd, void* buf, int64_t len, void* out_meta) {
+EL_RT_FN bool el_std_net_tcp_write(int64_t fd, void* buf, int64_t len, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (len <= 0 || !buf) {
         meta[0] = 0;
@@ -230,7 +234,7 @@ static inline bool el_std_net_tcp_write(int64_t fd, void* buf, int64_t len, void
     }
 }
 
-static inline bool el_std_net_set_timeout_ms(int64_t fd, int64_t ms, void* out_meta) {
+EL_RT_FN bool el_std_net_set_timeout_ms(int64_t fd, int64_t ms, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct timeval tv;
     if (ms <= 0) {
@@ -248,13 +252,13 @@ static inline bool el_std_net_set_timeout_ms(int64_t fd, int64_t ms, void* out_m
     return true;
 }
 
-static inline void el_std_net_close(int64_t fd) {
+EL_RT_FN void el_std_net_close(int64_t fd) {
     if (fd >= 0) {
         close((int)fd);
     }
 }
 
-static inline bool el_std_net_udp_bind(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
+EL_RT_FN bool el_std_net_udp_bind(void* host_ptr, int64_t host_len, int64_t port, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     struct addrinfo* res = NULL;
     if (!el_std_net_resolve(host_ptr, host_len, port, SOCK_DGRAM, AI_PASSIVE, &res, meta)) {
@@ -286,7 +290,7 @@ static inline bool el_std_net_udp_bind(void* host_ptr, int64_t host_len, int64_t
     return true;
 }
 
-static inline bool el_std_net_udp_send_to(
+EL_RT_FN bool el_std_net_udp_send_to(
     int64_t fd,
     void* data,
     int64_t len,
@@ -317,7 +321,7 @@ static inline bool el_std_net_udp_send_to(
     return true;
 }
 
-static inline bool el_std_net_udp_recv_from(int64_t fd, void* buf, int64_t cap, void* out_meta) {
+EL_RT_FN bool el_std_net_udp_recv_from(int64_t fd, void* buf, int64_t cap, void* out_meta) {
     uint64_t* meta = (uint64_t*)out_meta;
     if (cap <= 0 || !buf) {
         el_std_net_set_err(meta, "buffer capacity must be positive");

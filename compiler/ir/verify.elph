@@ -1,0 +1,425 @@
+fn check_val_defined(
+  defs: &Map(Int, IrType),
+  fn_name: StrView,
+  v: ValueId,
+) -> Result(Nil, String) {
+  if !map.has(defs, &v.id) {
+    return Err("IR verify error in `{fn_name}`: use of undefined value v{v.id}")
+  }
+  Ok(Nil)
+}
+
+fn check_slot_valid(n_slots: Int, fn_name: StrView, s: SlotId) -> Result(Nil, String) {
+  if s.id < 0 || s.id >= n_slots {
+    return Err("IR verify error in `{fn_name}`: invalid slot %{s.id}")
+  }
+  Ok(Nil)
+}
+
+fn check_global_valid(n_globals: Int, fn_name: StrView, g: GlobalId) -> Result(Nil, String) {
+  if g.id < 0 || g.id >= n_globals {
+    return Err("IR verify error in `{fn_name}`: invalid global @g{g.id}")
+  }
+  Ok(Nil)
+}
+
+fn check_branch_target(
+  f: &IrFn,
+  target: BlockId,
+  args: &Vec(ValueId),
+  defs: &Map(Int, IrType),
+) -> Result(Nil, String) {
+  let n_blocks = vec.len(&f.blocks)
+  if target.id < 0 || target.id >= n_blocks {
+    return Err("IR verify error in `{f.name}`: invalid target block bb{target.id}")
+  }
+  let expected = vec.len(&f.blocks[target.id].params)
+  let actual = vec.len(args)
+  if actual != expected {
+    return Err(
+      "IR verify error in `{f.name}`: branch to bb{target.id} passed {actual} arg(s), expected {expected}",
+    )
+  }
+  for a in args {
+    check_val_defined(defs, &f.name, a)?
+  }
+  Ok(Nil)
+}
+
+fn verify_op(
+  m: &IrModule,
+  f: &IrFn,
+  inst: &IrInst,
+  defs: &Map(Int, IrType),
+) -> Result(Nil, String) {
+  let n_slots = vec.len(&f.slots)
+  let n_globals = vec.len(&m.globals)
+  case &inst.dst {
+    Some(_) -> {
+      if inst.ty == IrVoid || ir_type_is_agg(&inst.ty) {
+        return Err("IR verify error in `{f.name}`: SSA value cannot have void or aggregate type")
+      }
+    }
+    None -> {}
+  }
+  case &inst.op {
+    OpConstInt(_) | OpConstFloat(_) | OpConstNull -> Ok(Nil)
+    OpSlotAddr(s) -> check_slot_valid(n_slots, &f.name, s)
+    OpGlobalAddr(g) | OpPanic(g) -> check_global_valid(n_globals, &f.name, g)
+    OpPtrAdd(base, off) -> {
+      check_val_defined(defs, &f.name, base)?
+      check_val_defined(defs, &f.name, off)
+    }
+    OpPtrAddImm(base, _) | OpLoad(base, _) -> check_val_defined(defs, &f.name, base)
+    OpStore(ptr, val, _) -> {
+      check_val_defined(defs, &f.name, ptr)?
+      check_val_defined(defs, &f.name, val)
+    }
+    OpMemcpy(dst, src, _) -> {
+      check_val_defined(defs, &f.name, dst)?
+      check_val_defined(defs, &f.name, src)
+    }
+    OpMemzero(dst, _) -> check_val_defined(defs, &f.name, dst)
+    OpAdd(l, r, _, _)
+    | OpSub(l, r, _, _)
+    | OpMul(l, r, _, _)
+    | OpDiv(l, r, _, _)
+    | OpRem(l, r, _, _)
+    | OpBitAnd(l, r)
+    | OpBitOr(l, r)
+    | OpBitXor(l, r)
+    | OpShl(l, r, _)
+    | OpShr(l, r, _, _)
+    | OpFAdd(l, r)
+    | OpFSub(l, r)
+    | OpFMul(l, r)
+    | OpFDiv(l, r)
+    | OpICmp(_, l, r, _)
+    | OpFCmp(_, l, r, _) -> {
+      check_val_defined(defs, &f.name, l)?
+      check_val_defined(defs, &f.name, r)
+    }
+    OpNeg(v, _)
+    | OpBitNot(v)
+    | OpFNeg(v)
+    | OpSext(v, _)
+    | OpZext(v, _)
+    | OpTrunc(v, _)
+    | OpIntToFloat(v, _, _)
+    | OpFloatToInt(v, _, _)
+    | OpFloatCast(v, _)
+    | OpPtrToInt(v)
+    | OpIntToPtr(v) -> check_val_defined(defs, &f.name, v)
+    OpCall(_, args, arg_tys, ret_ty, ret_slot) -> {
+      if vec.len(args) != vec.len(arg_tys) {
+        return Err("IR verify error in `{f.name}`: OpCall args/arg_tys length mismatch")
+      }
+      if ir_type_is_agg(ret_ty) {
+        case ret_slot {
+          Some(s) -> check_slot_valid(n_slots, &f.name, s)?
+          None -> return Err("IR verify error in `{f.name}`: aggregate OpCall missing ret_slot")
+        }
+      } else {
+        if option.is_some(ret_slot) {
+          return Err("IR verify error in `{f.name}`: non-aggregate OpCall must not have ret_slot")
+        }
+      }
+      for a in args {
+        check_val_defined(defs, &f.name, a)?
+      }
+      Ok(Nil)
+    }
+  }
+}
+
+fn verify_fn(m: &IrModule, f: &IrFn) -> Result(Nil, String) {
+  let n_blocks = vec.len(&f.blocks)
+  if n_blocks == 0 {
+    return Err("IR verify error in `{f.name}`: function has no blocks")
+  }
+  let mut defs: Map(Int, IrType) = map.new()
+  for p in &f.params {
+    if ir_type_is_agg(&p.ty) {
+      if option.is_some(&p.val) {
+        return Err("IR verify error in `{f.name}`: aggregate param cannot have scalar val")
+      }
+      case p.slot {
+        Some(s) -> check_slot_valid(vec.len(&f.slots), &f.name, s)?
+        None -> return Err("IR verify error in `{f.name}`: aggregate param missing slot")
+      }
+    } else {
+      case p.val {
+        Some(v) -> {
+          if map.has(&defs, &v.id) {
+            return Err("IR verify error in `{f.name}`: duplicate def of v{v.id}")
+          }
+          map.set(mut defs, v.id, clone(&p.ty))
+        }
+        None -> return Err("IR verify error in `{f.name}`: scalar param missing ValueId")
+      }
+    }
+  }
+  for b in &f.blocks {
+    for bp in &b.params {
+      if ir_type_is_agg(&bp.ty) || bp.ty == IrVoid {
+        return Err("IR verify error in `{f.name}`: block param cannot be void or aggregate")
+      }
+      if map.has(&defs, &bp.val.id) {
+        return Err("IR verify error in `{f.name}`: duplicate def of v{bp.val.id}")
+      }
+      map.set(mut defs, bp.val.id, clone(&bp.ty))
+    }
+    for inst in &b.insts {
+      case inst.dst {
+        Some(v) -> {
+          if map.has(&defs, &v.id) {
+            return Err("IR verify error in `{f.name}`: duplicate def of v{v.id}")
+          }
+          map.set(mut defs, v.id, clone(&inst.ty))
+        }
+        None -> {}
+      }
+    }
+  }
+  for b in &f.blocks {
+    for inst in &b.insts {
+      verify_op(m, f, inst, &defs)?
+    }
+    case &b.term {
+      TermBr(target, args) -> check_branch_target(f, target, args, &defs)?
+      TermCondBr(cond, then_bb, then_args, else_bb, else_args) -> {
+        check_val_defined(&defs, &f.name, cond)?
+        check_branch_target(f, then_bb, then_args, &defs)?
+        check_branch_target(f, else_bb, else_args, &defs)?
+      }
+      TermSwitch(val, _, cases, default_bb) -> {
+        check_val_defined(&defs, &f.name, val)?
+        for c in cases {
+          check_branch_target(f, c.target, &vec.new(), &defs)?
+        }
+        check_branch_target(f, default_bb, &vec.new(), &defs)?
+      }
+      TermRet(val_opt) -> {
+        if f.ret_ty == IrVoid {
+          if option.is_some(val_opt) {
+            return Err("IR verify error in `{f.name}`: void fn returned a value")
+          }
+        } else {
+          case val_opt {
+            Some(v) -> check_val_defined(&defs, &f.name, v)?
+            None -> return Err("IR verify error in `{f.name}`: non-void fn returned without value")
+          }
+        }
+      }
+      TermUnreachable -> {}
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn verify_module(m: &IrModule) -> Result(Nil, String) {
+  for f in &m.functions {
+    verify_fn(m, f)?
+  }
+  Ok(Nil)
+}
+
+fn fmt_ir_type(ty: &IrType) -> String {
+  case ty {
+    IrVoid -> str.to_string("void")
+    IrI8 -> str.to_string("i8")
+    IrI16 -> str.to_string("i16")
+    IrI32 -> str.to_string("i32")
+    IrI64 -> str.to_string("i64")
+    IrF32 -> str.to_string("f32")
+    IrF64 -> str.to_string("f64")
+    IrPtr -> str.to_string("ptr")
+    IrAgg(sz, al, _) -> "agg({sz}, align {al})"
+  }
+}
+
+fn fmt_cmp_pred(p: IrCmpPred) -> String {
+  case p {
+    CmpEq -> str.to_string("eq")
+    CmpNe -> str.to_string("ne")
+    CmpSlt -> str.to_string("slt")
+    CmpSle -> str.to_string("sle")
+    CmpSgt -> str.to_string("sgt")
+    CmpSge -> str.to_string("sge")
+    CmpUlt -> str.to_string("ult")
+    CmpUle -> str.to_string("ule")
+    CmpUgt -> str.to_string("ugt")
+    CmpUge -> str.to_string("uge")
+  }
+}
+
+fn fmt_fcmp_pred(p: IrFCmpPred) -> String {
+  case p {
+    FCmpEq -> str.to_string("eq")
+    FCmpNe -> str.to_string("ne")
+    FCmpLt -> str.to_string("lt")
+    FCmpLe -> str.to_string("le")
+    FCmpGt -> str.to_string("gt")
+    FCmpGe -> str.to_string("ge")
+  }
+}
+
+fn fmt_vals(vs: &Vec(ValueId)) -> String {
+  let mut parts: Vec(String) = vec.with_capacity(vec.len(vs))
+  for v in vs {
+    vec.push(mut parts, "v{v.id}")
+  }
+  str.join(&parts, ", ")
+}
+
+fn fmt_op(op: &IrOp) -> String {
+  case op {
+    OpConstInt(v) -> "const.int {u64.to_string(v)}"
+    OpConstFloat(b) -> "const.float 0x{u64.to_string(b)}"
+    OpConstNull -> str.to_string("const.null")
+    OpSlotAddr(s) -> "slot_addr %{s.id}"
+    OpGlobalAddr(g) -> "global_addr @g{g.id}"
+    OpPtrAdd(b, o) -> "ptr_add v{b.id}, v{o.id}"
+    OpPtrAddImm(b, o) -> "ptr_add_imm v{b.id}, {o}"
+    OpLoad(p, ty) -> "load.{fmt_ir_type(ty)} v{p.id}"
+    OpStore(p, v, ty) -> "store.{fmt_ir_type(ty)} v{p.id}, v{v.id}"
+    OpMemcpy(d, s, sz) -> "memcpy v{d.id}, v{s.id}, {sz}"
+    OpMemzero(d, sz) -> "memzero v{d.id}, {sz}"
+    OpAdd(l, r, s, c) -> "add.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpSub(l, r, s, c) -> "sub.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpMul(l, r, s, c) -> "mul.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpDiv(l, r, s, c) -> "div.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpRem(l, r, s, c) -> "rem.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpNeg(v, c) -> "neg{if c { ".chk" } else { "" }} v{v.id}"
+    OpBitAnd(l, r) -> "and v{l.id}, v{r.id}"
+    OpBitOr(l, r) -> "or v{l.id}, v{r.id}"
+    OpBitXor(l, r) -> "xor v{l.id}, v{r.id}"
+    OpBitNot(v) -> "not v{v.id}"
+    OpShl(l, r, c) -> "shl{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpShr(l, r, s, c) -> "shr.{if s { "s" } else { "u" }}{if c { ".chk" } else { "" }} v{l.id}, v{r.id}"
+    OpFAdd(l, r) -> "fadd v{l.id}, v{r.id}"
+    OpFSub(l, r) -> "fsub v{l.id}, v{r.id}"
+    OpFMul(l, r) -> "fmul v{l.id}, v{r.id}"
+    OpFDiv(l, r) -> "fdiv v{l.id}, v{r.id}"
+    OpFNeg(v) -> "fneg v{v.id}"
+    OpICmp(p, l, r, ty) -> "icmp.{fmt_cmp_pred(p)}.{fmt_ir_type(ty)} v{l.id}, v{r.id}"
+    OpFCmp(p, l, r, ty) -> "fcmp.{fmt_fcmp_pred(p)}.{fmt_ir_type(ty)} v{l.id}, v{r.id}"
+    OpSext(v, ty) -> "sext.{fmt_ir_type(ty)} v{v.id}"
+    OpZext(v, ty) -> "zext.{fmt_ir_type(ty)} v{v.id}"
+    OpTrunc(v, ty) -> "trunc.{fmt_ir_type(ty)} v{v.id}"
+    OpIntToFloat(v, ty, s) -> "itof.{if s { "s" } else { "u" }}.{fmt_ir_type(ty)} v{v.id}"
+    OpFloatToInt(v, ty, s) -> "ftoi.{if s { "s" } else { "u" }}.{fmt_ir_type(ty)} v{v.id}"
+    OpFloatCast(v, ty) -> "fcast.{fmt_ir_type(ty)} v{v.id}"
+    OpPtrToInt(v) -> "ptrtoint v{v.id}"
+    OpIntToPtr(v) -> "inttoptr v{v.id}"
+    OpCall(callee, args, _, _, ret_slot) -> {
+      let s_part = case ret_slot {
+        Some(s) -> " sret %{s.id}"
+        None -> ""
+      }
+      "call @{callee}({fmt_vals(args)}){s_part}"
+    }
+    OpPanic(g) -> "panic @g{g.id}"
+  }
+}
+
+fn fmt_global_bytes(g: &IrGlobal) -> String {
+  let mut out = str.to_string("\"")
+  for b in &g.bytes {
+    let bi = int(b)
+    if bi == 10 {
+      str.push(mut out, "\\n")
+    } else if bi == 13 {
+      str.push(mut out, "\\r")
+    } else if bi == 9 {
+      str.push(mut out, "\\t")
+    } else if bi == 34 {
+      str.push(mut out, "\\\"")
+    } else if bi == 92 {
+      str.push(mut out, "\\\\")
+    } else if bi >= 32 && bi <= 126 {
+      str.push_byte(mut out, bi)
+    } else {
+      str.push(mut out, "\\x")
+      let hi = bi / 16
+      let lo = bi % 16
+      let hch = if hi < 10 { 48 + hi } else { 87 + hi }
+      let lch = if lo < 10 { 48 + lo } else { 87 + lo }
+      str.push_byte(mut out, hch)
+      str.push_byte(mut out, lch)
+    }
+  }
+  str.push(mut out, "\"")
+  out
+}
+
+pub fn print_module(m: &IrModule) -> String {
+  let mut out = str.with_capacity(4096)
+  for g in &m.globals {
+    let n = vec.len(&g.bytes)
+    let nul_s = if g.nul_terminated { " + nul" } else { "" }
+    str.push(mut out, "global @g{g.id.id} ({n}B{nul_s}) = {fmt_global_bytes(g)}\n")
+  }
+  if !vec.is_empty(&m.globals) {
+    str.push(mut out, "\n")
+  }
+  for f in &m.functions {
+    let mut plist: Vec(String) = vec.with_capacity(vec.len(&f.params))
+    for p in &f.params {
+      let pname = case p.val {
+        Some(v) -> "v{v.id}"
+        None -> {
+          case p.slot {
+            Some(s) -> "%{s.id}"
+            None -> "_"
+          }
+        }
+      }
+      vec.push(mut plist, "{pname}: {fmt_ir_type(&p.ty)}")
+    }
+    let exp = if f.is_exported { "pub " } else { "" }
+    str.push(mut out, "{exp}fn @{f.name}({str.join(&plist, ", ")}) -> {fmt_ir_type(&f.ret_ty)} {{\n")
+    for s in &f.slots {
+      str.push(mut out, "  slot %{s.id.id}: size={s.size} align={s.align} ({s.name})\n")
+    }
+    for b in &f.blocks {
+      let mut bplist: Vec(String) = vec.with_capacity(vec.len(&b.params))
+      for bp in &b.params {
+        vec.push(mut bplist, "v{bp.val.id}: {fmt_ir_type(&bp.ty)}")
+      }
+      str.push(mut out, "bb{b.id.id}({str.join(&bplist, ", ")}):\n")
+      for inst in &b.insts {
+        case inst.dst {
+          Some(v) -> {
+            str.push(mut out, "  v{v.id}: {fmt_ir_type(&inst.ty)} = {fmt_op(&inst.op)}\n")
+          }
+          None -> str.push(mut out, "  {fmt_op(&inst.op)}\n")
+        }
+      }
+      case &b.term {
+        TermBr(t, args) -> str.push(mut out, "  br bb{t.id}({fmt_vals(args)})\n")
+        TermCondBr(c, tb, ta, eb, ea) -> {
+          str.push(
+            mut out,
+            "  cond_br v{c.id}, bb{tb.id}({fmt_vals(ta)}), bb{eb.id}({fmt_vals(ea)})\n",
+          )
+        }
+        TermSwitch(v, ty, cases, def_bb) -> {
+          let mut cs: Vec(String) = vec.with_capacity(vec.len(cases))
+          for c in cases {
+            vec.push(mut cs, "{c.val} -> bb{c.target.id}")
+          }
+          str.push(
+            mut out,
+            "  switch.{fmt_ir_type(ty)} v{v.id} [{str.join(&cs, ", ")}] default bb{def_bb.id}\n",
+          )
+        }
+        TermRet(Some(v)) -> str.push(mut out, "  ret v{v.id}\n")
+        TermRet(None) -> str.push(mut out, "  ret\n")
+        TermUnreachable -> str.push(mut out, "  unreachable\n")
+      }
+    }
+    str.push(mut out, "}}\n\n")
+  }
+  out
+}
