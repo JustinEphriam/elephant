@@ -452,9 +452,6 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.clear(s: mut String) -> Nil` *(clears length to `0` while keeping allocated capacity)*
   - `str.reserve(s: mut String, additional: Int) -> Nil`
   - `str.capacity(s: &String) -> Int`
-- **ASCII Byte Helpers (`char`)**:
-  - `char.is_alpha(b: Int) -> Bool`, `char.is_digit(b: Int) -> Bool`, `char.is_alnum(b: Int) -> Bool`, `char.is_hex_digit(b: Int) -> Bool`, `char.is_whitespace(b: Int) -> Bool`, `char.is_upper(b: Int) -> Bool`, `char.is_lower(b: Int) -> Bool`
-  - `char.to_lower(b: Int) -> Int`, `char.to_upper(b: Int) -> Int`
 - **Bitwise operations (`bit`)**:
   - `bit.and(a: T, b: T) -> T` *(for any integer type `T`)*
   - `bit.or(a: T, b: T) -> T` *(for any integer type `T`)*
@@ -462,7 +459,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `bit.not(a: T) -> T` *(for any integer type `T`)*
   - `bit.shl(a: T, shift: S) -> T` *(integer shift left; panics on negative or out-of-range `shift`)*
   - `bit.shr(a: T, shift: S) -> T` *(integer shift right; panics on negative or out-of-range `shift`)*
-- **Conversions & I/O (`int`, `float`, `bool`, `io`)**:
+- **Conversions & Numeric Parsers (`int`, `u64`, `float`, `bool`)**:
   - Explicit numeric conversions: `i8(x)`, `i16(x)`, `i32(x)`, `i64(x)`, `int(x)`, `u8(x)`, `byte(x)`, `u16(x)`, `u32(x)`, `u64(x)`, `f32(x)`, `f64(x)`, `float(x)` (accept any numeric type, including via `|>`)
   - `int.to_string(n: Int) -> String`
   - `int.to_float(n: Int) -> Float`
@@ -479,47 +476,6 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `u64.parse_hex(s: StrView) -> Result(U64, String)`
   - `u64.parse_radix(s: StrView, radix: Int) -> Result(U64, String)`
   - `float.parse(s: StrView) -> Result(Float, String)`
-  - `io.println(s: StrView) -> Nil`
-  - `io.print(s: StrView) -> Nil`
-  - `io.eprint(s: StrView) -> Nil`
-  - `io.eprintln(s: StrView) -> Nil`
-  - `io.read_line() -> Option(String)`
-  - `io.read_all_stdin() -> Result(String, String)`
-  - `io.println_int(n: Int) -> Nil`
-- **Paths, Filesystem, Time & OS (`path`, `fs`, `time`, `os`)**:
-  - `path.join(a: StrView, b: StrView) -> String`
-  - `path.dirname(p: StrView) -> StrView`
-  - `path.basename(p: StrView) -> StrView`
-  - `path.stem(p: StrView) -> StrView`
-  - `path.ext(p: StrView) -> StrView`
-  - `path.is_abs(p: StrView) -> Bool`
-  - `path.normalize(p: StrView) -> String`
-  - `fs.read_file(path: StrView) -> Result(String, String)`
-  - `fs.read_file_into(path: StrView, buf: mut String) -> Result(Nil, String)`
-  - `fs.write_file(path: StrView, content: StrView) -> Result(Nil, String)`
-  - `fs.append_file(path: StrView, content: StrView) -> Result(Nil, String)`
-  - `fs.exists(path: StrView) -> Bool`
-  - `fs.is_dir(path: StrView) -> Bool`
-  - `fs.is_file(path: StrView) -> Bool`
-  - `fs.is_real_dir(path: StrView) -> Bool` *(does not follow symlinks)*
-  - `fs.list_dir(path: StrView) -> Result(Vec(String), String)`
-  - `fs.read_dir(path: StrView) -> Result(Vec(DirEntry), String)` *(uses `dirent.d_type` when available, falling back to `lstat`)*
-  - `fs.mkdir(path: StrView) -> Result(Nil, String)`
-  - `fs.mkdir_all(path: StrView) -> Result(Nil, String)`
-  - `fs.remove(path: StrView) -> Result(Nil, String)`
-  - `fs.remove_all(path: StrView) -> Result(Nil, String)`
-  - `fs.rename(from: StrView, to: StrView) -> Result(Nil, String)`
-  - `fs.canonicalize(path: StrView) -> Result(String, String)`
-  - `time.now_secs() -> Float`
-  - `time.sleep_ms(ms: Int) -> Nil`
-  - `os.args() -> Vec(String)`
-  - `os.exec(cmd: StrView, args: Slice(String)) -> Result(Int, String)` *(accepts `&Vec(String)` and `&[String; N]` coercions)*
-  - `os.exec_capture(cmd: StrView, args: Slice(String)) -> Result(CmdOutput, String)` *(captures exit status, stdout, and stderr without shell expansion)*
-  - `os.env_get(name: StrView) -> Option(String)`
-  - `os.cwd() -> Result(String, String)`
-  - `os.temp_dir() -> String`
-  - `os.pid() -> Int`
-  - `os.exit(code: Int) -> Never`
 - **Option & Result (`option`, `result`)**:
   - `option.is_some(opt: &Option(a)) -> Bool`
   - `option.is_none(opt: &Option(a)) -> Bool`
@@ -584,8 +540,32 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - **Panics**: bounds violations, integer overflow, division/modulo by zero, `bit.shl`/`bit.shr` range errors, and failed `assert`/`assert_eq`/`assert_ne` print a message to stderr (`elephant panic: <reason>` or `assertion failed at <file>:<line>: <msg>`) and exit with status `1`. There is no unwinding: pending `defer` actions and RAII drops do **not** run on a panic.
 - **Integer overflow** panics for every integer type in both `--checked` and `--release`; `--release` only removes checks the compiler proves unnecessary, so it never wraps silently.
 - **Floats** follow IEEE-754: `NaN == NaN` is `False`. `Float` and `F32` are not `Map` keys. String interpolation and `float.to_string` use `%g` formatting (6 significant digits, `1.0` prints `1`, `1.0 / 3.0` prints `0.333333`); use `float.format(f, decimals)` for fixed precision.
-- **Strings are byte buffers.** `str.len` counts bytes (`str.len("é")` is `2`), `s[i]` yields the byte, and `char.*` helpers are ASCII-only. There is no character or grapheme type.
-- **`Never`** is the bottom type of diverging expressions (`break`, `continue`, `return`, break-free `while True` loops, calls to `-> Never` functions such as `os.exit`). It can be written in type annotations (e.g., `fn fail() -> Never`, `Result(Int, Never)`), coerces to any expected expression type, and requires a `-> Never` function body to diverge on all paths.
+- **Strings are byte buffers.** `str.len` counts bytes (`str.len("é")` is `2`), `s[i]` yields the byte, and `std:char` helpers are ASCII-only. There is no character or grapheme type.
+- **`Never`** is the bottom type of diverging expressions (`break`, `continue`, `return`, break-free `while True` loops, calls to `-> Never` functions such as `os.exit` from `std:os`). It can be written in type annotations (e.g., `fn fail() -> Never`, `Result(Int, Never)`), coerces to any expected expression type, and requires a `-> Never` function body to diverge on all paths.
+
+---
+
+## 6.2 Standard Library (`std:*`)
+
+OS, runtime utility, math, collection, encoding, and networking modules live in flat packages under `std/<pkg>/`, written in Elephant (with C FFI header shims where OS/libc access is needed) and imported via `import "std:<pkg>"`:
+
+- **`std:char`** — ASCII byte predicates (`is_alpha`, `is_digit`, `is_alnum`, `is_hex_digit`, `is_whitespace`, `is_upper`, `is_lower`, `is_ascii`, `is_printable`, `is_control`), case conversions (`to_lower`, `to_upper`), `hex_value(b: Int) -> Option(Int)`.
+- **`std:path`** — pure-Elephant path manipulation (`is_abs`, `join`, `dirname`, `basename`, `stem`, `ext`, `normalize`, `has_ext`, `with_ext`, `components`); all string-returning helpers return owned `String`.
+- **`std:time`** — wall-clock and monotonic clocks (`now_secs`, `now_ms`, `now_ns`, `monotonic_ns`, `monotonic_secs`, `sleep_ms`, `sleep_secs`) and `Instant` stopwatch (`instant_now`, `elapsed_ns`, `elapsed_ms`, `elapsed_secs`).
+- **`std:io`** — stdio helpers (`println`, `print`, `eprint`, `eprintln`, `flush`, `eflush`, `read_line`, `read_all_stdin`, `println_int`).
+- **`std:fs`** — filesystem operations (`DirEntry(name, is_dir)`, `read_file`, `read_file_into`, `read_bytes`, `write_file`, `write_bytes`, `append_file`, `exists`, `is_dir`, `is_file`, `is_real_dir`, `file_size`, `list_dir`, `read_dir`, `mkdir`, `mkdir_all`, `remove`, `remove_all`, `rename`, `copy`, `canonicalize`).
+- **`std:os`** — process and environment utilities (`CmdOutput(status, stdout, stderr)`, `args`, `exec`, `exec_capture`, `env_get`, `env_set`, `env_remove`, `cwd`, `set_cwd`, `temp_dir`, `pid`, `exit(code: Int) -> Never`).
+- **`std:math`** — `<math.h>` wrappers and constants (`PI`, `TAU`, `E`, `SQRT_2`, `LN_2`, `LN_10`, `FRAC_PI_2`, `FRAC_PI_4`, `inf`, `neg_inf`, `nan`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`/`sinh`/`cosh`/`tanh`, `exp`/`exp2`/`ln`/`log2`/`log10`/`pow`/`sqrt`/`cbrt`/`hypot`, `floor`/`ceil`/`round`/`trunc`/`fract`/`fmod`, `is_nan`/`is_inf`/`is_finite`, `copysign`, `sign`, `lerp`, `approx_eq`, `deg_to_rad`, `rad_to_deg`, `gcd`, `lcm`).
+- **`std:rand`** — deterministic `Copy` `Rng` (xoshiro256** seeded via SplitMix64 or OS `/dev/urandom`): `from_seed`, `from_os`, `next_u64`, `next_int`, `int_range`, `float_01`, `float_range`, `bool`, `chance`, `shuffle`, `choose`, `choose_clone`.
+- **`std:sort`** — sorting and search algorithms (`sort_ints`, `sort_floats`, `sort_strings`, `is_sorted_by`, `is_sorted_ints`, `lower_bound_by`, `upper_bound_by`, `binary_search_by`, `binary_search_int`, `dedup_sorted`).
+- **`std:set`** — generic hash set `Set(a)` backed by `Map(a, Nil)` (`new`, `with_capacity`, `insert`, `remove`, `contains`, `len`, `is_empty`, `clear`, `to_vec`, `from_slice`, `each`, `union`, `intersection`, `difference`, `is_subset`).
+- **`std:deque`** — double-ended ring buffer `Deque(a)` (`new`, `with_capacity`, `len`, `is_empty`, `push_front`, `push_back`, `pop_front`, `pop_back`, `get`, `front`, `back`, `clear`, `to_vec`).
+- **`std:bytes`** — byte-slice helpers (`from_str`, `to_string`, `eq`, `starts_with`, `ends_with`, `index_of`), endianness readers/writers (`read_u16/u32/u64_{le,be}`, `push_u16/u32/u64_{le,be}`), `hex_encode`/`hex_decode`, `base64_encode`/`base64_decode`.
+- **`std:hash`** — checksums and digests (`fnv1a_64`, `fnv1a_64_str`, `crc32`, `crc32_str`, `sha256`, `sha256_str`, `sha256_hex`, `sha256_str_hex`).
+- **`std:json`** — strict RFC 8259 JSON parser and serializer (`Json` ADT with `JsonField`, `parse` with `\uXXXX`/surrogate-pair decoding and 256-depth limit, `stringify`, `stringify_pretty`, `is_null`/`as_bool`/`as_num`/`as_int`/`as_str`/`get_field`/`get_index`).
+- **`std:csv`** — RFC 4180 CSV parser and serializer (`parse`, `parse_with_delim`, `stringify_row`, `stringify_row_with_delim`, `stringify`, `stringify_with_delim`).
+- **`std:args`** — CLI flag parser (`FlagSpec`, `ParsedArgs`, `flag_bool`, `flag_str`, `parse`, `get_bool`, `get_str`, `get_int`, `format_usage`).
+- **`std:net`** — POSIX TCP and UDP sockets (`TcpListener`, `TcpStream`, `UdpSocket`, `UdpPacket`; `tcp_listen`, `tcp_local_port`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_read_exact`, `tcp_write`, `tcp_write_all`, `tcp_set_timeout_ms`, `tcp_close`, `tcp_listener_close`, `udp_bind`, `udp_local_port`, `udp_send_to`, `udp_recv_from`, `udp_set_timeout_ms`, `udp_close`).
 
 ---
 

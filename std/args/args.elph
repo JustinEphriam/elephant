@@ -1,0 +1,195 @@
+pub type FlagSpec {
+  FlagSpec(long: String, short: String, takes_value: Bool, default_val: String, help: String)
+}
+
+pub type ParsedArgs {
+  ParsedArgs(flags: Map(String, String), bools: Map(String, Bool), positionals: Vec(String))
+}
+
+pub fn flag_bool(long: StrView, short: StrView, help: StrView) -> FlagSpec {
+  FlagSpec(str.to_string(long), str.to_string(short), False, str.to_string(""), str.to_string(help))
+}
+
+pub fn flag_str(long: StrView, short: StrView, default_val: StrView, help: StrView) -> FlagSpec {
+  FlagSpec(str.to_string(long), str.to_string(short), True, str.to_string(default_val), str.to_string(help))
+}
+
+fn find_spec_long(specs: Slice(FlagSpec), name: StrView) -> Option(Int) {
+  let n = slice.len(specs)
+  for i in 0..<n {
+    if str.eq(&specs[i].long, name) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn find_spec_short(specs: Slice(FlagSpec), name: StrView) -> Option(Int) {
+  if str.is_empty(name) {
+    return None
+  }
+  let n = slice.len(specs)
+  for i in 0..<n {
+    if !str.is_empty(&specs[i].short) && str.eq(&specs[i].short, name) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+pub fn parse(specs: Slice(FlagSpec), raw_args: Slice(String)) -> Result(ParsedArgs, String) {
+  let mut flags: Map(String, String) = map.new()
+  let mut bools: Map(String, Bool) = map.new()
+  let mut positionals: Vec(String) = vec.new()
+
+  let nspecs = slice.len(specs)
+  for si in 0..<nspecs {
+    if specs[si].takes_value {
+      map.set(mut flags, clone(&specs[si].long), clone(&specs[si].default_val))
+    } else {
+      map.set(mut bools, clone(&specs[si].long), False)
+    }
+  }
+
+  let nargs = slice.len(raw_args)
+  let mut i = 0
+  let mut rest_positional = False
+  while i < nargs {
+    let a = str.as_view(&raw_args[i])
+    if rest_positional {
+      vec.push(mut positionals, clone(&raw_args[i]))
+      i += 1
+      continue
+    }
+    if str.eq(a, "--") {
+      rest_positional = True
+      i += 1
+      continue
+    }
+    if str.starts_with(a, "--") {
+      let body = str.view(a, 2, str.len(a))
+      case str.find_byte(body, '=', 0) {
+        Some(eq_idx) -> {
+          let name = str.view(body, 0, eq_idx)
+          let val = str.view(body, eq_idx + 1, str.len(body))
+          let si = case find_spec_long(specs, name) {
+            Some(idx) -> idx
+            None -> return Err("unknown flag `--{name}`")
+          }
+          if !specs[si].takes_value {
+            return Err("flag `--{name}` does not take a value")
+          }
+          map.set(mut flags, clone(&specs[si].long), str.to_string(val))
+        }
+        None -> {
+          let si = case find_spec_long(specs, body) {
+            Some(idx) -> idx
+            None -> return Err("unknown flag `--{body}`")
+          }
+          if specs[si].takes_value {
+            i += 1
+            if i >= nargs {
+              return Err("flag `--{body}` requires a value")
+            }
+            map.set(mut flags, clone(&specs[si].long), clone(&raw_args[i]))
+          } else {
+            map.set(mut bools, clone(&specs[si].long), True)
+          }
+        }
+      }
+      i += 1
+      continue
+    }
+    if str.starts_with(a, "-") && str.len(a) > 1 {
+      let body = str.view(a, 1, str.len(a))
+      case str.find_byte(body, '=', 0) {
+        Some(eq_idx) -> {
+          let name = str.view(body, 0, eq_idx)
+          let val = str.view(body, eq_idx + 1, str.len(body))
+          let si = case find_spec_short(specs, name) {
+            Some(idx) -> idx
+            None -> return Err("unknown flag `-{name}`")
+          }
+          if !specs[si].takes_value {
+            return Err("flag `-{name}` does not take a value")
+          }
+          map.set(mut flags, clone(&specs[si].long), str.to_string(val))
+        }
+        None -> {
+          let si = case find_spec_short(specs, body) {
+            Some(idx) -> idx
+            None -> return Err("unknown flag `-{body}`")
+          }
+          if specs[si].takes_value {
+            i += 1
+            if i >= nargs {
+              return Err("flag `-{body}` requires a value")
+            }
+            map.set(mut flags, clone(&specs[si].long), clone(&raw_args[i]))
+          } else {
+            map.set(mut bools, clone(&specs[si].long), True)
+          }
+        }
+      }
+      i += 1
+      continue
+    }
+    vec.push(mut positionals, clone(&raw_args[i]))
+    i += 1
+  }
+  Ok(ParsedArgs(flags, bools, positionals))
+}
+
+pub fn get_bool(p: &ParsedArgs, long: StrView) -> Bool {
+  case map.get(&p.bools, &str.to_string(long)) {
+    Some(v) -> v
+    None -> False
+  }
+}
+
+pub fn get_str(p: &ParsedArgs, long: StrView) -> Option(String) {
+  map.get_clone(&p.flags, &str.to_string(long))
+}
+
+pub fn get_int(p: &ParsedArgs, long: StrView) -> Result(Option(Int), String) {
+  case map.get_clone(&p.flags, &str.to_string(long)) {
+    None -> Ok(None)
+    Some(s) -> {
+      if str.is_empty(&s) {
+        return Ok(None)
+      }
+      case int.parse(&s) {
+        Ok(n) -> Ok(Some(n))
+        Err(e) -> Err("invalid integer for `--{long}`: {e}")
+      }
+    }
+  }
+}
+
+pub fn format_usage(prog_name: StrView, specs: Slice(FlagSpec)) -> String {
+  let mut out = "Usage: {prog_name} [OPTIONS]\n"
+  let n = slice.len(specs)
+  if n > 0 {
+    str.push(mut out, "\nOptions:\n")
+  }
+  for i in 0..<n {
+    str.push(mut out, "  ")
+    if !str.is_empty(&specs[i].short) {
+      str.push(mut out, "-{specs[i].short}, ")
+    } else {
+      str.push(mut out, "    ")
+    }
+    str.push(mut out, "--{specs[i].long}")
+    if specs[i].takes_value {
+      str.push(mut out, " <val>")
+    }
+    if !str.is_empty(&specs[i].help) {
+      str.push(mut out, "    {specs[i].help}")
+    }
+    if specs[i].takes_value && !str.is_empty(&specs[i].default_val) {
+      str.push(mut out, " (default: {specs[i].default_val})")
+    }
+    str.push_byte(mut out, '\n')
+  }
+  out
+}

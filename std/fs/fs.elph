@@ -1,0 +1,226 @@
+extern include "fs_rt.h"
+
+extern type FsDir = "struct ElStdFsDir"
+
+extern fn c_free(p: RawPtr) -> Nil = "el_std_fs_free"
+extern fn c_memcpy(dst: RawPtr, src: RawPtr, n: Int) -> Nil = "el_std_fs_memcpy"
+extern fn c_exists(p: RawPtr, plen: Int) -> Bool = "el_std_fs_exists"
+extern fn c_is_dir(p: RawPtr, plen: Int) -> Bool = "el_std_fs_is_dir"
+extern fn c_is_file(p: RawPtr, plen: Int) -> Bool = "el_std_fs_is_file"
+extern fn c_is_real_dir(p: RawPtr, plen: Int) -> Bool = "el_std_fs_is_real_dir"
+extern fn c_file_size(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_file_size"
+extern fn c_read_file(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_read_file"
+extern fn c_write_file(p: RawPtr, plen: Int, c: RawPtr, clen: Int, meta: RawPtr) -> Bool = "el_std_fs_write_file"
+extern fn c_append_file(p: RawPtr, plen: Int, c: RawPtr, clen: Int, meta: RawPtr) -> Bool = "el_std_fs_append_file"
+extern fn c_mkdir(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_mkdir"
+extern fn c_mkdir_all(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_mkdir_all"
+extern fn c_remove(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_remove"
+extern fn c_remove_all(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_remove_all"
+extern fn c_rename(p1: RawPtr, l1: Int, p2: RawPtr, l2: Int, meta: RawPtr) -> Bool = "el_std_fs_rename"
+extern fn c_canonicalize(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_canonicalize"
+extern fn c_copy(p1: RawPtr, l1: Int, p2: RawPtr, l2: Int, meta: RawPtr) -> Bool = "el_std_fs_copy"
+extern fn c_dir_open(p: RawPtr, plen: Int, meta: RawPtr) -> FsDir = "el_std_fs_dir_open"
+extern fn c_dir_next(d: FsDir, meta: RawPtr) -> Int = "el_std_fs_dir_next"
+extern fn c_dir_close(d: FsDir) -> Nil = "el_std_fs_dir_close"
+
+pub type DirEntry {
+  DirEntry(name: String, is_dir: Bool)
+}
+
+fn meta_new() -> Vec(U64) {
+  let mut m: Vec(U64) = vec.with_capacity(2)
+  vec.push(mut m, 0u64)
+  vec.push(mut m, 0u64)
+  m
+}
+
+fn meta_take_string(meta: &Vec(U64)) -> String {
+  let ptr = ffi.u64_to_ptr(meta[0])
+  let s = ffi.bytes_to_string(ptr, int(meta[1]))
+  c_free(ptr)
+  s
+}
+
+pub fn exists(p: StrView) -> Bool {
+  c_exists(ffi.str_ptr(p), str.len(p))
+}
+
+pub fn is_dir(p: StrView) -> Bool {
+  c_is_dir(ffi.str_ptr(p), str.len(p))
+}
+
+pub fn is_file(p: StrView) -> Bool {
+  c_is_file(ffi.str_ptr(p), str.len(p))
+}
+
+pub fn is_real_dir(p: StrView) -> Bool {
+  c_is_real_dir(ffi.str_ptr(p), str.len(p))
+}
+
+pub fn file_size(p: StrView) -> Result(Int, String) {
+  let mut meta = meta_new()
+  if c_file_size(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn read_file(p: StrView) -> Result(String, String) {
+  let mut meta = meta_new()
+  if c_read_file(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(meta_take_string(&meta))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn read_file_into(p: StrView, buf: mut String) -> Result(Nil, String) {
+  let s = read_file(p)?
+  str.clear(mut buf)
+  str.push(mut buf, &s)
+  Ok(Nil)
+}
+
+pub fn read_bytes(p: StrView) -> Result(Vec(U8), String) {
+  let mut meta = meta_new()
+  if !c_read_file(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    return Err(meta_take_string(&meta))
+  }
+  let ptr = ffi.u64_to_ptr(meta[0])
+  let n = int(meta[1])
+  let mut out: Vec(U8) = vec.with_capacity(n)
+  if n > 0 {
+    c_memcpy(ffi.vec_mut_ptr(mut out), ptr, n)
+    ffi.vec_set_len(mut out, n)
+  }
+  c_free(ptr)
+  Ok(out)
+}
+
+pub fn write_file(p: StrView, content: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_write_file(ffi.str_ptr(p), str.len(p), ffi.str_ptr(content), str.len(content), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn write_bytes(p: StrView, data: Slice(U8)) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_write_file(ffi.str_ptr(p), str.len(p), ffi.slice_ptr(data), slice.len(data), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn append_file(p: StrView, content: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_append_file(ffi.str_ptr(p), str.len(p), ffi.str_ptr(content), str.len(content), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn mkdir(p: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_mkdir(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn mkdir_all(p: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_mkdir_all(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn remove(p: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_remove(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn remove_all(p: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_remove_all(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn rename(from: StrView, to: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_rename(ffi.str_ptr(from), str.len(from), ffi.str_ptr(to), str.len(to), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn copy(from: StrView, to: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_copy(ffi.str_ptr(from), str.len(from), ffi.str_ptr(to), str.len(to), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn canonicalize(p: StrView) -> Result(String, String) {
+  let mut meta = meta_new()
+  if c_canonicalize(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(meta_take_string(&meta))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn list_dir(p: StrView) -> Result(Vec(String), String) {
+  let mut meta = meta_new()
+  let d = c_dir_open(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta))
+  if ffi.is_null(d) {
+    return Err(meta_take_string(&meta))
+  }
+  defer c_dir_close(d)
+  let mut out: Vec(String) = vec.new()
+  while True {
+    let kind = c_dir_next(d, ffi.vec_mut_ptr(mut meta))
+    if kind == 0 {
+      break
+    }
+    vec.push(mut out, ffi.bytes_to_string(ffi.u64_to_ptr(meta[0]), int(meta[1])))
+  }
+  Ok(out)
+}
+
+pub fn read_dir(p: StrView) -> Result(Vec(DirEntry), String) {
+  let mut meta = meta_new()
+  let d = c_dir_open(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta))
+  if ffi.is_null(d) {
+    return Err(meta_take_string(&meta))
+  }
+  defer c_dir_close(d)
+  let mut out: Vec(DirEntry) = vec.new()
+  while True {
+    let kind = c_dir_next(d, ffi.vec_mut_ptr(mut meta))
+    if kind == 0 {
+      break
+    }
+    let name = ffi.bytes_to_string(ffi.u64_to_ptr(meta[0]), int(meta[1]))
+    vec.push(mut out, DirEntry(name, kind == 2))
+  }
+  Ok(out)
+}

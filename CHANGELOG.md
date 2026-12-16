@@ -50,6 +50,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 - `Arena` (bump / stack / fixed-budget) with `ArenaRef`, `ArenaSlice`, `ArenaStr`, `ArenaMark`; reusable buffers (`vec.clear`/`reserve`, `str.clear`/`reserve`, `map.clear`).
 - Generational `Pool(a)` / `Handle(a)`.
 - Owned `Mutex(a)`; `Chan`, `WaitGroup`, `Thread`, `thread.scope`.
+- **Unified flat `std:*` standard library (17 packages)**: migrated `char`, `path`, `time`, `io`, `fs`, and `os` (plus `DirEntry` / `CmdOutput`) out of compiler built-ins into `std/<pkg>/` (removing 49 built-ins from the compiler and dead OS/path/char C helpers from `runtime/elephant_rt.h`), expanded their APIs (`time.Instant`/monotonic, `fs.copy`/`file_size`/`read_bytes`/`write_bytes`, `os.env_set`/`env_remove`/`set_cwd`, `path.with_ext`/`has_ext`/`components`, `io.flush`/`eflush`, `char.is_ascii`/`is_printable`/`is_control`/`hex_value`), and populated `std:math`, `std:rand`, `std:sort`, `std:set`, `std:deque`, `std:bytes`, `std:hash`, `std:json`, `std:csv`, `std:args`, and `std:net` (documented in `SPEC.md` §6.2).
 
 ## Tooling
 

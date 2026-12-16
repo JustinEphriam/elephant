@@ -1,0 +1,146 @@
+extern include "os_rt.h"
+
+extern fn c_free(p: RawPtr) -> Nil = "el_std_os_free"
+extern fn c_argc() -> Int = "el_std_os_argc"
+extern fn c_argv(idx: Int) -> CStr = "el_std_os_argv"
+extern fn c_exec(cmd: RawPtr, cmd_len: Int, ptrs: RawPtr, lens: RawPtr, argc: Int, meta: RawPtr) -> Bool = "el_std_os_exec"
+extern fn c_exec_capture(cmd: RawPtr, cmd_len: Int, ptrs: RawPtr, lens: RawPtr, argc: Int, meta: RawPtr) -> Bool = "el_std_os_exec_capture"
+extern fn c_env_get(name: RawPtr, nlen: Int, meta: RawPtr) -> Bool = "el_std_os_env_get"
+extern fn c_env_set(name: RawPtr, nlen: Int, val: RawPtr, vlen: Int, meta: RawPtr) -> Bool = "el_std_os_env_set"
+extern fn c_env_remove(name: RawPtr, nlen: Int, meta: RawPtr) -> Bool = "el_std_os_env_remove"
+extern fn c_cwd(meta: RawPtr) -> Bool = "el_std_os_cwd"
+extern fn c_set_cwd(dir: RawPtr, dlen: Int, meta: RawPtr) -> Bool = "el_std_os_set_cwd"
+extern fn c_temp_dir() -> CStr = "el_std_os_temp_dir"
+extern fn c_pid() -> Int = "el_std_os_pid"
+extern fn c_exit(code: Int) -> Nil = "el_std_os_exit"
+
+pub type CmdOutput {
+  CmdOutput(status: Int, stdout: String, stderr: String)
+}
+
+fn meta_new(size: Int) -> Vec(U64) {
+  let mut m: Vec(U64) = vec.with_capacity(size)
+  for _ in 0..<size {
+    vec.push(mut m, 0u64)
+  }
+  m
+}
+
+fn meta_take_string(meta: &Vec(U64), ptr_idx: Int, len_idx: Int) -> String {
+  let len = int(meta[len_idx])
+  let ptr = ffi.u64_to_ptr(meta[ptr_idx])
+  let s = if len > 0 {
+    ffi.bytes_to_string(ptr, len)
+  } else {
+    str.to_string("")
+  }
+  if !ffi.is_null(ptr) {
+    c_free(ptr)
+  }
+  s
+}
+
+pub fn args() -> Vec(String) {
+  let n = c_argc()
+  let mut out: Vec(String) = vec.with_capacity(n)
+  for i in 0..<n {
+    let cs = c_argv(i)
+    if !ffi.is_null(cs) {
+      vec.push(mut out, ffi.cstr_to_string(cs))
+    }
+  }
+  out
+}
+
+pub fn exec(cmd: StrView, cmd_args: Slice(String)) -> Result(Int, String) {
+  let n = slice.len(cmd_args)
+  let mut ptrs: Vec(RawPtr) = vec.with_capacity(n)
+  let mut lens: Vec(Int) = vec.with_capacity(n)
+  for a in cmd_args {
+    vec.push(mut ptrs, ffi.str_ptr(str.as_view(&a)))
+    vec.push(mut lens, str.len(&a))
+  }
+  let mut meta = meta_new(2)
+  if c_exec(ffi.str_ptr(cmd), str.len(cmd), ffi.vec_mut_ptr(mut ptrs), ffi.vec_mut_ptr(mut lens), n, ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn exec_capture(cmd: StrView, cmd_args: Slice(String)) -> Result(CmdOutput, String) {
+  let n = slice.len(cmd_args)
+  let mut ptrs: Vec(RawPtr) = vec.with_capacity(n)
+  let mut lens: Vec(Int) = vec.with_capacity(n)
+  for a in cmd_args {
+    vec.push(mut ptrs, ffi.str_ptr(str.as_view(&a)))
+    vec.push(mut lens, str.len(&a))
+  }
+  let mut meta = meta_new(5)
+  if c_exec_capture(ffi.str_ptr(cmd), str.len(cmd), ffi.vec_mut_ptr(mut ptrs), ffi.vec_mut_ptr(mut lens), n, ffi.vec_mut_ptr(mut meta)) {
+    let status = int(meta[0])
+    let out_s = meta_take_string(&meta, 1, 2)
+    let err_s = meta_take_string(&meta, 3, 4)
+    Ok(CmdOutput(status, out_s, err_s))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn env_get(name: StrView) -> Option(String) {
+  let mut meta = meta_new(2)
+  if c_env_get(ffi.str_ptr(name), str.len(name), ffi.vec_mut_ptr(mut meta)) {
+    Some(meta_take_string(&meta, 0, 1))
+  } else {
+    None
+  }
+}
+
+pub fn env_set(name: StrView, val: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new(2)
+  if c_env_set(ffi.str_ptr(name), str.len(name), ffi.str_ptr(val), str.len(val), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn env_remove(name: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new(2)
+  if c_env_remove(ffi.str_ptr(name), str.len(name), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn cwd() -> Result(String, String) {
+  let mut meta = meta_new(2)
+  if c_cwd(ffi.vec_mut_ptr(mut meta)) {
+    Ok(meta_take_string(&meta, 0, 1))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn set_cwd(dir: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new(2)
+  if c_set_cwd(ffi.str_ptr(dir), str.len(dir), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn temp_dir() -> String {
+  ffi.cstr_to_string(c_temp_dir())
+}
+
+pub fn pid() -> Int {
+  c_pid()
+}
+
+pub fn exit(code: Int) -> Never {
+  c_exit(code)
+  while True {}
+}

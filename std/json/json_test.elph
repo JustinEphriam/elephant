@@ -1,0 +1,61 @@
+test "std json parse stringify escapes surrogates and errors" {
+  let src = "{{\"name\":\"Elephant\",\"ver\":1,\"ok\":true,\"empty\":null,\"tags\":[\"a\",1.5,false],\"nested\":{{\"k\":\"line\\n\\u0041\\uD83D\\uDE00\"}}}}"
+  let parsed = case parse(src) {
+    Ok(j) -> j
+    Err(e) -> {
+      assert(False, "json parse failed: {e}")
+      return Nil
+    }
+  }
+
+  assert_eq(option.and_then(get_field(&parsed, "name"), fn(v) { as_str(&v) }), Some(str.to_string("Elephant")))
+  assert_eq(option.and_then(get_field(&parsed, "ver"), fn(v) { as_int(&v) }), Some(1))
+  assert_eq(option.and_then(get_field(&parsed, "ok"), fn(v) { as_bool(&v) }), Some(True))
+  case get_field(&parsed, "empty") {
+    Some(v) -> assert(is_null(&v))
+    None -> assert(False, "expected empty")
+  }
+  case get_field(&parsed, "tags") {
+    Some(arr_v) -> {
+      assert_eq(option.and_then(get_index(&arr_v, 1), fn(v) { as_num(&v) }), Some(1.5))
+      assert_eq(option.and_then(get_index(&arr_v, 1), fn(v) { as_int(&v) }), None)
+    }
+    None -> assert(False, "expected tags")
+  }
+  case get_field(&parsed, "nested") {
+    Some(nested_v) -> {
+      let mut expected_k = str.to_string("line\nA")
+      str.push_byte(mut expected_k, 0xF0)
+      str.push_byte(mut expected_k, 0x9F)
+      str.push_byte(mut expected_k, 0x98)
+      str.push_byte(mut expected_k, 0x80)
+      assert_eq(
+        option.and_then(get_field(&nested_v, "k"), fn(v) { as_str(&v) }),
+        Some(expected_k),
+      )
+    }
+    None -> assert(False, "expected nested")
+  }
+
+  let compact = stringify(&parsed)
+  let reparsed = case parse(&compact) {
+    Ok(j) -> j
+    Err(e) -> {
+      assert(False, "reparse compact failed: {e}")
+      return Nil
+    }
+  }
+  assert_eq(&stringify(&reparsed), &compact)
+
+  let pretty = stringify_pretty(&parsed, 2)
+  assert(str.contains(&pretty, "\n  \"name\": \"Elephant\""))
+  assert(result.is_ok(&parse(&pretty)))
+
+  assert(result.is_err(&parse("")))
+  assert(result.is_err(&parse("01")))
+  assert(result.is_err(&parse("{{\"a\":1,}}")))
+  assert(result.is_err(&parse("[1, 2,]")))
+  assert(result.is_err(&parse("true false")))
+  assert(result.is_err(&parse("\"unpaired\\uD800\"")))
+  assert(result.is_err(&parse("\"ctrl\n\"")))
+}

@@ -1,0 +1,202 @@
+extern include "net_rt.h"
+
+extern fn c_free(p: RawPtr) -> Nil = "el_std_net_free"
+extern fn c_tcp_listen(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_listen"
+extern fn c_local_port(fd: Int, meta: RawPtr) -> Bool = "el_std_net_local_port"
+extern fn c_tcp_accept(fd: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_accept"
+extern fn c_tcp_connect(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_connect"
+extern fn c_tcp_read(fd: Int, buf: RawPtr, cap: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_read"
+extern fn c_tcp_write(fd: Int, buf: RawPtr, len: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_write"
+extern fn c_set_timeout_ms(fd: Int, ms: Int, meta: RawPtr) -> Bool = "el_std_net_set_timeout_ms"
+extern fn c_close(fd: Int) -> Nil = "el_std_net_close"
+extern fn c_udp_bind(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_udp_bind"
+extern fn c_udp_send_to(fd: Int, data: RawPtr, len: Int, host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_udp_send_to"
+extern fn c_udp_recv_from(fd: Int, buf: RawPtr, cap: Int, meta: RawPtr) -> Bool = "el_std_net_udp_recv_from"
+
+pub type TcpListener {
+  TcpListener(fd: Int)
+}
+
+pub type TcpStream {
+  TcpStream(fd: Int)
+}
+
+pub type UdpSocket {
+  UdpSocket(fd: Int)
+}
+
+pub type UdpPacket {
+  UdpPacket(data: Vec(U8), addr: String, port: Int)
+}
+
+fn meta_new(n: Int) -> Vec(U64) {
+  let mut m: Vec(U64) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut m, 0u64)
+  }
+  m
+}
+
+fn meta_take_string(meta: &Vec(U64), ptr_idx: Int, len_idx: Int) -> String {
+  let ptr = ffi.u64_to_ptr(meta[ptr_idx])
+  let s = ffi.bytes_to_string(ptr, int(meta[len_idx]))
+  c_free(ptr)
+  s
+}
+
+pub fn tcp_listen(host: StrView, port: Int) -> Result(TcpListener, String) {
+  let mut meta = meta_new(2)
+  if c_tcp_listen(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
+    Ok(TcpListener(int(meta[0])))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_local_port(listener: &TcpListener) -> Result(Int, String) {
+  let mut meta = meta_new(2)
+  if c_local_port(listener.fd, ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_accept(listener: &TcpListener) -> Result(TcpStream, String) {
+  let mut meta = meta_new(2)
+  if c_tcp_accept(listener.fd, ffi.vec_mut_ptr(mut meta)) {
+    Ok(TcpStream(int(meta[0])))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_connect(host: StrView, port: Int) -> Result(TcpStream, String) {
+  let mut meta = meta_new(2)
+  if c_tcp_connect(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
+    Ok(TcpStream(int(meta[0])))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_read(stream: &TcpStream, max_bytes: Int) -> Result(Vec(U8), String) {
+  if max_bytes <= 0 {
+    return Ok(vec.new())
+  }
+  let mut meta = meta_new(2)
+  let mut buf: Vec(U8) = vec.with_capacity(max_bytes)
+  if c_tcp_read(stream.fd, ffi.vec_mut_ptr(mut buf), max_bytes, ffi.vec_mut_ptr(mut meta)) {
+    ffi.vec_set_len(mut buf, int(meta[0]))
+    Ok(buf)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_read_exact(stream: &TcpStream, n: Int) -> Result(Vec(U8), String) {
+  let mut out: Vec(U8) = vec.with_capacity(n)
+  while vec.len(&out) < n {
+    let rem = n - vec.len(&out)
+    let chunk = tcp_read(stream, rem)?
+    if vec.is_empty(&chunk) {
+      return Err(str.to_string("unexpected EOF on TCP stream"))
+    }
+    vec.extend_slice(mut out, &chunk)
+  }
+  Ok(out)
+}
+
+pub fn tcp_write(stream: &TcpStream, data: Slice(U8)) -> Result(Int, String) {
+  let mut meta = meta_new(2)
+  if c_tcp_write(stream.fd, ffi.slice_ptr(data), slice.len(data), ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_write_all(stream: &TcpStream, data: Slice(U8)) -> Result(Nil, String) {
+  let total = slice.len(data)
+  let mut sent = 0
+  while sent < total {
+    let sub = slice.sub(data, sent, total)
+    let n = tcp_write(stream, sub)?
+    if n == 0 {
+      return Err(str.to_string("wrote 0 bytes on TCP stream"))
+    }
+    sent += n
+  }
+  Ok(Nil)
+}
+
+pub fn tcp_set_timeout_ms(stream: &TcpStream, ms: Int) -> Result(Nil, String) {
+  let mut meta = meta_new(2)
+  if c_set_timeout_ms(stream.fd, ms, ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn tcp_close(stream: TcpStream) -> Nil {
+  c_close(stream.fd)
+}
+
+pub fn tcp_listener_close(listener: TcpListener) -> Nil {
+  c_close(listener.fd)
+}
+
+pub fn udp_bind(host: StrView, port: Int) -> Result(UdpSocket, String) {
+  let mut meta = meta_new(2)
+  if c_udp_bind(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
+    Ok(UdpSocket(int(meta[0])))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn udp_local_port(sock: &UdpSocket) -> Result(Int, String) {
+  let mut meta = meta_new(2)
+  if c_local_port(sock.fd, ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn udp_send_to(sock: &UdpSocket, data: Slice(U8), host: StrView, port: Int) -> Result(Int, String) {
+  let mut meta = meta_new(2)
+  if c_udp_send_to(sock.fd, ffi.slice_ptr(data), slice.len(data), ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn udp_recv_from(sock: &UdpSocket, max_bytes: Int) -> Result(UdpPacket, String) {
+  let cap = if max_bytes <= 0 { 1 } else { max_bytes }
+  let mut meta = meta_new(4)
+  let mut buf: Vec(U8) = vec.with_capacity(cap)
+  if c_udp_recv_from(sock.fd, ffi.vec_mut_ptr(mut buf), cap, ffi.vec_mut_ptr(mut meta)) {
+    ffi.vec_set_len(mut buf, int(meta[0]))
+    let addr = meta_take_string(&meta, 1, 2)
+    let port = int(meta[3])
+    Ok(UdpPacket(buf, addr, port))
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn udp_set_timeout_ms(sock: &UdpSocket, ms: Int) -> Result(Nil, String) {
+  let mut meta = meta_new(2)
+  if c_set_timeout_ms(sock.fd, ms, ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta, 0, 1))
+  }
+}
+
+pub fn udp_close(sock: UdpSocket) -> Nil {
+  c_close(sock.fd)
+}

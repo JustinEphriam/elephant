@@ -1,0 +1,121 @@
+extern include "rand_rt.h"
+
+extern fn c_splitmix64(state: mut U64) -> U64 = "el_std_rand_splitmix64"
+extern fn c_xoshiro_next(s0: mut U64, s1: mut U64, s2: mut U64, s3: mut U64) -> U64 = "el_std_rand_xoshiro_next"
+extern fn c_int_range(s0: mut U64, s1: mut U64, s2: mut U64, s3: mut U64, lo: Int, hi: Int) -> Int = "el_std_rand_int_range"
+extern fn c_u64_to_f01(x: U64) -> Float = "el_std_rand_u64_to_f01"
+extern fn c_os_seed(seed: mut U64, meta: RawPtr) -> Bool = "el_std_rand_os_seed"
+extern fn c_free(p: RawPtr) -> Nil = "el_std_rand_free"
+
+pub type Rng {
+  Rng(s0: U64, s1: U64, s2: U64, s3: U64)
+}
+
+pub fn from_seed(seed: U64) -> Rng {
+  let mut z = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+  let s0 = c_splitmix64(mut z)
+  let s1 = c_splitmix64(mut z)
+  let s2 = c_splitmix64(mut z)
+  let s3 = c_splitmix64(mut z)
+  Rng(s0, s1, s2, s3)
+}
+
+pub fn from_os() -> Result(Rng, String) {
+  let mut seed = 0u64
+  let mut meta: Vec(U64) = vec.with_capacity(2)
+  vec.push(mut meta, 0u64)
+  vec.push(mut meta, 0u64)
+  if c_os_seed(mut seed, ffi.vec_mut_ptr(mut meta)) {
+    Ok(from_seed(seed))
+  } else {
+    let ptr = ffi.u64_to_ptr(meta[0])
+    let err = ffi.bytes_to_string(ptr, int(meta[1]))
+    c_free(ptr)
+    Err(err)
+  }
+}
+
+pub fn next_u64(r: mut Rng) -> U64 {
+  let mut a = r.s0
+  let mut b = r.s1
+  let mut c = r.s2
+  let mut d = r.s3
+  let out = c_xoshiro_next(mut a, mut b, mut c, mut d)
+  r.s0 = a
+  r.s1 = b
+  r.s2 = c
+  r.s3 = d
+  out
+}
+
+pub fn next_int(r: mut Rng) -> Int {
+  int(bit.and(next_u64(mut r), 0x7FFFFFFFFFFFFFFFu64))
+}
+
+pub fn int_range(r: mut Rng, lo: Int, hi: Int) -> Int {
+  assert(lo < hi, "rand.int_range: lo must be < hi")
+  let mut a = r.s0
+  let mut b = r.s1
+  let mut c = r.s2
+  let mut d = r.s3
+  let out = c_int_range(mut a, mut b, mut c, mut d, lo, hi)
+  r.s0 = a
+  r.s1 = b
+  r.s2 = c
+  r.s3 = d
+  out
+}
+
+pub fn float_01(r: mut Rng) -> Float {
+  c_u64_to_f01(next_u64(mut r))
+}
+
+pub fn float_range(r: mut Rng, lo: Float, hi: Float) -> Float {
+  assert(lo < hi, "rand.float_range: lo must be < hi")
+  lo + float_01(mut r) * (hi - lo)
+}
+
+pub fn bool(r: mut Rng) -> Bool {
+  bit.shr(next_u64(mut r), 63) == 1u64
+}
+
+pub fn chance(r: mut Rng, prob: Float) -> Bool {
+  if prob <= 0.0 {
+    False
+  } else if prob >= 1.0 {
+    True
+  } else {
+    float_01(mut r) < prob
+  }
+}
+
+pub fn shuffle(r: mut Rng, xs: mut Vec(a)) -> Nil {
+  let n = vec.len(&xs)
+  if n <= 1 {
+    return Nil
+  }
+  let mut pool = mem.replace(mut xs, vec.with_capacity(n))
+  while !vec.is_empty(&pool) {
+    let rem = vec.len(&pool)
+    let j = if rem == 1 { 0 } else { int_range(mut r, 0, rem) }
+    vec.push(mut xs, vec.swap_remove(mut pool, j))
+  }
+}
+
+pub fn choose(r: mut Rng, xs: Slice(a)) -> Option(a) {
+  let n = slice.len(xs)
+  if n <= 0 {
+    return None
+  }
+  let idx = int_range(mut r, 0, n)
+  slice.get_clone(xs, idx)
+}
+
+pub fn choose_clone(r: mut Rng, xs: Slice(a)) -> Option(a) {
+  let n = slice.len(xs)
+  if n <= 0 {
+    return None
+  }
+  let idx = int_range(mut r, 0, n)
+  slice.get_clone(xs, idx)
+}

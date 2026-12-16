@@ -11,7 +11,6 @@ Items within each section are in priority order.
 
 ## 2. Runtime & Standard Library
 
-- [ ] **Odin-style `std:*` packages** — `import "std:<pkg>"` path resolution (`$ELEPHANT_ROOT/std`, `<exe_dir>/std`, `./std`) is implemented; populate reusable packages in `std/` (core types stay built-in).
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
 ## 3. Tooling
@@ -26,7 +25,7 @@ Items within each section are in priority order.
 - [ ] **Emit C `restrict` on `mut` parameters** — the single-writer borrow checker makes this sound; enables load hoisting and vectorization.
 - [ ] **Mark `el_panic` `__attribute__((cold, noreturn))`** in `runtime/elephant_rt.h`.
 - [ ] **Extended BCE & loop-induction overflow elimination** — `while i < n`, stencils (`i - 1` / `i + 1`), nested/2D indexing.
-- [ ] **Redundant temporary copy elimination & `float.*` intrinsics** — audit emitted `T __t = val;` temporaries; add `<math.h>` intrinsics (`floor`, `ceil`, `sin`, `cos`, `pow`, ...); evaluate `-fno-math-errno`.
+- [ ] **Redundant temporary copy elimination & `-fno-math-errno`** — audit emitted `T __t = val;` temporaries; evaluate `-fno-math-errno` (`std:math` now wraps `<math.h>`).
 
 ## 5. Compiler Speed
 
