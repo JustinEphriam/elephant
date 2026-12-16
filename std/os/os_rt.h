@@ -464,4 +464,20 @@ static inline void el_std_os_exit(int64_t code) {
     exit((int)code);
 }
 
+extern char** environ;
+
+static inline int64_t el_std_os_env_count(void) {
+    if (!environ) return 0;
+    int64_t n = 0;
+    while (environ[n] != NULL) {
+        n++;
+    }
+    return n;
+}
+
+static inline const char* el_std_os_env_at(int64_t idx) {
+    if (!environ || idx < 0) return NULL;
+    return environ[idx];
+}
+
 #endif

@@ -1,0 +1,105 @@
+import "std:bytes"
+import "std:net"
+
+test "std http format headers loopback get post and chunked" {
+  let hdrs = [Header(str.to_string("Content-Type"), str.to_string("text/plain"))]
+  assert_eq(header_get(&hdrs, "content-type"), Some(str.to_string("text/plain")))
+  assert_eq(header_get(&hdrs, "missing"), None)
+  assert_eq(&status_reason(200), &"OK")
+  assert_eq(&status_reason(404), &"Not Found")
+
+  let r_text = response_text(200, "hello")
+  let formatted = format_response(&r_text)
+  assert(str.contains(&bytes.to_string(&formatted), "HTTP/1.1 200 OK\r\n"))
+
+  let listener = case net.tcp_listen("127.0.0.1", 0) {
+    Ok(l) -> l
+    Err(e) -> {
+      assert(False, "tcp_listen failed: {e}")
+      return Nil
+    }
+  }
+  let port = case net.tcp_local_port(&listener) {
+    Ok(p) -> p
+    Err(e) -> {
+      assert(False, "tcp_local_port failed: {e}")
+      return Nil
+    }
+  }
+
+  let srv = spawn {
+    for _ in 0..<3 {
+      let conn = case net.tcp_accept(&listener) {
+        Ok(s) -> s
+        Err(e) -> {
+          assert(False, "accept failed: {e}")
+          net.tcp_listener_close(listener)
+          return False
+        }
+      }
+      let req = case read_request(&conn) {
+        Ok(r) -> r
+        Err(e) -> {
+          assert(False, "read_request failed: {e}")
+          net.tcp_close(conn)
+          net.tcp_listener_close(listener)
+          return False
+        }
+      }
+      if str.eq(&req.target, "/chunked") {
+        let raw_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        assert(result.is_ok(&net.tcp_write_all(&conn, &bytes.from_str(raw_chunked))))
+      } else if str.eq(&req.method, "POST") {
+        let body_s = bytes.to_string(&req.body)
+        let resp = response_json(201, "{{\"echo\":\"{body_s}\"}}")
+        assert(result.is_ok(&send_response(&conn, &resp)))
+      } else {
+        let resp = response_text(200, "path={req.target}")
+        assert(result.is_ok(&send_response(&conn, &resp)))
+      }
+      net.tcp_close(conn)
+    }
+    net.tcp_listener_close(listener)
+    True
+  }
+
+  let r1 = case get("127.0.0.1", port, "/hello") {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "http get failed: {e}")
+      return Nil
+    }
+  }
+  assert_eq(r1.status, 200)
+  assert_eq(&bytes.to_string(&r1.body), &"path=/hello")
+
+  let post_req = Request(
+    str.to_string("POST"),
+    str.to_string("/submit"),
+    str.to_string("HTTP/1.1"),
+    vec.new(),
+    bytes.from_str("payload"),
+  )
+  let r2 = case request("127.0.0.1", port, &post_req) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "http post failed: {e}")
+      return Nil
+    }
+  }
+  assert_eq(r2.status, 201)
+  assert_eq(header_get(&r2.headers, "content-type"), Some(str.to_string("application/json")))
+  assert_eq(&bytes.to_string(&r2.body), &"{{\"echo\":\"payload\"}}")
+
+  let r3 = case get("127.0.0.1", port, "/chunked") {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "http chunked get failed: {e}")
+      return Nil
+    }
+  }
+  assert_eq(r3.status, 200)
+  assert_eq(&bytes.to_string(&r3.body), &"hello world")
+
+  assert(thread.join(srv))
+}

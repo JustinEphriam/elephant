@@ -22,6 +22,23 @@ extern fn c_copy(p1: RawPtr, l1: Int, p2: RawPtr, l2: Int, meta: RawPtr) -> Bool
 extern fn c_dir_open(p: RawPtr, plen: Int, meta: RawPtr) -> FsDir = "el_std_fs_dir_open"
 extern fn c_dir_next(d: FsDir, meta: RawPtr) -> Int = "el_std_fs_dir_next"
 extern fn c_dir_close(d: FsDir) -> Nil = "el_std_fs_dir_close"
+extern fn c_file_open(p: RawPtr, plen: Int, mode: Int, meta: RawPtr) -> Bool = "el_std_fs_file_open"
+extern fn c_file_read(fd: Int, buf: RawPtr, cap: Int, meta: RawPtr) -> Bool = "el_std_fs_file_read"
+extern fn c_file_write(fd: Int, buf: RawPtr, len: Int, meta: RawPtr) -> Bool = "el_std_fs_file_write"
+extern fn c_file_seek(fd: Int, off: Int, whence: Int, meta: RawPtr) -> Bool = "el_std_fs_file_seek"
+extern fn c_file_sync(fd: Int, meta: RawPtr) -> Bool = "el_std_fs_file_sync"
+extern fn c_file_close(fd: Int) -> Nil = "el_std_fs_file_close"
+extern fn c_symlink(p1: RawPtr, l1: Int, p2: RawPtr, l2: Int, meta: RawPtr) -> Bool = "el_std_fs_symlink"
+extern fn c_read_link(p: RawPtr, plen: Int, meta: RawPtr) -> Bool = "el_std_fs_read_link"
+extern fn c_is_symlink(p: RawPtr, plen: Int) -> Bool = "el_std_fs_is_symlink"
+
+pub const SEEK_SET = 0
+pub const SEEK_CUR = 1
+pub const SEEK_END = 2
+
+pub type File {
+  File(fd: Int)
+}
 
 pub type DirEntry {
   DirEntry(name: String, is_dir: Bool)
@@ -223,4 +240,106 @@ pub fn read_dir(p: StrView) -> Result(Vec(DirEntry), String) {
     vec.push(mut out, DirEntry(name, kind == 2))
   }
   Ok(out)
+}
+
+fn open_mode(p: StrView, mode: Int) -> Result(File, String) {
+  let mut meta = meta_new()
+  if c_file_open(ffi.str_ptr(p), str.len(p), mode, ffi.vec_mut_ptr(mut meta)) {
+    Ok(File(int(meta[0])))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn open_read(p: StrView) -> Result(File, String) {
+  open_mode(p, 0)
+}
+
+pub fn open_write(p: StrView) -> Result(File, String) {
+  open_mode(p, 1)
+}
+
+pub fn open_append(p: StrView) -> Result(File, String) {
+  open_mode(p, 2)
+}
+
+pub fn file_read(f: &File, max_bytes: Int) -> Result(Vec(U8), String) {
+  if max_bytes <= 0 {
+    return Ok(vec.new())
+  }
+  let mut meta = meta_new()
+  let mut buf: Vec(U8) = vec.with_capacity(max_bytes)
+  if c_file_read(f.fd, ffi.vec_mut_ptr(mut buf), max_bytes, ffi.vec_mut_ptr(mut meta)) {
+    ffi.vec_set_len(mut buf, int(meta[0]))
+    Ok(buf)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn file_write(f: &File, data: Slice(U8)) -> Result(Int, String) {
+  let mut meta = meta_new()
+  if c_file_write(f.fd, ffi.slice_ptr(data), slice.len(data), ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn file_write_all(f: &File, data: Slice(U8)) -> Result(Nil, String) {
+  let total = slice.len(data)
+  let mut off = 0
+  while off < total {
+    let sub = slice.sub(data, off, total)
+    let n = file_write(f, sub)?
+    if n == 0 {
+      return Err(str.to_string("wrote 0 bytes to file"))
+    }
+    off += n
+  }
+  Ok(Nil)
+}
+
+pub fn file_seek(f: &File, offset: Int, whence: Int) -> Result(Int, String) {
+  let mut meta = meta_new()
+  if c_file_seek(f.fd, offset, whence, ffi.vec_mut_ptr(mut meta)) {
+    Ok(int(meta[0]))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn file_sync(f: &File) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_file_sync(f.fd, ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn file_close(f: File) -> Nil {
+  c_file_close(f.fd)
+}
+
+pub fn symlink(target: StrView, link_path: StrView) -> Result(Nil, String) {
+  let mut meta = meta_new()
+  if c_symlink(ffi.str_ptr(target), str.len(target), ffi.str_ptr(link_path), str.len(link_path), ffi.vec_mut_ptr(mut meta)) {
+    Ok(Nil)
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn read_link(p: StrView) -> Result(String, String) {
+  let mut meta = meta_new()
+  if c_read_link(ffi.str_ptr(p), str.len(p), ffi.vec_mut_ptr(mut meta)) {
+    Ok(meta_take_string(&meta))
+  } else {
+    Err(meta_take_string(&meta))
+  }
+}
+
+pub fn is_symlink(p: StrView) -> Bool {
+  c_is_symlink(ffi.str_ptr(p), str.len(p))
 }

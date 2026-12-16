@@ -574,4 +574,178 @@ static inline void el_std_fs_dir_close(struct ElStdFsDir* it) {
     free(it);
 }
 
+static inline bool el_std_fs_file_open(void* p, int64_t plen, int64_t mode, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    char sbuf[512];
+    char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
+    if (!cp) {
+        el_std_fs_set_err(meta, "path contains null byte");
+        return false;
+    }
+    int fd = -1;
+    if (mode == 0) {
+        fd = open(cp, O_RDONLY);
+    } else if (mode == 1) {
+        fd = open(cp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    } else {
+        fd = open(cp, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    int err = errno;
+    if (cp != sbuf) free(cp);
+    if (fd < 0) {
+        el_std_fs_set_err(meta, strerror(err));
+        return false;
+    }
+    meta[0] = (uint64_t)(int64_t)fd;
+    return true;
+}
+
+static inline bool el_std_fs_file_read(int64_t fd, void* buf, int64_t cap, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    if (cap <= 0 || !buf) {
+        meta[0] = 0;
+        return true;
+    }
+    for (;;) {
+        ssize_t n = read((int)fd, buf, (size_t)cap);
+        if (n >= 0) {
+            meta[0] = (uint64_t)n;
+            return true;
+        }
+        if (errno == EINTR) continue;
+        el_std_fs_set_err(meta, strerror(errno));
+        return false;
+    }
+}
+
+static inline bool el_std_fs_file_write(int64_t fd, void* buf, int64_t len, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    if (len <= 0 || !buf) {
+        meta[0] = 0;
+        return true;
+    }
+    for (;;) {
+        ssize_t n = write((int)fd, buf, (size_t)len);
+        if (n >= 0) {
+            meta[0] = (uint64_t)n;
+            return true;
+        }
+        if (errno == EINTR) continue;
+        el_std_fs_set_err(meta, strerror(errno));
+        return false;
+    }
+}
+
+static inline bool el_std_fs_file_seek(int64_t fd, int64_t offset, int64_t whence_id, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    int whence = SEEK_SET;
+    if (whence_id == 0) {
+        whence = SEEK_SET;
+    } else if (whence_id == 1) {
+        whence = SEEK_CUR;
+    } else if (whence_id == 2) {
+        whence = SEEK_END;
+    } else {
+        el_std_fs_set_err(meta, "invalid seek whence");
+        return false;
+    }
+    off_t pos = lseek((int)fd, (off_t)offset, whence);
+    if (pos < 0) {
+        el_std_fs_set_err(meta, strerror(errno));
+        return false;
+    }
+    meta[0] = (uint64_t)(int64_t)pos;
+    return true;
+}
+
+static inline bool el_std_fs_file_sync(int64_t fd, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    if (fsync((int)fd) != 0) {
+        el_std_fs_set_err(meta, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static inline void el_std_fs_file_close(int64_t fd) {
+    if (fd >= 0) {
+        close((int)fd);
+    }
+}
+
+static inline bool el_std_fs_symlink(void* p1, int64_t l1, void* p2, int64_t l2, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    char s1[512];
+    char s2[512];
+    char* cp1 = el_std_fs_to_cpath(p1, l1, s1, sizeof(s1));
+    if (!cp1) {
+        el_std_fs_set_err(meta, "path contains null byte");
+        return false;
+    }
+    char* cp2 = el_std_fs_to_cpath(p2, l2, s2, sizeof(s2));
+    if (!cp2) {
+        if (cp1 != s1) free(cp1);
+        el_std_fs_set_err(meta, "path contains null byte");
+        return false;
+    }
+    bool ok = symlink(cp1, cp2) == 0;
+    if (!ok) el_std_fs_set_err(meta, strerror(errno));
+    if (cp1 != s1) free(cp1);
+    if (cp2 != s2) free(cp2);
+    return ok;
+}
+
+static inline bool el_std_fs_read_link(void* p, int64_t plen, void* out_meta) {
+    uint64_t* meta = (uint64_t*)out_meta;
+    char sbuf[512];
+    char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
+    if (!cp) {
+        el_std_fs_set_err(meta, "path contains null byte");
+        return false;
+    }
+    size_t cap = 512;
+    char* buf = (char*)malloc(cap);
+    if (!buf) {
+        if (cp != sbuf) free(cp);
+        fprintf(stderr, "elephant panic: out of memory\n");
+        exit(1);
+    }
+    for (;;) {
+        ssize_t n = readlink(cp, buf, cap);
+        if (n < 0) {
+            int err = errno;
+            free(buf);
+            if (cp != sbuf) free(cp);
+            el_std_fs_set_err(meta, strerror(err));
+            return false;
+        }
+        if ((size_t)n < cap) {
+            buf[n] = '\0';
+            if (cp != sbuf) free(cp);
+            meta[0] = (uint64_t)(uintptr_t)buf;
+            meta[1] = (uint64_t)n;
+            return true;
+        }
+        cap *= 2;
+        char* nb = (char*)realloc(buf, cap);
+        if (!nb) {
+            free(buf);
+            if (cp != sbuf) free(cp);
+            fprintf(stderr, "elephant panic: out of memory\n");
+            exit(1);
+        }
+        buf = nb;
+    }
+}
+
+static inline bool el_std_fs_is_symlink(void* p, int64_t plen) {
+    char sbuf[512];
+    char* cp = el_std_fs_to_cpath(p, plen, sbuf, sizeof(sbuf));
+    if (!cp) return false;
+    struct stat st;
+    bool ok = lstat(cp, &st) == 0 && S_ISLNK(st.st_mode);
+    if (cp != sbuf) free(cp);
+    return ok;
+}
+
 #endif

@@ -51,6 +51,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 - Generational `Pool(a)` / `Handle(a)`.
 - Owned `Mutex(a)`; `Chan`, `WaitGroup`, `Thread`, `thread.scope`.
 - **Unified flat `std:*` standard library (17 packages)**: migrated `char`, `path`, `time`, `io`, `fs`, and `os` (plus `DirEntry` / `CmdOutput`) out of compiler built-ins into `std/<pkg>/` (removing 49 built-ins from the compiler and dead OS/path/char C helpers from `runtime/elephant_rt.h`), expanded their APIs (`time.Instant`/monotonic, `fs.copy`/`file_size`/`read_bytes`/`write_bytes`, `os.env_set`/`env_remove`/`set_cwd`, `path.with_ext`/`has_ext`/`components`, `io.flush`/`eflush`, `char.is_ascii`/`is_printable`/`is_control`/`hex_value`), and populated `std:math`, `std:rand`, `std:sort`, `std:set`, `std:deque`, `std:bytes`, `std:hash`, `std:json`, `std:csv`, `std:args`, and `std:net` (documented in `SPEC.md` §6.2).
+- **Standard library expansion Wave 2 (26 packages total)**: deepened `std:fs` (streaming `File` handle, `open_*`, `file_read`/`write`/`seek`/`sync`/`close`, `symlink`/`read_link`/`is_symlink`), `std:time` (UTC `DateTime` & RFC 3339 format/parse), `std:hash` (`hmac_sha256*`), and `std:os` (`EnvVar`, `env_all`, `home_dir`), and added 9 new packages: `std:utf8`, `std:heap`, `std:fmt`, `std:log`, `std:uuid`, `std:url`, `std:http`, `std:regex` (Thompson NFA), and `std:toml`.
 
 ## Tooling
 
