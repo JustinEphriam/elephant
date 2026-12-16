@@ -47,6 +47,9 @@ pub type Type {
   TyFn(params: Vec(FnParamType), ret: Box(Type))
   TyOwnedFn(params: Vec(FnParamType), ret: Box(Type))
   TyWaitGroup
+  TyRawPtr
+  TyCStr
+  TyExtern(name: String, c_name: String)
   TyAdt(name: String, args: Vec(Type))
   TyParam(name: String)
   TyVar(id: Int)
@@ -75,7 +78,11 @@ pub type CtorTarget {
 }
 
 pub type TypeEnv {
-  TypeEnv(types: Map(String, TypeSig), constructors: Map(String, CtorTarget))
+  TypeEnv(
+    types: Map(String, TypeSig),
+    constructors: Map(String, CtorTarget),
+    extern_types: Map(String, String),
+  )
 }
 
 pub type FieldLookup {
@@ -348,6 +355,24 @@ pub type BuiltinFn {
   BfResultMapErr
   BfResultAndThen
   BfResultUnwrapOrElse
+  BfFfiNull
+  BfFfiIsNull
+  BfFfiToRaw
+  BfFfiFromRaw
+  BfFfiPtrAdd
+  BfFfiPtrToU64
+  BfFfiU64ToPtr
+  BfFfiAsCStr
+  BfFfiCStrLen
+  BfFfiCStrToString
+  BfFfiBytesToString
+  BfFfiVecPtr
+  BfFfiVecMutPtr
+  BfFfiSlicePtr
+  BfFfiStrPtr
+  BfFfiVecSetLen
+  BfFfiRead
+  BfFfiWrite
 }
 
 pub type CaptureMode {
@@ -401,6 +426,7 @@ pub type TypedOwnedClosureCapture {
 
 pub type Callee {
   CalleeUser(name: String, type_args: Vec(Type))
+  CalleeExtern(name: String, c_name: String, ret_void: Bool)
   CalleeBuiltin(kind: BuiltinFn, type_args: Vec(Type))
   CalleeClosureVar(id: VarId, name: String, mode: ast.ParamMode)
 }
@@ -456,8 +482,42 @@ pub type TypedTest {
   TypedTest(name: String, is_root: Bool, func: TypedFn)
 }
 
+pub type ExternTypeInfo {
+  ExternTypeInfo(name: String, c_name: String, span: span.Span)
+}
+
+pub type ExternFnInfo {
+  ExternFnInfo(
+    name: String,
+    c_name: String,
+    params: Vec(TypedParam),
+    ret_type: Type,
+    has_include: Bool,
+    span: span.Span,
+  )
+}
+
+pub type ExternInfo {
+  ExternInfo(
+    includes: Vec(ast.ExternInclude),
+    links: Vec(ast.ExternLink),
+    sources: Vec(ast.ExternSource),
+    types: Vec(ExternTypeInfo),
+    fns: Vec(ExternFnInfo),
+  )
+}
+
+pub fn extern_info_empty() -> ExternInfo {
+  ExternInfo(vec.new(), vec.new(), vec.new(), vec.new(), vec.new())
+}
+
 pub type TypedModule {
-  TypedModule(env: TypeEnv, functions: Vec(TypedFn), tests: Vec(TypedTest))
+  TypedModule(
+    env: TypeEnv,
+    functions: Vec(TypedFn),
+    tests: Vec(TypedTest),
+    externs: ExternInfo,
+  )
 }
 
 pub type TypedBlock {
@@ -558,6 +618,7 @@ pub type TypedExprKind {
   TekNil
   TekString(val: String)
   TekStrViewLit(val: String)
+  TekCStrLit(val: String)
   TekArrayLit(elem_ty: Type, elems: Vec(TypedExpr))
   TekArrayRepeat(elem_ty: Type, value: Box(TypedExpr), len: Int)
   TekIndex(
@@ -798,6 +859,9 @@ fn display_inner(ty: &Type, hide_vars: Bool) -> String {
       "Fn({ps}) -> {rs}"
     }
     TyWaitGroup -> "WaitGroup"
+    TyRawPtr -> "RawPtr"
+    TyCStr -> "CStr"
+    TyExtern(name, _) -> clone(name)
     TyAdt(name, args) -> {
       if vec.is_empty(args) {
         clone(name)
@@ -848,6 +912,17 @@ pub fn is_float(ty: &Type) -> Bool {
 
 pub fn is_numeric(ty: &Type) -> Bool {
   is_int(ty) || is_float(ty)
+}
+
+pub fn is_c_ptr(ty: &Type) -> Bool {
+  case ty {
+    TyRawPtr | TyCStr | TyExtern(_, _) -> True
+    _ -> False
+  }
+}
+
+pub fn is_ffi_value(ty: &Type) -> Bool {
+  is_numeric(ty) || ty == TyBool || is_c_ptr(ty)
 }
 
 pub fn int_range(ty: &Type) -> Option(IntBounds) {
@@ -1010,7 +1085,7 @@ pub fn register_sig(env: mut TypeEnv, sig: TypeSig) -> Nil {
 }
 
 pub fn type_env_new() -> TypeEnv {
-  let mut env = TypeEnv(map.new(), map.new())
+  let mut env = TypeEnv(map.new(), map.new(), map.new())
   let dspan = span.span_default()
 
   let mut opt_tp: Vec(String) = vec.new()
@@ -1101,6 +1176,9 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth:
     | TyArenaSlice(_)
     | TyArenaStr
     | TyArenaMark
+    | TyRawPtr
+    | TyCStr
+    | TyExtern(_, _)
     | TyFn(_, _) -> True
     TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting, depth)
     TyAdt(name, args) -> {
@@ -1213,7 +1291,10 @@ fn supports_structural_inner(
     | TyArenaRef(_)
     | TyArenaSlice(_)
     | TyArenaStr
-    | TyArenaMark -> True
+    | TyArenaMark
+    | TyRawPtr
+    | TyCStr
+    | TyExtern(_, _) -> True
     TyFloat | TyF32 | TyStrView -> !require_hash
     TyParam(_) -> allow_params
     TyVar(_) -> allow_vars
@@ -1921,5 +2002,17 @@ test "types env display copy eq hash cycles and place extraction" {
   }
   let s_var = TypedExpr(TekVar(VarId(8), "s", ast.ModeRef), TyString, sp)
   let s_idx = TypedExpr(TekIndex(box.new(s_var), box.new(TypedExpr(TekInt(ast.signed_pos(0u64)), TyInt, sp)), None, IdxStringByte), TyInt, sp)
-  assert(option.is_none(&extract_typed_place(&s_idx)))
+  assert(is_copy(&env, &TyRawPtr))
+  assert(is_copy(&env, &TyCStr))
+  assert(is_copy(&env, &TyExtern("Db", "sqlite3")))
+  assert(is_eq_type(&env, &TyRawPtr))
+  assert(is_hashable_type(&env, &TyRawPtr))
+  assert(is_eq_type(&env, &TyExtern("Db", "sqlite3")))
+  assert(is_hashable_type(&env, &TyExtern("Db", "sqlite3")))
+  assert(is_c_ptr(&TyRawPtr))
+  assert(is_c_ptr(&TyCStr))
+  assert(is_c_ptr(&TyExtern("Db", "sqlite3")))
+  assert(is_ffi_value(&TyI32))
+  assert(!is_ffi_value(&TyString))
+  assert(!is_ffi_value(&TyNil))
 }

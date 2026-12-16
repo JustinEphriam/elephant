@@ -1,4 +1,5 @@
 import "../pkg"
+import "../ast"
 import "../types"
 import "../mono"
 
@@ -202,6 +203,52 @@ fn emit_program_header(
   let hl = str.as_view(&hl_str)
   str.push(mut g.out, RUNTIME_H)
   str.push_byte(mut g.out, 10)
+
+  for inc in &prog.externs.includes {
+    if inc.is_system {
+      str.push(mut g.out, "#include {inc.path}\n")
+    } else {
+      let lit = c_string_literal(&inc.path)
+      str.push(mut g.out, "#include {lit}\n")
+    }
+  }
+  for et in &prog.externs.types {
+    if str.starts_with(&et.c_name, "struct ") || str.starts_with(&et.c_name, "union ") {
+      str.push(mut g.out, "{et.c_name};\n")
+    } else if str.starts_with(&et.c_name, "const struct ") || str.starts_with(&et.c_name, "const union ") {
+      let rest = str.view(&et.c_name, 6, str.len(&et.c_name))
+      str.push(mut g.out, "{rest};\n")
+    }
+    str.push(mut g.out, "typedef {et.c_name}* El_Extern__{et.name};\n")
+  }
+  let mut emitted_extern_fns: Map(String, Nil) = map.new()
+  for ef in &prog.externs.fns {
+    if !ef.has_include && !map.has(&emitted_extern_fns, &ef.c_name) {
+      map.set(mut emitted_extern_fns, clone(&ef.c_name), Nil)
+      let ret_c = if ef.ret_type == types.TyNil || ef.ret_type == types.TyNever {
+        "void"
+      } else {
+        mono.c_type_name(&ef.ret_type)
+      }
+      let mut plist: Vec(String) = vec.with_capacity(vec.len(&ef.params))
+      for p in &ef.params {
+        let cty = mono.c_type_name(&p.ty)
+        case p.mode {
+          ast.ModeOwned -> vec.push(mut plist, cty)
+          ast.ModeRef -> vec.push(mut plist, "const {cty}*")
+          ast.ModeMut -> vec.push(mut plist, "{cty}*")
+        }
+      }
+      let ps = if vec.is_empty(&plist) { "void" } else { str.join(&plist, ", ") }
+      str.push(mut g.out, "#ifndef {ef.c_name}\nextern {ret_c} {ef.c_name}({ps});\n#endif\n")
+    }
+  }
+  if !vec.is_empty(&prog.externs.includes)
+    || !vec.is_empty(&prog.externs.types)
+    || !vec.is_empty(&prog.externs.fns)
+  {
+    str.push_byte(mut g.out, 10)
+  }
 
   for ty in &prog.value_types {
     let cname = mono.c_type_name(ty)

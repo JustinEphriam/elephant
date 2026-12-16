@@ -59,6 +59,9 @@ typedef struct {
     int64_t len;
 } ElStrView;
 
+typedef void* ElRawPtr;
+typedef const char* ElCStr;
+
 static inline ElStrView el_str_as_view(const ElString* s) {
     ElStrView v = { s->len > 0 ? s->data : NULL, (int64_t)s->len };
     return v;
@@ -796,6 +799,53 @@ static inline ElString el_debug_string(const ElString* s) {
 static inline ElString el_debug_wg(const ElWaitGroup* p) {
     (void)p;
     return el_string_from_cstr("<WaitGroup>");
+}
+
+static inline uint64_t el_ptr_hash(const void* p) {
+    return el_u64_hash((uint64_t)(uintptr_t)p);
+}
+
+static inline void el_debug_append_ptr(ElString* out, const char* label, const void* p) {
+    char buf[96];
+    if (p == NULL) {
+        snprintf(buf, sizeof(buf), "<%s:null>", label);
+    } else {
+        snprintf(buf, sizeof(buf), "<%s:%p>", label, p);
+    }
+    el_string_push_cstr(out, buf);
+}
+
+static inline ElString el_debug_ptr(const char* label, const void* p) {
+    ElString out = { NULL, 0, 0 };
+    el_debug_append_ptr(&out, label, p);
+    return out;
+}
+
+static inline ElCStr el_str_as_cstr(const ElString* s) {
+    return (s && s->data) ? (ElCStr)s->data : "";
+}
+
+static inline int64_t el_cstr_len(ElCStr s) {
+    if (!s) el_panic("ffi.cstr_len called on null CStr");
+    return (int64_t)strlen(s);
+}
+
+static inline ElString el_cstr_to_string(ElCStr s) {
+    if (!s) el_panic("ffi.cstr_to_string called on null CStr");
+    return el_string_from_cstr(s);
+}
+
+static inline ElString el_bytes_to_string(ElRawPtr p, int64_t len) {
+    if (len < 0) el_panic("ffi.bytes_to_string negative length");
+    if (len == 0) return el_string_from_bytes("", 0);
+    if (!p) el_panic("ffi.bytes_to_string called on null pointer");
+    return el_string_from_bytes((const char*)p, (size_t)len);
+}
+
+static inline ElRawPtr el_ptr_add(ElRawPtr p, int64_t offset) {
+    if (!p && offset != 0) el_panic("ffi.ptr_add called on null pointer");
+    if (!p) return NULL;
+    return (ElRawPtr)((uint8_t*)p + offset);
 }
 
 static inline ElNil el_echo_finish(ElString s) {

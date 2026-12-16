@@ -296,7 +296,7 @@ pub fn expand_embeds(
 ) -> Result(ast.Module, span.Diagnostic) {
   let raw_dir = path.dirname(source_file)
   let base_dir = if str.is_empty(raw_dir) { "." } else { str.to_string(raw_dir) }
-  let ast.Module(imports, consts, types, functions, tests) = m
+  let ast.Module(imports, consts, types, functions, tests, externs) = m
 
   let mut out_consts: Vec(ast.ConstDef) = vec.with_capacity(vec.len(&consts))
   for c in consts {
@@ -336,7 +336,80 @@ pub fn expand_embeds(
     vec.push(mut out_tests, ast.TestDef(tname, is_root, new_body, sp))
   }
 
-  Ok(ast.Module(imports, out_consts, types, out_fns, out_tests))
+  let ast.ExternDecls(e_incs, e_links, e_srcs, e_types, e_fns) = externs
+  let mut out_incs: Vec(ast.ExternInclude) = vec.with_capacity(vec.len(&e_incs))
+  for inc in e_incs {
+    let ast.ExternInclude(inc_path, is_sys, sp) = inc
+    if is_sys {
+      vec.push(mut out_incs, ast.ExternInclude(inc_path, True, sp))
+    } else if str.starts_with(&inc_path, "./") || str.starts_with(&inc_path, "../") {
+      let joined = path.join(&base_dir, &inc_path)
+      if !fs.exists(&joined) {
+        return Err(span.diag_new("cannot find header file `{inc_path}`", sp))
+      }
+      let canon = case fs.canonicalize(&joined) {
+        Ok(c) -> c
+        Err(e) -> return Err(span.diag_new("cannot resolve header `{inc_path}`: {e}", sp))
+      }
+      vec.push(mut out_incs, ast.ExternInclude(canon, False, sp))
+    } else {
+      let joined = path.join(&base_dir, &inc_path)
+      if fs.exists(&joined) {
+        case fs.canonicalize(&joined) {
+          Ok(c) -> vec.push(mut out_incs, ast.ExternInclude(c, False, sp))
+          Err(_) -> vec.push(mut out_incs, ast.ExternInclude(inc_path, False, sp))
+        }
+      } else {
+        vec.push(mut out_incs, ast.ExternInclude(inc_path, False, sp))
+      }
+    }
+  }
+
+  let mut out_links: Vec(ast.ExternLink) = vec.with_capacity(vec.len(&e_links))
+  for lnk in e_links {
+    let ast.ExternLink(lib, is_path, sp) = lnk
+    if is_path && (str.starts_with(&lib, "./") || str.starts_with(&lib, "../")) {
+      let joined = path.join(&base_dir, &lib)
+      if !fs.exists(&joined) {
+        return Err(span.diag_new("cannot find link library `{lib}`", sp))
+      }
+      let canon = case fs.canonicalize(&joined) {
+        Ok(c) -> c
+        Err(e) -> return Err(span.diag_new("cannot resolve link library `{lib}`: {e}", sp))
+      }
+      vec.push(mut out_links, ast.ExternLink(canon, True, sp))
+    } else {
+      vec.push(mut out_links, ast.ExternLink(lib, is_path, sp))
+    }
+  }
+
+  let mut out_srcs: Vec(ast.ExternSource) = vec.with_capacity(vec.len(&e_srcs))
+  for es in e_srcs {
+    let ast.ExternSource(src_path, sp) = es
+    let joined = path.join(&base_dir, &src_path)
+    if !fs.exists(&joined) {
+      return Err(span.diag_new("cannot find C source file `{src_path}`", sp))
+    }
+    let canon = case fs.canonicalize(&joined) {
+      Ok(c) -> c
+      Err(e) -> return Err(span.diag_new("cannot resolve C source `{src_path}`: {e}", sp))
+    }
+    vec.push(mut out_srcs, ast.ExternSource(canon, sp))
+  }
+
+  for ef in &e_fns {
+    if str.eq(&ef.name, "embed_str") {
+      return Err(
+        span.diag_new(
+          "cannot define extern function named `embed_str` (reserved built-in)",
+          ef.span,
+        ),
+      )
+    }
+  }
+
+  let out_externs = ast.ExternDecls(out_incs, out_links, out_srcs, e_types, e_fns)
+  Ok(ast.Module(imports, out_consts, types, out_fns, out_tests, out_externs))
 }
 
 fn expand_embeds_in_block(
@@ -875,8 +948,50 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
   ast.Expr(nkind, shift_span(sp, off))
 }
 
+fn shift_extern_decls(ed: ast.ExternDecls, off: Int) -> ast.ExternDecls {
+  let ast.ExternDecls(incs, links, srcs, etypes, efns) = ed
+  let mut o_incs: Vec(ast.ExternInclude) = vec.with_capacity(vec.len(&incs))
+  for inc in incs {
+    let ast.ExternInclude(p, sys, sp) = inc
+    vec.push(mut o_incs, ast.ExternInclude(p, sys, shift_span(sp, off)))
+  }
+  let mut o_links: Vec(ast.ExternLink) = vec.with_capacity(vec.len(&links))
+  for lnk in links {
+    let ast.ExternLink(l, ip, sp) = lnk
+    vec.push(mut o_links, ast.ExternLink(l, ip, shift_span(sp, off)))
+  }
+  let mut o_srcs: Vec(ast.ExternSource) = vec.with_capacity(vec.len(&srcs))
+  for s in srcs {
+    let ast.ExternSource(p, sp) = s
+    vec.push(mut o_srcs, ast.ExternSource(p, shift_span(sp, off)))
+  }
+  let mut o_types: Vec(ast.ExternTypeDef) = vec.with_capacity(vec.len(&etypes))
+  for et in etypes {
+    let ast.ExternTypeDef(ip, n, cn, sp) = et
+    vec.push(mut o_types, ast.ExternTypeDef(ip, n, cn, shift_span(sp, off)))
+  }
+  let mut o_fns: Vec(ast.ExternFnDef) = vec.with_capacity(vec.len(&efns))
+  for ef in efns {
+    let ast.ExternFnDef(ip, n, cn, params, rty, hi, sp) = ef
+    let mut o_params: Vec(ast.Param) = vec.with_capacity(vec.len(&params))
+    for p in params {
+      let ast.Param(pn, pm, pt, pd, psp) = p
+      vec.push(mut o_params, ast.Param(pn, pm, shift_type_expr(pt, off), pd, shift_span(psp, off)))
+    }
+    let nrty = case rty {
+      Some(t) -> Some(shift_type_expr(t, off))
+      None -> None
+    }
+    vec.push(
+      mut o_fns,
+      ast.ExternFnDef(ip, n, cn, o_params, nrty, hi, shift_span(sp, off)),
+    )
+  }
+  ast.ExternDecls(o_incs, o_links, o_srcs, o_types, o_fns)
+}
+
 fn shift_module_spans(m: ast.Module, off: Int) -> ast.Module {
-  let ast.Module(imports, consts, types, functions, tests) = m
+  let ast.Module(imports, consts, types, functions, tests, externs) = m
   let mut out_imports: Vec(ast.ImportDef) = vec.with_capacity(vec.len(&imports))
   for imp in imports {
     let ast.ImportDef(al, p, sp) = imp
@@ -946,7 +1061,7 @@ fn shift_module_spans(m: ast.Module, off: Int) -> ast.Module {
     vec.push(mut out_tests, ast.TestDef(tn, ir, shift_block(body, off), shift_span(sp, off)))
   }
 
-  ast.Module(out_imports, out_consts, out_types, out_fns, out_tests)
+  ast.Module(out_imports, out_consts, out_types, out_fns, out_tests, shift_extern_decls(externs, off))
 }
 
 fn new_loader() -> Loader {
@@ -1044,6 +1159,18 @@ fn alloc_package(
         map.set(mut ctors, clone(&v.name), SymEntry(td.is_pub, mangled_ctor))
       }
     }
+    for et in &pf.module.externs.types {
+      if map.has(&types, &et.name) {
+        let diag = span.diag_new("duplicate type `{et.name}` in package", et.span)
+        return Err(format_package_diagnostic(&loader.units, &diag))
+      }
+      let mangled_ty = if is_root {
+        clone(&et.name)
+      } else {
+        "P{pkg_idx}_{et.name}"
+      }
+      map.set(mut types, clone(&et.name), SymEntry(et.is_pub, mangled_ty))
+    }
     for f in &pf.module.functions {
       if map.has(&fns, &f.name) {
         let diag = span.diag_new("duplicate function `{f.name}` in package", f.span)
@@ -1055,6 +1182,18 @@ fn alloc_package(
         "p{pkg_idx}_{f.name}"
       }
       map.set(mut fns, clone(&f.name), SymEntry(f.is_pub, mangled_fn))
+    }
+    for ef in &pf.module.externs.fns {
+      if map.has(&fns, &ef.name) {
+        let diag = span.diag_new("duplicate function `{ef.name}` in package", ef.span)
+        return Err(format_package_diagnostic(&loader.units, &diag))
+      }
+      let mangled_fn = if is_root {
+        clone(&ef.name)
+      } else {
+        "p{pkg_idx}_{ef.name}"
+      }
+      map.set(mut fns, clone(&ef.name), SymEntry(ef.is_pub, mangled_fn))
     }
     for c in &pf.module.consts {
       if map.has(&consts, &c.name) || map.has(&ctors, &c.name) || map.has(&fns, &c.name) {
@@ -1554,6 +1693,51 @@ fn rewrite_fn_def(
   Ok(ast.FnDef(f.is_pub, mangled_name, params, ret_type, body, f.span))
 }
 
+fn rewrite_extern_type_def(
+  loader: &Loader,
+  current_pkg: Int,
+  et: &ast.ExternTypeDef,
+) -> ast.ExternTypeDef {
+  let mangled_name = case map.get_clone(&loader.packages[current_pkg].types, &et.name) {
+    Some(SymEntry(_, m)) -> m
+    None -> clone(&et.name)
+  }
+  ast.ExternTypeDef(et.is_pub, mangled_name, clone(&et.c_name), et.span)
+}
+
+fn rewrite_extern_fn_def(
+  loader: &Loader,
+  imports: &Map(String, Int),
+  current_pkg: Int,
+  ef: &ast.ExternFnDef,
+  has_include: Bool,
+) -> Result(ast.ExternFnDef, String) {
+  let mangled_name = case map.get_clone(&loader.packages[current_pkg].fns, &ef.name) {
+    Some(SymEntry(_, m)) -> m
+    None -> clone(&ef.name)
+  }
+  let mut params: Vec(ast.Param) = vec.with_capacity(vec.len(&ef.params))
+  for p in &ef.params {
+    let rty = rewrite_type_expr(loader, imports, current_pkg, &p.ty)?
+    vec.push(mut params, ast.Param(clone(&p.name), p.mode, rty, None, p.span))
+  }
+  let ret_type = case &ef.ret_type {
+    Some(rt) -> Some(rewrite_type_expr(loader, imports, current_pkg, rt)?)
+    None -> None
+  }
+  Ok(
+    ast.ExternFnDef(
+      ef.is_pub,
+      mangled_name,
+      clone(&ef.c_name),
+      params,
+      ret_type,
+      has_include,
+      ef.span,
+    ),
+  )
+}
+
 fn rewrite_test_def(
   loader: &Loader,
   imports: &Map(String, Int),
@@ -2033,6 +2217,14 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
   let mut all_types: Vec(ast.TypeDef) = vec.new()
   let mut all_functions: Vec(ast.FnDef) = vec.new()
   let mut all_tests: Vec(ast.TestDef) = vec.new()
+  let mut all_includes: Vec(ast.ExternInclude) = vec.new()
+  let mut seen_includes: Map(String, Nil) = map.new()
+  let mut all_links: Vec(ast.ExternLink) = vec.new()
+  let mut seen_links: Map(String, Nil) = map.new()
+  let mut all_sources: Vec(ast.ExternSource) = vec.new()
+  let mut seen_sources: Map(String, Nil) = map.new()
+  let mut all_extern_types: Vec(ast.ExternTypeDef) = vec.new()
+  let mut all_extern_fns: Vec(ast.ExternFnDef) = vec.new()
 
   let num_pkgs = vec.len(&loader.packages)
   for pkg_idx in 0..<num_pkgs {
@@ -2043,6 +2235,13 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
     } else {
       let bn = path.basename(&pkg_dir)
       if str.eq(bn, "/") { "" } else { str.to_string(bn) }
+    }
+    let mut pkg_has_include = False
+    for pf in &loader.packages[pkg_idx].files {
+      if !vec.is_empty(&pf.module.externs.includes) {
+        pkg_has_include = True
+        break
+      }
     }
 
     let file_count = vec.len(&loader.packages[pkg_idx].files)
@@ -2105,13 +2304,49 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
           rewrite_test_def(&loader, &file_imports, mut fn_ctx, t, is_root, &pkg_prefix)?,
         )
       }
+      for inc in &module.externs.includes {
+        let ikey = if inc.is_system { "S:{inc.path}" } else { "L:{inc.path}" }
+        if !map.has(&seen_includes, &ikey) {
+          map.set(mut seen_includes, ikey, Nil)
+          vec.push(mut all_includes, clone(inc))
+        }
+      }
+      for lnk in &module.externs.links {
+        let lkey = if lnk.is_path { "P:{lnk.lib}" } else { "N:{lnk.lib}" }
+        if !map.has(&seen_links, &lkey) {
+          map.set(mut seen_links, lkey, Nil)
+          vec.push(mut all_links, clone(lnk))
+        }
+      }
+      for es in &module.externs.sources {
+        if !map.has(&seen_sources, &es.path) {
+          map.set(mut seen_sources, clone(&es.path), Nil)
+          vec.push(mut all_sources, clone(es))
+        }
+      }
+      for et in &module.externs.types {
+        vec.push(mut all_extern_types, rewrite_extern_type_def(&loader, pkg_idx, et))
+      }
+      for ef in &module.externs.fns {
+        vec.push(
+          mut all_extern_fns,
+          rewrite_extern_fn_def(&loader, &file_imports, pkg_idx, ef, pkg_has_include)?,
+        )
+      }
     }
   }
 
   let Loader(units, _, _, _, _) = loader
+  let all_externs = ast.ExternDecls(
+    all_includes,
+    all_links,
+    all_sources,
+    all_extern_types,
+    all_extern_fns,
+  )
   Ok(
     LoadedPackageProgram(
-      ast.Module(vec.new(), all_consts, all_types, all_functions, all_tests),
+      ast.Module(vec.new(), all_consts, all_types, all_functions, all_tests, all_externs),
       units,
     ),
   )
@@ -2144,7 +2379,7 @@ test "package loader resolves imports visibility embeds and errors" {
       io.eprintln(&e)
       assert(False, "expected package load to succeed")
       LoadedPackageProgram(
-        ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new()),
+        ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty()),
         vec.new(),
       )
     }
@@ -2320,6 +2555,55 @@ test "package loader resolves imports visibility embeds and errors" {
   case load_package_from_path(&miss_embed) {
     Ok(_) -> assert(False, "expected missing embed_str error")
     Err(e) -> assert(str.contains(&e, "failed to read"))
+  }
+
+  let ffi_root = path.join(&base, "ffi_ok")
+  let ffi_sub = path.join(&ffi_root, "csub")
+  assert(result.is_ok(&fs.mkdir_all(&ffi_sub)))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_sub, "shim.h"), "struct c_box {{ int v; }};\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_sub, "shim.c"), "int c_box_val(void) {{ return 1; }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_sub, "mod.elph"), "extern include \"./shim.h\"\nextern source \"./shim.c\"\npub extern type CBox = \"struct c_box\"\nextern type SecretBox\npub extern fn get_box(b: mut CBox) -> CBox = \"c_make_box\"\nextern fn priv_box() -> Nil\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_root, "main.elph"), "import \"csub\"\npub fn main(x: csub.CBox) -> csub.CBox {{ let mut y = x\ncsub.get_box(mut y) }}\n")))
+  case load_package_from_path(&ffi_root) {
+    Ok(ld) -> {
+      assert_eq(vec.len(&ld.module.externs.includes), 1)
+      assert_eq(vec.len(&ld.module.externs.sources), 1)
+      assert_eq(vec.len(&ld.module.externs.types), 2)
+      assert_eq(vec.len(&ld.module.externs.fns), 2)
+      assert(ld.module.externs.fns[0].has_include)
+      assert(str.eq(&ld.module.externs.types[0].name, "P1_CBox"))
+      assert(str.eq(&ld.module.externs.types[0].c_name, "struct c_box"))
+      assert(str.eq(&ld.module.externs.fns[0].name, "p1_get_box"))
+      assert(str.eq(&ld.module.externs.fns[0].c_name, "c_make_box"))
+    }
+    Err(e) -> {
+      io.eprintln(&e)
+      assert(False, "expected ffi_ok package load to succeed")
+    }
+  }
+
+  let ffi_priv_ty = path.join(&base, "ffi_priv_ty")
+  assert(result.is_ok(&fs.mkdir_all(&ffi_priv_ty)))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_priv_ty, "main.elph"), "import \"../ffi_ok/csub\"\npub fn main(x: csub.SecretBox) -> Nil {{ Nil }}\n")))
+  case load_package_from_path(&ffi_priv_ty) {
+    Ok(_) -> assert(False, "expected private extern type error")
+    Err(e) -> assert(str.contains(&e, "is private"))
+  }
+
+  let ffi_priv_fn = path.join(&base, "ffi_priv_fn")
+  assert(result.is_ok(&fs.mkdir_all(&ffi_priv_fn)))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_priv_fn, "main.elph"), "import \"../ffi_ok/csub\"\npub fn main() -> Nil {{ csub.priv_box() }}\n")))
+  case load_package_from_path(&ffi_priv_fn) {
+    Ok(_) -> assert(False, "expected private extern fn error")
+    Err(e) -> assert(str.contains(&e, "is private"))
+  }
+
+  let ffi_miss_src = path.join(&base, "ffi_miss_src")
+  assert(result.is_ok(&fs.mkdir_all(&ffi_miss_src)))
+  assert(result.is_ok(&fs.write_file(&path.join(&ffi_miss_src, "main.elph"), "extern source \"./missing.c\"\npub fn main() -> Nil {{ Nil }}\n")))
+  case load_package_from_path(&ffi_miss_src) {
+    Ok(_) -> assert(False, "expected missing extern source error")
+    Err(e) -> assert(str.contains(&e, "cannot find C source file"))
   }
 
   let _ = fs.remove_all(&base)

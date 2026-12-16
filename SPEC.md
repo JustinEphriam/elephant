@@ -31,7 +31,7 @@ Consequences to keep in mind:
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
   - Uppercase identifiers (`[A-Z][a-zA-Z0-9_]*`): concrete type names and data constructors.
 - **Keywords**:
-  `pub`, `fn`, `type`, `const`, `import`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
+  `pub`, `fn`, `type`, `const`, `import`, `extern`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
   - Bitwise (`bit` module): `bit.and(a, b)`, `bit.or(a, b)`, `bit.xor(a, b)`, `bit.not(a)`, `bit.shl(a, n)`, `bit.shr(a, n)` (pipe-friendly with `|>`; `bit.shl` and `bit.shr` panic on negative or out-of-range shift counts)
@@ -66,6 +66,8 @@ Consequences to keep in mind:
 | `Bool` | `bool` (`True` / `False`) | `Copy` |
 | `Nil` | `ElNil` (`Nil`) | `Copy` |
 | `Never` | `ElNil` | `Copy` (bottom / diverging type) |
+| `RawPtr` | `ElRawPtr` (`void*`) | `Copy` (nullable C pointer; `==`, `!=`, `Map` hash, `debug`) |
+| `CStr` | `ElCStr` (`const char*`) | `Copy` (NUL-terminated C string pointer; string literals/constants coerce to `CStr`) |
 
 ### 2.2 Built-in Owned Types (Move)
 - `String`: heap-allocated UTF-8/byte buffer with length & capacity.
@@ -560,6 +562,20 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `wg.add(w: &WaitGroup, delta: Int) -> Nil`
   - `wg.done(w: &WaitGroup) -> Nil`
   - `wg.wait(w: &WaitGroup) -> Nil`
+- **C FFI Helpers (`ffi`)**:
+  - `ffi.null() -> a` *(returns `NULL` for `RawPtr`, `CStr`, or an `extern type`)*
+  - `ffi.is_null(p: a) -> Bool` *(checks `p == NULL` for `RawPtr`, `CStr`, or an `extern type`)*
+  - `ffi.to_raw(p: a) -> RawPtr` *(casts `RawPtr`, `CStr`, or an `extern type` to `RawPtr`)*
+  - `ffi.from_raw(p: RawPtr) -> a` *(casts `RawPtr` to `RawPtr`, `CStr`, or an `extern type`)*
+  - `ffi.ptr_add(p: RawPtr, offset: Int) -> RawPtr` *(byte-offset pointer arithmetic; panics on non-zero offset from `NULL`)*
+  - `ffi.ptr_to_u64(p: RawPtr) -> U64` / `ffi.u64_to_ptr(addr: U64) -> RawPtr`
+  - `ffi.as_cstr(s: &String) -> CStr` *(borrows a `String`'s NUL-terminated buffer as `CStr`)*
+  - `ffi.cstr_len(s: CStr) -> Int` / `ffi.cstr_to_string(s: CStr) -> String` *(panics on `NULL`)*
+  - `ffi.bytes_to_string(p: RawPtr, len: Int) -> String` *(copies `len` bytes into an owned `String`; panics on negative length or `NULL` with `len > 0`)*
+  - `ffi.vec_ptr(v: &Vec(a)) -> RawPtr` / `ffi.vec_mut_ptr(v: mut Vec(a)) -> RawPtr`
+  - `ffi.slice_ptr(s: Slice(a)) -> RawPtr` / `ffi.str_ptr(s: StrView) -> RawPtr`
+  - `ffi.vec_set_len(v: mut Vec(a), new_len: Int) -> Nil` *(requires `a: Copy`; panics if `new_len < 0` or `new_len > vec.capacity(&v)`)*
+  - `ffi.read(p: RawPtr) -> a` / `ffi.write(p: RawPtr, val: a) -> Nil` *(unaligned-safe `memcpy` load/store for FFI value types; panics on `NULL`)*
 
 ---
 
@@ -605,12 +621,27 @@ Elephant uses Odin's directory-as-package model:
 - **Acyclic imports**: Cyclic package imports are rejected at compile time.
 - **CLI modes**:
   - `elephant check <file.elph | dir>` typechecks and borrowchecks only.
-  - `elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release] [--asan]` produces a native binary (or the generated C with `--emit-c`).
-  - `elephant run <file.elph | dir> [--checked | --release] [--asan] [-- <args>...]` builds and runs, forwarding arguments after `--`.
+  - `elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release] [--asan] [-I <dir>] [-L <dir>] [-l <lib>]` produces a native binary (or the generated C with `--emit-c`).
+  - `elephant run <file.elph | dir> [--checked | --release] [--asan] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]` builds and runs, forwarding arguments after `--`.
   - Build cache: `ELEPHANT_CACHE_DIR` sets the content-hashed `.o` cache directory; `ELEPHANT_NO_CACHE` disables it.
   - `elephant run file.elph` compiles a single standalone file.
   - `elephant run ./dir` compiles all `.elph` files in `./dir/` as the root package and resolves imported package directories.
-  - `elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--no-capture] [--filter <pattern>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
+  - `elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--no-capture] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]` compiles and executes `test "name" { ... }` blocks in isolated child processes (`fork()`) without requiring a `main` function (`--all` also runs tests in imported packages; `--asan` enables AddressSanitizer leak/race verification).
+
+### 8.1 C FFI (`extern`)
+
+Elephant interfaces directly with C11 libraries without `unsafe` blocks (`extern` declarations mark the FFI boundary, typically wrapped in safe `.elph` packages):
+
+- **Headers, Libraries, and C Shims** *(package-private; `pub` rejected)*:
+  - `extern include "<header.h>"` emits `#include <header.h>`; `extern include "./local.h"` resolves relative to the declaring `.elph` file (and participates in sharded `.o` cache hashing); bare `"foo.h"` checks relative to the file first and otherwise emits `#include "foo.h"` for `-I` search paths.
+  - `extern link "sqlite3"` passes `-lsqlite3`; `extern link "./libfoo.a"` (paths starting with `./`, `../`, `/` or ending in `.a`/`.so`/`.o`) passes the resolved archive/object path to the linker.
+  - `extern source "./shim.c"` resolves relative to the declaring `.elph` file, compiles it with `-std=c11` (without `-Werror`), and links it into the final binary.
+- **Opaque C Handle Types (`extern type`)**:
+  - `[pub] extern type Db [= "sqlite3"]` defines a nominal `Copy` opaque pointer handle (`typedef <c_name>* El_Extern__<Name>;`, supporting `==`, `!=`, `Map` hashing, `clone`, `debug`, and `ffi.null()`/`ffi.is_null()`).
+- **Foreign Functions (`extern fn`)**:
+  - `[pub] extern fn open_db(path: CStr, out: mut Db) -> I32 = "sqlite3_open"` (optional `= "c_symbol"` defaults to the Elephant name; omitted `-> Ret` defaults to `Nil`).
+  - Allowed parameter types (by value, `&T`, or `mut T` out-pointer): numeric primitives (`Int`/`I64`, `I8`–`U64`, `Float`/`F64`, `F32`), `Bool`, `RawPtr`, `CStr`, and `extern type`. Return types also allow `Nil` and `Never` (both emitted as C `void`). Generic type parameters and parameter default values are disallowed.
+  - Packages without `extern include` emit guarded `extern` prototypes; packages with `extern include` rely on the included headers for declarations.
 
 ---
 

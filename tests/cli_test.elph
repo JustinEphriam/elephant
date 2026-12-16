@@ -857,3 +857,217 @@ test "cli borrowcheck and mono soundness negative diagnostics" {
     "depth limit",
   )
 }
+
+test "cli c ffi multi package extern source static archive and cache invalidation" {
+  let base = cli_repo_base()
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_ffi_cli_{pid}")
+  let app_dir = path.join(&work_dir, "app")
+  let cwrap_dir = path.join(&app_dir, "cwrap")
+  let cache_dir = path.join(&work_dir, "obj_cache")
+  let lib_dir = path.join(&work_dir, "extlib")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&cwrap_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&cache_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&lib_dir)))
+
+  let shim_h_v1 = "#ifndef SHIM_H\n#define SHIM_H\n#include <stdint.h>\n#define SHIM_FACTOR 10\nstruct counter {{\n    int64_t value;\n}};\nint counter_open(const char* tag, struct counter** out);\nint64_t counter_bump(struct counter* c, int32_t delta, int32_t* prev_out);\nvoid counter_close(struct counter* c);\nstatic inline int64_t shim_factor(void) {{ return SHIM_FACTOR; }}\n#endif\n"
+  let shim_c = "#include \"shim.h\"\n#include <stdlib.h>\nint counter_open(const char* tag, struct counter** out) {{\n    (void)tag;\n    struct counter* p = (struct counter*)malloc(sizeof(struct counter));\n    if (!p) return -1;\n    p->value = 100;\n    *out = p;\n    return 0;\n}}\nint64_t counter_bump(struct counter* c, int32_t delta, int32_t* prev_out) {{\n    if (prev_out) *prev_out = (int32_t)c->value;\n    c->value += delta;\n    return c->value;\n}}\nvoid counter_close(struct counter* c) {{\n    free(c);\n}}\n"
+  assert(result.is_ok(&fs.write_file(&path.join(&cwrap_dir, "shim.h"), &shim_h_v1)))
+  assert(result.is_ok(&fs.write_file(&path.join(&cwrap_dir, "shim.c"), &shim_c)))
+
+  let cwrap_elph = "extern include \"./shim.h\"\nextern include \"<string.h>\"\nextern source \"./shim.c\"\npub extern type Counter = \"struct counter\"\npub extern fn open(tag: CStr, out: mut Counter) -> I32 = \"counter_open\"\npub extern fn bump(c: Counter, delta: I32, prev: mut I32) -> Int = \"counter_bump\"\npub extern fn close(c: Counter) -> Nil = \"counter_close\"\npub extern fn factor() -> Int = \"shim_factor\"\npub extern fn copy_mem(dst: RawPtr, src: RawPtr, n: U64) -> RawPtr = \"memcpy\"\n"
+  assert(result.is_ok(&fs.write_file(&path.join(&cwrap_dir, "cwrap.elph"), &cwrap_elph)))
+
+  let mut helpers = str.to_string("import \"cwrap\"\n")
+  for i in 0..<18 {
+    str.push(mut helpers, "fn h_{i}(x: Int) -> Int {{ x + {i} }}\n")
+  }
+  str.push(
+    mut helpers,
+    "pub fn main() -> Nil {{\n  let mut ctr: cwrap.Counter = ffi.null()\n  let rc = cwrap.open(\"demo\", mut ctr)\n  assert_eq(rc, 0i32)\n  let mut prev: I32 = 0i32\n  let next_v = cwrap.bump(ctr, 7i32, mut prev)\n  let mut buf = [0u8; 4]\n  let src_s = \"ok\"\n  let _ = cwrap.copy_mem(ffi.slice_ptr(arr.as_slice(&buf)), ffi.str_ptr(str.as_view(&src_s)), 2u64)\n  let copied = ffi.bytes_to_string(ffi.slice_ptr(arr.as_slice(&buf)), 2)\n  let sum = h_0(0) + h_1(0) + h_2(0) + h_3(0) + h_4(0) + h_5(0) + h_6(0) + h_7(0) + h_8(0) + h_9(0) + h_10(0) + h_11(0) + h_12(0) + h_13(0) + h_14(0) + h_15(0) + h_16(0) + h_17(0)\n  io.println(\"{{next_v}},{{prev}},{{cwrap.factor()}},{{copied}},{{sum}},{{ctr}}\")\n  cwrap.close(ctr)\n}}\n",
+  )
+  assert(result.is_ok(&fs.write_file(&path.join(&app_dir, "main.elph"), &helpers)))
+
+  let mut asan_args: Vec(String) = vec.new()
+  vec.push(mut asan_args, str.to_string("run"))
+  vec.push(mut asan_args, clone(&app_dir))
+  vec.push(mut asan_args, str.to_string("--asan"))
+  let res_asan = cli_exec_elephant(&base, &asan_args)
+  assert(res_asan.status == 0, "ffi asan run failed:\n{res_asan.stderr}")
+  assert(
+    str.contains(&res_asan.stdout, "107,100,10,ok,153,<") && str.contains(&res_asan.stdout, "Counter:"),
+    "unexpected ffi asan stdout: {res_asan.stdout}",
+  )
+
+  let elph_bin = path.join(&base, "elephant")
+  let bin_out = path.join(&work_dir, "app_bin")
+  let mut rel_cmd: Vec(String) = vec.new()
+  vec.push(mut rel_cmd, str.to_string("env"))
+  vec.push(mut rel_cmd, "ELEPHANT_CACHE_DIR={cache_dir}")
+  vec.push(mut rel_cmd, clone(&elph_bin))
+  vec.push(mut rel_cmd, str.to_string("build"))
+  vec.push(mut rel_cmd, clone(&app_dir))
+  vec.push(mut rel_cmd, str.to_string("--release"))
+  vec.push(mut rel_cmd, str.to_string("-o"))
+  vec.push(mut rel_cmd, clone(&bin_out))
+  let rel1 = case os.exec_capture("env", vec.slice(&rel_cmd, 1, vec.len(&rel_cmd))) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "env build 1 failed: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(rel1.status == 0, "ffi release build 1 failed:\n{rel1.stderr}")
+  let no_args: Vec(String) = vec.new()
+  let r1 = case os.exec_capture(&bin_out, vec.as_slice(&no_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "run bin 1 failed: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(r1.status == 0)
+  assert(str.contains(&r1.stdout, "107,100,10,ok,153,"))
+
+  let shim_h_v2 = str.replace(&shim_h_v1, "#define SHIM_FACTOR 10", "#define SHIM_FACTOR 25")
+  assert(result.is_ok(&fs.write_file(&path.join(&cwrap_dir, "shim.h"), &shim_h_v2)))
+  let rel2 = case os.exec_capture("env", vec.slice(&rel_cmd, 1, vec.len(&rel_cmd))) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "env build 2 failed: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(rel2.status == 0, "ffi release build 2 failed:\n{rel2.stderr}")
+  let r2 = case os.exec_capture(&bin_out, vec.as_slice(&no_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "run bin 2 failed: {e}")
+      CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(r2.status == 0)
+  assert(str.contains(&r2.stdout, "107,100,25,ok,153,"))
+
+  let arc_h = "#ifndef ARCLIB_H\n#define ARCLIB_H\nint arc_mul(int a, int b);\n#endif\n"
+  let arc_c = "#include \"arclib.h\"\nint arc_mul(int a, int b) {{ return a * b; }}\n"
+  let arc_h_path = path.join(&lib_dir, "arclib.h")
+  let arc_c_path = path.join(&lib_dir, "arclib.c")
+  let arc_o_path = path.join(&lib_dir, "arclib.o")
+  let arc_a_path = path.join(&lib_dir, "libtestffi.a")
+  assert(result.is_ok(&fs.write_file(&arc_h_path, &arc_h)))
+  assert(result.is_ok(&fs.write_file(&arc_c_path, &arc_c)))
+  let mut cc_a = ["cc", "-std=c11", "-c", clone(&arc_c_path), "-o", clone(&arc_o_path)]
+  let cc_res = os.exec_capture("cc", arr.slice(&cc_a, 1, 6))
+  assert(result.is_ok(&cc_res))
+  let mut ar_a = ["ar", "rcs", clone(&arc_a_path), clone(&arc_o_path)]
+  let ar_res = os.exec_capture("ar", arr.slice(&ar_a, 1, 4))
+  assert(result.is_ok(&ar_res))
+
+  let cli_link_elph = path.join(&work_dir, "cli_link.elph")
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &cli_link_elph,
+        "extern include \"arclib.h\"\nextern fn arc_mul(a: I32, b: I32) -> I32\npub fn main() -> Nil {{ io.println(\"{{arc_mul(6i32, 7i32)}}\") }}\n",
+      ),
+    ),
+  )
+  let mut flag_run_args: Vec(String) = vec.new()
+  vec.push(mut flag_run_args, str.to_string("run"))
+  vec.push(mut flag_run_args, clone(&cli_link_elph))
+  vec.push(mut flag_run_args, "-I{lib_dir}")
+  vec.push(mut flag_run_args, "-L")
+  vec.push(mut flag_run_args, clone(&lib_dir))
+  vec.push(mut flag_run_args, "-ltestffi")
+  let flag_res = cli_exec_elephant(&base, &flag_run_args)
+  assert(flag_res.status == 0, "cli -I/-L/-l failed:\n{flag_res.stderr}")
+  assert(str.contains(&flag_res.stdout, "42"))
+
+  let ext_link_elph = path.join(&work_dir, "ext_link.elph")
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &ext_link_elph,
+        "extern link \"./extlib/libtestffi.a\"\nextern fn arc_mul(a: I32, b: I32) -> I32\npub fn main() -> Nil {{ io.println(\"{{arc_mul(8i32, 9i32)}}\") }}\n",
+      ),
+    ),
+  )
+  let mut ext_run_args: Vec(String) = vec.new()
+  vec.push(mut ext_run_args, str.to_string("run"))
+  vec.push(mut ext_run_args, clone(&ext_link_elph))
+  let ext_res = cli_exec_elephant(&base, &ext_run_args)
+  assert(ext_res.status == 0, "extern link archive failed:\n{ext_res.stderr}")
+  assert(str.contains(&ext_res.stdout, "72"))
+}
+
+test "cli c ffi negative diagnostics" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "ffi_bad_param",
+    "extern fn f(s: String) -> Nil\nfn main() -> Nil {{ Nil }}\n",
+    "unsupported FFI parameter type",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_bad_ret",
+    "extern fn f() -> String\nfn main() -> Nil {{ Nil }}\n",
+    "unsupported FFI return type",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_generic_fn",
+    "extern fn f(x: a) -> Nil\nfn main() -> Nil {{ Nil }}\n",
+    "generic type parameters",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_default_param",
+    "extern fn f(x: I32 = 1i32) -> Nil\nfn main() -> Nil {{ Nil }}\n",
+    "default values",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_pub_include",
+    "pub extern include \"<stdio.h>\"\nfn main() -> Nil {{ Nil }}\n",
+    "cannot be `pub`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_missing_source",
+    "extern source \"./definitely_missing_shim.c\"\nfn main() -> Nil {{ Nil }}\n",
+    "cannot find C source file",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_mut_alias",
+    "extern fn pair(a: mut I32, b: mut I32) -> Nil\nfn main() -> Nil {{\n  let mut x = 1i32\n  pair(mut x, mut x)\n}}\n",
+    "cannot borrow `x` as `mut`",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_vec_set_len_move",
+    "fn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  ffi.vec_set_len(mut v, 0)\n}}\n",
+    "Copy value type",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "ffi_null_int",
+    "fn main() -> Nil {{ let _x: Int = ffi.null() }}\n",
+    "pointer type",
+  )
+}

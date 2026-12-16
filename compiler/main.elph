@@ -1,4 +1,6 @@
 import "./span"
+import "./ast"
+import "./types"
 import "./pkg"
 import "./typecheck"
 import "./borrowcheck"
@@ -23,6 +25,61 @@ type ShardMiss {
 
 type ShardJob {
   ShardJob(cc: String, args: Vec(String), tmp_o: String, final_o: String, use_rename: Bool)
+}
+
+type CBuildOptions {
+  CBuildOptions(include_dirs: Vec(String), lib_dirs: Vec(String), link_libs: Vec(String))
+}
+
+fn c_build_options_empty() -> CBuildOptions {
+  CBuildOptions(vec.new(), vec.new(), vec.new())
+}
+
+fn try_parse_c_flag(
+  args: &Vec(String),
+  i: mut Int,
+  c_opts: mut CBuildOptions,
+) -> Result(Bool, String) {
+  let nargs = vec.len(args)
+  let a = &args[i]
+  if str.eq(a, "-I") {
+    i += 1
+    if i >= nargs {
+      return Err("error: expected directory after `-I`")
+    }
+    vec.push(mut c_opts.include_dirs, clone(&args[i]))
+    i += 1
+    return Ok(True)
+  } else if str.starts_with(a, "-I") && str.len(a) > 2 {
+    vec.push(mut c_opts.include_dirs, str.to_string(str.view(a, 2, str.len(a))))
+    i += 1
+    return Ok(True)
+  } else if str.eq(a, "-L") {
+    i += 1
+    if i >= nargs {
+      return Err("error: expected directory after `-L`")
+    }
+    vec.push(mut c_opts.lib_dirs, clone(&args[i]))
+    i += 1
+    return Ok(True)
+  } else if str.starts_with(a, "-L") && str.len(a) > 2 {
+    vec.push(mut c_opts.lib_dirs, str.to_string(str.view(a, 2, str.len(a))))
+    i += 1
+    return Ok(True)
+  } else if str.eq(a, "-l") {
+    i += 1
+    if i >= nargs {
+      return Err("error: expected library name after `-l`")
+    }
+    vec.push(mut c_opts.link_libs, clone(&args[i]))
+    i += 1
+    return Ok(True)
+  } else if str.starts_with(a, "-l") && str.len(a) > 2 {
+    vec.push(mut c_opts.link_libs, str.to_string(str.view(a, 2, str.len(a))))
+    i += 1
+    return Ok(True)
+  }
+  Ok(False)
 }
 
 fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
@@ -75,9 +132,9 @@ fn print_usage() -> Nil {
   io.eprintln("")
   io.eprintln("Usage:")
   io.eprintln("  elephant check <file.elph | dir>")
-  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release]")
-  io.eprintln("  elephant run <file.elph | dir> [--checked | --release] [-- <args>...]")
-  io.eprintln("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>]")
+  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--emit-c] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>]")
+  io.eprintln("  elephant run <file.elph | dir> [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
+  io.eprintln("  elephant test [file.elph | dir] [--asan] [--all] [--checked | --release] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
 }
 
 fn rotl64(x: U64, k: Int) -> U64 {
@@ -183,12 +240,91 @@ fn append_base_c_flags(cc_args: mut Vec(String), mode: codegen_c.BuildMode, asan
   }
 }
 
+fn append_link_flags(
+  link_args: mut Vec(String),
+  externs: &types.ExternInfo,
+  c_opts: &CBuildOptions,
+) -> Nil {
+  for ld in &c_opts.lib_dirs {
+    vec.push(mut link_args, "-L{ld}")
+  }
+  vec.push(mut link_args, "-lm")
+  for lnk in &externs.links {
+    if lnk.is_path {
+      vec.push(mut link_args, clone(&lnk.lib))
+    } else {
+      vec.push(mut link_args, "-l{lnk.lib}")
+    }
+  }
+  for lib in &c_opts.link_libs {
+    vec.push(mut link_args, "-l{lib}")
+  }
+}
+
+fn compile_extern_sources(
+  cc: StrView,
+  sources: &Vec(ast.ExternSource),
+  work_dir: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+  c_opts: &CBuildOptions,
+) -> Result(Vec(String), String) {
+  let mut objs: Vec(String) = vec.with_capacity(vec.len(sources))
+  let n = vec.len(sources)
+  for i in 0..<n {
+    let src_path = &sources[i].path
+    let obj_path = path.join(work_dir, "extern_src_{i}.o")
+    let mut args: Vec(String) = vec.new()
+    vec.push(mut args, "-std=c11")
+    if asan {
+      vec.push(mut args, "-O1")
+    } else if mode == codegen_c.BmRelease {
+      vec.push(mut args, "-O2")
+    } else {
+      vec.push(mut args, "-O0")
+    }
+    if mode != codegen_c.BmRelease || asan {
+      vec.push(mut args, "-g")
+    }
+    vec.push(mut args, "-pthread")
+    if asan {
+      vec.push(mut args, "-fsanitize=address")
+      vec.push(mut args, "-fno-omit-frame-pointer")
+    }
+    let sdir = path.dirname(src_path)
+    if !str.is_empty(sdir) {
+      vec.push(mut args, "-I")
+      vec.push(mut args, str.to_string(sdir))
+    }
+    for inc_dir in &c_opts.include_dirs {
+      vec.push(mut args, "-I")
+      vec.push(mut args, clone(inc_dir))
+    }
+    vec.push(mut args, "-c")
+    vec.push(mut args, clone(src_path))
+    vec.push(mut args, "-o")
+    vec.push(mut args, clone(&obj_path))
+    case os.exec(cc, vec.as_slice(&args)) {
+      Ok(code) -> {
+        if code != 0 {
+          return Err("C compiler `{cc}` failed compiling extern source `{src_path}` with exit status: {code}")
+        }
+      }
+      Err(e) -> return Err("failed to invoke C compiler `{cc}` on `{src_path}`: {e}")
+    }
+    vec.push(mut objs, obj_path)
+  }
+  Ok(objs)
+}
+
 fn compile_c_to_binary(
   c_source: StrView,
   c_path: StrView,
   bin_path: StrView,
   mode: codegen_c.BuildMode,
   asan: Bool,
+  externs: &types.ExternInfo,
+  c_opts: &CBuildOptions,
 ) -> Result(Nil, String) {
   case fs.write_file(c_path, c_source) {
     Ok(_) -> {}
@@ -196,21 +332,78 @@ fn compile_c_to_binary(
   }
 
   let cc = resolve_cc()
-  let mut cc_args: Vec(String) = vec.new()
-  append_base_c_flags(mut cc_args, mode, asan)
-  vec.push(mut cc_args, str.to_string(c_path))
-  vec.push(mut cc_args, "-o")
-  vec.push(mut cc_args, str.to_string(bin_path))
-  vec.push(mut cc_args, "-lm")
-
-  case os.exec(&cc, vec.as_slice(&cc_args)) {
-    Ok(code) -> {
-      if code != 0 {
-        return Err("C compiler `{cc}` failed with status exit status: {code}")
-      }
-      Ok(Nil)
+  if vec.is_empty(&externs.sources) {
+    let mut cc_args: Vec(String) = vec.new()
+    append_base_c_flags(mut cc_args, mode, asan)
+    for inc_dir in &c_opts.include_dirs {
+      vec.push(mut cc_args, "-I")
+      vec.push(mut cc_args, clone(inc_dir))
     }
-    Err(e) -> Err("failed to invoke C compiler `{cc}`: {e}")
+    vec.push(mut cc_args, str.to_string(c_path))
+    vec.push(mut cc_args, "-o")
+    vec.push(mut cc_args, str.to_string(bin_path))
+    append_link_flags(mut cc_args, externs, c_opts)
+
+    case os.exec(&cc, vec.as_slice(&cc_args)) {
+      Ok(code) -> {
+        if code != 0 {
+          return Err("C compiler `{cc}` failed with status exit status: {code}")
+        }
+        Ok(Nil)
+      }
+      Err(e) -> Err("failed to invoke C compiler `{cc}`: {e}")
+    }
+  } else {
+    let pid = os.pid()
+    let work_dir = path.join(&os.temp_dir(), "elephant_c_work_{pid}")
+    defer {
+      let _ = fs.remove_all(&work_dir)
+    }
+    case fs.mkdir_all(&work_dir) {
+      Ok(_) -> {}
+      Err(e) -> return Err("failed to create C work dir `{work_dir}`: {e}")
+    }
+    let main_o = path.join(&work_dir, "main.o")
+    let mut c_args: Vec(String) = vec.new()
+    append_base_c_flags(mut c_args, mode, asan)
+    for inc_dir in &c_opts.include_dirs {
+      vec.push(mut c_args, "-I")
+      vec.push(mut c_args, clone(inc_dir))
+    }
+    vec.push(mut c_args, "-c")
+    vec.push(mut c_args, str.to_string(c_path))
+    vec.push(mut c_args, "-o")
+    vec.push(mut c_args, clone(&main_o))
+    case os.exec(&cc, vec.as_slice(&c_args)) {
+      Ok(code) -> {
+        if code != 0 {
+          return Err("C compiler `{cc}` failed with status exit status: {code}")
+        }
+      }
+      Err(e) -> return Err("failed to invoke C compiler `{cc}`: {e}")
+    }
+    let ext_objs = compile_extern_sources(&cc, &externs.sources, &work_dir, mode, asan, c_opts)?
+    let mut link_args: Vec(String) = vec.new()
+    vec.push(mut link_args, "-pthread")
+    if asan {
+      vec.push(mut link_args, "-fsanitize=address")
+    }
+    vec.push(mut link_args, main_o)
+    for eo in ext_objs {
+      vec.push(mut link_args, eo)
+    }
+    vec.push(mut link_args, "-o")
+    vec.push(mut link_args, str.to_string(bin_path))
+    append_link_flags(mut link_args, externs, c_opts)
+    case os.exec(&cc, vec.as_slice(&link_args)) {
+      Ok(code) -> {
+        if code != 0 {
+          return Err("C linker `{cc}` failed with status exit status: {code}")
+        }
+        Ok(Nil)
+      }
+      Err(e) -> Err("failed to invoke C linker `{cc}`: {e}")
+    }
   }
 }
 
@@ -246,6 +439,8 @@ fn compile_sharded_c_to_binary(
   bin_path: StrView,
   mode: codegen_c.BuildMode,
   asan: Bool,
+  externs: &types.ExternInfo,
+  c_opts: &CBuildOptions,
 ) -> Result(Nil, String) {
   let cc = resolve_cc()
   let opt_flag = if asan {
@@ -257,9 +452,43 @@ fn compile_sharded_c_to_binary(
   }
   let asan_flag = if asan { "asan" } else { "noasan" }
   let dbg_flag = if mode != codegen_c.BmRelease || asan { "g" } else { "nog" }
-  let flags_sig = "elph-obj-v4|{cc}|{opt_flag}|{asan_flag}|{dbg_flag}"
+  let flags_sig = "elph-obj-v5|{cc}|{opt_flag}|{asan_flag}|{dbg_flag}"
   let mut hh = hash128_init()
   hh = hash128_update(hh, &flags_sig)
+  for inc_dir in &c_opts.include_dirs {
+    hh = hash128_update(hh, "|I:")
+    hh = hash128_update(hh, inc_dir)
+  }
+  for inc in &externs.includes {
+    if !inc.is_system {
+      hh = hash128_update(hh, "|H:")
+      hh = hash128_update(hh, &inc.path)
+      let mut resolved_h: Option(String) = None
+      if fs.is_file(&inc.path) {
+        resolved_h = Some(clone(&inc.path))
+      } else {
+        for inc_dir in &c_opts.include_dirs {
+          let cand = path.join(inc_dir, &inc.path)
+          if fs.is_file(&cand) {
+            resolved_h = Some(cand)
+            break
+          }
+        }
+      }
+      case resolved_h {
+        Some(hp) -> {
+          case fs.read_file(&hp) {
+            Ok(contents) -> {
+              hh = hash128_update(hh, ":")
+              hh = hash128_update(hh, &contents)
+            }
+            Err(_) -> {}
+          }
+        }
+        None -> {}
+      }
+    }
+  }
   hh = hash128_update(hh, &sharded.header)
   let header_key = hash128_key(hash128_finalize(hh))
 
@@ -325,6 +554,10 @@ fn compile_sharded_c_to_binary(
       append_base_c_flags(mut c_args, mode, asan)
       vec.push(mut c_args, "-I")
       vec.push(mut c_args, clone(&work_dir))
+      for inc_dir in &c_opts.include_dirs {
+        vec.push(mut c_args, "-I")
+        vec.push(mut c_args, clone(inc_dir))
+      }
       vec.push(mut c_args, "-c")
       vec.push(mut c_args, c_path)
       vec.push(mut c_args, "-o")
@@ -355,6 +588,17 @@ fn compile_sharded_c_to_binary(
     }
   }
 
+  if !vec.is_empty(&externs.sources) {
+    case fs.mkdir_all(&work_dir) {
+      Ok(_) -> {}
+      Err(e) -> return Err("failed to create shard work dir `{work_dir}`: {e}")
+    }
+    let ext_objs = compile_extern_sources(&cc, &externs.sources, &work_dir, mode, asan, c_opts)?
+    for eo in ext_objs {
+      vec.push(mut link_objs, eo)
+    }
+  }
+
   let mut link_args: Vec(String) = vec.new()
   vec.push(mut link_args, "-pthread")
   if asan {
@@ -365,7 +609,7 @@ fn compile_sharded_c_to_binary(
   }
   vec.push(mut link_args, "-o")
   vec.push(mut link_args, str.to_string(bin_path))
-  vec.push(mut link_args, "-lm")
+  append_link_flags(mut link_args, externs, c_opts)
 
   case os.exec(&cc, vec.as_slice(&link_args)) {
     Ok(code) -> {
@@ -384,6 +628,7 @@ fn compile_program_to_binary(
   bin_path: StrView,
   mode: codegen_c.BuildMode,
   asan: Bool,
+  c_opts: &CBuildOptions,
 ) -> Result(Nil, String) {
   if vec.len(&mp.functions) < 16 {
     let c_source = codegen_c.generate_c_with_options(mp, units, mode)
@@ -391,7 +636,7 @@ fn compile_program_to_binary(
     defer {
       let _ = fs.remove(&tmp_c)
     }
-    return compile_c_to_binary(&c_source, &tmp_c, bin_path, mode, asan)
+    return compile_c_to_binary(&c_source, &tmp_c, bin_path, mode, asan, &mp.externs, c_opts)
   }
   let cpus = thread.cpu_count()
   let max_for_prog = vec.len(&mp.functions) / 4
@@ -403,7 +648,7 @@ fn compile_program_to_binary(
     num_shards = 2
   }
   let sharded = codegen_c.generate_sharded_c_with_options(mp, units, mode, num_shards)
-  compile_sharded_c_to_binary(&sharded, bin_path, mode, asan)
+  compile_sharded_c_to_binary(&sharded, bin_path, mode, asan, &mp.externs, c_opts)
 }
 
 fn with_c_extension(p: StrView) -> String {
@@ -449,9 +694,18 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   let mut include_imports = False
   let mut mode = codegen_c.BmChecked
   let mut filter: Option(String) = None
+  let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut i = 2
   while i < nargs {
+    case try_parse_c_flag(args, mut i, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
     if str.eq(&args[i], "--asan") {
       asan = True
     } else if str.eq(&args[i], "--all") {
@@ -511,7 +765,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
     }
   }
   let tmp_bin = path.join(&tmp_dir, "test_runner")
-  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan) {
+  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts) {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)
@@ -543,9 +797,18 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut emit_c = False
   let mut asan = False
   let mut mode = codegen_c.BmChecked
+  let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut i = 3
   while i < nargs {
+    case try_parse_c_flag(args, mut i, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
     if str.eq(&args[i], "-o") {
       i += 1
       if i >= nargs {
@@ -601,7 +864,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
 
-  case compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan) {
+  case compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan, &c_opts) {
     Ok(_) -> io.println("Built {bin_path}")
     Err(e) -> {
       io.eprintln("error: {e}")
@@ -613,9 +876,18 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
 fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut mode = codegen_c.BmChecked
   let mut asan = False
+  let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut idx = 3
   while idx < nargs {
+    case try_parse_c_flag(args, mut idx, mut c_opts) {
+      Ok(True) -> continue
+      Ok(False) -> {}
+      Err(msg) -> {
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+    }
     if str.eq(&args[idx], "--checked") {
       mode = codegen_c.BmChecked
       idx += 1
@@ -657,7 +929,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
   let tmp_bin = path.join(&tmp_dir, "prog")
-  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan) {
+  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts) {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)

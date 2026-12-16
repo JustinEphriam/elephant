@@ -450,14 +450,22 @@ pub fn check_call(
   }
 
   record_call_checks(mut c, &sig, &inst_vars, sp)
-  if option.is_none(&sig.builtin) && !vec.is_empty(&inst_vars) {
+  if option.is_none(&sig.builtin) && option.is_none(&sig.extern_c_name) && !vec.is_empty(&inst_vars) {
     vec.push(mut c.pending_calls, PendingCall(clone(&fn_name), clone(&inst_vars), sp))
   }
 
   let ret_ty = types.substitute_type(&sig.ret_type, &sub)
   let callee_t = case sig.builtin {
     Some(kind) -> types.CalleeBuiltin(kind, inst_vars)
-    None -> types.CalleeUser(fn_name, inst_vars)
+    None -> {
+      case &sig.extern_c_name {
+        Some(cname) -> {
+          let ret_void = ret_ty == types.TyNil || ret_ty == types.TyNever
+          types.CalleeExtern(fn_name, clone(cname), ret_void)
+        }
+        None -> types.CalleeUser(fn_name, inst_vars)
+      }
+    }
   }
   Ok(types.TypedExpr(types.TekCall(callee_t, typed_args), ret_ty, sp))
 }
@@ -648,6 +656,7 @@ fn require_copy_label(b: &Option(types.BuiltinFn)) -> String {
     Some(types.BfArenaTryAllocRepeat) -> "arena.try_alloc_repeat"
     Some(types.BfArenaSliceGet) -> "arena.slice_get"
     Some(types.BfMutexGet) -> "mutex.get"
+    Some(types.BfFfiVecSetLen) -> "ffi.vec_set_len"
     _ -> "vec.get"
   }
 }
@@ -778,6 +787,36 @@ pub fn record_call_checks(
         | types.BfMutexReplace -> {
           if n_inst > 0 {
             vec.push(mut c.mutex_elem_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+          }
+        }
+        types.BfFfiNull -> {
+          if n_inst > 0 {
+            vec.push(mut c.c_ptr_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.null"))
+          }
+        }
+        types.BfFfiIsNull -> {
+          if n_inst > 0 {
+            vec.push(mut c.c_ptr_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.is_null"))
+          }
+        }
+        types.BfFfiToRaw -> {
+          if n_inst > 0 {
+            vec.push(mut c.c_ptr_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.to_raw"))
+          }
+        }
+        types.BfFfiFromRaw -> {
+          if n_inst > 0 {
+            vec.push(mut c.c_ptr_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.from_raw"))
+          }
+        }
+        types.BfFfiRead -> {
+          if n_inst > 0 {
+            vec.push(mut c.ffi_value_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.read"))
+          }
+        }
+        types.BfFfiWrite -> {
+          if n_inst > 0 {
+            vec.push(mut c.ffi_value_checks, TypeSpanMsgCheck(clone(&inst_vars[0]), sp, "ffi.write"))
           }
         }
         _ -> {}
@@ -994,6 +1033,9 @@ pub fn check_call_arg(
     if resolved_exp == types.TyStrView {
       return check_str_view_call_arg(mut c, arg, expected_ty)
     }
+    if resolved_exp == types.TyCStr {
+      return check_cstr_call_arg(mut c, arg, expected_ty)
+    }
     case resolved_exp {
       types.TySlice(elem_expected) -> {
         let elem = box.unbox(elem_expected)
@@ -1032,6 +1074,45 @@ pub fn check_call_arg(
     }
     ast.ModeRef -> check_ref_call_arg(mut c, arg, expected_ty)
     ast.ModeMut -> check_mut_call_arg(mut c, arg, expected_ty)
+  }
+}
+
+fn check_cstr_call_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  case &arg.kind {
+    ast.EkBorrow(mutable, _) -> {
+      let bl = if mutable { "mut" } else { "&" }
+      Err(span.diag_new("parameter expects an owned value, not a `{bl}` borrow", arg.span))
+    }
+    _ -> {
+      let exp_opt: Option(types.Type) = Some(types.TyCStr)
+      let mut expr_t = check_expr_expected(mut c, arg, &exp_opt)?
+      let const_str_lit = case &expr_t.kind {
+        types.TekString(s) -> Some(clone(s))
+        _ -> None
+      }
+      case const_str_lit {
+        Some(s) -> {
+          expr_t = types.TypedExpr(types.TekCStrLit(s), types.TyCStr, arg.span)
+        }
+        None -> {}
+      }
+      reject_raw_borrow_expr(mut c, &expr_t)?
+      unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+      Ok(
+        types.TypedCallArg(
+          expr_t,
+          types.PassMove,
+          False,
+          types.VcNone,
+          ast.ModeOwned,
+          arg.span,
+        ),
+      )
+    }
   }
 }
 

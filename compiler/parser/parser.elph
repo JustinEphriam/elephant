@@ -319,6 +319,7 @@ pub fn parse_module(p: mut Parser) -> Result(ast.Module, span.Diagnostic) {
   let mut types: Vec(ast.TypeDef) = vec.new()
   let mut functions: Vec(ast.FnDef) = vec.new()
   let mut tests: Vec(ast.TestDef) = vec.new()
+  let mut externs = ast.extern_decls_empty()
 
   while !check(&p, &lexer.TkEof) {
     let start = peek_span(&p)
@@ -328,7 +329,9 @@ pub fn parse_module(p: mut Parser) -> Result(ast.Module, span.Diagnostic) {
     }
     let is_pub = eat(mut p, &lexer.TkPub)
 
-    if check(&p, &lexer.TkType) {
+    if check(&p, &lexer.TkExtern) {
+      parse_extern_decl(mut p, is_pub, start, mut externs)?
+    } else if check(&p, &lexer.TkType) {
       vec.push(mut types, parse_type_def(mut p, is_pub, start)?)
     } else if check(&p, &lexer.TkConst) {
       vec.push(mut consts, parse_const_def(mut p, is_pub, start)?)
@@ -345,14 +348,232 @@ pub fn parse_module(p: mut Parser) -> Result(ast.Module, span.Diagnostic) {
       let sp = p.tokens[idx].span
       return Err(
         span.diag_new(
-          "expected `import`, `const`, `type`, `fn`, or `test` declaration, found {got}",
+          "expected `import`, `const`, `type`, `fn`, `extern`, or `test` declaration, found {got}",
           sp,
         ),
       )
     }
   }
 
-  Ok(ast.Module(imports, consts, types, functions, tests))
+  Ok(ast.Module(imports, consts, types, functions, tests, externs))
+}
+
+fn expect_plain_string_lit(p: mut Parser, what: StrView) -> Result(IdentSpan, span.Diagnostic) {
+  let idx = peek_idx(&p)
+  let sp = p.tokens[idx].span
+  let tag = case &p.tokens[idx].kind {
+    lexer.TkStringLit(_) -> 0
+    lexer.TkStringInterp(_) -> 1
+    _ -> 2
+  }
+  if tag == 0 {
+    let val = take_string_lit(mut p)
+    Ok(IdentSpan(val, sp))
+  } else if tag == 1 {
+    Err(span.diag_new("expected plain string literal for {what}, not an interpolated string", sp))
+  } else {
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    Err(span.diag_new("expected string literal for {what}, found {got}", sp))
+  }
+}
+
+fn is_valid_c_ident(s: StrView) -> Bool {
+  let n = str.len(s)
+  if n == 0 {
+    return False
+  }
+  let first = s[0]
+  if !(char.is_alpha(first) || first == '_') {
+    return False
+  }
+  for i in 1..<n {
+    let b = s[i]
+    if !(char.is_alnum(b) || b == '_') {
+      return False
+    }
+  }
+  True
+}
+
+fn is_valid_c_type_spec(s: StrView) -> Bool {
+  let n = str.len(s)
+  if n == 0 {
+    return False
+  }
+  let parts = str.split(s, " ")
+  let count = vec.len(&parts)
+  if count < 1 || count > 3 {
+    return False
+  }
+  for part in &parts {
+    if !is_valid_c_ident(part) {
+      return False
+    }
+  }
+  True
+}
+
+fn has_newline_char(s: StrView) -> Bool {
+  let n = str.len(s)
+  for i in 0..<n {
+    if s[i] == 10 || s[i] == 13 {
+      return True
+    }
+  }
+  False
+}
+
+fn has_whitespace_char(s: StrView) -> Bool {
+  let n = str.len(s)
+  for i in 0..<n {
+    if char.is_whitespace(s[i]) {
+      return True
+    }
+  }
+  False
+}
+
+fn parse_extern_decl(
+  p: mut Parser,
+  is_pub: Bool,
+  start: span.Span,
+  externs: mut ast.ExternDecls,
+) -> Result(Nil, span.Diagnostic) {
+  let _ = expect(mut p, &lexer.TkExtern, "`extern`")?
+  if peek_is_ident_named(&p, "include") {
+    if is_pub {
+      return Err(span.diag_new("`extern include` cannot be `pub`", start))
+    }
+    let _ = advance(mut p)
+    let IdentSpan(inc_path, sp) = expect_plain_string_lit(mut p, "`extern include`")?
+    if str.is_empty(&inc_path) || has_newline_char(&inc_path) || str.eq(&inc_path, "<>") {
+      return Err(span.diag_new("invalid header path in `extern include`", sp))
+    }
+    let is_sys = str.starts_with(&inc_path, "<") && str.ends_with(&inc_path, ">")
+    if (str.starts_with(&inc_path, "<") || str.ends_with(&inc_path, ">")) && !is_sys {
+      return Err(span.diag_new("invalid header path in `extern include`", sp))
+    }
+    vec.push(mut externs.includes, ast.ExternInclude(inc_path, is_sys, span.span_merge(start, sp)))
+    Ok(Nil)
+  } else if peek_is_ident_named(&p, "link") {
+    if is_pub {
+      return Err(span.diag_new("`extern link` cannot be `pub`", start))
+    }
+    let _ = advance(mut p)
+    let IdentSpan(lib, sp) = expect_plain_string_lit(mut p, "`extern link`")?
+    if str.is_empty(&lib) || has_whitespace_char(&lib) {
+      return Err(span.diag_new("invalid library name or path in `extern link`", sp))
+    }
+    let is_path = str.starts_with(&lib, "./")
+      || str.starts_with(&lib, "../")
+      || str.starts_with(&lib, "/")
+      || str.ends_with(&lib, ".a")
+      || str.ends_with(&lib, ".so")
+      || str.ends_with(&lib, ".o")
+    vec.push(mut externs.links, ast.ExternLink(lib, is_path, span.span_merge(start, sp)))
+    Ok(Nil)
+  } else if peek_is_ident_named(&p, "source") {
+    if is_pub {
+      return Err(span.diag_new("`extern source` cannot be `pub`", start))
+    }
+    let _ = advance(mut p)
+    let IdentSpan(src_path, sp) = expect_plain_string_lit(mut p, "`extern source`")?
+    if str.is_empty(&src_path) || has_newline_char(&src_path) {
+      return Err(span.diag_new("invalid C source path in `extern source`", sp))
+    }
+    vec.push(mut externs.sources, ast.ExternSource(src_path, span.span_merge(start, sp)))
+    Ok(Nil)
+  } else if check(&p, &lexer.TkType) {
+    let _ = advance(mut p)
+    let IdentSpan(name, name_sp) = expect_upper_ident(mut p, "extern type name")?
+    let mut end_sp = name_sp
+    let c_name = if eat(mut p, &lexer.TkEq) {
+      let IdentSpan(cname, csp) = expect_plain_string_lit(mut p, "C type name")?
+      if !is_valid_c_type_spec(&cname) {
+        return Err(span.diag_new("invalid C type name `{cname}` in `extern type`", csp))
+      }
+      end_sp = csp
+      cname
+    } else {
+      clone(&name)
+    }
+    vec.push(
+      mut externs.types,
+      ast.ExternTypeDef(is_pub, name, c_name, span.span_merge(start, end_sp)),
+    )
+    Ok(Nil)
+  } else if check(&p, &lexer.TkFn) {
+    let _ = advance(mut p)
+    let IdentSpan(name, _) = expect_ident(mut p, "extern function name")?
+    let _ = expect(mut p, &lexer.TkLParen, "`(`")?
+    let mut params: Vec(ast.Param) = vec.new()
+    while !check(&p, &lexer.TkRParen) {
+      if is_pattern_param_start(&p) {
+        return Err(
+          span.diag_new(
+            "destructuring patterns are not allowed in `extern fn` parameters",
+            peek_span(&p),
+          ),
+        )
+      }
+      let IdentSpan(pname, pstart) = expect_ident(mut p, "parameter name")?
+      let _ = expect(mut p, &lexer.TkColon, "`:`")?
+      let mode = if eat(mut p, &lexer.TkAmp) {
+        ast.ModeRef
+      } else if eat(mut p, &lexer.TkMut) {
+        ast.ModeMut
+      } else {
+        ast.ModeOwned
+      }
+      let ty = parse_type_expr(mut p)?
+      if check(&p, &lexer.TkEq) {
+        return Err(
+          span.diag_new(
+            "`extern fn` parameters cannot have default values",
+            peek_span(&p),
+          ),
+        )
+      }
+      let pspan = span.span_merge(pstart, ty.span)
+      vec.push(mut params, ast.Param(pname, mode, ty, None, pspan))
+      if !eat(mut p, &lexer.TkComma) {
+        break
+      }
+    }
+    let mut end_sp = expect(mut p, &lexer.TkRParen, "`)`")?
+    let ret_type = if eat(mut p, &lexer.TkArrow) {
+      let rt = parse_type_expr(mut p)?
+      end_sp = rt.span
+      Some(rt)
+    } else {
+      None
+    }
+    let c_name = if eat(mut p, &lexer.TkEq) {
+      let IdentSpan(cname, csp) = expect_plain_string_lit(mut p, "C symbol name")?
+      if !is_valid_c_ident(&cname) {
+        return Err(span.diag_new("invalid C symbol name `{cname}` in `extern fn`", csp))
+      }
+      end_sp = csp
+      cname
+    } else {
+      clone(&name)
+    }
+    vec.push(
+      mut externs.fns,
+      ast.ExternFnDef(is_pub, name, c_name, params, ret_type, False, span.span_merge(start, end_sp)),
+    )
+    Ok(Nil)
+  } else {
+    let idx = peek_idx(&p)
+    let got = lexer.token_kind_display(&p.tokens[idx].kind)
+    let sp = p.tokens[idx].span
+    Err(
+      span.diag_new(
+        "expected `include`, `link`, `source`, `type`, or `fn` after `extern`, found {got}",
+        sp,
+      ),
+    )
+  }
 }
 
 fn parse_test_def(p: mut Parser, start: span.Span) -> Result(ast.TestDef, span.Diagnostic) {
@@ -1996,7 +2217,7 @@ test "parser constructs and error diagnostics" {
     Err(d) -> {
       io.eprintln(span.format_diagnostic(valid_src, "valid.elph", &d))
       assert(False, "expected valid parse")
-      ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new())
+      ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty())
     }
   }
   assert_eq(vec.len(&m.imports), 2)
@@ -2052,6 +2273,39 @@ test "parser constructs and error diagnostics" {
   assert(result.is_ok(&parse_source("fn f(s: String) -> Nil {{ let _ = spawn clone(s) \"hi {{s}}\" }}")))
   assert(result.is_ok(&parse_source("fn f() -> Nil {{ let _ = [return] }}")))
   assert(result.is_err(&parse_source("fn f() -> Option(Int) {{ Some()(1) }}")))
+
+  let ext_src = "extern include \"<stdio.h>\"\nextern link \"sqlite3\"\nextern source \"./shim.c\"\npub extern type Db = \"struct sqlite3\"\nextern type Opaque\npub extern fn my_puts(s: CStr) -> I32 = \"puts\"\nextern fn tick(x: mut Opaque, y: &I32)\n"
+  let em = case parse_source(ext_src) {
+    Ok(mod_ast) -> mod_ast
+    Err(d) -> {
+      io.eprintln(span.format_diagnostic(ext_src, "ext.elph", &d))
+      assert(False, "expected valid extern parse")
+      ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty())
+    }
+  }
+  assert_eq(vec.len(&em.externs.includes), 1)
+  assert(em.externs.includes[0].is_system)
+  assert_eq(vec.len(&em.externs.links), 1)
+  assert(!em.externs.links[0].is_path)
+  assert_eq(vec.len(&em.externs.sources), 1)
+  assert_eq(vec.len(&em.externs.types), 2)
+  assert(em.externs.types[0].is_pub)
+  assert_eq(em.externs.types[0].c_name, "struct sqlite3")
+  assert_eq(em.externs.types[1].c_name, "Opaque")
+  assert_eq(vec.len(&em.externs.fns), 2)
+  assert(em.externs.fns[0].is_pub)
+  assert_eq(em.externs.fns[0].c_name, "puts")
+  assert_eq(em.externs.fns[1].c_name, "tick")
+
+  assert(result.is_err(&parse_source("pub extern include \"<stdio.h>\"")))
+  assert(result.is_err(&parse_source("pub extern link \"m\"")))
+  assert(result.is_err(&parse_source("pub extern source \"./a.c\"")))
+  assert(result.is_err(&parse_source("extern include \"<>\"")))
+  assert(result.is_err(&parse_source("extern type Bad = \"struct foo*\"")))
+  assert(result.is_err(&parse_source("extern fn bad(x: Int = 1) -> Nil")))
+  assert(result.is_err(&parse_source("extern fn bad(Pair(a): Pair) -> Nil")))
+  assert(result.is_err(&parse_source("extern fn bad() = \"1bad\"")))
+  assert(result.is_err(&parse_source("extern foo \"x\"")))
 }
 
 test "parser parses all examples and compiler sources" {

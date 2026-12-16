@@ -4,28 +4,23 @@ Open work only; completed items are in [CHANGELOG.md](CHANGELOG.md). Goals: ergo
 
 Items within each section are in priority order.
 
-## 1. Correctness & Soundness (do first)
-
-- [ ] **Decide whether panics should run `defer`/drops** — SPEC §6.1 now documents the current behaviour (no unwinding; `defer` and drops are skipped on panic, exit status `1`).
-
-## 2. Language Ergonomics
+## 1. Language Ergonomics
 
 - [ ] **Doc comments & `elephant doc`** — `///` comments, with inferred generic capabilities and ownership modes in signatures.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
-## 3. Runtime & Standard Library
+## 2. Runtime & Standard Library
 
-- [ ] **First-class C FFI (`extern fn`)** — bindings with C header includes and linker flags (`-lsqlite3`, `-lz`, ...).
 - [ ] **Odin-style `std:*` packages** — `import "std:<pkg>"` path resolution (`$ELEPHANT_ROOT/std`, `<exe_dir>/std`, `./std`) is implemented; populate reusable packages in `std/` (core types stay built-in).
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
-## 4. Tooling
+## 3. Tooling
 
 - [ ] **`elephant fmt`** — canonical formatter for `.elph`.
 - [ ] **LSP server (`elephant lsp`)** — diagnostics, go-to-definition, hover types (Neovim `vim.lsp`).
 - [ ] **Separate per-package compilation** — incremental `.o` caching per package.
 
-## 5. Performance & Codegen
+## 4. Performance & Codegen
 
 - [ ] **Multi-workload benchmark & asm audit** *(do before the other perf items)* — Elephant `--release` vs C (`gcc -O2`) and Go with `hyperfine` + `objdump`: integer/sorting/sieve loops, matrix multiply, `Map`/string processing, `Box` vs `Arena` vs `Pool` trees, float/math.
 - [ ] **Emit C `restrict` on `mut` parameters** — the single-writer borrow checker makes this sound; enables load hoisting and vectorization.
@@ -33,7 +28,7 @@ Items within each section are in priority order.
 - [ ] **Extended BCE & loop-induction overflow elimination** — `while i < n`, stencils (`i - 1` / `i + 1`), nested/2D indexing.
 - [ ] **Redundant temporary copy elimination & `float.*` intrinsics** — audit emitted `T __t = val;` temporaries; add `<math.h>` intrinsics (`floor`, `ceil`, `sin`, `cos`, `pow`, ...); evaluate `-fno-math-errno`.
 
-## 6. Compiler Speed
+## 5. Compiler Speed
 
 - [ ] **Tune `-O2` shard concurrency & load balancing** — cap heavy shards near physical core count; balance by code size, not name hash.
 - [ ] **Whole-binary cache for unchanged `run` / `test`** — hash sources, flags, compiler version; skip frontend and link on a hit.

@@ -9,6 +9,13 @@ fn tc_source(src: StrView) -> Result(types.TypedModule, span.Diagnostic) {
   typecheck_module(&m)
 }
 
+fn assert_tc_ok(src: StrView) -> Nil {
+  case tc_source(src) {
+    Ok(_) -> {}
+    Err(d) -> assert(False, "expected typecheck success, got: {d.message}")
+  }
+}
+
 fn assert_tc_err(src: StrView, substr: StrView) -> Nil {
   case tc_source(src) {
     Ok(_) -> assert(False, "expected typecheck failure containing `{substr}`")
@@ -145,6 +152,40 @@ test "typecheck_module negative diagnostics" {
   assert_tc_err("type Pool {{ P }}\n", "already defined")
   assert_tc_err("type Handle {{ H }}\n", "already defined")
   assert_tc_err("type Mutex {{ M }}\n", "already defined")
+  assert_tc_err("type RawPtr {{ R }}\n", "already defined")
+  assert_tc_err("type CStr {{ C }}\n", "already defined")
+
+  assert_tc_ok(
+    "extern type Db = \"sqlite3\"\nextern fn open_db(path: CStr, out: mut Db) -> I32\nextern fn close_db(db: Db) -> Nil\nfn f() -> Nil {{\n  let mut db: Db = ffi.null()\n  let _ = open_db(\"test.db\", mut db)\n  if !ffi.is_null(db) {{\n    let raw = ffi.to_raw(db)\n    let db2: Db = ffi.from_raw(raw)\n    close_db(db2)\n  }}\n}}\n",
+  )
+  assert_tc_err(
+    "extern fn bad_param(s: String) -> Nil\n",
+    "unsupported FFI parameter type",
+  )
+  assert_tc_err(
+    "extern fn bad_ret() -> String\n",
+    "unsupported FFI return type",
+  )
+  assert_tc_err(
+    "extern fn bad_gen(x: a) -> Nil\n",
+    "generic type parameters",
+  )
+  assert_tc_err(
+    "extern type A\nextern type B\nfn f() -> Nil {{\n  let a: A = ffi.null()\n  let _b: B = a\n}}\n",
+    "type mismatch",
+  )
+  assert_tc_err(
+    "fn f() -> Nil {{ let _x: Int = ffi.null() }}\n",
+    "pointer type",
+  )
+  assert_tc_err(
+    "fn f(p: RawPtr) -> Nil {{ let _s: String = ffi.read(p) }}\n",
+    "FFI value type",
+  )
+  assert_tc_err(
+    "fn f(v: mut Vec(String)) -> Nil {{ ffi.vec_set_len(mut v, 0) }}\n",
+    "Copy value type",
+  )
 }
 
 test "self-hosted typecheck of examples and compiler packages" {

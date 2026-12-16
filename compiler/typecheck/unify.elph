@@ -11,6 +11,7 @@ pub type FnSig {
     ret_type: types.Type,
     builtin: Option(types.BuiltinFn),
     require_copy_param: Option(Int),
+    extern_c_name: Option(String),
   )
 }
 
@@ -380,11 +381,25 @@ fn unifier_unify_inner(
     | types.TyArenaStr
     | types.TyArenaMark
     | types.TyWaitGroup
+    | types.TyRawPtr
+    | types.TyCStr
     | types.TyParam(_) -> {
       if ra == rb {
         Ok(Nil)
       } else {
         Err(type_mismatch_diag(&ra, &rb, sp))
+      }
+    }
+    types.TyExtern(n1, _) -> {
+      case &rb {
+        types.TyExtern(n2, _) -> {
+          if str.eq(n1, n2) {
+            Ok(Nil)
+          } else {
+            Err(type_mismatch_diag(&ra, &rb, sp))
+          }
+        }
+        _ -> Err(type_mismatch_diag(&ra, &rb, sp))
       }
     }
     types.TyVec(i1) -> {
@@ -677,6 +692,16 @@ pub fn type_mismatch_diag(
       diag,
       "borrow the `String` as a `StrView` with `str.as_view(&...)`",
     )
+  } else if expected == types.TyCStr && found == types.TyString {
+    diag = span.diag_with_help(
+      diag,
+      "borrow the `String` as a NUL-terminated `CStr` with `ffi.as_cstr(&...)`",
+    )
+  } else if expected == types.TyCStr && found == types.TyStrView {
+    diag = span.diag_with_help(
+      diag,
+      "`StrView` is not guaranteed NUL-terminated; convert with `str.to_string(...)` and `ffi.as_cstr(&...)`",
+    )
   } else if is_vec_slice_match(expected, found) {
     diag = span.diag_with_help(
       diag,
@@ -760,5 +785,7 @@ pub fn is_reserved_type_name(name: StrView) -> Bool {
     || str.eq(name, "ArenaStr")
     || str.eq(name, "ArenaMark")
     || str.eq(name, "WaitGroup")
+    || str.eq(name, "RawPtr")
+    || str.eq(name, "CStr")
     || str.eq(name, "Fn")
 }
