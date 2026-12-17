@@ -96,7 +96,7 @@ fn try_parse_c_flag(
 fn try_parse_backend_flag(
   args: &Vec(String),
   i: mut Int,
-  backend: mut Backend,
+  backend: mut Option(Backend),
 ) -> Result(Bool, String) {
   let nargs = vec.len(args)
   let a = &args[i]
@@ -107,9 +107,9 @@ fn try_parse_backend_flag(
     }
     let val = &args[i]
     if str.eq(val, "c") {
-      backend = BackendC
+      backend = Some(BackendC)
     } else if str.eq(val, "native") {
-      backend = BackendNative
+      backend = Some(BackendNative)
     } else {
       return Err("error: unknown backend `{val}`; expected `c` or `native`")
     }
@@ -118,9 +118,9 @@ fn try_parse_backend_flag(
   } else if str.starts_with(a, "--backend=") {
     let val = str.view(a, 10, str.len(a))
     if str.eq(val, "c") {
-      backend = BackendC
+      backend = Some(BackendC)
     } else if str.eq(val, "native") {
-      backend = BackendNative
+      backend = Some(BackendNative)
     } else {
       return Err("error: unknown backend `{val}`; expected `c` or `native`")
     }
@@ -128,6 +128,13 @@ fn try_parse_backend_flag(
     return Ok(True)
   }
   Ok(False)
+}
+
+fn resolve_backend(explicit: Option(Backend), mode: codegen_c.BuildMode) -> Backend {
+  case explicit {
+    Some(b) -> b
+    None -> if mode == codegen_c.BmRelease { BackendC } else { BackendNative }
+  }
 }
 
 fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
@@ -363,6 +370,156 @@ fn compile_extern_sources(
     vec.push(mut objs, obj_path)
   }
   Ok(objs)
+}
+
+fn ffi_shim_c_type(ty: &types.Type) -> String {
+  case ty {
+    types.TyInt -> str.to_string("int64_t")
+    types.TyI8 -> str.to_string("int8_t")
+    types.TyI16 -> str.to_string("int16_t")
+    types.TyI32 -> str.to_string("int32_t")
+    types.TyU8 -> str.to_string("uint8_t")
+    types.TyU16 -> str.to_string("uint16_t")
+    types.TyU32 -> str.to_string("uint32_t")
+    types.TyU64 -> str.to_string("uint64_t")
+    types.TyFloat -> str.to_string("double")
+    types.TyF32 -> str.to_string("float")
+    types.TyBool -> str.to_string("bool")
+    types.TyRawPtr -> str.to_string("void*")
+    types.TyCStr -> str.to_string("const char*")
+    types.TyExtern(name, _) -> "El_Extern__{name}"
+    types.TyNil | types.TyNever -> str.to_string("uint8_t")
+    _ -> mono.c_type_name(ty)
+  }
+}
+
+fn ffi_shim_c_lit(s: StrView) -> String {
+  let mut out = str.to_string("\"")
+  let n = str.len(s)
+  for i in 0..<n {
+    let b = s[i]
+    if b == 92 {
+      str.push(mut out, "\\\\")
+    } else if b == 34 {
+      str.push(mut out, "\\\"")
+    } else {
+      str.push_byte(mut out, b)
+    }
+  }
+  str.push_byte(mut out, 34)
+  out
+}
+
+fn compile_native_ffi_shim(
+  cc: StrView,
+  mp: &mono.MonoProgram,
+  work_dir: StrView,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+  c_opts: &CBuildOptions,
+) -> Result(Option(String), String) {
+  let mut need_shim = False
+  for ef in &mp.externs.fns {
+    if ef.has_include && !ir.is_std_rt_fn(&ef.c_name) {
+      need_shim = True
+      break
+    }
+  }
+  if !need_shim {
+    return Ok(None)
+  }
+
+  let mut src = str.to_string("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n")
+  for inc in &mp.externs.includes {
+    if !ir.is_std_rt_include(inc) {
+      if inc.is_system {
+        str.push(mut src, "#include {inc.path}\n")
+      } else {
+        let lit = ffi_shim_c_lit(&inc.path)
+        str.push(mut src, "#include {lit}\n")
+      }
+    }
+  }
+  for et in &mp.externs.types {
+    if str.starts_with(&et.c_name, "struct ") || str.starts_with(&et.c_name, "union ") {
+      str.push(mut src, "{et.c_name};\n")
+    } else if str.starts_with(&et.c_name, "const struct ") || str.starts_with(&et.c_name, "const union ") {
+      let rest = str.view(&et.c_name, 6, str.len(&et.c_name))
+      str.push(mut src, "{rest};\n")
+    }
+    str.push(mut src, "typedef {et.c_name}* El_Extern__{et.name};\n")
+  }
+
+  let mut seen: Map(String, Nil) = map.new()
+  for ef in &mp.externs.fns {
+    if ef.has_include && !ir.is_std_rt_fn(&ef.c_name) && !map.has(&seen, &ef.c_name) {
+      map.set(mut seen, clone(&ef.c_name), Nil)
+      let ret_void = ef.ret_type == types.TyNil || ef.ret_type == types.TyNever
+      let ret_c = if ret_void { str.to_string("void") } else { ffi_shim_c_type(&ef.ret_type) }
+      let np = vec.len(&ef.params)
+      let mut plist: Vec(String) = vec.with_capacity(np)
+      let mut alist: Vec(String) = vec.with_capacity(np)
+      for i in 0..<np {
+        let p = &ef.params[i]
+        let ct = ffi_shim_c_type(&p.ty)
+        case p.mode {
+          ast.ModeOwned -> vec.push(mut plist, "{ct} p{i}")
+          ast.ModeRef -> vec.push(mut plist, "const {ct}* p{i}")
+          ast.ModeMut -> vec.push(mut plist, "{ct}* p{i}")
+        }
+        vec.push(mut alist, "p{i}")
+      }
+      let ps = if vec.is_empty(&plist) { str.to_string("void") } else { str.join(&plist, ", ") }
+      let call_args = str.join(&alist, ", ")
+      if ret_void {
+        str.push(mut src, "{ret_c} el_ffi_shim__{ef.c_name}({ps}) {{\n    {ef.c_name}({call_args});\n}}\n")
+      } else {
+        str.push(mut src, "{ret_c} el_ffi_shim__{ef.c_name}({ps}) {{\n    return ({ret_c})({ef.c_name}({call_args}));\n}}\n")
+      }
+    }
+  }
+
+  let c_path = path.join(work_dir, "ffi_shim.c")
+  let obj_path = path.join(work_dir, "ffi_shim.o")
+  case fs.write_file(&c_path, &src) {
+    Ok(_) -> {}
+    Err(e) -> return Err("failed to write native FFI shim `{c_path}`: {e}")
+  }
+
+  let mut args: Vec(String) = vec.new()
+  vec.push(mut args, "-std=c11")
+  if asan {
+    vec.push(mut args, "-O1")
+  } else if mode == codegen_c.BmRelease {
+    vec.push(mut args, "-O2")
+  } else {
+    vec.push(mut args, "-O0")
+  }
+  if mode != codegen_c.BmRelease || asan {
+    vec.push(mut args, "-g")
+  }
+  vec.push(mut args, "-pthread")
+  if asan {
+    vec.push(mut args, "-fsanitize=address")
+    vec.push(mut args, "-fno-omit-frame-pointer")
+  }
+  for inc_dir in &c_opts.include_dirs {
+    vec.push(mut args, "-I")
+    vec.push(mut args, clone(inc_dir))
+  }
+  vec.push(mut args, "-c")
+  vec.push(mut args, c_path)
+  vec.push(mut args, "-o")
+  vec.push(mut args, clone(&obj_path))
+  case os.exec(cc, vec.as_slice(&args)) {
+    Ok(code) -> {
+      if code != 0 {
+        return Err("C compiler `{cc}` failed compiling native FFI shim with exit status: {code}")
+      }
+    }
+    Err(e) -> return Err("failed to invoke C compiler `{cc}` on native FFI shim: {e}")
+  }
+  Ok(Some(obj_path))
 }
 
 fn compile_c_to_binary(
@@ -749,6 +906,10 @@ fn compile_native_to_binary(
     vec.push(mut link_args, "-fsanitize=address")
   }
   vec.push(mut link_args, o_path)
+  case compile_native_ffi_shim(&cc, mp, &work_dir, mode, asan, c_opts)? {
+    Some(so) -> vec.push(mut link_args, so)
+    None -> {}
+  }
   if !vec.is_empty(&mp.externs.sources) {
     let ext_objs = compile_extern_sources(&cc, &mp.externs.sources, &work_dir, mode, asan, c_opts)?
     for eo in ext_objs {
@@ -813,7 +974,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   let mut asan = False
   let mut include_imports = False
   let mut mode = codegen_c.BmChecked
-  let mut backend = BackendC
+  let mut backend_opt: Option(Backend) = None
   let mut filter: Option(String) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
@@ -827,7 +988,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
         os.exit(1)
       }
     }
-    case try_parse_backend_flag(args, mut i, mut backend) {
+    case try_parse_backend_flag(args, mut i, mut backend_opt) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -874,11 +1035,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
     i += 1
   }
 
-  if backend == BackendNative {
-    io.eprintln("error: native backend test runner is not implemented yet (planned for Milestone 2); use --backend=c")
-    os.exit(1)
-  }
-
+  let backend = resolve_backend(backend_opt, mode)
   let target = option.unwrap_or(input_path, ".")
   let ml = case monomorphize_path_tests(&target, include_imports) {
     Ok(m) -> m
@@ -899,7 +1056,12 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
     }
   }
   let tmp_bin = path.join(&tmp_dir, "test_runner")
-  case compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts) {
+  let test_bld_res = if backend == BackendNative {
+    compile_native_to_binary(&ml.prog, &tmp_bin, mode, asan, &c_opts)
+  } else {
+    compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
+  }
+  case test_bld_res {
     Ok(_) -> {}
     Err(e) -> {
       let _ = fs.remove_all(&tmp_dir)
@@ -933,7 +1095,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut emit_asm = False
   let mut asan = False
   let mut mode = codegen_c.BmChecked
-  let mut backend = BackendC
+  let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut i = 3
@@ -946,7 +1108,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
         os.exit(1)
       }
     }
-    case try_parse_backend_flag(args, mut i, mut backend) {
+    case try_parse_backend_flag(args, mut i, mut backend_opt) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -983,6 +1145,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     i += 1
   }
 
+  let backend = resolve_backend(backend_opt, mode)
   let ml = case monomorphize_path(input_path) {
     Ok(m) -> m
     Err(err) -> {
@@ -1090,7 +1253,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
 fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut mode = codegen_c.BmChecked
   let mut asan = False
-  let mut backend = BackendC
+  let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
   let mut idx = 3
@@ -1103,7 +1266,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
         os.exit(1)
       }
     }
-    case try_parse_backend_flag(args, mut idx, mut backend) {
+    case try_parse_backend_flag(args, mut idx, mut backend_opt) {
       Ok(True) -> continue
       Ok(False) -> {}
       Err(msg) -> {
@@ -1127,6 +1290,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
       break
     }
   }
+  let backend = resolve_backend(backend_opt, mode)
   let mut prog_args: Vec(String) = vec.new()
   while idx < nargs {
     vec.push(mut prog_args, clone(&args[idx]))

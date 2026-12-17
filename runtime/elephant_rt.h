@@ -314,6 +314,136 @@ EL_RT_FN int64_t el_thread_cpu_count(void) {
     return n > 0 ? (int64_t)n : 1;
 }
 
+EL_RT_FN void* el_rt_mutex_alloc(void) {
+    pthread_mutex_t* m = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    if (!m) el_panic("out of memory");
+    pthread_mutex_init(m, NULL);
+    return m;
+}
+
+EL_RT_FN void el_rt_mutex_lock(void* m) {
+    pthread_mutex_lock((pthread_mutex_t*)m);
+}
+
+EL_RT_FN bool el_rt_mutex_trylock(void* m) {
+    return pthread_mutex_trylock((pthread_mutex_t*)m) == 0;
+}
+
+EL_RT_FN void el_rt_mutex_unlock(void* m) {
+    pthread_mutex_unlock((pthread_mutex_t*)m);
+}
+
+EL_RT_FN void el_rt_mutex_free(void* m) {
+    pthread_mutex_destroy((pthread_mutex_t*)m);
+    free(m);
+}
+
+EL_RT_FN void* el_rt_cond_alloc(void) {
+    pthread_cond_t* c = (pthread_cond_t*)malloc(sizeof(pthread_cond_t));
+    if (!c) el_panic("out of memory");
+    pthread_cond_init(c, NULL);
+    return c;
+}
+
+EL_RT_FN void el_rt_cond_wait(void* c, void* m) {
+    pthread_cond_wait((pthread_cond_t*)c, (pthread_mutex_t*)m);
+}
+
+EL_RT_FN void el_rt_cond_signal(void* c) {
+    pthread_cond_signal((pthread_cond_t*)c);
+}
+
+EL_RT_FN void el_rt_cond_broadcast(void* c) {
+    pthread_cond_broadcast((pthread_cond_t*)c);
+}
+
+EL_RT_FN void el_rt_cond_free(void* c) {
+    pthread_cond_destroy((pthread_cond_t*)c);
+    free(c);
+}
+
+EL_RT_FN void* el_rt_thread_spawn(void* (*entry)(void*), void* arg) {
+    pthread_t* t = (pthread_t*)malloc(sizeof(pthread_t));
+    if (!t) el_panic("out of memory");
+    if (pthread_create(t, NULL, entry, arg) != 0) {
+        free(t);
+        el_panic("pthread_create failed");
+    }
+    return t;
+}
+
+EL_RT_FN void el_rt_thread_join_free(void* t) {
+    pthread_join(*(pthread_t*)t, NULL);
+    free(t);
+}
+
+EL_RT_FN int el_rt_run_tests(
+    int argc,
+    char** argv,
+    const char** names,
+    ElNil (**fns)(void),
+    size_t count
+) {
+    const char* filter = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--filter") == 0) {
+            filter = argv[i + 1];
+            i++;
+        }
+    }
+    if (count == 0) {
+        (void)filter;
+        printf("running 0 tests\n\nTest result: 0 passed, 0 failed\n");
+        return 0;
+    }
+    size_t matched = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!filter || strstr(names[i], filter) != NULL) matched++;
+    }
+    size_t filtered = count - matched;
+    printf("running %zu test%s\n", matched, matched == 1 ? "" : "s");
+    size_t passed = 0;
+    size_t failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (filter && strstr(names[i], filter) == NULL) continue;
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "failed to fork for test %s: %s\n", names[i], strerror(errno));
+            failed++;
+            continue;
+        }
+        if (pid == 0) {
+            (void)fns[i]();
+            exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            printf("  FAIL  %s (waitpid error)\n", names[i]);
+            failed++;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            printf("  PASS  %s\n", names[i]);
+            passed++;
+        } else if (WIFEXITED(status)) {
+            printf("  FAIL  %s (exit %d)\n", names[i], WEXITSTATUS(status));
+            failed++;
+        } else if (WIFSIGNALED(status)) {
+            printf("  FAIL  %s (signal %d)\n", names[i], WTERMSIG(status));
+            failed++;
+        } else {
+            printf("  FAIL  %s\n", names[i]);
+            failed++;
+        }
+    }
+    if (filtered > 0) {
+        printf("\nTest result: %zu passed, %zu failed, %zu filtered\n", passed, failed, filtered);
+    } else {
+        printf("\nTest result: %zu passed, %zu failed\n", passed, failed);
+    }
+    return failed == 0 ? 0 : 1;
+}
+
 EL_RT_FN ElString el_string_with_capacity(int64_t cap) {
     size_t c = cap > 0 ? (size_t)cap + 1 : 16;
     char* buf = (char*)malloc(c);

@@ -570,6 +570,7 @@ fn emit_call_inst(
   out: mut String,
   frame: &FnFrame,
   dst_opt: &Option(ir.ValueId),
+  callee_val: &Option(ir.ValueId),
   callee: StrView,
   args: &Vec(ir.ValueId),
   arg_tys: &Vec(ir.IrType),
@@ -768,7 +769,14 @@ fn emit_call_inst(
   }
 
   str.push(mut out, "    xor eax, eax\n")
-  str.push(mut out, "    call {callee}\n")
+  case callee_val {
+    Some(fv) -> {
+      let fvo = frame.val_offs[fv.id]
+      str.push(mut out, "    mov r11, QWORD PTR [rbp - {fvo}]\n")
+      str.push(mut out, "    call r11\n")
+    }
+    None -> str.push(mut out, "    call {callee}\n")
+  }
   if call_stack > 0 {
     str.push(mut out, "    add rsp, {call_stack}\n")
   }
@@ -1482,7 +1490,39 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
       }
     }
     ir.OpCall(callee, args, arg_tys, ret_ty, ret_slot) -> {
-      emit_call_inst(mut ctx.out, frame, &inst.dst, callee, args, arg_tys, ret_ty, ret_slot)
+      emit_call_inst(
+        mut ctx.out,
+        frame,
+        &inst.dst,
+        &None,
+        callee,
+        args,
+        arg_tys,
+        ret_ty,
+        ret_slot,
+      )
+    }
+    ir.OpFnAddr(name) -> {
+      case inst.dst {
+        Some(dv) -> {
+          str.push(mut ctx.out, "    lea rax, [rip + {name}]\n")
+          emit_store_val(mut ctx.out, frame, dv, "rax", &ir.IrPtr)
+        }
+        None -> {}
+      }
+    }
+    ir.OpCallIndirect(fn_ptr, args, arg_tys, ret_ty, ret_slot) -> {
+      emit_call_inst(
+        mut ctx.out,
+        frame,
+        &inst.dst,
+        &Some(fn_ptr),
+        "",
+        args,
+        arg_tys,
+        ret_ty,
+        ret_slot,
+      )
     }
     ir.OpPanic(g) -> {
       str.push(mut ctx.out, "    lea rdi, [rip + .Lglob_{g.id}]\n")

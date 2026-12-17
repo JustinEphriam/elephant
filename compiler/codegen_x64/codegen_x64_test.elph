@@ -462,10 +462,535 @@ pub fn main() -> Nil {{
     arr_sum += v
   }}
   let b = box.new(str.to_string(\"boxed\"))
-  let mut p_opt = vec.pop(mut words)
+  let p_opt = vec.pop(mut words)
   let popped = option.unwrap_or(p_opt, str.to_string(\"\"))
   io.println(\"{{joined}}{{owned_sum}}:{{arr_sum}}:{{b}}:{{popped}}\")
 }}
 "
   compile_and_run_diff_src("containers", src, True, 0, "alpha,BETA,gamma,9:60:Box(\"boxed\"):gamma")
+}
+
+test "native try propagation and temp drops" {
+  let src = "import \"std:io\"
+
+fn parse_pair(a: StrView, b: StrView) -> Result(Int, String) {{
+  let x = int.parse(a)?
+  let y = int.parse(b)?
+  Ok(x * 10 + y)
+}}
+
+fn combine_names(lhs: String, res: Result(Int, String)) -> Result(String, String) {{
+  let n = res?
+  Ok(\"{{lhs}}:{{n}}\")
+}}
+
+fn try_opt_flow(xs: &Vec(String), idx: Int) -> Option(Int) {{
+  let s = vec.get_clone(xs, idx)?
+  let n = result.ok(int.parse(str.as_view(&s)))?
+  Some(n + 5)
+}}
+
+pub fn main() -> Nil {{
+  let r1 = parse_pair(\"12\", \"3\")
+  let r2 = parse_pair(\"12\", \"bad\")
+  let s1 = combine_names(str.to_string(\"ok-prefix\"), Ok(7))
+  let s2 = combine_names(str.to_string(\"dropped-prefix\"), Err(str.to_string(\"boom\")))
+  let mut vs: Vec(String) = vec.new()
+  vec.push(mut vs, str.to_string(\"40\"))
+  vec.push(mut vs, str.to_string(\"nope\"))
+  let o1 = try_opt_flow(&vs, 0)
+  let o2 = try_opt_flow(&vs, 1)
+  let o3 = try_opt_flow(&vs, 9)
+  io.println(\"{{r1}}|{{r2}}|{{s1}}|{{s2}}|{{o1}}|{{o2}}|{{o3}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "try_prop",
+    src,
+    True,
+    0,
+    "Ok(123)|Err(\"invalid Int\")|Ok(\"ok-prefix:7\")|Err(\"boom\")|Some(45)|None|None",
+  )
+}
+
+test "native closures and combinators" {
+  let src = "import \"std:io\"
+
+fn apply_twice(x: Int, f: fn(Int) -> Int) -> Int {{
+  let once = f(x)
+  f(once)
+}}
+
+pub fn main() -> Nil {{
+  let mut sum = 0
+  let mut xs: Vec(Int) = vec.new()
+  vec.push(mut xs, 5)
+  vec.push(mut xs, 1)
+  vec.push(mut xs, 4)
+  vec.push(mut xs, 2)
+  vec.push(mut xs, 3)
+
+  vec.sort_by(mut xs, fn(a, b) {{ a - b }})
+  vec.each(&xs, fn(v) {{ sum += v }})
+  let doubled = vec.map(&xs, fn(v) {{ v * 2 }})
+  let evens = vec.filter(&doubled, fn(v) {{ v % 4 == 0 }})
+  let folded = vec.fold(&evens, 10, fn(acc, v) {{ acc + v }})
+  let has_big = vec.any(&xs, fn(v) {{ v == 5 }})
+  let all_pos = vec.all(&xs, fn(v) {{ v > 0 }})
+  let fnd = vec.find(&xs, fn(v) {{ v > 3 }})
+  let fidx = vec.find_index(&xs, fn(v) {{ v == 4 }})
+
+  let cap_move_hit = str.to_string(\"fallback\")
+  let cap_move_miss = str.to_string(\"used\")
+  let om1 = option.unwrap_or_else(Some(str.to_string(\"kept\")), fn() {{ clone(&cap_move_hit) }})
+  let om2 = option.unwrap_or_else(None, fn() {{ cap_move_miss }})
+  let om3 = option.map(Some(21), fn(v) {{ v + 1 }})
+  let om4 = option.and_then(om3, fn(v) {{ if v > 20 {{ Some(v * 2) }} else {{ None }} }})
+  let opt_none: Option(Int) = None
+  let om5 = option.or_else(opt_none, fn() {{ Some(99) }})
+  let okr1 = option.ok_or(Some(8), str.to_string(\"unused-err\"))
+  let okr2 = option.ok_or_else(opt_none, fn() {{ str.to_string(\"err-else\") }})
+
+  let ok5: Result(Int, String) = Ok(5)
+  let err1: Result(Int, String) = Err(str.to_string(\"e1\"))
+  let rm1 = result.map(ok5, fn(v) {{ v + 3 }})
+  let rm2 = result.map_err(err1, fn(e) {{ \"wrapped:{{e}}\" }})
+  let rm3 = result.and_then(rm1, fn(v) {{ Ok(v * 10) }})
+  let err2: Result(Int, String) = Err(str.to_string(\"abc\"))
+  let rm4 = result.unwrap_or_else(err2, fn(e) {{ str.len(&e) }})
+  let ok11: Result(Int, String) = Ok(11)
+  let err3: Result(Int, String) = Err(str.to_string(\"er\"))
+  let rok = result.ok(ok11)
+  let rerr = result.err(err3)
+
+  let mut parts: Vec(String) = vec.new()
+  str.each_split(\"a::bb::c\", \"::\", fn(p) {{ vec.push(mut parts, str.to_string(p)) }})
+  let mut lines_out: Vec(String) = vec.new()
+  str.each_line(\"l1\\r\\nl2\\nl3\", fn(l) {{ vec.push(mut lines_out, str.to_string(l)) }})
+
+  let r2 = apply_twice(3, fn(n) {{ n * 2 + 1 }})
+  io.println(\"{{sum}}:{{folded}}:{{has_big}}:{{all_pos}}:{{fnd}}:{{fidx}}:{{om1}}:{{om2}}:{{om4}}:{{om5}}:{{okr1}}:{{okr2}}:{{rm2}}:{{rm3}}:{{rm4}}:{{rok}}:{{rerr}}:{{parts}}:{{lines_out}}:{{r2}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "closures",
+    src,
+    True,
+    0,
+    "15:22:True:True:Some(4):Some(3):kept:used:Some(44):Some(99):Ok(8):Err(\"err-else\"):Err(\"wrapped:e1\"):Ok(80):3:Some(11):Some(\"er\"):[\"a\", \"bb\", \"c\"]:[\"l1\", \"l2\", \"l3\"]:15",
+  )
+}
+
+test "native string vec slice numeric builtins" {
+  let src = "import \"std:io\"
+
+pub fn main() -> Nil {{
+  let mut v: Vec(String) = vec.new()
+  v = vec.with(v, str.to_string(\"a\"))
+  v = vec.with(v, str.to_string(\"b\"))
+  let extra: [String; 2] = [str.to_string(\"c\"), str.to_string(\"d\")]
+  let esl = arr.slice(&extra, 0, 2)
+  vec.extend_slice(mut v, esl)
+  let mut v2: Vec(String) = vec.new()
+  vec.push(mut v2, str.to_string(\"e\"))
+  vec.append(mut v, v2)
+  vec.reverse(mut v)
+  let rem = vec.remove(mut v, 1)
+  let srem = vec.swap_remove(mut v, 1)
+  vec.insert(mut v, 1, str.to_string(\"X\"))
+  vec.truncate(mut v, 3)
+  let has_x = vec.contains(&v, \"X\")
+  let vsl = slice.sub(vec.as_slice(&v), 1, 3)
+  let full_arr = arr.as_slice(&extra)
+
+  let sp = str.split(\"x,y,z\", \",\")
+  let lns = str.lines(\"p\\r\\nq\\nr\")
+  let jnd = str.join(&sp, \"-\")
+  let rep = str.repeat(\"ab\", 3)
+  let mut pr = str.to_string(\"<\")
+  str.push_repeat(mut pr, '*', 4)
+  str.push(mut pr, \">\")
+  let rep2 = str.replace(\"foo bar foo\", \"foo\", \"baz\")
+  let trm = str.trim(\"  hi  \")
+  let trs = str.trim_start(\"  hi\")
+  let tre = str.trim_end(\"hi  \")
+  let stp = str.strip_prefix(\"pre_body\", \"pre_\")
+  let sts = str.strip_suffix(\"body_suf\", \"_suf\")
+  let lw = str.to_lower(\"HeLLo\")
+  let up = str.to_upper(\"HeLLo\")
+  let cnt = str.count_byte(\"banana\", 'a')
+  let fb = str.find_byte(\"banana\", 'n', 0)
+  let fs = str.find_sub(\"banana\", \"na\", 3)
+  let rfb = str.rfind_byte(\"banana\", 'a')
+  let rfs = str.rfind_sub(\"banana\", \"na\")
+
+  let ic = int.clamp(15, 0, 10)
+  let ih = int.parse_hex(\"0x1a\")
+  let ir = int.parse_radix(\"1011\", 2)
+  let u1 = u64.parse(\"42\")
+  let u2 = u64.parse_hex(\"0xff\")
+  let u3 = u64.parse_radix(\"ff\", 16)
+  let fp = float.parse(\"3.5\")
+  let ff = float.format(3.14159, 2)
+  let fmn = float.min(2.5, -1.5)
+  let fmx = float.max(2.5, -1.5)
+  let fab = float.abs(-4.25)
+  let fcl = float.clamp(9.0, 0.0, 5.0)
+  let fsq = float.sqrt(16.0)
+
+  io.println(\"{{rem}}|{{srem}}|{{has_x}}|{{v}}|{{vsl}}|{{full_arr}}|{{sp}}|{{lns}}|{{jnd}}|{{rep}}|{{pr}}|{{rep2}}|{{trm}}|{{trs}}|{{tre}}|{{stp}}|{{sts}}|{{lw}}|{{up}}|{{cnt}}|{{fb}}|{{fs}}|{{rfb}}|{{rfs}}|{{ic}}|{{ih}}|{{ir}}|{{u1}}|{{u2}}|{{u3}}|{{fp}}|{{ff}}|{{fmn}}|{{fmx}}|{{fab}}|{{fcl}}|{{fsq}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "builtins_m2",
+    src,
+    True,
+    0,
+    "d|c|True|[\"e\", \"X\", \"a\"]|[\"X\", \"a\"]|[\"c\", \"d\"]|[\"x\", \"y\", \"z\"]|[\"p\", \"q\", \"r\"]|x-y-z|ababab|<****>|baz bar baz|hi|hi|hi|body|body|hello|HELLO|3|Some(2)|Some(4)|Some(5)|Some(4)|10|Ok(26)|Ok(11)|Ok(42)|Ok(255)|Ok(255)|Ok(3.5)|3.14|-1.5|2.5|4.25|5|4",
+  )
+}
+
+test "native map operations" {
+  let src = "import \"std:io\"
+
+type KeyTag {{
+  KeyTag(name: String, code: Int)
+}}
+
+pub fn main() -> Nil {{
+  let mut m1: Map(String, Int) = map.new()
+  m1[\"one\"] = 1
+  m1[\"two\"] = 2
+  m1[\"one\"] = 10
+  let v1 = m1[\"one\"]
+  let has_two = map.has(&m1, \"two\")
+  let g_two = map.get(&m1, \"two\")
+  let mut total = 0
+  map.each(&m1, fn(k, v) {{ total += str.len(k) + v }})
+  map.update(mut m1, str.to_string(\"one\"), 0, fn(old) {{ old + 5 }})
+  map.update(mut m1, str.to_string(\"three\"), 30, fn(old) {{ old + 1 }})
+  let w1 = map.with(&m1, \"three\", fn(v) {{ v * 2 }})
+  let w2 = map.with_mut(mut m1, \"two\", fn(v) {{
+    v = v + 20
+    v
+  }})
+  let w3 = map.with(&m1, \"missing\", fn(v) {{ v }})
+  let rem = map.remove(mut m1, \"two\")
+  let ks = map.keys(&m1)
+  let vs = map.values(&m1)
+
+  let mut m2: Map(Int, String) = map.with_capacity(16)
+  for i in 0..<35 {{
+    map.set(mut m2, i, \"val_{{i}}\")
+  }}
+  for i in 0..<20 {{
+    let _ = map.remove(mut m2, i)
+  }}
+  let mut m2_clone = clone(&m2)
+  assert_eq(&m2, &m2_clone)
+  let m2_len = map.len(&m2)
+  let g25 = map.get_clone(&m2, &25)
+  map.clear(mut m2_clone)
+  let m2_empty = map.is_empty(&m2_clone)
+
+  let mut m3: Map(KeyTag, Vec(Int)) = map.new()
+  let mut vec_a: Vec(Int) = vec.new()
+  vec.push(mut vec_a, 7)
+  vec.push(mut vec_a, 8)
+  map.set(mut m3, KeyTag(str.to_string(\"alpha\"), 1), vec_a)
+  let kt = KeyTag(str.to_string(\"alpha\"), 1)
+  let gv = clone(&m3[&kt])
+
+  io.println(\"{{v1}}|{{has_two}}|{{g_two}}|{{total}}|{{w1}}|{{w2}}|{{w3}}|{{rem}}|{{vec.len(&ks)}}|{{vec.len(&vs)}}|{{m2_len}}|{{g25}}|{{m2_empty}}|{{gv}}|{{m3}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "maps",
+    src,
+    True,
+    0,
+    "10|True|Some(2)|18|Some(60)|Some(22)|None|Some(22)|2|2|15|Some(\"val_25\")|True|[7, 8]|{{KeyTag(name: \"alpha\", code: 1): [7, 8]}}",
+  )
+}
+
+test "native pool and handle operations" {
+  let src = "import \"std:io\"
+
+pub fn main() -> Nil {{
+  let mut p: Pool(String) = pool.new()
+  let h0 = pool.insert(mut p, str.to_string(\"alpha\"))
+  let h1 = pool.insert(mut p, str.to_string(\"beta\"))
+  let h2 = pool.insert(mut p, str.to_string(\"gamma\"))
+  let r1 = pool.remove(mut p, h1)
+  let c1_after = pool.contains(&p, h1)
+  let g1_after = pool.get_clone(&p, h1)
+  let h3 = pool.insert(mut p, str.to_string(\"BETA2\"))
+  let c1_stale = pool.contains(&p, h1)
+  let s_ok = pool.set(mut p, h0, str.to_string(\"ALPHA\"))
+  let s_bad = pool.set(mut p, h1, str.to_string(\"ignored\"))
+  let idx_v = clone(&p[h3])
+  p[h2] = str.to_string(\"GAMMA\")
+  let mut loop_sum = 0
+  for item in &p {{
+    loop_sum += str.len(item)
+  }}
+  let mut p_copy = clone(&p)
+  assert_eq(&p, &p_copy)
+  let g0 = pool.get_clone(&p, h0)
+  let hs = pool.handles(&p)
+  let mut pm: Map(Handle(String), Int) = map.new()
+  map.set(mut pm, h0, 11)
+  map.set(mut pm, h3, 22)
+  let pm_v = pm[h3]
+  pool.clear(mut p_copy)
+  let emp = pool.is_empty(&p_copy)
+  let ln = pool.len(&p)
+  io.println(\"{{r1}}|{{c1_after}}|{{g1_after}}|{{c1_stale}}|{{s_ok}}|{{s_bad}}|{{idx_v}}|{{loop_sum}}|{{g0}}|{{vec.len(&hs)}}|{{pm_v}}|{{emp}}|{{ln}}|{{p}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "pool",
+    src,
+    True,
+    0,
+    "Some(\"beta\")|False|None|False|True|False|BETA2|15|Some(\"ALPHA\")|3|22|True|3|Pool{{0:1 => \"ALPHA\", 1:2 => \"BETA2\", 2:1 => \"GAMMA\"}}",
+  )
+}
+
+test "native arena allocations scopes and drops" {
+  let src = "import \"std:io\"
+
+pub fn main() -> Nil {{
+  let mut log: Vec(String) = vec.new()
+  let mut a = arena.new()
+  let r1 = arena.alloc(mut a, str.to_string(\"one\"))
+  let s1 = arena.alloc_str(mut a, \"hello\")
+  let s1_copy = str.to_string(arena.str(&a, s1))
+  let s3 = arena.concat_str(mut a, &s1_copy, \" world\")
+  let s3_copy = str.to_string(arena.str(&a, s3))
+  let scoped = arena.scope(mut a, fn(inner) {{
+    let tmp = arena.alloc(mut inner, str.to_string(\"scoped-tmp\"))
+    str.len(&inner[tmp])
+  }})
+  let mk = arena.mark(mut a)
+  let inner_str = arena.alloc_str(mut a, \"ephemeral\")
+  let inner_ref = arena.alloc(mut a, str.to_string(\"dropped-val\"))
+  let arr: [Int; 3] = [4, 5, 6]
+  let asl = arena.alloc_slice(mut a, arr.as_slice(&arr))
+  let rep = arena.alloc_repeat(mut a, 7, 3)
+  let _ = arena.slice_set(mut a, asl, 1, 50)
+  let sl_g = arena.slice_get(&a, asl, 1)
+  let sl_len = slice.len(arena.slice(&a, asl)) + arena.slice_len(&a, asl) - slice.len(arena.slice(&a, asl))
+  let rep_len = arena.slice_len(&a, rep)
+  let before_rew = arena.contains(&a, inner_ref)
+  vec.push(mut log, clone(&a[r1]))
+  arena.rewind(mut a, mk)
+  let after_rew = arena.contains(&a, inner_ref)
+  let kept_ok = arena.contains(&a, r1)
+  let _ = arena.set(mut a, r1, str.to_string(\"ONE\"))
+  let g1 = arena.get_clone(&a, r1)
+  let _ = inner_str
+
+  let mut fa = arena.fixed(16)
+  let ok_tr = arena.try_alloc(mut fa, 42)
+  let fail_tr = arena.try_alloc(mut fa, [1, 2, 3, 4])
+  let used_nz = arena.bytes_used(&a) > 0
+  let chunks_ok = arena.chunk_count(&fa) >= 1
+  arena.clear(mut fa)
+  arena.reset(mut fa)
+  io.println(\"{{scoped}}|{{s3_copy}}|{{sl_g}}|{{sl_len}}|{{rep_len}}|{{before_rew}}|{{after_rew}}|{{kept_ok}}|{{g1}}|{{vec.len(&log)}}|{{option.is_some(&ok_tr)}}|{{option.is_none(&fail_tr)}}|{{used_nz}}|{{chunks_ok}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "arena",
+    src,
+    True,
+    0,
+    "10|hello world|Some(50)|3|3|True|False|True|Some(\"ONE\")|1|True|True|True|True",
+  )
+}
+
+test "native owned escaping closures" {
+  let src = "import \"std:io\"
+
+fn make_adder(base: Int, label: String) -> Fn(Int) -> String {{
+  Fn(x: Int) -> String {{
+    \"{{label}}:{{base + x}}\"
+  }}
+}}
+
+fn make_counter(start: Int) -> Fn(Int) -> Int {{
+  let mut acc = start
+  Fn(delta: Int) -> Int {{
+    acc = acc + delta
+    acc
+  }}
+}}
+
+pub fn main() -> Nil {{
+  let mut f1 = make_adder(10, str.to_string(\"tag\"))
+  let mut f2 = clone(&f1)
+  let r1 = f1(5)
+  let r2 = f2(7)
+
+  let mut fns: Vec(Fn(Int) -> String) = vec.new()
+  vec.push(mut fns, f1)
+  vec.push(mut fns, f2)
+  let mut joined = str.to_string(\"\")
+  for i in 0..<vec.len(&fns) {{
+    if i > 0 {{
+      str.push(mut joined, \",\")
+    }}
+    let s = fns[i](i + 1)
+    str.push(mut joined, &s)
+  }}
+
+  let mut cnt = make_counter(100)
+  let c1 = cnt(5)
+  let c2 = cnt(10)
+  io.println(\"{{r1}}|{{r2}}|{{joined}}|{{c1}}|{{c2}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "owned_closures",
+    src,
+    True,
+    0,
+    "tag:15|tag:17|tag:11,tag:12|105|115",
+  )
+}
+
+test "native concurrency spawn mutex chan waitgroup thread scope" {
+  let src = "import \"std:io\"
+
+fn worker_early(n: Int) -> Result(Int, String) {{
+  let r = if n < 0 {{ Err(str.to_string(\"neg\")) }} else {{ Ok(n) }}
+  let x = r?
+  Ok(x * 3)
+}}
+
+pub fn main() -> Nil {{
+  let h1 = spawn {{
+    let v = str.to_string(\"hi\")
+    \"{{v}}-{{21 * 2}}\"
+  }}
+  let h2 = spawn {{
+    if True {{
+      return str.to_string(\"early\")
+    }}
+    str.to_string(\"never\")
+  }}
+  let s1 = thread.join(h1)
+  let s2 = thread.join(h2)
+  let t3 = spawn {{ worker_early(4) }}
+  let r3 = thread.join(t3)
+
+  let mu = mutex.new(10)
+  let mu_c = clone(&mu)
+  let t_mu = spawn {{
+    mutex.with(&mu_c, fn(v) {{ v = v + 5 }})
+  }}
+  let _ = thread.join(t_mu)
+  let after_mu = mutex.get(&mu)
+  let old_rep = mutex.replace(&mu, 99)
+  let try_w = mutex.try_with(&mu, fn(v) {{ v + 1 }})
+  let final_mu = mutex.get_clone(&mu)
+
+  let ch: Chan(String) = chan.new(2)
+  let ch_tx = clone(&ch)
+  let w_group = wg.new()
+  wg.add(&w_group, 1)
+  let wg_c = clone(&w_group)
+  let t_ch = spawn {{
+    let _ = chan.send(&ch_tx, str.to_string(\"msg1\"))
+    let _ = chan.send(&ch_tx, str.to_string(\"msg2\"))
+    chan.close(&ch_tx)
+    wg.done(&wg_c)
+  }}
+  wg.wait(&w_group)
+  let c1 = chan.recv(&ch)
+  let c2 = chan.recv(&ch)
+  let c3 = chan.recv(&ch)
+  let _ = thread.join(t_ch)
+
+  let uch: Chan(Int) = chan.unbounded()
+  for k in 0..<100 {{
+    let _ = chan.send(&uch, k)
+  }}
+  chan.close(&uch)
+  let mut usum = 0
+  while True {{
+    case chan.recv(&uch) {{
+      Some(v) -> usum += v
+      None -> break
+    }}
+  }}
+
+  let shared = 7
+  let scoped = thread.scope {{
+    let a = spawn {{ shared * 2 }}
+    let b = spawn {{ shared * 3 }}
+    thread.join(a) + thread.join(b)
+  }}
+  let cpus_ok = thread.cpu_count() >= 1
+  io.println(\"{{s1}}|{{s2}}|{{r3}}|{{after_mu}}|{{old_rep}}|{{try_w}}|{{final_mu}}|{{c1}}|{{c2}}|{{c3}}|{{usum}}|{{scoped}}|{{cpus_ok}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "conc",
+    src,
+    True,
+    0,
+    "hi-42|early|Ok(12)|15|15|Some(100)|99|Some(\"msg1\")|Some(\"msg2\")|None|4950|35|True",
+  )
+}
+
+test "native c ffi extern include static inline and extern source" {
+  let elph_bin = if fs.is_dir("examples/ckw") {
+    str.to_string("./elephant")
+  } else {
+    resolve_example_path("elephant")
+  }
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_x64_ffi_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+  let shim_h = "#ifndef EL_X64_SHIM_H\n#define EL_X64_SHIM_H\n#include <stdint.h>\nstruct pair_box {{\n    int64_t val;\n}};\nint pair_open(int64_t init, struct pair_box** out);\nint64_t pair_bump(struct pair_box* p, int32_t d);\nvoid pair_close(struct pair_box* p);\nstatic inline int64_t x64_inline_bonus(int64_t x) {{ return x + 100; }}\n#endif\n"
+  let shim_c = "#include \"shim.h\"\n#include <stdlib.h>\nint pair_open(int64_t init, struct pair_box** out) {{\n    struct pair_box* p = (struct pair_box*)malloc(sizeof(struct pair_box));\n    if (!p) return -1;\n    p->val = init;\n    *out = p;\n    return 0;\n}}\nint64_t pair_bump(struct pair_box* p, int32_t d) {{\n    p->val += d;\n    return p->val;\n}}\nvoid pair_close(struct pair_box* p) {{\n    free(p);\n}}\n"
+  assert(result.is_ok(&fs.write_file(&path.join(&work_dir, "shim.h"), &shim_h)))
+  assert(result.is_ok(&fs.write_file(&path.join(&work_dir, "shim.c"), &shim_c)))
+  let main_elph = path.join(&work_dir, "main.elph")
+  let src = "import \"std:io\"\nextern include \"./shim.h\"\nextern source \"./shim.c\"\nextern type PairBox = \"struct pair_box\"\nextern fn p_open(init: Int, out: mut PairBox) -> I32 = \"pair_open\"\nextern fn p_bump(p: PairBox, d: I32) -> Int = \"pair_bump\"\nextern fn p_close(p: PairBox) -> Nil = \"pair_close\"\nextern fn bonus(x: Int) -> Int = \"x64_inline_bonus\"\npub fn main() -> Nil {{\n  let mut pb: PairBox = ffi.null()\n  let rc = p_open(15, mut pb)\n  assert_eq(rc, 0i32)\n  let after = p_bump(pb, 8i32)\n  io.println(\"{{after}}|{{bonus(after)}}\")\n  p_close(pb)\n}}\n"
+  assert(result.is_ok(&fs.write_file(&main_elph, &src)))
+
+  let mut c_args: Vec(String) = vec.new()
+  vec.push(mut c_args, str.to_string("run"))
+  vec.push(mut c_args, clone(&main_elph))
+  vec.push(mut c_args, str.to_string("--backend=c"))
+  let c_res = case os.exec_capture(&elph_bin, vec.as_slice(&c_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "c backend ffi exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(c_res.status == 0, "c backend ffi failed: {c_res.stderr}")
+
+  let mut n_args: Vec(String) = vec.new()
+  vec.push(mut n_args, str.to_string("run"))
+  vec.push(mut n_args, clone(&main_elph))
+  vec.push(mut n_args, str.to_string("--backend=native"))
+  let n_res = case os.exec_capture(&elph_bin, vec.as_slice(&n_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "native backend ffi exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(n_res.status == 0, "native backend ffi failed: {n_res.stderr}")
+  assert_eq(&c_res.stdout, &n_res.stdout)
+  assert(str.contains(&n_res.stdout, "23|123"), "unexpected ffi stdout: {n_res.stdout}")
 }

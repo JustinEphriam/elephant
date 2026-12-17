@@ -1,0 +1,660 @@
+import "../types"
+import "../borrowcheck"
+import "../mono"
+
+fn max_align8(a: Int) -> Int {
+  if a < 8 { 8 } else { a }
+}
+
+fn mutex_value_offset(env: &types.TypeEnv, inner: &types.Type) -> Int {
+  let lay = layout_of(env, inner)
+  align_up(16, lay.align)
+}
+
+fn mutex_inner_size(env: &types.TypeEnv, inner: &types.Type) -> Int {
+  let lay = layout_of(env, inner)
+  let vo = align_up(16, lay.align)
+  align_up(vo + lay.size, max_align8(lay.align))
+}
+
+fn thread_result_offset(env: &types.TypeEnv, inner: &types.Type) -> Int {
+  let lay = layout_of(env, inner)
+  align_up(8, lay.align)
+}
+
+fn thread_state_size(env: &types.TypeEnv, inner: &types.Type) -> Int {
+  let lay = layout_of(env, inner)
+  let ro = align_up(8, lay.align)
+  align_up(ro + lay.size, max_align8(lay.align))
+}
+
+fn compute_spawn_arg_layout(
+  env: &types.TypeEnv,
+  captures: &Vec(borrowcheck.CheckedSpawnCapture),
+) -> ClosureEnvLayout {
+  let n = vec.len(captures)
+  let mut offs: Vec(Int) = vec.with_capacity(n)
+  let mut off = 8
+  let mut max_align = 8
+  for c in captures {
+    let mut f_sz = 8
+    let mut f_al = 8
+    if c.capture_mode != types.CapRef {
+      let fl = layout_of(env, &c.ty)
+      f_sz = fl.size
+      f_al = fl.align
+    }
+    off = align_up(off, f_al)
+    vec.push(mut offs, off)
+    off += f_sz
+    if f_al > max_align {
+      max_align = f_al
+    }
+  }
+  ClosureEnvLayout(align_up(off, max_align), max_align, offs)
+}
+
+fn compute_owned_closure_env_layout(
+  env: &types.TypeEnv,
+  captures: &Vec(borrowcheck.CheckedOwnedClosureCapture),
+) -> ClosureEnvLayout {
+  let n = vec.len(captures)
+  if n == 0 {
+    return ClosureEnvLayout(0, 1, vec.new())
+  }
+  let mut offs: Vec(Int) = vec.with_capacity(n)
+  let mut off = 0
+  let mut max_align = 8
+  for c in captures {
+    let fl = layout_of(env, &c.ty)
+    off = align_up(off, fl.align)
+    vec.push(mut offs, off)
+    off += fl.size
+    if fl.align > max_align {
+      max_align = fl.align
+    }
+  }
+  ClosureEnvLayout(align_up(off, max_align), max_align, offs)
+}
+
+fn emit_call_0_scalar(f: mut IrFn, cur_bb: BlockId, callee: StrView, ret_ty: IrType) -> ValueId {
+  ir_emit(mut f, cur_bb, clone(&ret_ty), OpCall(str.to_string(callee), vec.new(), vec.new(), ret_ty, None))
+}
+
+fn ensure_mutex_new_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_mutex_new__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let mut hf = ir_fn_new(&fname, False, IrPtr)
+  let val_ptr = ir_add_scalar_param(mut hf, "val", IrPtr)
+  let mut bb = ir_add_block(mut hf, "entry")
+
+  let isz = mutex_inner_size(&prog.env, inner)
+  let voff = mutex_value_offset(&prog.env, inner)
+  let esz = size_of(&prog.env, inner)
+  let sz_v = ir_emit(mut hf, bb, IrI64, OpConstInt(u64(isz)))
+  let inner_p = emit_malloc_checked(mut ctx, mut hf, mut bb, sz_v)
+  let mu = emit_call_0_scalar(mut hf, bb, "el_rt_mutex_alloc", IrPtr)
+  ir_emit_void(mut hf, bb, OpStore(inner_p, mu, IrPtr))
+  let rc_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 8))
+  let one64 = ir_emit(mut hf, bb, IrI64, OpConstInt(1u64))
+  ir_emit_void(mut hf, bb, OpStore(rc_p, one64, IrI64))
+  let dst_vp = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, voff))
+  ir_emit_void(mut hf, bb, OpMemcpy(dst_vp, val_ptr, esz))
+  ir_set_term(mut hf, bb, TermRet(Some(inner_p)))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_mutex_get_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+  is_clone: Bool,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let tag = if is_clone { "get_clone" } else { "get" }
+  let fname = "el_ir_mutex_{tag}__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let ir_ret = ir_type_of(&prog.env, inner)
+  let mut hf = ir_fn_new(&fname, False, clone(&ir_ret))
+  let m_ptr = ir_add_scalar_param(mut hf, "m", IrPtr)
+  let mut bb = ir_add_block(mut hf, "entry")
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(m_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+
+  let voff = mutex_value_offset(&prog.env, inner)
+  let esz = size_of(&prog.env, inner)
+  let val_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, voff))
+
+  if ir_type_is_agg(&ir_ret) {
+    let out_sl = alloc_slot_for_ty(&prog.env, mut hf, "mg_out", inner)
+    let out_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(out_sl))
+    if is_clone {
+      emit_clone_into_ptr(mut ctx, prog, mut hf, mut bb, out_p, val_p, inner)
+    } else {
+      ir_emit_void(mut hf, bb, OpMemcpy(out_p, val_p, esz))
+    }
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+    ir_set_term(mut hf, bb, TermRet(Some(out_p)))
+  } else {
+    let res_v = if is_clone {
+      let lv = emit_clone_from_ptr(mut ctx, prog, mut hf, mut bb, val_p, inner)
+      lv_to_scalar(mut hf, bb, &lv)
+    } else {
+      ir_emit(mut hf, bb, clone(&ir_ret), OpLoad(val_p, ir_ret))
+    }
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+    ir_set_term(mut hf, bb, TermRet(Some(res_v)))
+  }
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_mutex_set_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_mutex_set__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let mut hf = ir_fn_new(&fname, False, IrVoid)
+  let m_ptr = ir_add_scalar_param(mut hf, "m", IrPtr)
+  let val_ptr = ir_add_scalar_param(mut hf, "val", IrPtr)
+  let mut bb = ir_add_block(mut hf, "entry")
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(m_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  let voff = mutex_value_offset(&prog.env, inner)
+  let esz = size_of(&prog.env, inner)
+  let vp = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, voff))
+
+  if types.is_copy(&prog.env, inner) {
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+    ir_emit_void(mut hf, bb, OpMemcpy(vp, val_ptr, esz))
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+  } else {
+    let old_sl = alloc_slot_for_ty(&prog.env, mut hf, "old_val", inner)
+    let old_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(old_sl))
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+    ir_emit_void(mut hf, bb, OpMemcpy(old_p, vp, esz))
+    ir_emit_void(mut hf, bb, OpMemcpy(vp, val_ptr, esz))
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+    emit_drop_at_ptr(mut ctx, prog, mut hf, mut bb, old_p, inner)
+  }
+  ir_set_term(mut hf, bb, TermRet(None))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_mutex_replace_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_mutex_replace__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let ir_ret = ir_type_of(&prog.env, inner)
+  let mut hf = ir_fn_new(&fname, False, clone(&ir_ret))
+  let m_ptr = ir_add_scalar_param(mut hf, "m", IrPtr)
+  let val_ptr = ir_add_scalar_param(mut hf, "val", IrPtr)
+  let bb = ir_add_block(mut hf, "entry")
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(m_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+
+  let voff = mutex_value_offset(&prog.env, inner)
+  let esz = size_of(&prog.env, inner)
+  let vp = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, voff))
+
+  if ir_type_is_agg(&ir_ret) {
+    let old_sl = alloc_slot_for_ty(&prog.env, mut hf, "old_rep", inner)
+    let old_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(old_sl))
+    ir_emit_void(mut hf, bb, OpMemcpy(old_p, vp, esz))
+    ir_emit_void(mut hf, bb, OpMemcpy(vp, val_ptr, esz))
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+    ir_set_term(mut hf, bb, TermRet(Some(old_p)))
+  } else {
+    let old_v = ir_emit(mut hf, bb, clone(&ir_ret), OpLoad(vp, ir_ret))
+    ir_emit_void(mut hf, bb, OpMemcpy(vp, val_ptr, esz))
+    emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+    ir_set_term(mut hf, bb, TermRet(Some(old_v)))
+  }
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_chan_new_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+  unbounded: Bool,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let tag = if unbounded { "unbounded" } else { "new" }
+  let fname = "el_ir_chan_{tag}__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let mut hf = ir_fn_new(&fname, False, IrPtr)
+  let cap_arg = if unbounded {
+    ValueId(0)
+  } else {
+    ir_add_scalar_param(mut hf, "cap", IrI64)
+  }
+  let mut bb = ir_add_block(mut hf, "entry")
+
+  let c_val = if unbounded {
+    ir_emit(mut hf, bb, IrI64, OpConstInt(64u64))
+  } else {
+    let z64 = ir_emit(mut hf, bb, IrI64, OpConstInt(0u64))
+    let is_pos = ir_emit(mut hf, bb, IrI8, OpICmp(CmpSgt, cap_arg, z64, IrI64))
+    let pos_bb = ir_add_block(mut hf, "ch_pos")
+    let def_bb = ir_add_block(mut hf, "ch_def")
+    let mg_bb = ir_add_block(mut hf, "ch_mg")
+    let cv = ir_add_block_param(mut hf, mg_bb, IrI64)
+    ir_set_term(mut hf, bb, TermCondBr(is_pos, pos_bb, vec.new(), def_bb, vec.new()))
+    ir_set_term(mut hf, pos_bb, TermBr(mg_bb, vec1_val(cap_arg)))
+    let one64 = ir_emit(mut hf, def_bb, IrI64, OpConstInt(1u64))
+    ir_set_term(mut hf, def_bb, TermBr(mg_bb, vec1_val(one64)))
+    bb = mg_bb
+    cv
+  }
+
+  let sz80 = ir_emit(mut hf, bb, IrI64, OpConstInt(80u64))
+  let inner_p = emit_malloc_checked(mut ctx, mut hf, mut bb, sz80)
+  ir_emit_void(mut hf, bb, OpMemzero(inner_p, 80))
+
+  let mu = emit_call_0_scalar(mut hf, bb, "el_rt_mutex_alloc", IrPtr)
+  let ne = emit_call_0_scalar(mut hf, bb, "el_rt_cond_alloc", IrPtr)
+  let nf = emit_call_0_scalar(mut hf, bb, "el_rt_cond_alloc", IrPtr)
+  let esz = size_of(&prog.env, inner)
+  let alloc_sz = if esz < 1 { 1 } else { esz }
+  let stride = ir_emit(mut hf, bb, IrI64, OpConstInt(u64(alloc_sz)))
+  let bbytes = ir_emit(mut hf, bb, IrI64, OpMul(c_val, stride, False, False))
+  let buf = emit_malloc_checked(mut ctx, mut hf, mut bb, bbytes)
+
+  ir_emit_void(mut hf, bb, OpStore(inner_p, mu, IrPtr))
+  let ne_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 8))
+  ir_emit_void(mut hf, bb, OpStore(ne_p, ne, IrPtr))
+  let nf_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 16))
+  ir_emit_void(mut hf, bb, OpStore(nf_p, nf, IrPtr))
+  let buf_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 24))
+  ir_emit_void(mut hf, bb, OpStore(buf_p, buf, IrPtr))
+  let cap_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 32))
+  ir_emit_void(mut hf, bb, OpStore(cap_p, c_val, IrI64))
+  let rc_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 64))
+  let one64_b = ir_emit(mut hf, bb, IrI64, OpConstInt(1u64))
+  ir_emit_void(mut hf, bb, OpStore(rc_p, one64_b, IrI64))
+  if unbounded {
+    let unb_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 73))
+    let one8 = ir_emit(mut hf, bb, IrI8, OpConstInt(1u64))
+    ir_emit_void(mut hf, bb, OpStore(unb_p, one8, IrI8))
+  }
+  ir_set_term(mut hf, bb, TermRet(Some(inner_p)))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_chan_send_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_chan_send__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let mut hf = ir_fn_new(&fname, False, IrI8)
+  let c_ptr = ir_add_scalar_param(mut hf, "c", IrPtr)
+  let val_ptr = ir_add_scalar_param(mut hf, "val", IrPtr)
+  let bb = ir_add_block(mut hf, "entry")
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(c_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  let nf_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 16))
+  let nf = ir_emit(mut hf, bb, IrPtr, OpLoad(nf_p, IrPtr))
+  let cnt_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 56))
+  let cls_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 72))
+  let ne_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 8))
+  let ne = ir_emit(mut hf, bb, IrPtr, OpLoad(ne_p, IrPtr))
+  let unb_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 73))
+  let is_unb = ir_emit(mut hf, bb, IrI8, OpLoad(unb_p, IrI8))
+  let cap_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 32))
+  let cnt_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 56))
+  let cls_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 72))
+
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+
+  let wait_hdr = ir_add_block(mut hf, "cs_whdr")
+  let wait_cnt = ir_add_block(mut hf, "cs_wcnt")
+  let wait_cls = ir_add_block(mut hf, "cs_wcls")
+  let wait_body = ir_add_block(mut hf, "cs_wbody")
+  let after_wait = ir_add_block(mut hf, "cs_after")
+  let closed_bb = ir_add_block(mut hf, "cs_closed")
+  let grow_chk_bb = ir_add_block(mut hf, "cs_gchk")
+  let grow_cnt_bb = ir_add_block(mut hf, "cs_gcnt")
+  let grow_bb = ir_add_block(mut hf, "cs_grow")
+  let copy_hdr = ir_add_block(mut hf, "cs_chdr")
+  let cp_iv = ir_add_block_param(mut hf, copy_hdr, IrI64)
+  let copy_body = ir_add_block(mut hf, "cs_cbody")
+  let copy_done = ir_add_block(mut hf, "cs_cdone")
+  let push_bb = ir_add_block(mut hf, "cs_push")
+
+  ir_set_term(mut hf, bb, TermBr(wait_hdr, vec.new()))
+
+  let z8 = ir_emit(mut hf, wait_hdr, IrI8, OpConstInt(0u64))
+  let bounded = ir_emit(mut hf, wait_hdr, IrI8, OpICmp(CmpEq, is_unb, z8, IrI8))
+  ir_set_term(mut hf, wait_hdr, TermCondBr(bounded, wait_cnt, vec.new(), after_wait, vec.new()))
+
+  let w_cap = ir_emit(mut hf, wait_cnt, IrI64, OpLoad(cap_p, IrI64))
+  let w_cnt = ir_emit(mut hf, wait_cnt, IrI64, OpLoad(cnt_p, IrI64))
+  let is_full = ir_emit(mut hf, wait_cnt, IrI8, OpICmp(CmpEq, w_cnt, w_cap, IrI64))
+  ir_set_term(mut hf, wait_cnt, TermCondBr(is_full, wait_cls, vec.new(), after_wait, vec.new()))
+
+  let w_cls = ir_emit(mut hf, wait_cls, IrI8, OpLoad(cls_p, IrI8))
+  let z8b = ir_emit(mut hf, wait_cls, IrI8, OpConstInt(0u64))
+  let not_cls = ir_emit(mut hf, wait_cls, IrI8, OpICmp(CmpEq, w_cls, z8b, IrI8))
+  ir_set_term(mut hf, wait_cls, TermCondBr(not_cls, wait_body, vec.new(), after_wait, vec.new()))
+
+  emit_call_2_void(mut hf, wait_body, "el_rt_cond_wait", nf, IrPtr, mu, IrPtr)
+  ir_set_term(mut hf, wait_body, TermBr(wait_hdr, vec.new()))
+
+  let a_cls = ir_emit(mut hf, after_wait, IrI8, OpLoad(cls_p, IrI8))
+  let z8c = ir_emit(mut hf, after_wait, IrI8, OpConstInt(0u64))
+  let is_cls = ir_emit(mut hf, after_wait, IrI8, OpICmp(CmpNe, a_cls, z8c, IrI8))
+  ir_set_term(mut hf, after_wait, TermCondBr(is_cls, closed_bb, vec.new(), grow_chk_bb, vec.new()))
+
+  let mut fbb = closed_bb
+  emit_call_1_void(mut hf, fbb, "el_rt_mutex_unlock", mu, IrPtr)
+  if !types.is_copy(&prog.env, inner) {
+    emit_drop_at_ptr(mut ctx, prog, mut hf, mut fbb, val_ptr, inner)
+  }
+  let f8 = ir_emit(mut hf, fbb, IrI8, OpConstInt(0u64))
+  ir_set_term(mut hf, fbb, TermRet(Some(f8)))
+
+  let z8d = ir_emit(mut hf, grow_chk_bb, IrI8, OpConstInt(0u64))
+  let unb_nz = ir_emit(mut hf, grow_chk_bb, IrI8, OpICmp(CmpNe, is_unb, z8d, IrI8))
+  ir_set_term(mut hf, grow_chk_bb, TermCondBr(unb_nz, grow_cnt_bb, vec.new(), push_bb, vec.new()))
+
+  let g_cap = ir_emit(mut hf, grow_cnt_bb, IrI64, OpLoad(cap_p, IrI64))
+  let g_cnt = ir_emit(mut hf, grow_cnt_bb, IrI64, OpLoad(cnt_p, IrI64))
+  let g_full = ir_emit(mut hf, grow_cnt_bb, IrI8, OpICmp(CmpEq, g_cnt, g_cap, IrI64))
+  ir_set_term(mut hf, grow_cnt_bb, TermCondBr(g_full, grow_bb, vec.new(), push_bb, vec.new()))
+
+  let mut grbb = grow_bb
+  let two64 = ir_emit(mut hf, grbb, IrI64, OpConstInt(2u64))
+  let new_cap = ir_emit(mut hf, grbb, IrI64, OpMul(g_cap, two64, False, False))
+  let esz = size_of(&prog.env, inner)
+  let alloc_sz = if esz < 1 { 1 } else { esz }
+  let astr = ir_emit(mut hf, grbb, IrI64, OpConstInt(u64(alloc_sz)))
+  let nb_bytes = ir_emit(mut hf, grbb, IrI64, OpMul(new_cap, astr, False, False))
+  let nb = emit_malloc_checked(mut ctx, mut hf, mut grbb, nb_bytes)
+  let buf_p = ir_emit(mut hf, grbb, IrPtr, OpPtrAddImm(inner_p, 24))
+  let old_buf = ir_emit(mut hf, grbb, IrPtr, OpLoad(buf_p, IrPtr))
+  let head_p = ir_emit(mut hf, grbb, IrPtr, OpPtrAddImm(inner_p, 40))
+  let old_head = ir_emit(mut hf, grbb, IrI64, OpLoad(head_p, IrI64))
+  let z64 = ir_emit(mut hf, grbb, IrI64, OpConstInt(0u64))
+  ir_set_term(mut hf, grbb, TermBr(copy_hdr, vec1_val(z64)))
+
+  let cp_cont = ir_emit(mut hf, copy_hdr, IrI8, OpICmp(CmpUlt, cp_iv, g_cnt, IrI64))
+  ir_set_term(mut hf, copy_hdr, TermCondBr(cp_cont, copy_body, vec.new(), copy_done, vec.new()))
+
+  let stride = ir_emit(mut hf, copy_body, IrI64, OpConstInt(u64(esz)))
+  let hpi = ir_emit(mut hf, copy_body, IrI64, OpAdd(old_head, cp_iv, False, False))
+  let src_idx = ir_emit(mut hf, copy_body, IrI64, OpRem(hpi, g_cap, False, False))
+  let soff = ir_emit(mut hf, copy_body, IrI64, OpMul(src_idx, stride, False, False))
+  let sep = ir_emit(mut hf, copy_body, IrPtr, OpPtrAdd(old_buf, soff))
+  let doff = ir_emit(mut hf, copy_body, IrI64, OpMul(cp_iv, stride, False, False))
+  let dep = ir_emit(mut hf, copy_body, IrPtr, OpPtrAdd(nb, doff))
+  ir_emit_void(mut hf, copy_body, OpMemcpy(dep, sep, esz))
+  let one64 = ir_emit(mut hf, copy_body, IrI64, OpConstInt(1u64))
+  let next_ci = ir_emit(mut hf, copy_body, IrI64, OpAdd(cp_iv, one64, False, False))
+  ir_set_term(mut hf, copy_body, TermBr(copy_hdr, vec1_val(next_ci)))
+
+  emit_free_ptr(mut hf, copy_done, old_buf)
+  ir_emit_void(mut hf, copy_done, OpStore(buf_p, nb, IrPtr))
+  ir_emit_void(mut hf, copy_done, OpStore(cap_p, new_cap, IrI64))
+  let z64_d = ir_emit(mut hf, copy_done, IrI64, OpConstInt(0u64))
+  ir_emit_void(mut hf, copy_done, OpStore(head_p, z64_d, IrI64))
+  let tail_p = ir_emit(mut hf, copy_done, IrPtr, OpPtrAddImm(inner_p, 48))
+  ir_emit_void(mut hf, copy_done, OpStore(tail_p, g_cnt, IrI64))
+  ir_set_term(mut hf, copy_done, TermBr(push_bb, vec.new()))
+
+  let p_buf_p = ir_emit(mut hf, push_bb, IrPtr, OpPtrAddImm(inner_p, 24))
+  let p_buf = ir_emit(mut hf, push_bb, IrPtr, OpLoad(p_buf_p, IrPtr))
+  let p_tail_p = ir_emit(mut hf, push_bb, IrPtr, OpPtrAddImm(inner_p, 48))
+  let p_tail = ir_emit(mut hf, push_bb, IrI64, OpLoad(p_tail_p, IrI64))
+  let p_cap = ir_emit(mut hf, push_bb, IrI64, OpLoad(cap_p, IrI64))
+  let p_cnt = ir_emit(mut hf, push_bb, IrI64, OpLoad(cnt_p, IrI64))
+  let p_stride = ir_emit(mut hf, push_bb, IrI64, OpConstInt(u64(esz)))
+  let p_off = ir_emit(mut hf, push_bb, IrI64, OpMul(p_tail, p_stride, False, False))
+  let dst_slot = ir_emit(mut hf, push_bb, IrPtr, OpPtrAdd(p_buf, p_off))
+  ir_emit_void(mut hf, push_bb, OpMemcpy(dst_slot, val_ptr, esz))
+  let one64_p = ir_emit(mut hf, push_bb, IrI64, OpConstInt(1u64))
+  let tail_p1 = ir_emit(mut hf, push_bb, IrI64, OpAdd(p_tail, one64_p, False, False))
+  let next_tail = ir_emit(mut hf, push_bb, IrI64, OpRem(tail_p1, p_cap, False, False))
+  ir_emit_void(mut hf, push_bb, OpStore(p_tail_p, next_tail, IrI64))
+  let next_cnt = ir_emit(mut hf, push_bb, IrI64, OpAdd(p_cnt, one64_p, False, False))
+  ir_emit_void(mut hf, push_bb, OpStore(cnt_p, next_cnt, IrI64))
+  emit_call_1_void(mut hf, push_bb, "el_rt_cond_signal", ne, IrPtr)
+  emit_call_1_void(mut hf, push_bb, "el_rt_mutex_unlock", mu, IrPtr)
+  let t8 = ir_emit(mut hf, push_bb, IrI8, OpConstInt(1u64))
+  ir_set_term(mut hf, push_bb, TermRet(Some(t8)))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_chan_recv_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_chan_recv__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let opt_ty = opt_type_of(inner)
+  let opt_lay = layout_of(&prog.env, &opt_ty)
+  let mut hf = ir_fn_new(&fname, False, ir_type_of(&prog.env, &opt_ty))
+  let c_ptr = ir_add_scalar_param(mut hf, "c", IrPtr)
+  let bb = ir_add_block(mut hf, "entry")
+
+  let out_sl = ir_add_slot(mut hf, "out_opt", opt_lay.size, opt_lay.align)
+  let out_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(out_sl))
+  ir_emit_void(mut hf, bb, OpMemzero(out_p, opt_lay.size))
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(c_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  let ne_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 8))
+  let ne = ir_emit(mut hf, bb, IrPtr, OpLoad(ne_p, IrPtr))
+  let nf_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 16))
+  let nf = ir_emit(mut hf, bb, IrPtr, OpLoad(nf_p, IrPtr))
+  let cnt_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 56))
+  let cls_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 72))
+
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+
+  let wait_hdr = ir_add_block(mut hf, "cr_whdr")
+  let wait_cls = ir_add_block(mut hf, "cr_wcls")
+  let wait_body = ir_add_block(mut hf, "cr_wbody")
+  let after_wait = ir_add_block(mut hf, "cr_after")
+  let chk_cls_bb = ir_add_block(mut hf, "cr_ccls")
+  let none_bb = ir_add_block(mut hf, "cr_none")
+  let some_bb = ir_add_block(mut hf, "cr_some")
+  let done_bb = ir_add_block(mut hf, "cr_done")
+
+  ir_set_term(mut hf, bb, TermBr(wait_hdr, vec.new()))
+
+  let w_cnt = ir_emit(mut hf, wait_hdr, IrI64, OpLoad(cnt_p, IrI64))
+  let z64 = ir_emit(mut hf, wait_hdr, IrI64, OpConstInt(0u64))
+  let is_emp = ir_emit(mut hf, wait_hdr, IrI8, OpICmp(CmpEq, w_cnt, z64, IrI64))
+  ir_set_term(mut hf, wait_hdr, TermCondBr(is_emp, wait_cls, vec.new(), after_wait, vec.new()))
+
+  let w_cls = ir_emit(mut hf, wait_cls, IrI8, OpLoad(cls_p, IrI8))
+  let z8 = ir_emit(mut hf, wait_cls, IrI8, OpConstInt(0u64))
+  let not_cls = ir_emit(mut hf, wait_cls, IrI8, OpICmp(CmpEq, w_cls, z8, IrI8))
+  ir_set_term(mut hf, wait_cls, TermCondBr(not_cls, wait_body, vec.new(), after_wait, vec.new()))
+
+  emit_call_2_void(mut hf, wait_body, "el_rt_cond_wait", ne, IrPtr, mu, IrPtr)
+  ir_set_term(mut hf, wait_body, TermBr(wait_hdr, vec.new()))
+
+  let a_cnt = ir_emit(mut hf, after_wait, IrI64, OpLoad(cnt_p, IrI64))
+  let z64_a = ir_emit(mut hf, after_wait, IrI64, OpConstInt(0u64))
+  let still_emp = ir_emit(mut hf, after_wait, IrI8, OpICmp(CmpEq, a_cnt, z64_a, IrI64))
+  ir_set_term(mut hf, after_wait, TermCondBr(still_emp, chk_cls_bb, vec.new(), some_bb, vec.new()))
+
+  let a_cls = ir_emit(mut hf, chk_cls_bb, IrI8, OpLoad(cls_p, IrI8))
+  let z8_a = ir_emit(mut hf, chk_cls_bb, IrI8, OpConstInt(0u64))
+  let is_cls = ir_emit(mut hf, chk_cls_bb, IrI8, OpICmp(CmpNe, a_cls, z8_a, IrI8))
+  ir_set_term(mut hf, chk_cls_bb, TermCondBr(is_cls, none_bb, vec.new(), some_bb, vec.new()))
+
+  emit_call_1_void(mut hf, none_bb, "el_rt_mutex_unlock", mu, IrPtr)
+  emit_option_none_at(mut hf, none_bb, out_p)
+  ir_set_term(mut hf, none_bb, TermBr(done_bb, vec.new()))
+
+  let mut sbb = some_bb
+  let buf_p = ir_emit(mut hf, sbb, IrPtr, OpPtrAddImm(inner_p, 24))
+  let buf = ir_emit(mut hf, sbb, IrPtr, OpLoad(buf_p, IrPtr))
+  let head_p = ir_emit(mut hf, sbb, IrPtr, OpPtrAddImm(inner_p, 40))
+  let head = ir_emit(mut hf, sbb, IrI64, OpLoad(head_p, IrI64))
+  let cap_p = ir_emit(mut hf, sbb, IrPtr, OpPtrAddImm(inner_p, 32))
+  let cap = ir_emit(mut hf, sbb, IrI64, OpLoad(cap_p, IrI64))
+  let esz = size_of(&prog.env, inner)
+  let stride = ir_emit(mut hf, sbb, IrI64, OpConstInt(u64(esz)))
+  let soff = ir_emit(mut hf, sbb, IrI64, OpMul(head, stride, False, False))
+  let src_ep = ir_emit(mut hf, sbb, IrPtr, OpPtrAdd(buf, soff))
+  emit_option_some_from_ptr(mut ctx, prog, mut hf, mut sbb, out_p, &opt_lay, src_ep, inner, False)
+
+  let one64 = ir_emit(mut hf, sbb, IrI64, OpConstInt(1u64))
+  let head_p1 = ir_emit(mut hf, sbb, IrI64, OpAdd(head, one64, False, False))
+  let next_head = ir_emit(mut hf, sbb, IrI64, OpRem(head_p1, cap, False, False))
+  ir_emit_void(mut hf, sbb, OpStore(head_p, next_head, IrI64))
+  let next_cnt = ir_emit(mut hf, sbb, IrI64, OpSub(a_cnt, one64, False, False))
+  ir_emit_void(mut hf, sbb, OpStore(cnt_p, next_cnt, IrI64))
+  emit_call_1_void(mut hf, sbb, "el_rt_cond_signal", nf, IrPtr)
+  emit_call_1_void(mut hf, sbb, "el_rt_mutex_unlock", mu, IrPtr)
+  ir_set_term(mut hf, sbb, TermBr(done_bb, vec.new()))
+
+  let ret_p = ir_emit(mut hf, done_bb, IrPtr, OpSlotAddr(out_sl))
+  ir_set_term(mut hf, done_bb, TermRet(Some(ret_p)))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_chan_close_helper(ctx: mut LowerCtx) -> String {
+  let fname = str.to_string("el_ir_chan_close")
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let mut hf = ir_fn_new(&fname, False, IrVoid)
+  let c_ptr = ir_add_scalar_param(mut hf, "c", IrPtr)
+  let bb = ir_add_block(mut hf, "entry")
+
+  let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(c_ptr, IrPtr))
+  let mu = ir_emit(mut hf, bb, IrPtr, OpLoad(inner_p, IrPtr))
+  let ne_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 8))
+  let ne = ir_emit(mut hf, bb, IrPtr, OpLoad(ne_p, IrPtr))
+  let nf_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 16))
+  let nf = ir_emit(mut hf, bb, IrPtr, OpLoad(nf_p, IrPtr))
+  let cnt_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 56))
+  let cls_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 72))
+  let cls_p = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(inner_p, 72))
+
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_lock", mu, IrPtr)
+  let one8 = ir_emit(mut hf, bb, IrI8, OpConstInt(1u64))
+  ir_emit_void(mut hf, bb, OpStore(cls_p, one8, IrI8))
+  emit_call_1_void(mut hf, bb, "el_rt_cond_broadcast", ne, IrPtr)
+  emit_call_1_void(mut hf, bb, "el_rt_cond_broadcast", nf, IrPtr)
+  emit_call_1_void(mut hf, bb, "el_rt_mutex_unlock", mu, IrPtr)
+  ir_set_term(mut hf, bb, TermRet(None))
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
+
+fn ensure_thread_join_helper(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  inner: &types.Type,
+) -> String {
+  let m = mono.mangle_type(inner)
+  let fname = "el_ir_thread_join__{m}"
+  if map.has(&ctx.generated_helpers, &fname) {
+    return fname
+  }
+  map.set(mut ctx.generated_helpers, clone(&fname), Nil)
+
+  let ir_ret = ir_type_of(&prog.env, inner)
+  let mut hf = ir_fn_new(&fname, False, clone(&ir_ret))
+  let st_ptr = ir_add_scalar_param(mut hf, "st", IrPtr)
+  let mut bb = ir_add_block(mut hf, "entry")
+
+  let null_p = ir_emit(mut hf, bb, IrPtr, OpConstNull)
+  let is_null = ir_emit(mut hf, bb, IrI8, OpICmp(CmpEq, st_ptr, null_p, IrPtr))
+  emit_cond_panic(mut ctx, mut hf, mut bb, is_null, "thread already joined")
+
+  let th = ir_emit(mut hf, bb, IrPtr, OpLoad(st_ptr, IrPtr))
+  emit_call_1_void(mut hf, bb, "el_rt_thread_join_free", th, IrPtr)
+
+  let roff = thread_result_offset(&prog.env, inner)
+  let esz = size_of(&prog.env, inner)
+  let rp = ir_emit(mut hf, bb, IrPtr, OpPtrAddImm(st_ptr, roff))
+
+  if ir_type_is_agg(&ir_ret) {
+    let out_sl = alloc_slot_for_ty(&prog.env, mut hf, "tj_out", inner)
+    let out_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(out_sl))
+    ir_emit_void(mut hf, bb, OpMemcpy(out_p, rp, esz))
+    emit_free_ptr(mut hf, bb, st_ptr)
+    ir_set_term(mut hf, bb, TermRet(Some(out_p)))
+  } else {
+    let res_v = ir_emit(mut hf, bb, clone(&ir_ret), OpLoad(rp, ir_ret))
+    emit_free_ptr(mut hf, bb, st_ptr)
+    ir_set_term(mut hf, bb, TermRet(Some(res_v)))
+  }
+
+  vec.push(mut ctx.module.functions, hf)
+  fname
+}
