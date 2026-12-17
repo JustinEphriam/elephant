@@ -1,0 +1,213 @@
+fn make_mem2reg_loop_fn() -> IrFn {
+  let mut f = ir_fn_new("m2r_sum", True, IrI64)
+  let n = ir_add_scalar_param(mut f, "n", IrI64)
+  let entry = ir_add_block(mut f, "entry")
+  let hdr = ir_add_block(mut f, "hdr")
+  let body = ir_add_block(mut f, "body")
+  let exit_bb = ir_add_block(mut f, "exit")
+
+  let i_sl = ir_add_slot(mut f, "i", 8, 8)
+  let acc_sl = ir_add_slot(mut f, "acc", 8, 8)
+  let i_p = ir_emit(mut f, entry, IrPtr, OpSlotAddr(i_sl))
+  let acc_p = ir_emit(mut f, entry, IrPtr, OpSlotAddr(acc_sl))
+  let z = ir_emit(mut f, entry, IrI64, OpConstInt(0u64))
+  ir_emit_void(mut f, entry, OpStore(i_p, z, IrI64))
+  ir_emit_void(mut f, entry, OpStore(acc_p, z, IrI64))
+  ir_set_term(mut f, entry, TermBr(hdr, vec.new()))
+
+  let cur_i = ir_emit(mut f, hdr, IrI64, OpLoad(i_p, IrI64))
+  let cond = ir_emit(mut f, hdr, IrI8, OpICmp(CmpSlt, cur_i, n, IrI64))
+  ir_set_term(mut f, hdr, TermCondBr(cond, body, vec.new(), exit_bb, vec.new()))
+
+  let bi = ir_emit(mut f, body, IrI64, OpLoad(i_p, IrI64))
+  let bacc = ir_emit(mut f, body, IrI64, OpLoad(acc_p, IrI64))
+  let nacc = ir_emit(mut f, body, IrI64, OpAdd(bacc, bi, True, False))
+  let one = ir_emit(mut f, body, IrI64, OpConstInt(1u64))
+  let ni = ir_emit(mut f, body, IrI64, OpAdd(bi, one, True, False))
+  ir_emit_void(mut f, body, OpStore(acc_p, nacc, IrI64))
+  ir_emit_void(mut f, body, OpStore(i_p, ni, IrI64))
+  ir_set_term(mut f, body, TermBr(hdr, vec.new()))
+
+  let res = ir_emit(mut f, exit_bb, IrI64, OpLoad(acc_p, IrI64))
+  ir_set_term(mut f, exit_bb, TermRet(Some(res)))
+  f
+}
+
+test "ir opt mem2reg promotes loop scalar slots" {
+  let mut m = ir_module_new("m2r_sum")
+  let f = make_mem2reg_loop_fn()
+  vec.push(mut m.functions, f)
+  assert(mem2reg_fn(mut m.functions[0]))
+  let _ = dce_fn(mut m.functions[0])
+  compact_fn(mut m.functions[0])
+  assert(vec.is_empty(&m.functions[0].slots))
+  assert(vec.len(&m.functions[0].blocks[1].params) == 2)
+  assert(result.is_ok(&verify_module(&m)))
+}
+
+test "ir opt sccp folds constants and preserves checked overflow panics" {
+  let mut m = ir_module_new("sccp_fn")
+  let mut f = ir_fn_new("sccp_fn", True, IrI64)
+  let x = ir_add_scalar_param(mut f, "x", IrI64)
+  let b0 = ir_add_block(mut f, "entry")
+  let b_then = ir_add_block(mut f, "then")
+  let b_else = ir_add_block(mut f, "else")
+  let b_exit = ir_add_block(mut f, "exit")
+  let res_v = ir_add_block_param(mut f, b_exit, IrI64)
+
+  let c2 = ir_emit(mut f, b0, IrI64, OpConstInt(2u64))
+  let c3 = ir_emit(mut f, b0, IrI64, OpConstInt(3u64))
+  let c5 = ir_emit(mut f, b0, IrI64, OpAdd(c2, c3, True, True))
+  let c5b = ir_emit(mut f, b0, IrI64, OpConstInt(5u64))
+  let cmp = ir_emit(mut f, b0, IrI8, OpICmp(CmpEq, c5, c5b, IrI64))
+  ir_set_term(mut f, b0, TermCondBr(cmp, b_then, vec.new(), b_else, vec.new()))
+
+  let z = ir_emit(mut f, b_then, IrI64, OpConstInt(0u64))
+  let x_plus_0 = ir_emit(mut f, b_then, IrI64, OpAdd(x, z, True, True))
+  let mut ta: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut ta, x_plus_0)
+  ir_set_term(mut f, b_then, TermBr(b_exit, ta))
+
+  let dead_v = ir_emit(mut f, b_else, IrI64, OpConstInt(999u64))
+  let mut ea: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut ea, dead_v)
+  ir_set_term(mut f, b_else, TermBr(b_exit, ea))
+
+  ir_set_term(mut f, b_exit, TermRet(Some(res_v)))
+  vec.push(mut m.functions, f)
+
+  let _ = sccp_simplify_fn(mut m.functions[0])
+  let _ = dce_fn(mut m.functions[0])
+  let _ = cfg_cleanup_fn(mut m.functions[0])
+  compact_fn(mut m.functions[0])
+  assert_eq(vec.len(&m.functions[0].blocks), 1)
+  assert(result.is_ok(&verify_module(&m)))
+
+  let mut m2 = ir_module_new("ovf_fn")
+  let mut f2 = ir_fn_new("ovf_fn", True, IrI8)
+  let eb = ir_add_block(mut f2, "entry")
+  let c127 = ir_emit(mut f2, eb, IrI8, OpConstInt(127u64))
+  let c1 = ir_emit(mut f2, eb, IrI8, OpConstInt(1u64))
+  let ovf = ir_emit(mut f2, eb, IrI8, OpAdd(c127, c1, True, True))
+  ir_set_term(mut f2, eb, TermRet(Some(ovf)))
+  vec.push(mut m2.functions, f2)
+  let _ = sccp_simplify_fn(mut m2.functions[0])
+  let still_add = case &m2.functions[0].blocks[0].insts[2].op {
+    OpAdd(_, _, _, True) -> True
+    _ -> False
+  }
+  assert(still_add, "checked overflowing constant add must not fold")
+  assert(result.is_ok(&verify_module(&m2)))
+}
+
+test "ir opt gvn cse and local load forwarding respect barriers" {
+  let mut m = ir_module_new("gvn_fn")
+  let mut f = ir_fn_new("gvn_fn", True, IrI64)
+  let p = ir_add_scalar_param(mut f, "p", IrPtr)
+  let a = ir_add_scalar_param(mut f, "a", IrI64)
+  let b = ir_add_scalar_param(mut f, "b", IrI64)
+  let eb = ir_add_block(mut f, "entry")
+
+  let s1 = ir_emit(mut f, eb, IrI64, OpAdd(a, b, True, False))
+  let s2 = ir_emit(mut f, eb, IrI64, OpAdd(b, a, True, False))
+  let l1 = ir_emit(mut f, eb, IrI64, OpLoad(p, IrI64))
+  let l2 = ir_emit(mut f, eb, IrI64, OpLoad(p, IrI64))
+  ir_emit_void(mut f, eb, OpStore(p, s1, IrI64))
+  let l3 = ir_emit(mut f, eb, IrI64, OpLoad(p, IrI64))
+  ir_emit_void(mut f, eb, OpCall(str.to_string("ext_touch"), vec.new(), vec.new(), IrVoid, None))
+  let l4 = ir_emit(mut f, eb, IrI64, OpLoad(p, IrI64))
+
+  let d1 = ir_emit(mut f, eb, IrI64, OpSub(s2, l1, True, False))
+  let d2 = ir_emit(mut f, eb, IrI64, OpAdd(d1, l2, True, False))
+  let d3 = ir_emit(mut f, eb, IrI64, OpAdd(d2, l3, True, False))
+  let d4 = ir_emit(mut f, eb, IrI64, OpAdd(d3, l4, True, False))
+  ir_set_term(mut f, eb, TermRet(Some(d4)))
+  vec.push(mut m.functions, f)
+
+  assert(gvn_cse_fn(mut m.functions[0]))
+  let mut load_cnt = 0
+  for inst in &m.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpLoad(_, _) -> load_cnt += 1
+      _ -> {}
+    }
+  }
+  assert_eq(load_cnt, 2)
+  assert(result.is_ok(&verify_module(&m)))
+}
+
+test "ir opt licm hoists loop invariants and inliner folds calls" {
+  let mut m = ir_module_new("caller")
+
+  let mut callee = ir_fn_new("helper_double", False, IrI64)
+  let cx = ir_add_scalar_param(mut callee, "x", IrI64)
+  let cb = ir_add_block(mut callee, "entry")
+  let c2 = ir_emit(mut callee, cb, IrI64, OpConstInt(2u64))
+  let cd = ir_emit(mut callee, cb, IrI64, OpMul(cx, c2, True, False))
+  ir_set_term(mut callee, cb, TermRet(Some(cd)))
+  vec.push(mut m.functions, callee)
+
+  let mut caller = ir_fn_new("caller", True, IrI64)
+  let n = ir_add_scalar_param(mut caller, "n", IrI64)
+  let k = ir_add_scalar_param(mut caller, "k", IrI64)
+  let entry = ir_add_block(mut caller, "entry")
+  let hdr = ir_add_block(mut caller, "hdr")
+  let body = ir_add_block(mut caller, "body")
+  let exit_bb = ir_add_block(mut caller, "exit")
+
+  let z = ir_emit(mut caller, entry, IrI64, OpConstInt(0u64))
+  let mut h_init: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut h_init, z)
+  vec.push(mut h_init, z)
+  ir_set_term(mut caller, entry, TermBr(hdr, h_init))
+
+  let iv = ir_add_block_param(mut caller, hdr, IrI64)
+  let accv = ir_add_block_param(mut caller, hdr, IrI64)
+  let cond = ir_emit(mut caller, hdr, IrI8, OpICmp(CmpSlt, iv, n, IrI64))
+  ir_set_term(mut caller, hdr, TermCondBr(cond, body, vec.new(), exit_bb, vec.new()))
+
+  let c7 = ir_emit(mut caller, body, IrI64, OpConstInt(7u64))
+  let inv = ir_emit(mut caller, body, IrI64, OpAdd(k, c7, True, False))
+  let mut call_a: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut call_a, inv)
+  let mut call_t: Vec(IrType) = vec.with_capacity(1)
+  vec.push(mut call_t, IrI64)
+  let doubled = ir_emit(
+    mut caller,
+    body,
+    IrI64,
+    OpCall(str.to_string("helper_double"), call_a, call_t, IrI64, None),
+  )
+  let nacc = ir_emit(mut caller, body, IrI64, OpAdd(accv, doubled, True, False))
+  let one = ir_emit(mut caller, body, IrI64, OpConstInt(1u64))
+  let ni = ir_emit(mut caller, body, IrI64, OpAdd(iv, one, True, False))
+  let mut h_next: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut h_next, ni)
+  vec.push(mut h_next, nacc)
+  ir_set_term(mut caller, body, TermBr(hdr, h_next))
+
+  ir_set_term(mut caller, exit_bb, TermRet(Some(accv)))
+  vec.push(mut m.functions, caller)
+
+  optimize_module(mut m, 2)
+  let opt_caller = &m.functions[1]
+  let mut rem_calls = 0
+  for blk in &opt_caller.blocks {
+    for inst in &blk.insts {
+      case &inst.op {
+        OpCall(_, _, _, _, _) -> rem_calls += 1
+        _ -> {}
+      }
+    }
+  }
+  assert_eq(rem_calls, 0)
+  let mut preheader_has_mul_or_shl = False
+  for inst in &opt_caller.blocks[0].insts {
+    case &inst.op {
+      OpMul(_, _, _, _) | OpShl(_, _, _) -> preheader_has_mul_or_shl = True
+      _ -> {}
+    }
+  }
+  assert(preheader_has_mul_or_shl, "expected invariant helper_double(k+7) hoisted to preheader")
+  assert(result.is_ok(&verify_module(&m)))
+}

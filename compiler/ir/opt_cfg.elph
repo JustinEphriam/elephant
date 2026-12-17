@@ -1,0 +1,951 @@
+pub type CfgInfo {
+  CfgInfo(
+    n_blocks: Int,
+    preds: Vec(Vec(Int)),
+    succs: Vec(Vec(Int)),
+    rpo: Vec(Int),
+    rpo_pos: Vec(Int),
+    idom: Vec(Int),
+    dom_children: Vec(Vec(Int)),
+  )
+}
+
+pub fn opt_make_ident_repl(n: Int) -> Vec(Int) {
+  let mut r: Vec(Int) = vec.with_capacity(n)
+  for i in 0..<n {
+    vec.push(mut r, i)
+  }
+  r
+}
+
+pub fn opt_resolve_val(repl: &Vec(Int), vid: Int) -> Int {
+  let n = vec.len(repl)
+  let mut cur = vid
+  let mut steps = 0
+  while cur >= 0 && cur < n && steps < n {
+    let nxt = repl[cur]
+    if nxt == cur || nxt < 0 || nxt >= n {
+      return cur
+    }
+    cur = nxt
+    steps += 1
+  }
+  cur
+}
+
+fn remap_val(v: ValueId, vmap: &Vec(Int), multi_hop: Bool) -> ValueId {
+  if multi_hop {
+    ValueId(opt_resolve_val(vmap, v.id))
+  } else {
+    let n = vec.len(vmap)
+    if v.id >= 0 && v.id < n && vmap[v.id] >= 0 {
+      ValueId(vmap[v.id])
+    } else {
+      v
+    }
+  }
+}
+
+fn remap_vals(vals: mut Vec(ValueId), vmap: &Vec(Int), multi_hop: Bool) -> Nil {
+  let n = vec.len(&vals)
+  for i in 0..<n {
+    vals[i] = remap_val(vals[i], vmap, multi_hop)
+  }
+}
+
+pub fn opt_remap_op(op: mut IrOp, vmap: &Vec(Int), multi_hop: Bool) -> Nil {
+  case mut op {
+    OpConstInt(_)
+    | OpConstFloat(_)
+    | OpConstNull
+    | OpSlotAddr(_)
+    | OpGlobalAddr(_)
+    | OpFnAddr(_)
+    | OpPanic(_) -> {}
+    OpPtrAdd(base, off) -> {
+      base = remap_val(base, vmap, multi_hop)
+      off = remap_val(off, vmap, multi_hop)
+    }
+    OpPtrAddImm(base, _) | OpLoad(base, _) -> {
+      base = remap_val(base, vmap, multi_hop)
+    }
+    OpStore(ptr, val, _) -> {
+      ptr = remap_val(ptr, vmap, multi_hop)
+      val = remap_val(val, vmap, multi_hop)
+    }
+    OpMemcpy(dst, src, _) -> {
+      dst = remap_val(dst, vmap, multi_hop)
+      src = remap_val(src, vmap, multi_hop)
+    }
+    OpMemzero(dst, _) -> {
+      dst = remap_val(dst, vmap, multi_hop)
+    }
+    OpAdd(l, r, _, _)
+    | OpSub(l, r, _, _)
+    | OpMul(l, r, _, _)
+    | OpDiv(l, r, _, _)
+    | OpRem(l, r, _, _)
+    | OpBitAnd(l, r)
+    | OpBitOr(l, r)
+    | OpBitXor(l, r)
+    | OpShl(l, r, _)
+    | OpShr(l, r, _, _)
+    | OpFAdd(l, r)
+    | OpFSub(l, r)
+    | OpFMul(l, r)
+    | OpFDiv(l, r)
+    | OpICmp(_, l, r, _)
+    | OpFCmp(_, l, r, _) -> {
+      l = remap_val(l, vmap, multi_hop)
+      r = remap_val(r, vmap, multi_hop)
+    }
+    OpNeg(v, _)
+    | OpBitNot(v)
+    | OpFNeg(v)
+    | OpSext(v, _)
+    | OpZext(v, _)
+    | OpTrunc(v, _)
+    | OpIntToFloat(v, _, _)
+    | OpFloatToInt(v, _, _)
+    | OpFloatCast(v, _)
+    | OpPtrToInt(v)
+    | OpIntToPtr(v) -> {
+      v = remap_val(v, vmap, multi_hop)
+    }
+    OpCall(_, args, _, _, _) -> {
+      remap_vals(mut args, vmap, multi_hop)
+    }
+    OpCallIndirect(fn_ptr, args, _, _, _) -> {
+      fn_ptr = remap_val(fn_ptr, vmap, multi_hop)
+      remap_vals(mut args, vmap, multi_hop)
+    }
+  }
+}
+
+pub fn opt_remap_term(term: mut IrTerm, vmap: &Vec(Int), multi_hop: Bool) -> Nil {
+  case mut term {
+    TermBr(_, args) -> {
+      remap_vals(mut args, vmap, multi_hop)
+    }
+    TermCondBr(cond, _, ta, _, ea) -> {
+      cond = remap_val(cond, vmap, multi_hop)
+      remap_vals(mut ta, vmap, multi_hop)
+      remap_vals(mut ea, vmap, multi_hop)
+    }
+    TermSwitch(val, _, _, _) -> {
+      val = remap_val(val, vmap, multi_hop)
+    }
+    TermRet(val_opt) -> {
+      case mut val_opt {
+        Some(v) -> v = remap_val(v, vmap, multi_hop)
+        None -> {}
+      }
+    }
+    TermUnreachable -> {}
+  }
+}
+
+pub fn opt_apply_repl(f: mut IrFn, repl: &Vec(Int)) -> Nil {
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      opt_remap_op(mut f.blocks[bi].insts[ii].op, repl, True)
+    }
+    opt_remap_term(mut f.blocks[bi].term, repl, True)
+  }
+}
+
+pub fn opt_collect_op_uses(op: &IrOp, out: mut Vec(Int)) -> Nil {
+  case op {
+    OpConstInt(_)
+    | OpConstFloat(_)
+    | OpConstNull
+    | OpSlotAddr(_)
+    | OpGlobalAddr(_)
+    | OpFnAddr(_)
+    | OpPanic(_) -> {}
+    OpPtrAdd(base, off) -> {
+      vec.push(mut out, base.id)
+      vec.push(mut out, off.id)
+    }
+    OpPtrAddImm(base, _) | OpLoad(base, _) | OpMemzero(base, _) -> {
+      vec.push(mut out, base.id)
+    }
+    OpStore(ptr, val, _) -> {
+      vec.push(mut out, ptr.id)
+      vec.push(mut out, val.id)
+    }
+    OpMemcpy(dst, src, _) -> {
+      vec.push(mut out, dst.id)
+      vec.push(mut out, src.id)
+    }
+    OpAdd(l, r, _, _)
+    | OpSub(l, r, _, _)
+    | OpMul(l, r, _, _)
+    | OpDiv(l, r, _, _)
+    | OpRem(l, r, _, _)
+    | OpBitAnd(l, r)
+    | OpBitOr(l, r)
+    | OpBitXor(l, r)
+    | OpShl(l, r, _)
+    | OpShr(l, r, _, _)
+    | OpFAdd(l, r)
+    | OpFSub(l, r)
+    | OpFMul(l, r)
+    | OpFDiv(l, r)
+    | OpICmp(_, l, r, _)
+    | OpFCmp(_, l, r, _) -> {
+      vec.push(mut out, l.id)
+      vec.push(mut out, r.id)
+    }
+    OpNeg(v, _)
+    | OpBitNot(v)
+    | OpFNeg(v)
+    | OpSext(v, _)
+    | OpZext(v, _)
+    | OpTrunc(v, _)
+    | OpIntToFloat(v, _, _)
+    | OpFloatToInt(v, _, _)
+    | OpFloatCast(v, _)
+    | OpPtrToInt(v)
+    | OpIntToPtr(v) -> {
+      vec.push(mut out, v.id)
+    }
+    OpCall(_, args, _, _, _) -> {
+      for a in args {
+        vec.push(mut out, a.id)
+      }
+    }
+    OpCallIndirect(fn_ptr, args, _, _, _) -> {
+      vec.push(mut out, fn_ptr.id)
+      for a in args {
+        vec.push(mut out, a.id)
+      }
+    }
+  }
+}
+
+pub fn opt_collect_term_uses(term: &IrTerm, out: mut Vec(Int)) -> Nil {
+  case term {
+    TermBr(_, args) -> {
+      for a in args {
+        vec.push(mut out, a.id)
+      }
+    }
+    TermCondBr(cond, _, ta, _, ea) -> {
+      vec.push(mut out, cond.id)
+      for a in ta {
+        vec.push(mut out, a.id)
+      }
+      for a in ea {
+        vec.push(mut out, a.id)
+      }
+    }
+    TermSwitch(val, _, _, _) -> {
+      vec.push(mut out, val.id)
+    }
+    TermRet(val_opt) -> {
+      case val_opt {
+        Some(v) -> vec.push(mut out, v.id)
+        None -> {}
+      }
+    }
+    TermUnreachable -> {}
+  }
+}
+
+pub fn opt_op_has_side_effects(op: &IrOp) -> Bool {
+  case op {
+    OpStore(_, _, _)
+    | OpMemcpy(_, _, _)
+    | OpMemzero(_, _)
+    | OpCall(_, _, _, _, _)
+    | OpCallIndirect(_, _, _, _, _)
+    | OpPanic(_)
+    | OpDiv(_, _, _, _)
+    | OpRem(_, _, _, _) -> True
+    OpAdd(_, _, _, chk)
+    | OpSub(_, _, _, chk)
+    | OpMul(_, _, _, chk)
+    | OpNeg(_, chk)
+    | OpShl(_, _, chk)
+    | OpShr(_, _, _, chk) -> chk
+    _ -> False
+  }
+}
+
+pub fn opt_op_is_hoistable(op: &IrOp) -> Bool {
+  case op {
+    OpLoad(_, _)
+    | OpStore(_, _, _)
+    | OpMemcpy(_, _, _)
+    | OpMemzero(_, _)
+    | OpCall(_, _, _, _, _)
+    | OpCallIndirect(_, _, _, _, _)
+    | OpPanic(_)
+    | OpDiv(_, _, _, _)
+    | OpRem(_, _, _, _) -> False
+    OpAdd(_, _, _, chk)
+    | OpSub(_, _, _, chk)
+    | OpMul(_, _, _, chk)
+    | OpNeg(_, chk)
+    | OpShl(_, _, chk)
+    | OpShr(_, _, _, chk) -> !chk
+    _ -> True
+  }
+}
+
+fn push_unique_int(v: mut Vec(Int), x: Int) -> Nil {
+  for e in &v {
+    if e == x {
+      return Nil
+    }
+  }
+  vec.push(mut v, x)
+}
+
+fn collect_term_succs(term: &IrTerm, out: mut Vec(Int)) -> Nil {
+  case term {
+    TermBr(t, _) -> push_unique_int(mut out, t.id)
+    TermCondBr(_, tb, _, eb, _) -> {
+      push_unique_int(mut out, tb.id)
+      push_unique_int(mut out, eb.id)
+    }
+    TermSwitch(_, _, cases, def_bb) -> {
+      for c in cases {
+        push_unique_int(mut out, c.target.id)
+      }
+      push_unique_int(mut out, def_bb.id)
+    }
+    TermRet(_) | TermUnreachable -> {}
+  }
+}
+
+fn intersect_doms(idom: &Vec(Int), rpo_pos: &Vec(Int), b1_in: Int, b2_in: Int) -> Int {
+  let mut f1 = b1_in
+  let mut f2 = b2_in
+  while f1 != f2 {
+    while rpo_pos[f1] > rpo_pos[f2] {
+      f1 = idom[f1]
+    }
+    while rpo_pos[f2] > rpo_pos[f1] {
+      f2 = idom[f2]
+    }
+  }
+  f1
+}
+
+pub fn build_cfg_info(f: &IrFn) -> CfgInfo {
+  let n = vec.len(&f.blocks)
+  let mut succs: Vec(Vec(Int)) = vec.with_capacity(n)
+  let mut preds: Vec(Vec(Int)) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut succs, vec.new())
+    vec.push(mut preds, vec.new())
+  }
+  for b in 0..<n {
+    collect_term_succs(&f.blocks[b].term, mut succs[b])
+    for s in &succs[b] {
+      if s >= 0 && s < n {
+        push_unique_int(mut preds[s], b)
+      }
+    }
+  }
+
+  let mut visited: Vec(Bool) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut visited, False)
+  }
+  let mut post: Vec(Int) = vec.with_capacity(n)
+  if n > 0 {
+    let mut stack_b: Vec(Int) = vec.with_capacity(n)
+    let mut stack_i: Vec(Int) = vec.with_capacity(n)
+    visited[0] = True
+    vec.push(mut stack_b, 0)
+    vec.push(mut stack_i, 0)
+    while !vec.is_empty(&stack_b) {
+      let top_idx = vec.len(&stack_b) - 1
+      let b = stack_b[top_idx]
+      let si = stack_i[top_idx]
+      if si < vec.len(&succs[b]) {
+        stack_i[top_idx] = si + 1
+        let s = succs[b][si]
+        if s >= 0 && s < n && !visited[s] {
+          visited[s] = True
+          vec.push(mut stack_b, s)
+          vec.push(mut stack_i, 0)
+        }
+      } else {
+        let _ = vec.pop(mut stack_b)
+        let _ = vec.pop(mut stack_i)
+        vec.push(mut post, b)
+      }
+    }
+  }
+
+  let nr = vec.len(&post)
+  let mut rpo: Vec(Int) = vec.with_capacity(nr)
+  let mut rpo_pos: Vec(Int) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut rpo_pos, -1)
+  }
+  let mut k = nr
+  while k > 0 {
+    k -= 1
+    let b = post[k]
+    rpo_pos[b] = vec.len(&rpo)
+    vec.push(mut rpo, b)
+  }
+
+  let mut idom: Vec(Int) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut idom, -1)
+  }
+  if n > 0 {
+    idom[0] = 0
+  }
+
+  let mut changed = True
+  while changed {
+    changed = False
+    for ri in 1..<nr {
+      let b = rpo[ri]
+      let mut new_idom = -1
+      for p in &preds[b] {
+        if idom[p] != -1 {
+          if new_idom == -1 {
+            new_idom = p
+          } else {
+            new_idom = intersect_doms(&idom, &rpo_pos, p, new_idom)
+          }
+        }
+      }
+      if new_idom != -1 && idom[b] != new_idom {
+        idom[b] = new_idom
+        changed = True
+      }
+    }
+  }
+
+  let mut dom_children: Vec(Vec(Int)) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut dom_children, vec.new())
+  }
+  for b in 1..<n {
+    let d = idom[b]
+    if d >= 0 && d < n {
+      vec.push(mut dom_children[d], b)
+    }
+  }
+
+  CfgInfo(n, preds, succs, rpo, rpo_pos, idom, dom_children)
+}
+
+pub fn cfg_dominates(cfg: &CfgInfo, a: Int, b: Int) -> Bool {
+  if a < 0 || b < 0 || a >= cfg.n_blocks || b >= cfg.n_blocks {
+    return False
+  }
+  if cfg.rpo_pos[a] < 0 || cfg.rpo_pos[b] < 0 {
+    return False
+  }
+  let mut cur = b
+  while cur > 0 {
+    if cur == a {
+      return True
+    }
+    let next = cfg.idom[cur]
+    if next < 0 || next == cur {
+      return False
+    }
+    cur = next
+  }
+  cur == a
+}
+
+pub fn cfg_dom_frontiers(cfg: &CfgInfo) -> Vec(Vec(Int)) {
+  let n = cfg.n_blocks
+  let mut df: Vec(Vec(Int)) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut df, vec.new())
+  }
+  for b in &cfg.rpo {
+    if vec.len(&cfg.preds[b]) >= 2 {
+      for p in &cfg.preds[b] {
+        if cfg.idom[p] >= 0 {
+          let mut runner = p
+          while runner >= 0 && runner != cfg.idom[b] {
+            push_unique_int(mut df[runner], b)
+            let nxt = cfg.idom[runner]
+            if nxt == runner {
+              break
+            }
+            runner = nxt
+          }
+        }
+      }
+    }
+  }
+  df
+}
+
+fn vals_equal(a: &Vec(ValueId), b: &Vec(ValueId)) -> Bool {
+  let n = vec.len(a)
+  if n != vec.len(b) {
+    return False
+  }
+  for i in 0..<n {
+    if a[i].id != b[i].id {
+      return False
+    }
+  }
+  True
+}
+
+fn resolve_jump_target(f: &IrFn, start: Int) -> Int {
+  let n = vec.len(&f.blocks)
+  let mut cur = start
+  let mut steps = 0
+  while cur > 0 && cur < n && steps < n {
+    let blk = &f.blocks[cur]
+    if !vec.is_empty(&blk.params) || !vec.is_empty(&blk.insts) {
+      return cur
+    }
+    case &blk.term {
+      TermBr(t, args) -> {
+        if !vec.is_empty(args) || t.id == cur {
+          return cur
+        }
+        cur = t.id
+        steps += 1
+      }
+      _ -> return cur
+    }
+  }
+  cur
+}
+
+fn remap_term_blocks(term: mut IrTerm, bmap: &Vec(Int)) -> Nil {
+  case mut term {
+    TermBr(t, _) -> t = BlockId(bmap[t.id])
+    TermCondBr(_, tb, _, eb, _) -> {
+      tb = BlockId(bmap[tb.id])
+      eb = BlockId(bmap[eb.id])
+    }
+    TermSwitch(_, _, cases, def_bb) -> {
+      let nc = vec.len(&cases)
+      for i in 0..<nc {
+        cases[i].target = BlockId(bmap[cases[i].target.id])
+      }
+      def_bb = BlockId(bmap[def_bb.id])
+    }
+    TermRet(_) | TermUnreachable -> {}
+  }
+}
+
+fn remove_unreachable_blocks(f: mut IrFn) -> Bool {
+  let n = vec.len(&f.blocks)
+  if n == 0 {
+    return False
+  }
+  let mut vis: Vec(Bool) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut vis, False)
+  }
+  let mut q: Vec(Int) = vec.with_capacity(n)
+  vis[0] = True
+  vec.push(mut q, 0)
+  let mut qi = 0
+  while qi < vec.len(&q) {
+    let b = q[qi]
+    qi += 1
+    let mut succs: Vec(Int) = vec.new()
+    collect_term_succs(&f.blocks[b].term, mut succs)
+    for s in succs {
+      if s >= 0 && s < n && !vis[s] {
+        vis[s] = True
+        vec.push(mut q, s)
+      }
+    }
+  }
+  if vec.len(&q) == n {
+    return False
+  }
+
+  let mut bmap: Vec(Int) = vec.with_capacity(n)
+  let mut next_id = 0
+  for i in 0..<n {
+    if vis[i] {
+      vec.push(mut bmap, next_id)
+      next_id += 1
+    } else {
+      vec.push(mut bmap, -1)
+    }
+  }
+  let old_blocks = mem.replace(mut f.blocks, vec.with_capacity(next_id))
+  let mut idx = 0
+  for blk in old_blocks {
+    if vis[idx] {
+      let mut nb = blk
+      nb.id = BlockId(bmap[idx])
+      remap_term_blocks(mut nb.term, &bmap)
+      vec.push(mut f.blocks, nb)
+    }
+    idx += 1
+  }
+  True
+}
+
+fn count_raw_in_edges(f: &IrFn) -> Vec(Int) {
+  let n = vec.len(&f.blocks)
+  let mut cnt: Vec(Int) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut cnt, 0)
+  }
+  for b in &f.blocks {
+    case &b.term {
+      TermBr(t, _) -> cnt[t.id] = cnt[t.id] + 1
+      TermCondBr(_, tb, _, eb, _) -> {
+        cnt[tb.id] = cnt[tb.id] + 1
+        cnt[eb.id] = cnt[eb.id] + 1
+      }
+      TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          cnt[c.target.id] = cnt[c.target.id] + 1
+        }
+        cnt[def_bb.id] = cnt[def_bb.id] + 1
+      }
+      TermRet(_) | TermUnreachable -> {}
+    }
+  }
+  cnt
+}
+
+type MergeTarget {
+  MergeTarget(bid: Int, args: Vec(ValueId))
+}
+
+pub fn cfg_cleanup_fn(f: mut IrFn) -> Bool {
+  let mut any_changed = False
+  let mut iter = 0
+  while iter < 16 {
+    iter += 1
+    let mut pass_changed = False
+    let n = vec.len(&f.blocks)
+
+    for b in 0..<n {
+      let folded_opt = case &f.blocks[b].term {
+        TermCondBr(_, tb, ta, eb, ea) -> {
+          if tb.id == eb.id && vals_equal(ta, ea) {
+            Some(TermBr(tb, clone(ta)))
+          } else {
+            None
+          }
+        }
+        TermSwitch(_, _, cases, def_bb) -> {
+          let mut all_same = True
+          for c in cases {
+            if c.target.id != def_bb.id {
+              all_same = False
+              break
+            }
+          }
+          if all_same {
+            Some(TermBr(def_bb, vec.new()))
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+      case folded_opt {
+        Some(nt) -> {
+          f.blocks[b].term = nt
+          pass_changed = True
+        }
+        None -> {}
+      }
+    }
+
+    let mut jmap: Vec(Int) = vec.with_capacity(n)
+    for b in 0..<n {
+      vec.push(mut jmap, resolve_jump_target(f, b))
+    }
+
+    for b in 0..<n {
+      case mut f.blocks[b].term {
+        TermBr(t, args) -> {
+          if vec.is_empty(&args) {
+            let nt = jmap[t.id]
+            if nt != t.id {
+              t = BlockId(nt)
+              pass_changed = True
+            }
+          }
+        }
+        TermCondBr(_, tb, ta, eb, ea) -> {
+          if vec.is_empty(&ta) {
+            let ntb = jmap[tb.id]
+            if ntb != tb.id {
+              tb = BlockId(ntb)
+              pass_changed = True
+            }
+          }
+          if vec.is_empty(&ea) {
+            let neb = jmap[eb.id]
+            if neb != eb.id {
+              eb = BlockId(neb)
+              pass_changed = True
+            }
+          }
+        }
+        TermSwitch(_, _, cases, def_bb) -> {
+          let nc = vec.len(&cases)
+          for ci in 0..<nc {
+            let nt = jmap[cases[ci].target.id]
+            if nt != cases[ci].target.id {
+              cases[ci].target = BlockId(nt)
+              pass_changed = True
+            }
+          }
+          let nd = jmap[def_bb.id]
+          if nd != def_bb.id {
+            def_bb = BlockId(nd)
+            pass_changed = True
+          }
+        }
+        TermRet(_) | TermUnreachable -> {}
+      }
+    }
+
+    if remove_unreachable_blocks(mut f) {
+      pass_changed = True
+    }
+
+    let n2 = vec.len(&f.blocks)
+    let in_edges = count_raw_in_edges(f)
+    let mut deleted: Vec(Bool) = vec.with_capacity(n2)
+    for _ in 0..<n2 {
+      vec.push(mut deleted, False)
+    }
+    let mut repl = opt_make_ident_repl(f.next_val)
+    let mut merged = False
+    for a in 0..<n2 {
+      if deleted[a] {
+        continue
+      }
+      while True {
+        let merge_info = case &f.blocks[a].term {
+          TermBr(tb, args) -> {
+            let bid = tb.id
+            if bid != 0 && bid != a && !deleted[bid] && in_edges[bid] == 1 {
+              Some(MergeTarget(bid, clone(args)))
+            } else {
+              None
+            }
+          }
+          _ -> None
+        }
+        case merge_info {
+          Some(mt) -> {
+            let bid = mt.bid
+            let np = vec.len(&f.blocks[bid].params)
+            for k in 0..<np {
+              let pv = f.blocks[bid].params[k].val.id
+              let av = opt_resolve_val(&repl, mt.args[k].id)
+              if pv >= 0 && pv < vec.len(&repl) {
+                repl[pv] = av
+              }
+            }
+            let b_insts = mem.replace(mut f.blocks[bid].insts, vec.new())
+            for inst in b_insts {
+              vec.push(mut f.blocks[a].insts, inst)
+            }
+            let b_term = mem.replace(mut f.blocks[bid].term, TermUnreachable)
+            f.blocks[a].term = b_term
+            deleted[bid] = True
+            merged = True
+          }
+          None -> break
+        }
+      }
+    }
+    if merged {
+      opt_apply_repl(mut f, &repl)
+      let mut bmap: Vec(Int) = vec.with_capacity(n2)
+      let mut next_id = 0
+      for i in 0..<n2 {
+        if !deleted[i] {
+          vec.push(mut bmap, next_id)
+          next_id += 1
+        } else {
+          vec.push(mut bmap, -1)
+        }
+      }
+      let old_blocks = mem.replace(mut f.blocks, vec.with_capacity(next_id))
+      let mut idx = 0
+      for blk in old_blocks {
+        if !deleted[idx] {
+          let mut nb = blk
+          nb.id = BlockId(bmap[idx])
+          remap_term_blocks(mut nb.term, &bmap)
+          vec.push(mut f.blocks, nb)
+        }
+        idx += 1
+      }
+      pass_changed = True
+    }
+
+    if pass_changed {
+      any_changed = True
+    } else {
+      break
+    }
+  }
+  any_changed
+}
+
+fn remap_opt_slot(s: mut Option(SlotId), smap: &Vec(Int)) -> Nil {
+  case mut s {
+    Some(sid) -> sid = SlotId(smap[sid.id])
+    None -> {}
+  }
+}
+
+pub fn compact_fn(f: mut IrFn) -> Nil {
+  let n_slots = vec.len(&f.slots)
+  if n_slots > 0 {
+    let mut used: Vec(Bool) = vec.with_capacity(n_slots)
+    for _ in 0..<n_slots {
+      vec.push(mut used, False)
+    }
+    for p in &f.params {
+      case p.slot {
+        Some(s) -> used[s.id] = True
+        None -> {}
+      }
+    }
+    for b in &f.blocks {
+      for inst in &b.insts {
+        case &inst.op {
+          OpSlotAddr(s) -> used[s.id] = True
+          OpCall(_, _, _, _, rslot) | OpCallIndirect(_, _, _, _, rslot) -> {
+            case rslot {
+              Some(s) -> used[s.id] = True
+              None -> {}
+            }
+          }
+          _ -> {}
+        }
+      }
+    }
+    let mut smap: Vec(Int) = vec.with_capacity(n_slots)
+    let mut new_slots: Vec(IrSlot) = vec.with_capacity(n_slots)
+    let mut next_s = 0
+    for i in 0..<n_slots {
+      if used[i] {
+        vec.push(mut smap, next_s)
+        let mut sl = clone(&f.slots[i])
+        sl.id = SlotId(next_s)
+        vec.push(mut new_slots, sl)
+        next_s += 1
+      } else {
+        vec.push(mut smap, -1)
+      }
+    }
+    if next_s < n_slots {
+      f.slots = new_slots
+      let np = vec.len(&f.params)
+      for i in 0..<np {
+        remap_opt_slot(mut f.params[i].slot, &smap)
+      }
+      let nb = vec.len(&f.blocks)
+      for bi in 0..<nb {
+        let ni = vec.len(&f.blocks[bi].insts)
+        for ii in 0..<ni {
+          case mut f.blocks[bi].insts[ii].op {
+            OpSlotAddr(s) -> s = SlotId(smap[s.id])
+            OpCall(_, _, _, _, rslot) -> remap_opt_slot(mut rslot, &smap)
+            OpCallIndirect(_, _, _, _, rslot) -> remap_opt_slot(mut rslot, &smap)
+            _ -> {}
+          }
+        }
+      }
+    }
+  }
+
+  let old_nv = f.next_val
+  let mut vmap: Vec(Int) = vec.with_capacity(old_nv)
+  for _ in 0..<old_nv {
+    vec.push(mut vmap, -1)
+  }
+  let mut next_v = 0
+  for p in &f.params {
+    case p.val {
+      Some(v) -> {
+        vmap[v.id] = next_v
+        next_v += 1
+      }
+      None -> {}
+    }
+  }
+  for b in &f.blocks {
+    for bp in &b.params {
+      vmap[bp.val.id] = next_v
+      next_v += 1
+    }
+    for inst in &b.insts {
+      case inst.dst {
+        Some(v) -> {
+          vmap[v.id] = next_v
+          next_v += 1
+        }
+        None -> {}
+      }
+    }
+  }
+
+  if next_v == old_nv {
+    let mut identity = True
+    for i in 0..<old_nv {
+      if vmap[i] != i {
+        identity = False
+        break
+      }
+    }
+    if identity {
+      return Nil
+    }
+  }
+
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      opt_remap_op(mut f.blocks[bi].insts[ii].op, &vmap, False)
+    }
+    opt_remap_term(mut f.blocks[bi].term, &vmap, False)
+  }
+  let np = vec.len(&f.params)
+  for i in 0..<np {
+    case mut f.params[i].val {
+      Some(v) -> v = ValueId(vmap[v.id])
+      None -> {}
+    }
+  }
+  for bi in 0..<nb {
+    let nbp = vec.len(&f.blocks[bi].params)
+    for k in 0..<nbp {
+      let old_id = f.blocks[bi].params[k].val.id
+      f.blocks[bi].params[k].val = ValueId(vmap[old_id])
+    }
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      case mut f.blocks[bi].insts[ii].dst {
+        Some(v) -> v = ValueId(vmap[v.id])
+        None -> {}
+      }
+    }
+  }
+  f.next_val = next_v
+}

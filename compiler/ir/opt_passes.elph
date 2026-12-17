@@ -1,0 +1,774 @@
+fn ir_type_key(ty: &IrType) -> String {
+  case ty {
+    IrVoid -> str.to_string("v")
+    IrI8 -> str.to_string("i8")
+    IrI16 -> str.to_string("i16")
+    IrI32 -> str.to_string("i32")
+    IrI64 -> str.to_string("i64")
+    IrF32 -> str.to_string("f32")
+    IrF64 -> str.to_string("f64")
+    IrPtr -> str.to_string("p")
+    IrAgg(sz, al, _) -> "a{sz}_{al}"
+  }
+}
+
+fn cmp_pred_key(p: IrCmpPred) -> String {
+  case p {
+    CmpEq -> str.to_string("eq")
+    CmpNe -> str.to_string("ne")
+    CmpSlt -> str.to_string("slt")
+    CmpSle -> str.to_string("sle")
+    CmpSgt -> str.to_string("sgt")
+    CmpSge -> str.to_string("sge")
+    CmpUlt -> str.to_string("ult")
+    CmpUle -> str.to_string("ule")
+    CmpUgt -> str.to_string("ugt")
+    CmpUge -> str.to_string("uge")
+  }
+}
+
+fn fcmp_pred_key(p: IrFCmpPred) -> String {
+  case p {
+    FCmpEq -> str.to_string("feq")
+    FCmpNe -> str.to_string("fne")
+    FCmpLt -> str.to_string("flt")
+    FCmpLe -> str.to_string("fle")
+    FCmpGt -> str.to_string("fgt")
+    FCmpGe -> str.to_string("fge")
+  }
+}
+
+type IntPair {
+  IntPair(a: Int, b: Int)
+}
+
+type CallSiteInfo {
+  CallSiteInfo(args: Vec(ValueId), ret_ty: IrType, ret_slot: Option(SlotId))
+}
+
+fn comm_pair(a: Int, b: Int) -> IntPair {
+  if a <= b { IntPair(a, b) } else { IntPair(b, a) }
+}
+
+fn gvn_expr_key(ty: &IrType, op: &IrOp, repl: &Vec(Int)) -> Option(String) {
+  if !opt_op_is_hoistable(op) {
+    return None
+  }
+  let tk = ir_type_key(ty)
+  case op {
+    OpConstInt(v) -> Some("ci:{tk}:{v}")
+    OpConstFloat(b) -> Some("cf:{tk}:{b}")
+    OpConstNull -> Some("null:{tk}")
+    OpSlotAddr(s) -> Some("slot:{s.id}")
+    OpGlobalAddr(g) -> Some("glob:{g.id}")
+    OpFnAddr(name) -> Some("fn:{name}")
+    OpPtrAdd(b, o) -> {
+      let rb = opt_resolve_val(repl, b.id)
+      let ro = opt_resolve_val(repl, o.id)
+      Some("padd:{rb}:{ro}")
+    }
+    OpPtrAddImm(b, o) -> {
+      let rb = opt_resolve_val(repl, b.id)
+      Some("paddi:{rb}:{o}")
+    }
+    OpAdd(l, r, s, _) -> {
+      let p = comm_pair(opt_resolve_val(repl, l.id), opt_resolve_val(repl, r.id))
+      Some("add:{tk}:{s}:{p.a}:{p.b}")
+    }
+    OpSub(l, r, s, _) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("sub:{tk}:{s}:{a}:{b}")
+    }
+    OpMul(l, r, s, _) -> {
+      let p = comm_pair(opt_resolve_val(repl, l.id), opt_resolve_val(repl, r.id))
+      Some("mul:{tk}:{s}:{p.a}:{p.b}")
+    }
+    OpNeg(v, _) -> Some("neg:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpBitAnd(l, r) -> {
+      let p = comm_pair(opt_resolve_val(repl, l.id), opt_resolve_val(repl, r.id))
+      Some("and:{tk}:{p.a}:{p.b}")
+    }
+    OpBitOr(l, r) -> {
+      let p = comm_pair(opt_resolve_val(repl, l.id), opt_resolve_val(repl, r.id))
+      Some("or:{tk}:{p.a}:{p.b}")
+    }
+    OpBitXor(l, r) -> {
+      let p = comm_pair(opt_resolve_val(repl, l.id), opt_resolve_val(repl, r.id))
+      Some("xor:{tk}:{p.a}:{p.b}")
+    }
+    OpBitNot(v) -> Some("not:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpShl(l, r, _) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("shl:{tk}:{a}:{b}")
+    }
+    OpShr(l, r, s, _) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("shr:{tk}:{s}:{a}:{b}")
+    }
+    OpFAdd(l, r) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("fadd:{tk}:{a}:{b}")
+    }
+    OpFSub(l, r) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("fsub:{tk}:{a}:{b}")
+    }
+    OpFMul(l, r) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("fmul:{tk}:{a}:{b}")
+    }
+    OpFDiv(l, r) -> {
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("fdiv:{tk}:{a}:{b}")
+    }
+    OpFNeg(v) -> Some("fneg:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpICmp(pred, l, r, op_ty) -> {
+      let ot = ir_type_key(op_ty)
+      let pk = cmp_pred_key(pred)
+      let la = opt_resolve_val(repl, l.id)
+      let rb = opt_resolve_val(repl, r.id)
+      if pred == CmpEq || pred == CmpNe {
+        let p = comm_pair(la, rb)
+        Some("icmp:{pk}:{ot}:{p.a}:{p.b}")
+      } else {
+        Some("icmp:{pk}:{ot}:{la}:{rb}")
+      }
+    }
+    OpFCmp(pred, l, r, op_ty) -> {
+      let ot = ir_type_key(op_ty)
+      let pk = fcmp_pred_key(pred)
+      let a = opt_resolve_val(repl, l.id)
+      let b = opt_resolve_val(repl, r.id)
+      Some("fcmp:{pk}:{ot}:{a}:{b}")
+    }
+    OpSext(v, ft) -> Some("sext:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
+    OpZext(v, ft) -> Some("zext:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
+    OpTrunc(v, ft) -> Some("trunc:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
+    OpIntToFloat(v, ft, s) -> Some("i2f:{tk}:{ir_type_key(ft)}:{s}:{opt_resolve_val(repl, v.id)}")
+    OpFloatToInt(v, ft, s) -> Some("f2i:{tk}:{ir_type_key(ft)}:{s}:{opt_resolve_val(repl, v.id)}")
+    OpFloatCast(v, ft) -> Some("fc:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
+    OpPtrToInt(v) -> Some("p2i:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpIntToPtr(v) -> Some("i2p:{tk}:{opt_resolve_val(repl, v.id)}")
+    _ -> None
+  }
+}
+
+fn gvn_dfs(
+  f: mut IrFn,
+  cfg: &CfgInfo,
+  b: Int,
+  expr_tbl: mut Map(String, Int),
+  repl: mut Vec(Int),
+  changed: mut Bool,
+) -> Nil {
+  let mut undo_keys: Vec(String) = vec.new()
+  let mut mem_tbl: Map(String, Int) = map.new()
+
+  let old_insts = mem.replace(mut f.blocks[b].insts, vec.new())
+  let mut kept: Vec(IrInst) = vec.with_capacity(vec.len(&old_insts))
+  for inst_raw in old_insts {
+    let mut inst = inst_raw
+    opt_remap_op(mut inst.op, &repl, True)
+    let mut drop_inst = False
+
+    case &inst.op {
+      OpLoad(ptr, ty) -> {
+        if !ir_type_is_agg(ty) && ty != IrVoid {
+          case inst.dst {
+            Some(dv) -> {
+              let rp = opt_resolve_val(&repl, ptr.id)
+              let mk = "{rp}_{ir_type_key(ty)}"
+              case map.with(&mem_tbl, &mk, fn(v) { v }) {
+                Some(cached) -> {
+                  repl[dv.id] = cached
+                  drop_inst = True
+                  changed = True
+                }
+                None -> map.set(mut mem_tbl, mk, dv.id)
+              }
+            }
+            None -> {}
+          }
+        }
+      }
+      OpStore(ptr, val, ty) -> {
+        map.clear(mut mem_tbl)
+        if !ir_type_is_agg(ty) && ty != IrVoid {
+          let rp = opt_resolve_val(&repl, ptr.id)
+          let rv = opt_resolve_val(&repl, val.id)
+          let mk = "{rp}_{ir_type_key(ty)}"
+          map.set(mut mem_tbl, mk, rv)
+        }
+      }
+      OpMemcpy(_, _, _)
+      | OpMemzero(_, _)
+      | OpCall(_, _, _, _, _)
+      | OpCallIndirect(_, _, _, _, _)
+      | OpPanic(_) -> {
+        map.clear(mut mem_tbl)
+      }
+      _ -> {
+        case inst.dst {
+          Some(dv) -> {
+            case gvn_expr_key(&inst.ty, &inst.op, &repl) {
+              Some(ek) -> {
+                case map.with(&expr_tbl, &ek, fn(v) { v }) {
+                  Some(existing) -> {
+                    repl[dv.id] = existing
+                    drop_inst = True
+                    changed = True
+                  }
+                  None -> {
+                    map.set(mut expr_tbl, clone(&ek), dv.id)
+                    vec.push(mut undo_keys, ek)
+                  }
+                }
+              }
+              None -> {}
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+
+    if !drop_inst {
+      vec.push(mut kept, inst)
+    }
+  }
+  f.blocks[b].insts = kept
+
+  for child in &cfg.dom_children[b] {
+    gvn_dfs(mut f, cfg, child, mut expr_tbl, mut repl, mut changed)
+  }
+
+  for k in &undo_keys {
+    let _ = map.remove(mut expr_tbl, k)
+  }
+}
+
+pub fn gvn_cse_fn(f: mut IrFn) -> Bool {
+  if vec.is_empty(&f.blocks) {
+    return False
+  }
+  let cfg = build_cfg_info(f)
+  let mut expr_tbl: Map(String, Int) = map.new()
+  let mut repl = opt_make_ident_repl(f.next_val)
+  let mut changed = False
+  gvn_dfs(mut f, &cfg, 0, mut expr_tbl, mut repl, mut changed)
+  if changed {
+    opt_apply_repl(mut f, &repl)
+  }
+  changed
+}
+
+pub fn licm_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb < 2 {
+    return False
+  }
+  let cfg = build_cfg_info(f)
+  let nv = f.next_val
+  let mut any_changed = False
+
+  let nr = vec.len(&cfg.rpo)
+  let mut ri = nr
+  while ri > 0 {
+    ri -= 1
+    let h = cfg.rpo[ri]
+    if h == 0 {
+      continue
+    }
+    let mut back_srcs: Vec(Int) = vec.new()
+    for p in &cfg.preds[h] {
+      if cfg_dominates(&cfg, h, p) {
+        vec.push(mut back_srcs, p)
+      }
+    }
+    if vec.is_empty(&back_srcs) {
+      continue
+    }
+
+    let mut in_loop: Vec(Bool) = vec.with_capacity(nb)
+    for _ in 0..<nb {
+      vec.push(mut in_loop, False)
+    }
+    in_loop[h] = True
+    let mut q: Vec(Int) = vec.new()
+    for bs in &back_srcs {
+      if !in_loop[bs] {
+        in_loop[bs] = True
+        vec.push(mut q, bs)
+      }
+    }
+    let mut qi = 0
+    while qi < vec.len(&q) {
+      let cur = q[qi]
+      qi += 1
+      for p in &cfg.preds[cur] {
+        if !in_loop[p] {
+          in_loop[p] = True
+          vec.push(mut q, p)
+        }
+      }
+    }
+
+    let mut irreducible = False
+    for bi in 0..<nb {
+      if in_loop[bi] && !cfg_dominates(&cfg, h, bi) {
+        irreducible = True
+        break
+      }
+    }
+    if irreducible {
+      continue
+    }
+
+    let mut pre = -1
+    let mut out_cnt = 0
+    for p in &cfg.preds[h] {
+      if !in_loop[p] {
+        out_cnt += 1
+        pre = p
+      }
+    }
+    if out_cnt != 1 || pre < 0 || cfg.rpo_pos[pre] < 0 {
+      continue
+    }
+    let pre_ok = case &f.blocks[pre].term {
+      TermBr(t, _) -> t.id == h
+      _ -> False
+    }
+    if !pre_ok {
+      continue
+    }
+
+    let mut outside_def: Vec(Bool) = vec.with_capacity(nv)
+    for _ in 0..<nv {
+      vec.push(mut outside_def, False)
+    }
+    for p in &f.params {
+      case p.val {
+        Some(v) -> outside_def[v.id] = True
+        None -> {}
+      }
+    }
+    for bi in 0..<nb {
+      if !in_loop[bi] {
+        for bp in &f.blocks[bi].params {
+          outside_def[bp.val.id] = True
+        }
+        for inst in &f.blocks[bi].insts {
+          case inst.dst {
+            Some(dv) -> outside_def[dv.id] = True
+            None -> {}
+          }
+        }
+      }
+    }
+
+    let mut uses: Vec(Int) = vec.new()
+    let mut loop_changed = True
+    while loop_changed {
+      loop_changed = False
+      for b in &cfg.rpo {
+        if !in_loop[b] {
+          continue
+        }
+        let old_insts = mem.replace(mut f.blocks[b].insts, vec.new())
+        let mut kept: Vec(IrInst) = vec.with_capacity(vec.len(&old_insts))
+        for inst in old_insts {
+          let hoist_dst = if opt_op_is_hoistable(&inst.op) {
+            case inst.dst {
+              Some(dv) -> {
+                vec.clear(mut uses)
+                opt_collect_op_uses(&inst.op, mut uses)
+                let mut all_out = True
+                for u in &uses {
+                  if u < 0 || u >= nv || !outside_def[u] {
+                    all_out = False
+                    break
+                  }
+                }
+                if all_out { Some(dv.id) } else { None }
+              }
+              None -> None
+            }
+          } else {
+            None
+          }
+          case hoist_dst {
+            Some(dvid) -> {
+              outside_def[dvid] = True
+              vec.push(mut f.blocks[pre].insts, inst)
+              loop_changed = True
+              any_changed = True
+            }
+            None -> vec.push(mut kept, inst)
+          }
+        }
+        f.blocks[b].insts = kept
+      }
+    }
+  }
+  any_changed
+}
+
+fn fn_total_insts(f: &IrFn) -> Int {
+  let mut cnt = 0
+  for b in &f.blocks {
+    cnt += vec.len(&b.insts)
+  }
+  cnt
+}
+
+fn is_inline_candidate(f: &IrFn) -> Bool {
+  if str.eq(&f.name, "main")
+    || str.eq(&f.name, "el_fn_main")
+    || str.starts_with(&f.name, "__el_test_")
+    || str.starts_with(&f.name, "el_spawn_")
+    || str.starts_with(&f.name, "el_clos_")
+    || str.starts_with(&f.name, "el_owned_closure_") {
+    return False
+  }
+  let nb = vec.len(&f.blocks)
+  if nb == 0 || nb > 4 || vec.len(&f.slots) > 8 {
+    return False
+  }
+  let mut inst_cnt = 0
+  let mut call_cnt = 0
+  for b in &f.blocks {
+    inst_cnt += vec.len(&b.insts)
+    if inst_cnt > 20 {
+      return False
+    }
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(cname, _, _, _, _) -> {
+          if str.eq(cname, &f.name) {
+            return False
+          }
+          call_cnt += 1
+          if call_cnt > 1 {
+            return False
+          }
+        }
+        OpCallIndirect(_, _, _, _, _) -> return False
+        _ -> {}
+      }
+    }
+  }
+  True
+}
+
+fn remap_inline_slot_opt(s: mut Option(SlotId), smap: &Vec(Int)) -> Nil {
+  case mut s {
+    Some(sid) -> sid = SlotId(smap[sid.id])
+    None -> {}
+  }
+}
+
+fn remap_inline_op(op: mut IrOp, vmap: &Vec(Int), smap: &Vec(Int)) -> Nil {
+  opt_remap_op(mut op, vmap, False)
+  case mut op {
+    OpSlotAddr(s) -> s = SlotId(smap[s.id])
+    OpCall(_, _, _, _, rs) -> remap_inline_slot_opt(mut rs, smap)
+    OpCallIndirect(_, _, _, _, rs) -> remap_inline_slot_opt(mut rs, smap)
+    _ -> {}
+  }
+}
+
+fn inline_call_site(
+  caller: mut IrFn,
+  callee: &IrFn,
+  b_idx: Int,
+  call_ii: Int,
+) -> Bool {
+  let call_inst = clone(&caller.blocks[b_idx].insts[call_ii])
+  let cinfo = case &call_inst.op {
+    OpCall(_, a, _, rt, rs) -> CallSiteInfo(clone(a), clone(rt), rs)
+    _ -> return False
+  }
+  let CallSiteInfo(args, ret_ty, ret_slot) = cinfo
+  if vec.len(&args) != vec.len(&callee.params) {
+    return False
+  }
+
+  let c_nslots = vec.len(&callee.slots)
+  let mut smap: Vec(Int) = vec.with_capacity(c_nslots)
+  for _ in 0..<c_nslots {
+    vec.push(mut smap, -1)
+  }
+
+  let c_nv = callee.next_val
+  let mut vmap: Vec(Int) = vec.with_capacity(c_nv)
+  for _ in 0..<c_nv {
+    vec.push(mut vmap, -1)
+  }
+
+  let orig_insts = mem.replace(mut caller.blocks[b_idx].insts, vec.new())
+  let n_orig = vec.len(&orig_insts)
+  let mut pre_insts: Vec(IrInst) = vec.with_capacity(call_ii + vec.len(&callee.params) * 2)
+  let mut post_insts: Vec(IrInst) = vec.with_capacity(n_orig - call_ii)
+  let mut idx = 0
+  for inst in orig_insts {
+    if idx < call_ii {
+      vec.push(mut pre_insts, inst)
+    } else if idx > call_ii {
+      vec.push(mut post_insts, inst)
+    }
+    idx += 1
+  }
+
+  let n_params = vec.len(&callee.params)
+  for pi in 0..<n_params {
+    let p = &callee.params[pi]
+    if ir_type_is_agg(&p.ty) {
+      let sz = case &p.ty {
+        IrAgg(s, _, _) -> s
+        _ -> 0
+      }
+      let al = case &p.ty {
+        IrAgg(_, a, _) -> a
+        _ -> 1
+      }
+      let new_s = ir_add_slot(mut caller, "inl_arg", sz, al)
+      case p.slot {
+        Some(ps) -> smap[ps.id] = new_s.id
+        None -> {}
+      }
+      let sp = ir_fresh_val(mut caller)
+      vec.push(mut pre_insts, IrInst(Some(sp), IrPtr, OpSlotAddr(new_s)))
+      vec.push(mut pre_insts, IrInst(None, IrVoid, OpMemcpy(sp, args[pi], sz)))
+    } else {
+      case p.val {
+        Some(pv) -> vmap[pv.id] = args[pi].id
+        None -> {}
+      }
+    }
+  }
+
+  for si in 0..<c_nslots {
+    if smap[si] < 0 {
+      let sl = &callee.slots[si]
+      let ns = ir_add_slot(mut caller, &sl.name, sl.size, sl.align)
+      smap[si] = ns.id
+    }
+  }
+
+  let cont_bb = ir_add_block(mut caller, "inl_cont")
+  let scalar_dst_opt = if !ir_type_is_agg(&ret_ty) && ret_ty != IrVoid {
+    case call_inst.dst {
+      Some(dv) -> {
+        vec.push(mut caller.blocks[cont_bb.id].params, IrBlockParam(dv, clone(&ret_ty)))
+        Some(dv)
+      }
+      None -> None
+    }
+  } else {
+    None
+  }
+  caller.blocks[cont_bb.id].insts = post_insts
+  let orig_term = mem.replace(mut caller.blocks[b_idx].term, TermUnreachable)
+  caller.blocks[cont_bb.id].term = orig_term
+
+  let c_nb = vec.len(&callee.blocks)
+  let mut bmap: Vec(Int) = vec.with_capacity(c_nb)
+  for cbi in 0..<c_nb {
+    let nb_id = ir_add_block(mut caller, "inl")
+    vec.push(mut bmap, nb_id.id)
+    for bp in &callee.blocks[cbi].params {
+      let nv = ir_fresh_val(mut caller)
+      vmap[bp.val.id] = nv.id
+      vec.push(mut caller.blocks[nb_id.id].params, IrBlockParam(nv, clone(&bp.ty)))
+    }
+    for inst in &callee.blocks[cbi].insts {
+      case inst.dst {
+        Some(dv) -> {
+          let nv = ir_fresh_val(mut caller)
+          vmap[dv.id] = nv.id
+        }
+        None -> {}
+      }
+    }
+  }
+
+  for cbi in 0..<c_nb {
+    let tb_id = bmap[cbi]
+    for inst in &callee.blocks[cbi].insts {
+      let mut ni = clone(inst)
+      case mut ni.dst {
+        Some(dv) -> dv = ValueId(vmap[dv.id])
+        None -> {}
+      }
+      remap_inline_op(mut ni.op, &vmap, &smap)
+      vec.push(mut caller.blocks[tb_id].insts, ni)
+    }
+    let mut nt = clone(&callee.blocks[cbi].term)
+    opt_remap_term(mut nt, &vmap, False)
+    let ret_opt_pair = case &nt {
+      TermRet(rv_opt) -> Some(rv_opt)
+      _ -> None
+    }
+    case ret_opt_pair {
+      Some(rv_opt) -> {
+        if ir_type_is_agg(&ret_ty) {
+          let sz = case &ret_ty {
+            IrAgg(s, _, _) -> s
+            _ -> 0
+          }
+          case ret_slot {
+            Some(rs) -> {
+              case rv_opt {
+                Some(rv) -> {
+                  let dst_p = ir_fresh_val(mut caller)
+                  vec.push(mut caller.blocks[tb_id].insts, IrInst(Some(dst_p), IrPtr, OpSlotAddr(rs)))
+                  vec.push(
+                    mut caller.blocks[tb_id].insts,
+                    IrInst(None, IrVoid, OpMemcpy(dst_p, rv, sz)),
+                  )
+                }
+                None -> {}
+              }
+            }
+            None -> {}
+          }
+          caller.blocks[tb_id].term = TermBr(cont_bb, vec.new())
+        } else if option.is_some(&scalar_dst_opt) {
+          let mut br_args: Vec(ValueId) = vec.with_capacity(1)
+          case rv_opt {
+            Some(rv) -> vec.push(mut br_args, rv)
+            None -> {}
+          }
+          caller.blocks[tb_id].term = TermBr(cont_bb, br_args)
+        } else {
+          caller.blocks[tb_id].term = TermBr(cont_bb, vec.new())
+        }
+      }
+      None -> {
+        remap_term_blocks(mut nt, &bmap)
+        caller.blocks[tb_id].term = nt
+      }
+    }
+  }
+
+  caller.blocks[b_idx].insts = pre_insts
+  caller.blocks[b_idx].term = TermBr(BlockId(bmap[0]), vec.new())
+  True
+}
+
+pub fn inline_small_fns(m: mut IrModule) -> Bool {
+  let nf = vec.len(&m.functions)
+  let mut fn_map: Map(String, Int) = map.new()
+  let mut eligible: Vec(Bool) = vec.with_capacity(nf)
+  for fi in 0..<nf {
+    map.set(mut fn_map, clone(&m.functions[fi].name), fi)
+    vec.push(mut eligible, is_inline_candidate(&m.functions[fi]))
+  }
+
+  let mut any_inlined = False
+  for fi in 0..<nf {
+    if fn_total_insts(&m.functions[fi]) > 1500 {
+      continue
+    }
+    let mut inlined_in_fn = 0
+    let mut progressed = True
+    while progressed && inlined_in_fn < 16 {
+      progressed = False
+      let nb = vec.len(&m.functions[fi].blocks)
+      let mut bi = 0
+      while bi < nb && !progressed {
+        let ni = vec.len(&m.functions[fi].blocks[bi].insts)
+        let mut ii = 0
+        while ii < ni {
+          let target_idx_opt = case &m.functions[fi].blocks[bi].insts[ii].op {
+            OpCall(cname, _, _, _, _) -> {
+              if str.eq(cname, &m.functions[fi].name) {
+                None
+              } else {
+                case map.with(&fn_map, cname, fn(idx) { idx }) {
+                  Some(ci) -> if eligible[ci] { Some(ci) } else { None }
+                  None -> None
+                }
+              }
+            }
+            _ -> None
+          }
+          case target_idx_opt {
+            Some(ci) -> {
+              let callee_copy = clone(&m.functions[ci])
+              if inline_call_site(mut m.functions[fi], &callee_copy, bi, ii) {
+                inlined_in_fn += 1
+                any_inlined = True
+                progressed = True
+                break
+              }
+            }
+            None -> {}
+          }
+          ii += 1
+        }
+        bi += 1
+      }
+    }
+  }
+  any_inlined
+}
+
+fn optimize_fn_level1(f: mut IrFn) -> Nil {
+  let _ = cfg_cleanup_fn(mut f)
+  let _ = mem2reg_fn(mut f)
+  let _ = sccp_simplify_fn(mut f)
+  let _ = dce_fn(mut f)
+  let _ = cfg_cleanup_fn(mut f)
+  compact_fn(mut f)
+}
+
+fn optimize_fn_level2(f: mut IrFn) -> Nil {
+  let _ = cfg_cleanup_fn(mut f)
+  let _ = mem2reg_fn(mut f)
+  let _ = sccp_simplify_fn(mut f)
+  let _ = cfg_cleanup_fn(mut f)
+  let _ = gvn_cse_fn(mut f)
+  let _ = licm_fn(mut f)
+  let _ = sccp_simplify_fn(mut f)
+  let _ = gvn_cse_fn(mut f)
+  let _ = dce_fn(mut f)
+  let _ = cfg_cleanup_fn(mut f)
+  compact_fn(mut f)
+}
+
+pub fn optimize_module(m: mut IrModule, opt_level: Int) -> Nil {
+  if opt_level <= 0 {
+    return Nil
+  }
+  let nf = vec.len(&m.functions)
+  if opt_level == 1 {
+    for i in 0..<nf {
+      optimize_fn_level1(mut m.functions[i])
+    }
+    return Nil
+  }
+
+  for i in 0..<nf {
+    let _ = cfg_cleanup_fn(mut m.functions[i])
+    let _ = mem2reg_fn(mut m.functions[i])
+    let _ = dce_fn(mut m.functions[i])
+    let _ = cfg_cleanup_fn(mut m.functions[i])
+  }
+  for _ in 0..<2 {
+    if !inline_small_fns(mut m) {
+      break
+    }
+  }
+  for i in 0..<nf {
+    optimize_fn_level2(mut m.functions[i])
+  }
+}

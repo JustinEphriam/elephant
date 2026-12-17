@@ -64,13 +64,15 @@ fn compile_and_run_diff_path(
 
   let mode = if checked { codegen_c.BmChecked } else { codegen_c.BmRelease }
   let c_src = codegen_c.generate_c_with_options(&mp, &loaded.units, mode)
-  let ir_mod = case ir.lower_program(&mp, checked) {
+  let mut ir_mod = case ir.lower_program(&mp, checked) {
     Ok(m) -> m
     Err(e) -> {
       assert(False, "{tag}: lower_program failed: {e}")
       return Nil
     }
   }
+  let opt_level = if checked { 1 } else { 2 }
+  ir.optimize_module(mut ir_mod, opt_level)
   case ir.verify_module(&ir_mod) {
     Ok(_) -> {}
     Err(e) -> assert(False, "{tag}: verify_module failed: {e}")
@@ -1068,4 +1070,55 @@ test "native self-hosted compiler fixed-point bootstrap" {
   assert(run_res.status == 0, "stage2 run failed: {run_res.stderr}")
   assert(str.contains(&run_res.stdout, "Hello, Elephant!"), "missing greeting: {run_res.stdout}")
   assert(str.contains(&run_res.stdout, "Target still owned: Elephant"), "missing ownership line: {run_res.stdout}")
+}
+
+test "native opt level 2 release pipeline parity" {
+  let src = "import \"std:io\"
+
+type BoxedPair {{
+  BoxedPair(a: Int, b: Int)
+}}
+
+fn leaf_add(x: Int, y: Int) -> Int {{
+  x * 2 + y
+}}
+
+fn pick_branch(flag: Bool, x: Int) -> Int {{
+  if flag {{ leaf_add(x, 3) }} else {{ leaf_add(x, 9) }}
+}}
+
+fn loop_licm_and_gvn(n: Int, k: Int) -> Int {{
+  let mut acc = 0
+  let mut i = 0
+  while i < n {{
+    let inv = (k * 3 + 7) + (k * 3 + 7)
+    let div_p2 = u64(i) / 4u64
+    let rem_p2 = u64(i) % 8u64
+    acc = acc + inv + int(div_p2) + int(rem_p2) + i * 8
+    i += 1
+  }}
+  acc
+}}
+
+pub fn main() -> Nil {{
+  let a = pick_branch(True, 10)
+  let b = pick_branch(False, 10)
+  let c = loop_licm_and_gvn(20, 5)
+  let p = BoxedPair(a, b)
+  let mut m: Map(String, Int) = map.new()
+  map.set(mut m, str.to_string(\"x\"), p.a + p.b)
+  map.set(mut m, str.to_string(\"y\"), c)
+  let vx = map.get_clone(&m, &\"x\")
+  let vy = map.get_clone(&m, &\"y\")
+  let fv = 1.5 * 4.0 + 0.25
+  io.println(\"{{a}}|{{b}}|{{c}}|{{vx}}|{{vy}}|{{fv}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "opt2_release",
+    src,
+    False,
+    0,
+    "23|29|2502|Some(52)|Some(2502)|6.25",
+  )
 }
