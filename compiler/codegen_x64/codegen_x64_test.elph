@@ -994,3 +994,78 @@ test "native c ffi extern include static inline and extern source" {
   assert_eq(&c_res.stdout, &n_res.stdout)
   assert(str.contains(&n_res.stdout, "23|123"), "unexpected ffi stdout: {n_res.stdout}")
 }
+
+test "native self-hosted compiler fixed-point bootstrap" {
+  let elph_bin = if fs.is_dir("examples/ckw") {
+    str.to_string("./elephant")
+  } else {
+    resolve_example_path("elephant")
+  }
+  let compiler_main = resolve_example_path("compiler/main.elph")
+  let hello_path = resolve_example_path("examples/hello.elph")
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let work_dir = path.join(&td, "elph_x64_boot_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+  let s1_bin = path.join(&work_dir, "stage1")
+  let s2_bin = path.join(&work_dir, "stage2")
+
+  let mut b1_args: Vec(String) = vec.new()
+  vec.push(mut b1_args, str.to_string("build"))
+  vec.push(mut b1_args, clone(&compiler_main))
+  vec.push(mut b1_args, str.to_string("--backend=native"))
+  vec.push(mut b1_args, str.to_string("-o"))
+  vec.push(mut b1_args, clone(&s1_bin))
+  let b1_res = case os.exec_capture(&elph_bin, vec.as_slice(&b1_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "stage1 build exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(b1_res.status == 0, "stage1 build failed: {b1_res.stderr}")
+
+  let mut b2_args: Vec(String) = vec.new()
+  vec.push(mut b2_args, str.to_string("build"))
+  vec.push(mut b2_args, compiler_main)
+  vec.push(mut b2_args, str.to_string("--backend=native"))
+  vec.push(mut b2_args, str.to_string("-o"))
+  vec.push(mut b2_args, clone(&s2_bin))
+  let b2_res = case os.exec_capture(&s1_bin, vec.as_slice(&b2_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "stage2 build exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(b2_res.status == 0, "stage2 build failed: {b2_res.stderr}")
+
+  let mut cmp_args: Vec(String) = vec.new()
+  vec.push(mut cmp_args, s1_bin)
+  vec.push(mut cmp_args, clone(&s2_bin))
+  let cmp_res = case os.exec_capture("cmp", vec.as_slice(&cmp_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "cmp exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(cmp_res.status == 0, "stage1 and stage2 native binaries differ: {cmp_res.stdout}{cmp_res.stderr}")
+
+  let mut run_args: Vec(String) = vec.new()
+  vec.push(mut run_args, str.to_string("run"))
+  vec.push(mut run_args, hello_path)
+  let run_res = case os.exec_capture(&s2_bin, vec.as_slice(&run_args)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "stage2 run exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(run_res.status == 0, "stage2 run failed: {run_res.stderr}")
+  assert(str.contains(&run_res.stdout, "Hello, Elephant!"), "missing greeting: {run_res.stdout}")
+  assert(str.contains(&run_res.stdout, "Target still owned: Elephant"), "missing ownership line: {run_res.stdout}")
+}
