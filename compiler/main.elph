@@ -131,9 +131,10 @@ fn try_parse_backend_flag(
 }
 
 fn resolve_backend(explicit: Option(Backend), mode: codegen_c.BuildMode) -> Backend {
+  let _ = mode
   case explicit {
     Some(b) -> b
-    None -> if mode == codegen_c.BmRelease { BackendC } else { BackendNative }
+    None -> BackendNative
   }
 }
 
@@ -856,6 +857,74 @@ fn compile_program_to_binary(
   compile_sharded_c_to_binary(&sharded, bin_path, mode, asan, &mp.externs, c_opts)
 }
 
+type DirectLinkEnv {
+  DirectLinkEnv(linker: String, crt_dir: String, dyn_linker: String)
+}
+
+fn detect_direct_link_env() -> Option(DirectLinkEnv) {
+  let mut custom_linker = str.to_string("")
+  case os.env_get("ELEPHANT_LINKER") {
+    Some(v) -> {
+      if str.eq(&v, "cc") {
+        return None
+      }
+      if str.len(&v) > 0 {
+        custom_linker = v
+      }
+    }
+    None -> {}
+  }
+
+  let linker = if str.len(&custom_linker) > 0 {
+    custom_linker
+  } else {
+    let ld_candidates = ["/usr/bin/ld.lld", "/usr/local/bin/ld.lld", "/usr/bin/ld", "/bin/ld"]
+    let mut picked = str.to_string("")
+    for cand in &ld_candidates {
+      if fs.is_file(cand) {
+        picked = str.to_string(cand)
+        break
+      }
+    }
+    if str.len(&picked) == 0 {
+      return None
+    }
+    picked
+  }
+
+  let crt_candidates = ["/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"]
+  let mut crt_dir = str.to_string("")
+  for cd in &crt_candidates {
+    let s1 = path.join(cd, "Scrt1.o")
+    let ci = path.join(cd, "crti.o")
+    let cn = path.join(cd, "crtn.o")
+    if fs.is_file(&s1) && fs.is_file(&ci) && fs.is_file(&cn) {
+      crt_dir = str.to_string(cd)
+      break
+    }
+  }
+  if str.len(&crt_dir) == 0 {
+    return None
+  }
+
+  let dl_candidates = [
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+  ]
+  let mut dyn_linker = str.to_string("")
+  for dl in &dl_candidates {
+    if fs.is_file(dl) {
+      dyn_linker = str.to_string(dl)
+      break
+    }
+  }
+  if str.len(&dyn_linker) == 0 {
+    return None
+  }
+
+  Some(DirectLinkEnv(linker, crt_dir, dyn_linker))
+}
+
 fn compile_native_to_binary(
   mp: &mono.MonoProgram,
   bin_path: StrView,
@@ -887,21 +956,79 @@ fn compile_native_to_binary(
   }
 
   let cc = resolve_cc()
-  let mut link_args: Vec(String) = vec.new()
-  vec.push(mut link_args, "-pthread")
-  if asan {
-    vec.push(mut link_args, "-fsanitize=address")
-  }
-  vec.push(mut link_args, o_path)
+  let mut obj_files: Vec(String) = vec.new()
+  vec.push(mut obj_files, o_path)
   case compile_native_ffi_shim(&cc, mp, &work_dir, mode, asan, c_opts)? {
-    Some(so) -> vec.push(mut link_args, so)
+    Some(so) -> vec.push(mut obj_files, so)
     None -> {}
   }
   if !vec.is_empty(&mp.externs.sources) {
     let ext_objs = compile_extern_sources(&cc, &mp.externs.sources, &work_dir, mode, asan, c_opts)?
     for eo in ext_objs {
-      vec.push(mut link_args, eo)
+      vec.push(mut obj_files, eo)
     }
+  }
+
+  if !asan {
+    case detect_direct_link_env() {
+      Some(env) -> {
+        let DirectLinkEnv(linker, crt_dir, dyn_linker) = env
+        let mut ld_args: Vec(String) = vec.new()
+        vec.push(mut ld_args, "-m")
+        vec.push(mut ld_args, "elf_x86_64")
+        vec.push(mut ld_args, "-dynamic-linker")
+        vec.push(mut ld_args, dyn_linker)
+        vec.push(mut ld_args, "-pie")
+        vec.push(mut ld_args, "--eh-frame-hdr")
+        vec.push(mut ld_args, "--hash-style=gnu")
+        vec.push(mut ld_args, "-L{crt_dir}")
+        for ld_dir in &c_opts.lib_dirs {
+          vec.push(mut ld_args, "-L{ld_dir}")
+        }
+        vec.push(mut ld_args, path.join(&crt_dir, "Scrt1.o"))
+        vec.push(mut ld_args, path.join(&crt_dir, "crti.o"))
+        for obj in obj_files {
+          vec.push(mut ld_args, obj)
+        }
+        vec.push(mut ld_args, rt_archive)
+        for lnk in &mp.externs.links {
+          if lnk.is_path {
+            vec.push(mut ld_args, clone(&lnk.lib))
+          } else {
+            vec.push(mut ld_args, "-l{lnk.lib}")
+          }
+        }
+        for lib in &c_opts.link_libs {
+          vec.push(mut ld_args, "-l{lib}")
+        }
+        vec.push(mut ld_args, "-lc")
+        vec.push(mut ld_args, "-lm")
+        vec.push(mut ld_args, "-lpthread")
+        vec.push(mut ld_args, path.join(&crt_dir, "crtn.o"))
+        vec.push(mut ld_args, "-o")
+        vec.push(mut ld_args, str.to_string(bin_path))
+
+        case os.exec(&linker, vec.as_slice(&ld_args)) {
+          Ok(code) -> {
+            if code != 0 {
+              return Err("linker `{linker}` failed with exit status: {code}")
+            }
+            return Ok(Nil)
+          }
+          Err(e) -> return Err("failed to invoke linker `{linker}`: {e}")
+        }
+      }
+      None -> {}
+    }
+  }
+
+  let mut link_args: Vec(String) = vec.new()
+  vec.push(mut link_args, "-pthread")
+  if asan {
+    vec.push(mut link_args, "-fsanitize=address")
+  }
+  for obj in obj_files {
+    vec.push(mut link_args, obj)
   }
   vec.push(mut link_args, rt_archive)
   vec.push(mut link_args, "-o")

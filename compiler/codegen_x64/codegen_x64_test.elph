@@ -26,6 +26,77 @@ fn resolve_example_path(rel: StrView) -> String {
   }
 }
 
+fn link_obj_direct_or_cc(obj_path: StrView, rt_a: StrView, out_bin: StrView) -> Result(Nil, String) {
+  let ld_cands = ["/usr/bin/ld.lld", "/usr/local/bin/ld.lld", "/usr/bin/ld", "/bin/ld"]
+  let mut linker = str.to_string("")
+  for cand in &ld_cands {
+    if fs.is_file(cand) {
+      linker = str.to_string(cand)
+      break
+    }
+  }
+  let crt_cands = ["/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"]
+  let mut crt_dir = str.to_string("")
+  for cd in &crt_cands {
+    if fs.is_file(&path.join(cd, "Scrt1.o"))
+      && fs.is_file(&path.join(cd, "crti.o"))
+      && fs.is_file(&path.join(cd, "crtn.o"))
+    {
+      crt_dir = str.to_string(cd)
+      break
+    }
+  }
+  let dl_cands = [
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+  ]
+  let mut dyn_linker = str.to_string("")
+  for dl in &dl_cands {
+    if fs.is_file(dl) {
+      dyn_linker = str.to_string(dl)
+      break
+    }
+  }
+
+  if str.len(&linker) > 0 && str.len(&crt_dir) > 0 && str.len(&dyn_linker) > 0 {
+    let mut ld_args: Vec(String) = vec.new()
+    vec.push(mut ld_args, "-m")
+    vec.push(mut ld_args, "elf_x86_64")
+    vec.push(mut ld_args, "-dynamic-linker")
+    vec.push(mut ld_args, dyn_linker)
+    vec.push(mut ld_args, "-pie")
+    vec.push(mut ld_args, "--eh-frame-hdr")
+    vec.push(mut ld_args, "--hash-style=gnu")
+    vec.push(mut ld_args, "-L{crt_dir}")
+    vec.push(mut ld_args, path.join(&crt_dir, "Scrt1.o"))
+    vec.push(mut ld_args, path.join(&crt_dir, "crti.o"))
+    vec.push(mut ld_args, str.to_string(obj_path))
+    vec.push(mut ld_args, str.to_string(rt_a))
+    vec.push(mut ld_args, "-lc")
+    vec.push(mut ld_args, "-lm")
+    vec.push(mut ld_args, "-lpthread")
+    vec.push(mut ld_args, path.join(&crt_dir, "crtn.o"))
+    vec.push(mut ld_args, "-o")
+    vec.push(mut ld_args, str.to_string(out_bin))
+    return case os.exec(&linker, vec.as_slice(&ld_args)) {
+      Ok(st) -> if st == 0 { Ok(Nil) } else { Err("{linker} exited with {st}") }
+      Err(e) -> Err("{linker} failed: {e}")
+    }
+  }
+
+  let mut lnk_args: Vec(String) = vec.new()
+  vec.push(mut lnk_args, "-pthread")
+  vec.push(mut lnk_args, str.to_string(obj_path))
+  vec.push(mut lnk_args, str.to_string(rt_a))
+  vec.push(mut lnk_args, "-o")
+  vec.push(mut lnk_args, str.to_string(out_bin))
+  vec.push(mut lnk_args, "-lm")
+  case os.exec("cc", vec.as_slice(&lnk_args)) {
+    Ok(st) -> if st == 0 { Ok(Nil) } else { Err("cc exited with {st}") }
+    Err(e) -> Err("cc failed: {e}")
+  }
+}
+
 fn compile_and_run_diff_path(
   tag: StrView,
   elph_path: StrView,
@@ -122,15 +193,8 @@ fn compile_and_run_diff_path(
     Err(e) -> assert(False, "{tag}: write elf64 obj failed: {e}")
   }
 
-  let mut lnk_args: Vec(String) = vec.new()
-  vec.push(mut lnk_args, "-pthread")
-  vec.push(mut lnk_args, o_path)
-  vec.push(mut lnk_args, rt_a)
-  vec.push(mut lnk_args, "-o")
-  vec.push(mut lnk_args, clone(&n_bin))
-  vec.push(mut lnk_args, "-lm")
-  case os.exec("cc", vec.as_slice(&lnk_args)) {
-    Ok(st) -> assert_eq(st, 0)
+  case link_obj_direct_or_cc(&o_path, &rt_a, &n_bin) {
+    Ok(_) -> {}
     Err(e) -> assert(False, "{tag}: native link failed: {e}")
   }
 
@@ -1482,4 +1546,68 @@ pub fn main() -> Nil {{
   assert_eq(d_res.status, 0)
   assert_eq(r_res.status, 0)
   assert_eq(&d_res.stdout, &r_res.stdout)
+}
+
+test "native build and direct link work without cc" {
+  let _ = case ir.ensure_runtime_archive(False) {
+    Ok(p) -> p
+    Err(e) -> {
+      assert(False, "ensure_runtime_archive failed: {e}")
+      str.to_string("")
+    }
+  }
+  let elph_rel = resolve_example_path("elephant")
+  if !fs.is_file(&elph_rel) {
+    return Nil
+  }
+  let elph = if str.starts_with(&elph_rel, "/") {
+    elph_rel
+  } else {
+    let cwd = result.unwrap_or(os.cwd(), str.to_string("."))
+    path.join(&cwd, &elph_rel)
+  }
+  let nbody_path = resolve_example_path("examples/nbody.elph")
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_nocc_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  let bin_dir = path.join(&work_dir, "bin")
+  assert(result.is_ok(&fs.mkdir_all(&bin_dir)))
+  let fake_cc = path.join(&bin_dir, "cc")
+  assert(result.is_ok(&fs.write_file(&fake_cc, "#!/bin/sh\necho cc_should_not_run >&2\nexit 99\n")))
+  let mut ch_full: Vec(String) = vec.new()
+  vec.push(mut ch_full, "+x")
+  vec.push(mut ch_full, clone(&fake_cc))
+  assert(result.is_ok(&os.exec("chmod", vec.as_slice(&ch_full))))
+
+  let out_bin = path.join(&work_dir, "nbody_direct")
+  let cur_path = option.unwrap_or(os.env_get("PATH"), str.to_string("/usr/bin:/bin"))
+  let mut env_args: Vec(String) = vec.new()
+  vec.push(mut env_args, "PATH={bin_dir}:{cur_path}")
+  vec.push(mut env_args, elph)
+  vec.push(mut env_args, "build")
+  vec.push(mut env_args, nbody_path)
+  vec.push(mut env_args, "--release")
+  vec.push(mut env_args, "-o")
+  vec.push(mut env_args, clone(&out_bin))
+  let bld_res = case os.exec_capture("env", vec.as_slice(&env_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "env build failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(bld_res.status, 0)
+
+  let empty: Vec(String) = vec.new()
+  let run_res = case os.exec_capture(&out_bin, vec.as_slice(&empty)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "run nbody_direct failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(run_res.status, 0)
+  assert(str.contains(&run_res.stdout, "-0.169087605"), "unexpected nbody output: {run_res.stdout}")
 }
