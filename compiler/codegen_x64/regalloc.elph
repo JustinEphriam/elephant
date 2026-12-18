@@ -1,0 +1,875 @@
+import "../ir"
+
+pub type ValLoc {
+  LocGp(reg: Int)
+  LocXmm(reg: Int)
+  LocSpill(slot: Int)
+  LocNone
+}
+
+pub type RegAllocResult {
+  RegAllocResult(
+    locs: Vec(ValLoc),
+    n_spills: Int,
+    used_callee_saved: Vec(Bool),
+    fused_icmp_blk: Vec(Bool),
+    imm_only: Vec(Bool),
+    const_ints: Vec(Option(U64)),
+  )
+}
+
+type LiveInterval {
+  LiveInterval(
+    vid: Int,
+    start: Int,
+    end: Int,
+    is_float: Bool,
+    crosses_call: Bool,
+    used_at_call: Bool,
+  )
+}
+
+type ConstIntInfo {
+  ConstIntInfo(val: U64, ty: ir.IrType)
+}
+
+pub fn gp_alloc_name(reg: Int) -> String {
+  case reg {
+    0 -> str.to_string("rdi")
+    1 -> str.to_string("rsi")
+    2 -> str.to_string("r8")
+    3 -> str.to_string("r9")
+    4 -> str.to_string("rbx")
+    5 -> str.to_string("r12")
+    6 -> str.to_string("r13")
+    7 -> str.to_string("r14")
+    _ -> str.to_string("r15")
+  }
+}
+
+pub fn callee_saved_name(idx: Int) -> String {
+  case idx {
+    0 -> str.to_string("rbx")
+    1 -> str.to_string("r12")
+    2 -> str.to_string("r13")
+    3 -> str.to_string("r14")
+    _ -> str.to_string("r15")
+  }
+}
+
+pub fn u64_bits_to_i64(u: U64) -> Int {
+  if bit.and(u, 0x8000000000000000u64) == 0u64 {
+    int(u)
+  } else {
+    -int(bit.not(u)) - 1
+  }
+}
+
+pub fn imm_for_width(val: U64, bytes: Int) -> Option(Int) {
+  if bytes == 1 {
+    let u = int(bit.and(val, 255u64))
+    Some(if u >= 128 { u - 256 } else { u })
+  } else if bytes == 2 {
+    let u = int(bit.and(val, 65535u64))
+    Some(if u >= 32768 { u - 65536 } else { u })
+  } else if bytes == 4 {
+    let u = int(bit.and(val, 0xFFFFFFFFu64))
+    Some(if u >= 2147483648 { u - 4294967296 } else { u })
+  } else if bytes == 8 {
+    let s = u64_bits_to_i64(val)
+    if s >= -2147483648 && s <= 2147483647 {
+      Some(s)
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+fn regalloc_type_bytes(ty: &ir.IrType) -> Int {
+  case ty {
+    ir.IrI8 -> 1
+    ir.IrI16 -> 2
+    ir.IrI32 | ir.IrF32 -> 4
+    ir.IrI64 | ir.IrF64 | ir.IrPtr -> 8
+    ir.IrAgg(sz, _, _) -> sz
+    ir.IrVoid -> 0
+  }
+}
+
+fn bitset_set(bs: mut Vec(U64), base_word: Int, vid: Int) -> Nil {
+  let w = base_word + vid / 64
+  let b = vid % 64
+  bs[w] = bit.or(bs[w], bit.shl(1u64, b))
+}
+
+fn bitset_test(bs: &Vec(U64), base_word: Int, vid: Int) -> Bool {
+  let w = base_word + vid / 64
+  let b = vid % 64
+  bit.and(bs[w], bit.shl(1u64, b)) != 0u64
+}
+
+fn sort_intervals_merge(arr: mut Vec(LiveInterval), tmp: mut Vec(LiveInterval), lo: Int, hi: Int) -> Nil {
+  if hi - lo <= 1 {
+    return Nil
+  }
+  let mid = lo + (hi - lo) / 2
+  sort_intervals_merge(mut arr, mut tmp, lo, mid)
+  sort_intervals_merge(mut arr, mut tmp, mid, hi)
+  let mut i = lo
+  let mut j = mid
+  let mut k = lo
+  while i < mid && j < hi {
+    let a = &arr[i]
+    let b = &arr[j]
+    let take_a = if a.start != b.start {
+      a.start < b.start
+    } else if a.end != b.end {
+      a.end < b.end
+    } else {
+      a.vid <= b.vid
+    }
+    if take_a {
+      tmp[k] = arr[i]
+      i += 1
+    } else {
+      tmp[k] = arr[j]
+      j += 1
+    }
+    k += 1
+  }
+  while i < mid {
+    tmp[k] = arr[i]
+    i += 1
+    k += 1
+  }
+  while j < hi {
+    tmp[k] = arr[j]
+    j += 1
+    k += 1
+  }
+  for idx in lo..<hi {
+    arr[idx] = tmp[idx]
+  }
+}
+
+fn sort_intervals(arr: mut Vec(LiveInterval)) -> Nil {
+  let n = vec.len(&arr)
+  if n <= 1 {
+    return Nil
+  }
+  let mut tmp: Vec(LiveInterval) = vec.with_capacity(n)
+  for i in 0..<n {
+    vec.push(mut tmp, arr[i])
+  }
+  sort_intervals_merge(mut arr, mut tmp, 0, n)
+}
+
+fn has_call_between(calls: &Vec(Int), start: Int, end: Int, strict_end: Bool) -> Bool {
+  let nc = vec.len(calls)
+  if nc == 0 {
+    return False
+  }
+  let mut lo = 0
+  let mut hi = nc
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if calls[mid] <= start {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo >= nc {
+    return False
+  }
+  let c = calls[lo]
+  if strict_end {
+    c < end
+  } else {
+    c == end
+  }
+}
+
+fn has_exact_call_at(calls: &Vec(Int), pos: Int) -> Bool {
+  let nc = vec.len(calls)
+  let mut lo = 0
+  let mut hi = nc
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if calls[mid] < pos {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo < nc && calls[lo] == pos
+}
+
+fn push_unique_succ(v: mut Vec(Int), x: Int) -> Nil {
+  for e in &v {
+    if e == x {
+      return Nil
+    }
+  }
+  vec.push(mut v, x)
+}
+
+fn alloc_from_pool(
+  iv: &LiveInterval,
+  hint_reg: &Vec(Int),
+  partners: &Vec(Vec(Int)),
+  locs: &Vec(ValLoc),
+  reg_busy: &Vec(Bool),
+  is_gp: Bool,
+  lo_r: Int,
+  hi_r: Int,
+) -> Option(Int) {
+  let h = hint_reg[iv.vid]
+  if h >= lo_r && h <= hi_r && !reg_busy[h] {
+    return Some(h)
+  }
+  for pv in &partners[iv.vid] {
+    case locs[pv] {
+      LocGp(r) -> {
+        if is_gp && r >= lo_r && r <= hi_r && !reg_busy[r] {
+          return Some(r)
+        }
+      }
+      LocXmm(r) -> {
+        if !is_gp && r >= lo_r && r <= hi_r && !reg_busy[r] {
+          return Some(r)
+        }
+      }
+      _ -> {}
+    }
+  }
+  for r in lo_r..=hi_r {
+    if !reg_busy[r] {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn assign_spill_slot(spill_end: mut Vec(Int), slot_base: Int, start: Int, end: Int) -> Int {
+  let ns = vec.len(&spill_end)
+  for s in 0..<ns {
+    if spill_end[s] < start {
+      spill_end[s] = end
+      return slot_base + s
+    }
+  }
+  vec.push(mut spill_end, end)
+  slot_base + ns
+}
+
+fn run_linear_scan(
+  ivs: &Vec(LiveInterval),
+  is_gp: Bool,
+  n_regs: Int,
+  hint_reg: &Vec(Int),
+  partners: &Vec(Vec(Int)),
+  locs: mut Vec(ValLoc),
+  n_spills: mut Int,
+) -> Nil {
+  let mut active: Vec(LiveInterval) = vec.new()
+  let mut active_reg: Vec(Int) = vec.new()
+  let slot_base = n_spills
+  let mut spill_end: Vec(Int) = vec.new()
+  let mut reg_busy: Vec(Bool) = vec.with_capacity(n_regs)
+  for _ in 0..<n_regs {
+    vec.push(mut reg_busy, False)
+  }
+
+  for iv in ivs {
+    let mut ai = 0
+    while ai < vec.len(&active) {
+      if active[ai].end < iv.start {
+        let fr = active_reg[ai]
+        reg_busy[fr] = False
+        let last = vec.len(&active) - 1
+        active[ai] = active[last]
+        active_reg[ai] = active_reg[last]
+        let _ = vec.pop(mut active)
+        let _ = vec.pop(mut active_reg)
+      } else {
+        ai += 1
+      }
+    }
+
+    if !is_gp && iv.crosses_call {
+      let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
+      locs[iv.vid] = LocSpill(sl)
+      continue
+    }
+
+    let lo_r = if is_gp {
+      if iv.crosses_call || iv.used_at_call { 4 } else { 0 }
+    } else {
+      if iv.used_at_call { 6 } else { 0 }
+    }
+    let hi_r = n_regs - 1
+
+    case alloc_from_pool(&iv, hint_reg, partners, &locs, &reg_busy, is_gp, lo_r, hi_r) {
+      Some(r) -> {
+        reg_busy[r] = True
+        locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
+        vec.push(mut active, iv)
+        vec.push(mut active_reg, r)
+      }
+      None -> {
+        let mut best_idx = -1
+        let mut best_end = -1
+        let na = vec.len(&active)
+        for k in 0..<na {
+          let r = active_reg[k]
+          if r >= lo_r && r <= hi_r && active[k].end > best_end {
+            best_end = active[k].end
+            best_idx = k
+          }
+        }
+        if best_idx >= 0 && best_end > iv.end {
+          let evicted = active[best_idx]
+          let r = active_reg[best_idx]
+          let sl = assign_spill_slot(mut spill_end, slot_base, evicted.start, evicted.end)
+          locs[evicted.vid] = LocSpill(sl)
+          active[best_idx] = iv
+          locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
+        } else {
+          let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
+          locs[iv.vid] = LocSpill(sl)
+        }
+      }
+    }
+  }
+  n_spills = slot_base + vec.len(&spill_end)
+}
+
+pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
+  let nv = f.next_val
+  let nb = vec.len(&f.blocks)
+
+  let mut locs: Vec(ValLoc) = vec.with_capacity(nv)
+  let mut const_ints: Vec(Option(U64)) = vec.with_capacity(nv)
+  let mut const_info: Vec(Option(ConstIntInfo)) = vec.with_capacity(nv)
+  let mut use_count: Vec(Int) = vec.with_capacity(nv)
+  let mut imm_only: Vec(Bool) = vec.with_capacity(nv)
+  let mut defined: Vec(Bool) = vec.with_capacity(nv)
+  let mut is_float: Vec(Bool) = vec.with_capacity(nv)
+  let mut iv_start: Vec(Int) = vec.with_capacity(nv)
+  let mut iv_end: Vec(Int) = vec.with_capacity(nv)
+  let mut hint_reg: Vec(Int) = vec.with_capacity(nv)
+  let mut partners: Vec(Vec(Int)) = vec.with_capacity(nv)
+
+  for _ in 0..<nv {
+    vec.push(mut locs, LocNone)
+    vec.push(mut const_ints, None)
+    vec.push(mut const_info, None)
+    vec.push(mut use_count, 0)
+    vec.push(mut imm_only, False)
+    vec.push(mut defined, False)
+    vec.push(mut is_float, False)
+    vec.push(mut iv_start, 1000000000)
+    vec.push(mut iv_end, -1)
+    vec.push(mut hint_reg, -1)
+    vec.push(mut partners, vec.new())
+  }
+
+  let mut tmp_uses: Vec(Int) = vec.new()
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        ir.OpConstInt(v) -> {
+          case inst.dst {
+            Some(dv) -> {
+              const_ints[dv.id] = Some(v)
+              const_info[dv.id] = Some(ConstIntInfo(v, clone(&inst.ty)))
+              if option.is_some(&imm_for_width(v, regalloc_type_bytes(&inst.ty))) {
+                imm_only[dv.id] = True
+              }
+            }
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+      vec.clear(mut tmp_uses)
+      ir.opt_collect_op_uses(&inst.op, mut tmp_uses)
+      for u in &tmp_uses {
+        if u >= 0 && u < nv {
+          use_count[u] = use_count[u] + 1
+        }
+      }
+    }
+    vec.clear(mut tmp_uses)
+    ir.opt_collect_term_uses(&b.term, mut tmp_uses)
+    for u in &tmp_uses {
+      if u >= 0 && u < nv {
+        use_count[u] = use_count[u] + 1
+      }
+    }
+  }
+
+  let mut fused_icmp_blk: Vec(Bool) = vec.with_capacity(nb)
+  for bi in 0..<nb {
+    let blk = &f.blocks[bi]
+    let ni = vec.len(&blk.insts)
+    let is_f = if ni > 0 {
+      case &blk.insts[ni - 1].op {
+        ir.OpICmp(_, _, _, _) -> {
+          case blk.insts[ni - 1].dst {
+            Some(cv) -> {
+              case &blk.term {
+                ir.TermCondBr(cond, _, _, _, _) -> {
+                  cond.id == cv.id && use_count[cv.id] == 1
+                }
+                _ -> False
+              }
+            }
+            None -> False
+          }
+        }
+        _ -> False
+      }
+    } else {
+      False
+    }
+    vec.push(mut fused_icmp_blk, is_f)
+  }
+
+  for bi in 0..<nb {
+    let blk = &f.blocks[bi]
+    for inst in &blk.insts {
+      case &inst.op {
+        ir.OpAdd(l, r, _, _)
+        | ir.OpSub(l, r, _, _)
+        | ir.OpBitAnd(l, r)
+        | ir.OpBitOr(l, r)
+        | ir.OpBitXor(l, r) -> {
+          if l.id >= 0 && l.id < nv {
+            imm_only[l.id] = False
+          }
+          if r.id >= 0 && r.id < nv && imm_only[r.id] {
+            let ok = if l.id == r.id {
+              False
+            } else {
+              case &const_info[r.id] {
+                Some(ci) -> ci.ty == inst.ty
+                None -> False
+              }
+            }
+            if !ok {
+              imm_only[r.id] = False
+            }
+          }
+        }
+        ir.OpICmp(_, l, r, op_ty) -> {
+          if l.id >= 0 && l.id < nv {
+            imm_only[l.id] = False
+          }
+          if r.id >= 0 && r.id < nv && imm_only[r.id] {
+            let ok = if l.id == r.id {
+              False
+            } else {
+              case &const_info[r.id] {
+                Some(ci) -> regalloc_type_bytes(&ci.ty) == regalloc_type_bytes(op_ty)
+                None -> False
+              }
+            }
+            if !ok {
+              imm_only[r.id] = False
+            }
+          }
+        }
+        ir.OpShl(l, r, chk) | ir.OpShr(l, r, _, chk) -> {
+          if l.id >= 0 && l.id < nv {
+            imm_only[l.id] = False
+          }
+          if r.id >= 0 && r.id < nv && imm_only[r.id] {
+            let bw = ir.ir_type_bit_width(&inst.ty)
+            let ok = if l.id == r.id || chk {
+              False
+            } else {
+              case &const_info[r.id] {
+                Some(ci) -> ci.val < u64(bw)
+                None -> False
+              }
+            }
+            if !ok {
+              imm_only[r.id] = False
+            }
+          }
+        }
+        _ -> {
+          vec.clear(mut tmp_uses)
+          ir.opt_collect_op_uses(&inst.op, mut tmp_uses)
+          for u in &tmp_uses {
+            if u >= 0 && u < nv {
+              imm_only[u] = False
+            }
+          }
+        }
+      }
+    }
+    vec.clear(mut tmp_uses)
+    ir.opt_collect_term_uses(&blk.term, mut tmp_uses)
+    for u in &tmp_uses {
+      if u >= 0 && u < nv {
+        imm_only[u] = False
+      }
+    }
+  }
+
+  let has_sret = case &f.ret_ty {
+    ir.IrAgg(_, _, ir.AbiMemory) -> True
+    _ -> False
+  }
+  let mut p_gp = if has_sret { 1 } else { 0 }
+  let mut p_sse = 0
+  for p in &f.params {
+    case &p.ty {
+      ir.IrF32 | ir.IrF64 -> {
+        case p.val {
+          Some(pv) -> {
+            defined[pv.id] = True
+            is_float[pv.id] = True
+            iv_start[pv.id] = 0
+            iv_end[pv.id] = 0
+            if p_sse >= 2 && p_sse < 8 {
+              hint_reg[pv.id] = p_sse - 2
+            }
+          }
+          None -> {}
+        }
+        p_sse += 1
+      }
+      ir.IrAgg(_, _, abi) -> {
+        case abi {
+          ir.AbiOneReg(rc) -> {
+            case rc {
+              ir.RcSse -> p_sse += 1
+              _ -> p_gp += 1
+            }
+          }
+          ir.AbiTwoReg(lo, hi) -> {
+            if lo == ir.RcSse { p_sse += 1 } else { p_gp += 1 }
+            if hi == ir.RcSse { p_sse += 1 } else { p_gp += 1 }
+          }
+          ir.AbiMemory -> {}
+        }
+      }
+      _ -> {
+        case p.val {
+          Some(pv) -> {
+            defined[pv.id] = True
+            iv_start[pv.id] = 0
+            iv_end[pv.id] = 0
+            if p_gp == 0 {
+              hint_reg[pv.id] = 0
+            } else if p_gp == 1 {
+              hint_reg[pv.id] = 1
+            } else if p_gp == 4 {
+              hint_reg[pv.id] = 2
+            } else if p_gp == 5 {
+              hint_reg[pv.id] = 3
+            }
+          }
+          None -> {}
+        }
+        p_gp += 1
+      }
+    }
+  }
+
+  let mut blk_start: Vec(Int) = vec.with_capacity(nb)
+  let mut blk_end: Vec(Int) = vec.with_capacity(nb)
+  let mut call_positions: Vec(Int) = vec.new()
+  let mut pos = 1
+  for bi in 0..<nb {
+    let blk = &f.blocks[bi]
+    vec.push(mut blk_start, pos)
+    for bp in &blk.params {
+      defined[bp.val.id] = True
+      if ir.ir_type_is_float(&bp.ty) {
+        is_float[bp.val.id] = True
+      }
+      if pos < iv_start[bp.val.id] {
+        iv_start[bp.val.id] = pos
+      }
+      if pos > iv_end[bp.val.id] {
+        iv_end[bp.val.id] = pos
+      }
+    }
+    pos += 1
+    let ni = vec.len(&blk.insts)
+    for ii in 0..<ni {
+      let inst = &blk.insts[ii]
+      let is_fused_last = fused_icmp_blk[bi] && ii == ni - 1
+      let ipos = pos
+      case &inst.op {
+        ir.OpCall(_, _, _, _, _) | ir.OpCallIndirect(_, _, _, _, _) | ir.OpPanic(_) -> {
+          vec.push(mut call_positions, ipos)
+        }
+        _ -> {}
+      }
+      if !is_fused_last {
+        case inst.dst {
+          Some(dv) -> {
+            if !imm_only[dv.id] {
+              defined[dv.id] = True
+              if ir.ir_type_is_float(&inst.ty) {
+                is_float[dv.id] = True
+              }
+              if ipos < iv_start[dv.id] {
+                iv_start[dv.id] = ipos
+              }
+              if ipos > iv_end[dv.id] {
+                iv_end[dv.id] = ipos
+              }
+            }
+          }
+          None -> {}
+        }
+      }
+      pos += 1
+    }
+    vec.push(mut blk_end, pos)
+    pos += 1
+  }
+
+  for blk in &f.blocks {
+    case &blk.term {
+      ir.TermBr(t, args) -> {
+        let n = vec.len(args)
+        for k in 0..<n {
+          let av = args[k].id
+          let pv = f.blocks[t.id].params[k].val.id
+          if av >= 0 && av < nv && pv >= 0 && pv < nv && av != pv {
+            push_unique_succ(mut partners[pv], av)
+            push_unique_succ(mut partners[av], pv)
+          }
+        }
+      }
+      ir.TermCondBr(_, tb, ta, eb, ea) -> {
+        let n1 = vec.len(ta)
+        for k in 0..<n1 {
+          let av = ta[k].id
+          let pv = f.blocks[tb.id].params[k].val.id
+          if av >= 0 && av < nv && pv >= 0 && pv < nv && av != pv {
+            push_unique_succ(mut partners[pv], av)
+            push_unique_succ(mut partners[av], pv)
+          }
+        }
+        let n2 = vec.len(ea)
+        for k in 0..<n2 {
+          let av = ea[k].id
+          let pv = f.blocks[eb.id].params[k].val.id
+          if av >= 0 && av < nv && pv >= 0 && pv < nv && av != pv {
+            push_unique_succ(mut partners[pv], av)
+            push_unique_succ(mut partners[av], pv)
+          }
+        }
+      }
+      _ -> {}
+    }
+  }
+
+  let words = (nv + 63) / 64
+  let total_words = nb * words
+  let mut use_b: Vec(U64) = vec.with_capacity(total_words)
+  let mut def_b: Vec(U64) = vec.with_capacity(total_words)
+  let mut live_in: Vec(U64) = vec.with_capacity(total_words)
+  let mut live_out: Vec(U64) = vec.with_capacity(total_words)
+  for _ in 0..<total_words {
+    vec.push(mut use_b, 0u64)
+    vec.push(mut def_b, 0u64)
+    vec.push(mut live_in, 0u64)
+    vec.push(mut live_out, 0u64)
+  }
+
+  let mut succs: Vec(Vec(Int)) = vec.with_capacity(nb)
+  for bi in 0..<nb {
+    let mut sc: Vec(Int) = vec.new()
+    case &f.blocks[bi].term {
+      ir.TermBr(t, _) -> push_unique_succ(mut sc, t.id)
+      ir.TermCondBr(_, tb, _, eb, _) -> {
+        push_unique_succ(mut sc, tb.id)
+        push_unique_succ(mut sc, eb.id)
+      }
+      ir.TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          push_unique_succ(mut sc, c.target.id)
+        }
+        push_unique_succ(mut sc, def_bb.id)
+      }
+      ir.TermRet(_) | ir.TermUnreachable -> {}
+    }
+    vec.push(mut succs, sc)
+  }
+
+  for bi in 0..<nb {
+    let base = bi * words
+    let blk = &f.blocks[bi]
+    for bp in &blk.params {
+      bitset_set(mut def_b, base, bp.val.id)
+    }
+    let ni = vec.len(&blk.insts)
+    for ii in 0..<ni {
+      let inst = &blk.insts[ii]
+      let is_fused_last = fused_icmp_blk[bi] && ii == ni - 1
+      let upos = if is_fused_last { blk_end[bi] } else { blk_start[bi] + 1 + ii }
+      vec.clear(mut tmp_uses)
+      ir.opt_collect_op_uses(&inst.op, mut tmp_uses)
+      for u in &tmp_uses {
+        if u >= 0 && u < nv && !imm_only[u] {
+          if upos > iv_end[u] {
+            iv_end[u] = upos
+          }
+          if !bitset_test(&def_b, base, u) {
+            bitset_set(mut use_b, base, u)
+          }
+        }
+      }
+      if !is_fused_last {
+        case inst.dst {
+          Some(dv) -> {
+            if !imm_only[dv.id] {
+              bitset_set(mut def_b, base, dv.id)
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+
+    let tpos = blk_end[bi]
+    vec.clear(mut tmp_uses)
+    if fused_icmp_blk[bi] {
+      case &blk.term {
+        ir.TermCondBr(_, _, ta, _, ea) -> {
+          for a in ta {
+            vec.push(mut tmp_uses, a.id)
+          }
+          for a in ea {
+            vec.push(mut tmp_uses, a.id)
+          }
+        }
+        _ -> ir.opt_collect_term_uses(&blk.term, mut tmp_uses)
+      }
+    } else {
+      ir.opt_collect_term_uses(&blk.term, mut tmp_uses)
+    }
+    for u in &tmp_uses {
+      if u >= 0 && u < nv && !imm_only[u] {
+        if tpos > iv_end[u] {
+          iv_end[u] = tpos
+        }
+        if !bitset_test(&def_b, base, u) {
+          bitset_set(mut use_b, base, u)
+        }
+      }
+    }
+  }
+
+  for i in 0..<total_words {
+    live_in[i] = use_b[i]
+  }
+  let mut changed = True
+  while changed {
+    changed = False
+    let mut bi = nb
+    while bi > 0 {
+      bi -= 1
+      let bbase = bi * words
+      for w in 0..<words {
+        let mut out_w = 0u64
+        for s in &succs[bi] {
+          out_w = bit.or(out_w, live_in[s * words + w])
+        }
+        live_out[bbase + w] = out_w
+        let in_w = bit.or(use_b[bbase + w], bit.and(out_w, bit.not(def_b[bbase + w])))
+        if in_w != live_in[bbase + w] {
+          live_in[bbase + w] = in_w
+          changed = True
+        }
+      }
+    }
+  }
+
+  for bi in 0..<nb {
+    let bbase = bi * words
+    let bs = blk_start[bi]
+    let be = blk_end[bi]
+    for w in 0..<words {
+      let in_w = live_in[bbase + w]
+      let out_w = live_out[bbase + w]
+      if in_w == 0u64 && out_w == 0u64 {
+        continue
+      }
+      for bit_i in 0..<64 {
+        let v = w * 64 + bit_i
+        if v >= nv {
+          break
+        }
+        let m = bit.shl(1u64, bit_i)
+        let is_in = bit.and(in_w, m) != 0u64
+        let is_out = bit.and(out_w, m) != 0u64
+        if is_in {
+          if bs < iv_start[v] {
+            iv_start[v] = bs
+          }
+          if bs > iv_end[v] {
+            iv_end[v] = bs
+          }
+        }
+        if is_out && be > iv_end[v] {
+          iv_end[v] = be
+        }
+      }
+    }
+  }
+
+  let mut gp_ivs: Vec(LiveInterval) = vec.new()
+  let mut xmm_ivs: Vec(LiveInterval) = vec.new()
+  for v in 0..<nv {
+    if !defined[v] || imm_only[v] || iv_end[v] < iv_start[v] {
+      continue
+    }
+    let st = iv_start[v]
+    let en = iv_end[v]
+    let crosses = has_call_between(&call_positions, st, en, True)
+    let at_call = has_exact_call_at(&call_positions, en) && st < en
+    let iv = LiveInterval(v, st, en, is_float[v], crosses, at_call)
+    if is_float[v] {
+      vec.push(mut xmm_ivs, iv)
+    } else {
+      vec.push(mut gp_ivs, iv)
+    }
+  }
+
+  sort_intervals(mut gp_ivs)
+  sort_intervals(mut xmm_ivs)
+
+  let mut n_spills = 0
+  run_linear_scan(&gp_ivs, True, 9, &hint_reg, &partners, mut locs, mut n_spills)
+  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, mut locs, mut n_spills)
+
+  let mut used_cs: Vec(Bool) = vec.with_capacity(5)
+  for _ in 0..<5 {
+    vec.push(mut used_cs, False)
+  }
+  for loc in &locs {
+    case loc {
+      LocGp(r) -> {
+        if r >= 4 && r <= 8 {
+          used_cs[r - 4] = True
+        }
+      }
+      _ -> {}
+    }
+  }
+
+  RegAllocResult(locs, n_spills, used_cs, fused_icmp_blk, imm_only, const_ints)
+}

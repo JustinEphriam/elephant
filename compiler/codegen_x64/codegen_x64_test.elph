@@ -1122,3 +1122,171 @@ pub fn main() -> Nil {{
     "23|29|2502|Some(52)|Some(2502)|6.25",
   )
 }
+
+test "regalloc register pressure spills cycles and float loops" {
+  let src = "import \"std:io\"
+
+fn bump_call(x: Int) -> Int {{
+  x * 3 + 1
+}}
+
+fn bump_flt(x: Float) -> Float {{
+  x * 1.5 + 0.25
+}}
+
+fn many_gp_params(
+  a0: Int,
+  a1: Int,
+  a2: Int,
+  a3: Int,
+  a4: Int,
+  a5: Int,
+  a6: Int,
+  a7: Int,
+) -> Int {{
+  a7 * 2 + a6 * 3 + a5 - a4 + a3 + a2 + a1 + a0
+}}
+
+fn many_float_params(
+  f0: Float,
+  f1: Float,
+  f2: Float,
+  f3: Float,
+  f4: Float,
+  f5: Float,
+  f6: Float,
+  f7: Float,
+  f8: Float,
+  f9: Float,
+) -> Float {{
+  let s = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+  bump_flt(s)
+}}
+
+fn high_gp_pressure(n: Int) -> Int {{
+  let mut v0 = 1
+  let mut v1 = 2
+  let mut v2 = 3
+  let mut v3 = 4
+  let mut v4 = 5
+  let mut v5 = 6
+  let mut v6 = 7
+  let mut v7 = 8
+  let mut v8 = 9
+  let mut v9 = 10
+  let mut v10 = 11
+  let mut v11 = 12
+  let mut i = 0
+  while i < n {{
+    let k = bump_call(i)
+    let t = v0
+    v0 = v1 + k
+    v1 = v2
+    v2 = v3
+    v3 = v4
+    v4 = v5
+    v5 = v6
+    v6 = v7
+    v7 = v8
+    v8 = v9
+    v9 = v10
+    v10 = v11
+    v11 = t + 1
+    i += 1
+  }}
+  v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+}}
+
+fn high_float_pressure(n: Int) -> Float {{
+  let mut x0 = 1.0
+  let mut x1 = 2.0
+  let mut x2 = 3.0
+  let mut x3 = 4.0
+  let mut x4 = 5.0
+  let mut x5 = 6.0
+  let mut x6 = 7.0
+  let mut x7 = 8.0
+  let mut x8 = 9.0
+  let mut x9 = 10.0
+  let mut i = 0
+  while i < n {{
+    let d = bump_flt(float(i))
+    let t = x0
+    x0 = x1 + d
+    x1 = x2
+    x2 = x3
+    x3 = x4
+    x4 = x5
+    x5 = x6
+    x6 = x7
+    x7 = x8
+    x8 = x9
+    x9 = t + 0.5
+    i += 1
+  }}
+  x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9
+}}
+
+pub fn main() -> Nil {{
+  let gp = high_gp_pressure(15)
+  let fp = high_float_pressure(12)
+  let mp = many_gp_params(1, 2, 3, 4, 5, 6, 7, 8)
+  let mfp = many_float_params(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)
+  io.println(\"{{gp}}|{{fp}}|{{mp}}|{{mfp}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "regalloc_chk",
+    src,
+    True,
+    0,
+    "423|163|48|82.75",
+  )
+  compile_and_run_diff_src(
+    "regalloc_rel",
+    src,
+    False,
+    0,
+    "423|163|48|82.75",
+  )
+
+  let loaded = case pkg.load_package_from_path(&resolve_example_path("examples/nbody.elph")) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "load nbody failed: {e}")
+      return Nil
+    }
+  }
+  let tm = case typecheck.typecheck_module(&loaded.module) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck nbody failed: {d.message}")
+      return Nil
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck nbody failed: {d.message}")
+      return Nil
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono nbody failed: {d.message}")
+      return Nil
+    }
+  }
+  let mut ir_mod = case ir.lower_program(&mp, False) {
+    Ok(m) -> m
+    Err(e) -> {
+      assert(False, "lower nbody failed: {e}")
+      return Nil
+    }
+  }
+  ir.optimize_module(mut ir_mod, 2)
+  let asm = emit_module(&ir_mod)
+  assert(str.contains(&asm, "rbx") || str.contains(&asm, "r12"), "expected GP regalloc in nbody asm")
+  assert(str.contains(&asm, "xmm2"), "expected XMM regalloc in nbody asm")
+}
