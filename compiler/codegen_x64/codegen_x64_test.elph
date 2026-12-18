@@ -77,7 +77,7 @@ fn compile_and_run_diff_path(
     Ok(_) -> {}
     Err(e) -> assert(False, "{tag}: verify_module failed: {e}")
   }
-  let asm_src = emit_module(&ir_mod)
+  let obj_bytes = emit_module_elf(&ir_mod)
   let rt_a = case ir.ensure_runtime_archive(False) {
     Ok(p) -> p
     Err(e) -> {
@@ -115,21 +115,11 @@ fn compile_and_run_diff_path(
     Err(e) -> assert(False, "{tag}: cc failed: {e}")
   }
 
-  let s_path = path.join(&work_dir, "n_prog.s")
   let o_path = path.join(&work_dir, "n_prog.o")
   let n_bin = path.join(&work_dir, "n_prog")
-  case fs.write_file(&s_path, &asm_src) {
+  case fs.write_bytes(&o_path, vec.as_slice(&obj_bytes)) {
     Ok(_) -> {}
-    Err(e) -> assert(False, "{tag}: write asm failed: {e}")
-  }
-  let mut as_args: Vec(String) = vec.new()
-  vec.push(mut as_args, "--64")
-  vec.push(mut as_args, s_path)
-  vec.push(mut as_args, "-o")
-  vec.push(mut as_args, clone(&o_path))
-  case os.exec("as", vec.as_slice(&as_args)) {
-    Ok(st) -> assert_eq(st, 0)
-    Err(e) -> assert(False, "{tag}: as failed: {e}")
+    Err(e) -> assert(False, "{tag}: write elf64 obj failed: {e}")
   }
 
   let mut lnk_args: Vec(String) = vec.new()
@@ -1289,4 +1279,207 @@ pub fn main() -> Nil {{
   let asm = emit_module(&ir_mod)
   assert(str.contains(&asm, "rbx") || str.contains(&asm, "r12"), "expected GP regalloc in nbody asm")
   assert(str.contains(&asm, "xmm2"), "expected XMM regalloc in nbody asm")
+}
+
+test "direct x64 encoder and elf64 writer matches gnu as" {
+  let src = "import \"std:io\"
+
+fn call_fn_ptr(f: fn(Int, Int) -> Int, x: Int, y: Int) -> Int {{ f(x, y) }}
+
+fn widths_and_casts(x: Int, u: U64) -> String {{
+  let a8: I8 = i8(x)
+  let b16: I16 = i16(x * 7)
+  let c32: I32 = i32(x * 13 - 5)
+  let ua: U8 = u8(u)
+  let ub: U16 = u16(u + 3u64)
+  let uc: U32 = u32(u * 5u64 + 1u64)
+  let sdiv = int(a8) / -3 + int(b16) % 7 + int(c32) / 5
+  let udiv = (u / 7u64) + (u % 11u64) + u64(ua) + u64(ub) + u64(uc)
+  let sh = bit.shl(x, 3) + bit.shr(x, 2) + int(bit.shl(bit.shr(u, 3), 1))
+  let mut sw = 0
+  for k in 0..<6 {{
+    sw += case k {{
+      0 -> 10
+      1 -> 20
+      2 -> 30
+      3 -> 40
+      _ -> k * 5
+    }}
+  }}
+  \"{{sdiv}}|{{udiv}}|{{sh}}|{{sw}}\"
+}}
+
+fn floats_and_conv(x: Float, f32_v: F32, big: U64, huge: Float) -> String {{
+  let d = (-x * 2.5 + 1.25) / 0.5
+  let s = f32_v * f32(3.0) - f32(1.5) + f32(x)
+  let b1 = x < 0.0
+  let b2 = x >= -10.0
+  let from_u = float(big)
+  let from_u32 = f32(big)
+  let to_u = u64(huge)
+  let to_i = int(-x)
+  \"{{d}}|{{float(s)}}|{{b1}}|{{b2}}|{{from_u}}|{{float(from_u32)}}|{{to_u}}|{{to_i}}\"
+}}
+
+pub fn main() -> Nil {{
+  let wc = widths_and_casts(-45, 0x123456789ABCDEFu64)
+  let fc = floats_and_conv(4.5, f32(2.25), 0x8000000000000123u64, 9223372036854775808.0 + 42.0)
+  let fp = call_fn_ptr(fn(a, b) {{ a * 3 - b + 7 }}, 11, 4)
+  io.println(\"{{wc}}|{{fc}}|{{fp}}\")
+}}
+"
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_enc_elf_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  case fs.mkdir_all(&work_dir) {
+    Ok(_) -> {}
+    Err(e) -> {
+      assert(False, "mkdir_all failed: {e}")
+      return Nil
+    }
+  }
+  let src_path = path.join(&work_dir, "enc_test.elph")
+  case fs.write_file(&src_path, &src) {
+    Ok(_) -> {}
+    Err(e) -> {
+      assert(False, "write_file failed: {e}")
+      return Nil
+    }
+  }
+  let loaded = case pkg.load_package_from_path(&src_path) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "load failed: {e}")
+      return Nil
+    }
+  }
+  let tm = case typecheck.typecheck_module(&loaded.module) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono failed: {d.message}")
+      return Nil
+    }
+  }
+  let mut ir_mod = case ir.lower_program(&mp, True) {
+    Ok(m) -> m
+    Err(e) -> {
+      assert(False, "lower failed: {e}")
+      return Nil
+    }
+  }
+  ir.optimize_module(mut ir_mod, 1)
+  case ir.verify_module(&ir_mod) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "verify failed: {e}")
+  }
+
+  let dir_bytes = emit_module_elf(&ir_mod)
+  assert(vec.len(&dir_bytes) >= 64, "elf64 header missing")
+  assert_eq(int(dir_bytes[0]), 0x7F)
+  assert_eq(int(dir_bytes[1]), 69)
+  assert_eq(int(dir_bytes[2]), 76)
+  assert_eq(int(dir_bytes[3]), 70)
+
+  let dir_o = path.join(&work_dir, "dir.o")
+  case fs.write_bytes(&dir_o, vec.as_slice(&dir_bytes)) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write dir.o failed: {e}")
+  }
+
+  let mut od_args: Vec(String) = vec.new()
+  vec.push(mut od_args, "-d")
+  vec.push(mut od_args, clone(&dir_o))
+  let od_out = case os.exec_capture("objdump", vec.as_slice(&od_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "objdump failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(od_out.status, 0)
+  assert(!str.contains(&od_out.stdout, "(bad)"), "objdump found bad instruction")
+
+  let ref_s = path.join(&work_dir, "ref.s")
+  let ref_o = path.join(&work_dir, "ref.o")
+  let asm_src = emit_module(&ir_mod)
+  case fs.write_file(&ref_s, &asm_src) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write ref.s failed: {e}")
+  }
+  let mut as_args: Vec(String) = vec.new()
+  vec.push(mut as_args, "--64")
+  vec.push(mut as_args, ref_s)
+  vec.push(mut as_args, "-o")
+  vec.push(mut as_args, clone(&ref_o))
+  case os.exec("as", vec.as_slice(&as_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "as ref.s failed: {e}")
+  }
+
+  let rt_a = case ir.ensure_runtime_archive(False) {
+    Ok(p) -> p
+    Err(e) -> {
+      assert(False, "ensure_runtime_archive failed: {e}")
+      return Nil
+    }
+  }
+  let dir_bin = path.join(&work_dir, "dir_bin")
+  let ref_bin = path.join(&work_dir, "ref_bin")
+  let mut l1: Vec(String) = vec.new()
+  vec.push(mut l1, "-pthread")
+  vec.push(mut l1, dir_o)
+  vec.push(mut l1, clone(&rt_a))
+  vec.push(mut l1, "-o")
+  vec.push(mut l1, clone(&dir_bin))
+  vec.push(mut l1, "-lm")
+  case os.exec("cc", vec.as_slice(&l1)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "link dir_bin failed: {e}")
+  }
+  let mut l2: Vec(String) = vec.new()
+  vec.push(mut l2, "-pthread")
+  vec.push(mut l2, ref_o)
+  vec.push(mut l2, rt_a)
+  vec.push(mut l2, "-o")
+  vec.push(mut l2, clone(&ref_bin))
+  vec.push(mut l2, "-lm")
+  case os.exec("cc", vec.as_slice(&l2)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "link ref_bin failed: {e}")
+  }
+
+  let empty: Vec(String) = vec.new()
+  let d_res = case os.exec_capture(&dir_bin, vec.as_slice(&empty)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "run dir_bin failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  let r_res = case os.exec_capture(&ref_bin, vec.as_slice(&empty)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "run ref_bin failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(d_res.status, 0)
+  assert_eq(r_res.status, 0)
+  assert_eq(&d_res.stdout, &r_res.stdout)
 }

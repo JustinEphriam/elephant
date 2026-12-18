@@ -1,0 +1,298 @@
+pub type ElfFnSym {
+  ElfFnSym(name: String, is_exported: Bool, offset: Int, size: Int)
+}
+
+pub type ElfRodataReloc {
+  ElfRodataReloc(code_off: Int, rodata_off: Int)
+}
+
+pub type ElfTextSymRef {
+  ElfTextSymRef(code_off: Int, name: String, is_call: Bool)
+}
+
+type ElfRela {
+  ElfRela(r_offset: Int, sym_idx: Int, r_type: Int, r_addend: Int)
+}
+
+type ElfSym {
+  ElfSym(name_off: Int, info: Int, shndx: Int, value: Int, size: Int)
+}
+
+pub fn i64_to_u64_bits(x: Int) -> U64 {
+  if x >= 0 {
+    u64(x)
+  } else {
+    bit.not(u64(-(x + 1)))
+  }
+}
+
+pub fn buf_push_u8(b: mut Vec(U8), v: Int) -> Nil {
+  let u = bit.and(i64_to_u64_bits(v), 255u64)
+  vec.push(mut b, u8(int(u)))
+}
+
+pub fn buf_push_u16_le(b: mut Vec(U8), v: Int) -> Nil {
+  let u = i64_to_u64_bits(v)
+  vec.push(mut b, u8(int(bit.and(u, 255u64))))
+  vec.push(mut b, u8(int(bit.and(bit.shr(u, 8), 255u64))))
+}
+
+pub fn buf_push_u32_le(b: mut Vec(U8), v: Int) -> Nil {
+  let u = i64_to_u64_bits(v)
+  vec.push(mut b, u8(int(bit.and(u, 255u64))))
+  vec.push(mut b, u8(int(bit.and(bit.shr(u, 8), 255u64))))
+  vec.push(mut b, u8(int(bit.and(bit.shr(u, 16), 255u64))))
+  vec.push(mut b, u8(int(bit.and(bit.shr(u, 24), 255u64))))
+}
+
+pub fn buf_push_u64_le(b: mut Vec(U8), v: U64) -> Nil {
+  for i in 0..<8 {
+    vec.push(mut b, u8(int(bit.and(bit.shr(v, i * 8), 255u64))))
+  }
+}
+
+pub fn buf_push_i64_le(b: mut Vec(U8), v: Int) -> Nil {
+  buf_push_u64_le(mut b, i64_to_u64_bits(v))
+}
+
+pub fn buf_patch_i32_le(b: mut Vec(U8), off: Int, v: Int) -> Nil {
+  let u = i64_to_u64_bits(v)
+  b[off] = u8(int(bit.and(u, 255u64)))
+  b[off + 1] = u8(int(bit.and(bit.shr(u, 8), 255u64)))
+  b[off + 2] = u8(int(bit.and(bit.shr(u, 16), 255u64)))
+  b[off + 3] = u8(int(bit.and(bit.shr(u, 24), 255u64)))
+}
+
+pub fn buf_align_zero(b: mut Vec(U8), align: Int) -> Nil {
+  if align <= 1 {
+    return Nil
+  }
+  let rem = vec.len(&b) % align
+  if rem != 0 {
+    let pad = align - rem
+    for _ in 0..<pad {
+      vec.push(mut b, 0u8)
+    }
+  }
+}
+
+pub fn buf_align_nop(b: mut Vec(U8), align: Int) -> Nil {
+  if align <= 1 {
+    return Nil
+  }
+  let rem = vec.len(&b) % align
+  if rem != 0 {
+    let pad = align - rem
+    for _ in 0..<pad {
+      vec.push(mut b, 0x90u8)
+    }
+  }
+}
+
+pub fn buf_append_bytes(b: mut Vec(U8), src: &Vec(U8)) -> Nil {
+  for byte in src {
+    vec.push(mut b, byte)
+  }
+}
+
+fn strtab_add(tab: mut Vec(U8), s: StrView) -> Int {
+  let off = vec.len(&tab)
+  let n = str.len(s)
+  for i in 0..<n {
+    vec.push(mut tab, u8(s[i]))
+  }
+  vec.push(mut tab, 0u8)
+  off
+}
+
+fn align_up_int(v: Int, align: Int) -> Int {
+  if align <= 1 {
+    return v
+  }
+  let rem = v % align
+  if rem == 0 {
+    v
+  } else {
+    v + (align - rem)
+  }
+}
+
+fn push_shdr(
+  out: mut Vec(U8),
+  sh_name: Int,
+  sh_type: Int,
+  sh_flags: U64,
+  sh_offset: Int,
+  sh_size: Int,
+  sh_link: Int,
+  sh_info: Int,
+  sh_addralign: Int,
+  sh_entsize: Int,
+) -> Nil {
+  buf_push_u32_le(mut out, sh_name)
+  buf_push_u32_le(mut out, sh_type)
+  buf_push_u64_le(mut out, sh_flags)
+  buf_push_u64_le(mut out, 0u64)
+  buf_push_u64_le(mut out, i64_to_u64_bits(sh_offset))
+  buf_push_u64_le(mut out, i64_to_u64_bits(sh_size))
+  buf_push_u32_le(mut out, sh_link)
+  buf_push_u32_le(mut out, sh_info)
+  buf_push_u64_le(mut out, i64_to_u64_bits(sh_addralign))
+  buf_push_u64_le(mut out, i64_to_u64_bits(sh_entsize))
+}
+
+pub fn build_elf64_obj(
+  text_in: Vec(U8),
+  rodata: &Vec(U8),
+  fns: &Vec(ElfFnSym),
+  ro_relocs: &Vec(ElfRodataReloc),
+  sym_refs: &Vec(ElfTextSymRef),
+) -> Vec(U8) {
+  let mut text = text_in
+  let mut strtab: Vec(U8) = vec.new()
+  vec.push(mut strtab, 0u8)
+
+  let mut syms: Vec(ElfSym) = vec.new()
+  vec.push(mut syms, ElfSym(0, 0, 0, 0, 0))
+  vec.push(mut syms, ElfSym(0, 3, 1, 0, 0))
+  vec.push(mut syms, ElfSym(0, 3, 3, 0, 0))
+
+  let mut local_fn_off: Map(String, Int) = map.new()
+  let mut sym_to_idx: Map(String, Int) = map.new()
+
+  for f in fns {
+    if !f.is_exported {
+      let noff = strtab_add(mut strtab, &f.name)
+      vec.push(mut syms, ElfSym(noff, 0x02, 1, f.offset, f.size))
+      map.set(mut local_fn_off, clone(&f.name), f.offset)
+    }
+  }
+
+  let first_global_idx = vec.len(&syms)
+
+  for f in fns {
+    if f.is_exported {
+      let idx = vec.len(&syms)
+      let noff = strtab_add(mut strtab, &f.name)
+      vec.push(mut syms, ElfSym(noff, 0x12, 1, f.offset, f.size))
+      map.set(mut sym_to_idx, clone(&f.name), idx)
+    }
+  }
+
+  for sr in sym_refs {
+    if option.is_none(&map.get(&local_fn_off, &sr.name)) && option.is_none(&map.get(&sym_to_idx, &sr.name)) {
+      let idx = vec.len(&syms)
+      let noff = strtab_add(mut strtab, &sr.name)
+      vec.push(mut syms, ElfSym(noff, 0x10, 0, 0, 0))
+      map.set(mut sym_to_idx, clone(&sr.name), idx)
+    }
+  }
+
+  let mut relas: Vec(ElfRela) = vec.with_capacity(vec.len(ro_relocs) + vec.len(sym_refs))
+  for rr in ro_relocs {
+    vec.push(mut relas, ElfRela(rr.code_off, 2, 2, rr.rodata_off - 4))
+  }
+  for sr in sym_refs {
+    case map.get(&local_fn_off, &sr.name) {
+      Some(target_off) -> {
+        let rel = target_off - (sr.code_off + 4)
+        buf_patch_i32_le(mut text, sr.code_off, rel)
+      }
+      None -> {
+        let sidx = option.unwrap_or(map.get(&sym_to_idx, &sr.name), 0)
+        let rtype = if sr.is_call { 4 } else { 2 }
+        vec.push(mut relas, ElfRela(sr.code_off, sidx, rtype, -4))
+      }
+    }
+  }
+
+  let mut rela_bytes: Vec(U8) = vec.with_capacity(vec.len(&relas) * 24)
+  for r in &relas {
+    buf_push_i64_le(mut rela_bytes, r.r_offset)
+    let info = bit.or(bit.shl(u64(r.sym_idx), 32), u64(r.r_type))
+    buf_push_u64_le(mut rela_bytes, info)
+    buf_push_i64_le(mut rela_bytes, r.r_addend)
+  }
+
+  let mut symtab_bytes: Vec(U8) = vec.with_capacity(vec.len(&syms) * 24)
+  for s in &syms {
+    buf_push_u32_le(mut symtab_bytes, s.name_off)
+    buf_push_u8(mut symtab_bytes, s.info)
+    buf_push_u8(mut symtab_bytes, 0)
+    buf_push_u16_le(mut symtab_bytes, s.shndx)
+    buf_push_i64_le(mut symtab_bytes, s.value)
+    buf_push_i64_le(mut symtab_bytes, s.size)
+  }
+
+  let mut shstrtab: Vec(U8) = vec.new()
+  vec.push(mut shstrtab, 0u8)
+  let sh_name_text = strtab_add(mut shstrtab, ".text")
+  let sh_name_rela = strtab_add(mut shstrtab, ".rela.text")
+  let sh_name_rodata = strtab_add(mut shstrtab, ".rodata")
+  let sh_name_gnustack = strtab_add(mut shstrtab, ".note.GNU-stack")
+  let sh_name_symtab = strtab_add(mut shstrtab, ".symtab")
+  let sh_name_strtab = strtab_add(mut shstrtab, ".strtab")
+  let sh_name_shstrtab = strtab_add(mut shstrtab, ".shstrtab")
+
+  let text_off = align_up_int(64, 16)
+  let text_sz = vec.len(&text)
+  let rela_off = align_up_int(text_off + text_sz, 8)
+  let rela_sz = vec.len(&rela_bytes)
+  let rodata_off = align_up_int(rela_off + rela_sz, 16)
+  let rodata_sz = vec.len(rodata)
+  let gnustack_off = rodata_off + rodata_sz
+  let symtab_off = align_up_int(gnustack_off, 8)
+  let symtab_sz = vec.len(&symtab_bytes)
+  let strtab_off = symtab_off + symtab_sz
+  let strtab_sz = vec.len(&strtab)
+  let shstrtab_off = strtab_off + strtab_sz
+  let shstrtab_sz = vec.len(&shstrtab)
+  let shoff = align_up_int(shstrtab_off + shstrtab_sz, 8)
+
+  let mut out: Vec(U8) = vec.with_capacity(shoff + 512)
+  buf_push_u8(mut out, 0x7F)
+  buf_push_u8(mut out, 69)
+  buf_push_u8(mut out, 76)
+  buf_push_u8(mut out, 70)
+  buf_push_u8(mut out, 2)
+  buf_push_u8(mut out, 1)
+  buf_push_u8(mut out, 1)
+  buf_push_u8(mut out, 0)
+  buf_push_u64_le(mut out, 0u64)
+  buf_push_u16_le(mut out, 1)
+  buf_push_u16_le(mut out, 62)
+  buf_push_u32_le(mut out, 1)
+  buf_push_u64_le(mut out, 0u64)
+  buf_push_u64_le(mut out, 0u64)
+  buf_push_i64_le(mut out, shoff)
+  buf_push_u32_le(mut out, 0)
+  buf_push_u16_le(mut out, 64)
+  buf_push_u16_le(mut out, 0)
+  buf_push_u16_le(mut out, 0)
+  buf_push_u16_le(mut out, 64)
+  buf_push_u16_le(mut out, 8)
+  buf_push_u16_le(mut out, 7)
+
+  buf_align_zero(mut out, 16)
+  buf_append_bytes(mut out, &text)
+  buf_align_zero(mut out, 8)
+  buf_append_bytes(mut out, &rela_bytes)
+  buf_align_zero(mut out, 16)
+  buf_append_bytes(mut out, rodata)
+  buf_align_zero(mut out, 8)
+  buf_append_bytes(mut out, &symtab_bytes)
+  buf_append_bytes(mut out, &strtab)
+  buf_append_bytes(mut out, &shstrtab)
+  buf_align_zero(mut out, 8)
+
+  push_shdr(mut out, 0, 0, 0u64, 0, 0, 0, 0, 0, 0)
+  push_shdr(mut out, sh_name_text, 1, 6u64, text_off, text_sz, 0, 0, 16, 0)
+  push_shdr(mut out, sh_name_rela, 4, 0x40u64, rela_off, rela_sz, 5, 1, 8, 24)
+  push_shdr(mut out, sh_name_rodata, 1, 2u64, rodata_off, rodata_sz, 0, 0, 16, 0)
+  push_shdr(mut out, sh_name_gnustack, 1, 0u64, gnustack_off, 0, 0, 0, 1, 0)
+  push_shdr(mut out, sh_name_symtab, 2, 0u64, symtab_off, symtab_sz, 6, first_global_idx, 8, 24)
+  push_shdr(mut out, sh_name_strtab, 3, 0u64, strtab_off, strtab_sz, 0, 0, 1, 0)
+  push_shdr(mut out, sh_name_shstrtab, 3, 0u64, shstrtab_off, shstrtab_sz, 0, 0, 1, 0)
+
+  out
+}

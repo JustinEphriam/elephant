@@ -1,11 +1,11 @@
 import "../ir"
 
 type CondPair {
-  CondPair(cc: String, inv_cc: String)
+  CondPair(cc: Int, inv_cc: Int)
 }
 
 type FloatLit {
-  FloatLit(label: String, is_f32: Bool, bits: U64)
+  FloatLit(label: String, is_f32: Bool, bits: U64, ro_off: Int)
 }
 
 type FnFrame {
@@ -23,19 +23,31 @@ type FnFrame {
 
 type EmitCtx {
   EmitCtx(
-    out: String,
+    buf: X64Buf,
     fn_idx: Int,
-    local_lbl_id: Int,
-    flt_map: Map(String, String),
+    rodata: Vec(U8),
+    ro_panic_ovf: Int,
+    ro_panic_div0: Int,
+    ro_panic_shf: Int,
+    ro_f64_sign: Int,
+    ro_f32_sign: Int,
+    ro_f64_2p63: Int,
+    ro_f32_2p63: Int,
+    glob_offs: Vec(Int),
+    flt_map: Map(String, Int),
     flts: Vec(FloatLit),
+    fn_syms: Vec(ElfFnSym),
     need_panic_ovf: Bool,
     need_panic_div0: Bool,
     need_panic_shf: Bool,
+    lbl_panic_ovf: Int,
+    lbl_panic_div0: Int,
+    lbl_panic_shf: Int,
   )
 }
 
 type MoveLoc {
-  MlGp(reg64: String)
+  MlGp(reg: Int)
   MlXmm(xmm: Int)
   MlSpill(off: Int)
   MlStackArg(off: Int)
@@ -45,14 +57,87 @@ type MoveItem {
   MoveItem(src: MoveLoc, dst: MoveLoc, bytes: Int)
 }
 
-fn emit_ctx_new() -> EmitCtx {
-  EmitCtx(str.with_capacity(16384), 0, 0, map.new(), vec.new(), False, False, False)
+type RhsOp {
+  RhsReg(reg: Int)
+  RhsImm(imm: Int)
+  RhsSpill(off: Int)
 }
 
-fn fresh_lbl(ctx: mut EmitCtx, prefix: StrView) -> String {
-  let id = ctx.local_lbl_id
-  ctx.local_lbl_id += 1
-  ".L_f{ctx.fn_idx}_{prefix}_{id}"
+type FloatRef {
+  FloatRef(ro_off: Int, lbl: String)
+}
+
+fn ro_push_cstr(ro: mut Vec(U8), s: StrView) -> Int {
+  let off = vec.len(&ro)
+  let n = str.len(s)
+  for i in 0..<n {
+    vec.push(mut ro, u8(s[i]))
+  }
+  vec.push(mut ro, 0u8)
+  off
+}
+
+fn emit_ctx_new(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
+  let mut ro: Vec(U8) = vec.new()
+  let ro_panic_ovf = ro_push_cstr(mut ro, "integer overflow")
+  let ro_panic_div0 = ro_push_cstr(mut ro, "division by zero")
+  let ro_panic_shf = ro_push_cstr(mut ro, "shift amount out of range")
+
+  buf_align_zero(mut ro, 16)
+  let ro_f64_sign = vec.len(&ro)
+  buf_push_u64_le(mut ro, 0x8000000000000000u64)
+  buf_push_u64_le(mut ro, 0u64)
+
+  buf_align_zero(mut ro, 16)
+  let ro_f32_sign = vec.len(&ro)
+  buf_push_u32_le(mut ro, -2147483648)
+  buf_push_u32_le(mut ro, 0)
+  buf_push_u32_le(mut ro, 0)
+  buf_push_u32_le(mut ro, 0)
+
+  buf_align_zero(mut ro, 8)
+  let ro_f64_2p63 = vec.len(&ro)
+  buf_push_u64_le(mut ro, 0x43e0000000000000u64)
+
+  buf_align_zero(mut ro, 4)
+  let ro_f32_2p63 = vec.len(&ro)
+  buf_push_u32_le(mut ro, 0x5f000000)
+
+  let ng = vec.len(&m.globals)
+  let mut glob_offs: Vec(Int) = vec.with_capacity(ng)
+  for g in &m.globals {
+    let off = vec.len(&ro)
+    vec.push(mut glob_offs, off)
+    for byte in &g.bytes {
+      vec.push(mut ro, byte)
+    }
+    if g.nul_terminated {
+      vec.push(mut ro, 0u8)
+    }
+  }
+
+  EmitCtx(
+    x64_buf_new(emit_bin),
+    0,
+    ro,
+    ro_panic_ovf,
+    ro_panic_div0,
+    ro_panic_shf,
+    ro_f64_sign,
+    ro_f32_sign,
+    ro_f64_2p63,
+    ro_f32_2p63,
+    glob_offs,
+    map.new(),
+    vec.new(),
+    vec.new(),
+    False,
+    False,
+    False,
+    0,
+    0,
+    0,
+  )
 }
 
 fn u64_to_hex(v: U64) -> String {
@@ -77,141 +162,42 @@ fn u64_to_hex(v: U64) -> String {
   out
 }
 
-fn intern_float_lit(ctx: mut EmitCtx, is_f32: Bool, bits: U64) -> String {
+fn intern_float_lit(ctx: mut EmitCtx, is_f32: Bool, bits: U64) -> FloatRef {
   let key = "{if is_f32 { "32" } else { "64" }}_{u64_to_hex(bits)}"
-  case map.with(&ctx.flt_map, &key, fn(l) { clone(l) }) {
-    Some(lbl) -> lbl
+  case map.get(&ctx.flt_map, &key) {
+    Some(idx) -> {
+      let fl = &ctx.flts[idx]
+      FloatRef(fl.ro_off, clone(&fl.label))
+    }
     None -> {
       let id = vec.len(&ctx.flts)
       let lbl = if is_f32 { ".Lflt32_{id}" } else { ".Lflt64_{id}" }
-      map.set(mut ctx.flt_map, key, clone(&lbl))
-      vec.push(mut ctx.flts, FloatLit(clone(&lbl), is_f32, bits))
-      lbl
+      if is_f32 {
+        buf_align_zero(mut ctx.rodata, 4)
+      } else {
+        buf_align_zero(mut ctx.rodata, 8)
+      }
+      let ro_off = vec.len(&ctx.rodata)
+      if is_f32 {
+        buf_push_u32_le(mut ctx.rodata, int(bit.and(bits, 0xFFFFFFFFu64)))
+      } else {
+        buf_push_u64_le(mut ctx.rodata, bits)
+      }
+      map.set(mut ctx.flt_map, key, id)
+      vec.push(mut ctx.flts, FloatLit(clone(&lbl), is_f32, bits, ro_off))
+      FloatRef(ro_off, lbl)
     }
   }
 }
 
-fn gp_reg64(idx: Int) -> String {
+fn gp_arg_reg_id(idx: Int) -> Int {
   case idx {
-    0 -> str.to_string("rdi")
-    1 -> str.to_string("rsi")
-    2 -> str.to_string("rdx")
-    3 -> str.to_string("rcx")
-    4 -> str.to_string("r8")
-    _ -> str.to_string("r9")
-  }
-}
-
-fn reg_for_width(r64: StrView, bytes: Int) -> String {
-  if str.eq(r64, "rax") {
-    case bytes {
-      1 -> str.to_string("al")
-      2 -> str.to_string("ax")
-      4 -> str.to_string("eax")
-      _ -> str.to_string("rax")
-    }
-  } else if str.eq(r64, "rbx") {
-    case bytes {
-      1 -> str.to_string("bl")
-      2 -> str.to_string("bx")
-      4 -> str.to_string("ebx")
-      _ -> str.to_string("rbx")
-    }
-  } else if str.eq(r64, "rcx") {
-    case bytes {
-      1 -> str.to_string("cl")
-      2 -> str.to_string("cx")
-      4 -> str.to_string("ecx")
-      _ -> str.to_string("rcx")
-    }
-  } else if str.eq(r64, "rdx") {
-    case bytes {
-      1 -> str.to_string("dl")
-      2 -> str.to_string("dx")
-      4 -> str.to_string("edx")
-      _ -> str.to_string("rdx")
-    }
-  } else if str.eq(r64, "rdi") {
-    case bytes {
-      1 -> str.to_string("dil")
-      2 -> str.to_string("di")
-      4 -> str.to_string("edi")
-      _ -> str.to_string("rdi")
-    }
-  } else if str.eq(r64, "rsi") {
-    case bytes {
-      1 -> str.to_string("sil")
-      2 -> str.to_string("si")
-      4 -> str.to_string("esi")
-      _ -> str.to_string("rsi")
-    }
-  } else if str.eq(r64, "r8") {
-    case bytes {
-      1 -> str.to_string("r8b")
-      2 -> str.to_string("r8w")
-      4 -> str.to_string("r8d")
-      _ -> str.to_string("r8")
-    }
-  } else if str.eq(r64, "r9") {
-    case bytes {
-      1 -> str.to_string("r9b")
-      2 -> str.to_string("r9w")
-      4 -> str.to_string("r9d")
-      _ -> str.to_string("r9")
-    }
-  } else if str.eq(r64, "r10") {
-    case bytes {
-      1 -> str.to_string("r10b")
-      2 -> str.to_string("r10w")
-      4 -> str.to_string("r10d")
-      _ -> str.to_string("r10")
-    }
-  } else if str.eq(r64, "r11") {
-    case bytes {
-      1 -> str.to_string("r11b")
-      2 -> str.to_string("r11w")
-      4 -> str.to_string("r11d")
-      _ -> str.to_string("r11")
-    }
-  } else if str.eq(r64, "r12") {
-    case bytes {
-      1 -> str.to_string("r12b")
-      2 -> str.to_string("r12w")
-      4 -> str.to_string("r12d")
-      _ -> str.to_string("r12")
-    }
-  } else if str.eq(r64, "r13") {
-    case bytes {
-      1 -> str.to_string("r13b")
-      2 -> str.to_string("r13w")
-      4 -> str.to_string("r13d")
-      _ -> str.to_string("r13")
-    }
-  } else if str.eq(r64, "r14") {
-    case bytes {
-      1 -> str.to_string("r14b")
-      2 -> str.to_string("r14w")
-      4 -> str.to_string("r14d")
-      _ -> str.to_string("r14")
-    }
-  } else if str.eq(r64, "r15") {
-    case bytes {
-      1 -> str.to_string("r15b")
-      2 -> str.to_string("r15w")
-      4 -> str.to_string("r15d")
-      _ -> str.to_string("r15")
-    }
-  } else {
-    str.to_string(r64)
-  }
-}
-
-fn ptr_qual(bytes: Int) -> String {
-  case bytes {
-    1 -> str.to_string("BYTE PTR")
-    2 -> str.to_string("WORD PTR")
-    4 -> str.to_string("DWORD PTR")
-    _ -> str.to_string("QWORD PTR")
+    0 -> REG_RDI
+    1 -> REG_RSI
+    2 -> REG_RDX
+    3 -> REG_RCX
+    4 -> REG_R8
+    _ -> REG_R9
   }
 }
 
@@ -226,12 +212,21 @@ fn ir_type_bytes(ty: &ir.IrType) -> Int {
   }
 }
 
-fn val_gp_reg(frame: &FnFrame, v: ir.ValueId) -> Option(String) {
+fn scalar_bytes(ty: &ir.IrType) -> Int {
+  if ir.ir_type_is_agg(ty) {
+    8
+  } else {
+    let b = ir_type_bytes(ty)
+    if b <= 0 { 8 } else { b }
+  }
+}
+
+fn val_gp_reg(frame: &FnFrame, v: ir.ValueId) -> Option(Int) {
   if v.id < 0 || v.id >= vec.len(&frame.alloc.locs) {
     return None
   }
   case frame.alloc.locs[v.id] {
-    LocGp(r) -> Some(gp_alloc_name(r))
+    LocGp(r) -> Some(gp_alloc_reg_id(r))
     _ -> None
   }
 }
@@ -251,7 +246,7 @@ fn val_move_loc_gp(frame: &FnFrame, v: ir.ValueId) -> Option(MoveLoc) {
     return None
   }
   case frame.alloc.locs[v.id] {
-    LocGp(r) -> Some(MlGp(gp_alloc_name(r)))
+    LocGp(r) -> Some(MlGp(gp_alloc_reg_id(r)))
     LocSpill(sl) -> Some(MlSpill(frame.spill_offs[sl]))
     _ -> None
   }
@@ -279,79 +274,67 @@ fn val_const_imm(frame: &FnFrame, v: ir.ValueId, bytes: Int) -> Option(Int) {
 }
 
 fn emit_copy_mem(
-  out: mut String,
-  dst_reg: StrView,
+  buf: mut X64Buf,
+  dst_reg: Int,
   dst_off: Int,
-  src_reg: StrView,
+  src_reg: Int,
   src_off: Int,
   size: Int,
 ) -> Nil {
   let mut off = 0
   let mut rem = size
   while rem >= 8 {
-    let so = src_off + off
-    let doff = dst_off + off
-    str.push(mut out, "    mov r11, QWORD PTR [{src_reg} + {so}]\n")
-    str.push(mut out, "    mov QWORD PTR [{dst_reg} + {doff}], r11\n")
+    x64_mov_rm(mut buf, 8, REG_R11, src_reg, src_off + off)
+    x64_mov_mr(mut buf, 8, dst_reg, dst_off + off, REG_R11)
     off += 8
     rem -= 8
   }
   if rem >= 4 {
-    let so = src_off + off
-    let doff = dst_off + off
-    str.push(mut out, "    mov r11d, DWORD PTR [{src_reg} + {so}]\n")
-    str.push(mut out, "    mov DWORD PTR [{dst_reg} + {doff}], r11d\n")
+    x64_mov_rm(mut buf, 4, REG_R11, src_reg, src_off + off)
+    x64_mov_mr(mut buf, 4, dst_reg, dst_off + off, REG_R11)
     off += 4
     rem -= 4
   }
   if rem >= 2 {
-    let so = src_off + off
-    let doff = dst_off + off
-    str.push(mut out, "    mov r11w, WORD PTR [{src_reg} + {so}]\n")
-    str.push(mut out, "    mov WORD PTR [{dst_reg} + {doff}], r11w\n")
+    x64_mov_rm(mut buf, 2, REG_R11, src_reg, src_off + off)
+    x64_mov_mr(mut buf, 2, dst_reg, dst_off + off, REG_R11)
     off += 2
     rem -= 2
   }
   if rem >= 1 {
-    let so = src_off + off
-    let doff = dst_off + off
-    str.push(mut out, "    mov r11b, BYTE PTR [{src_reg} + {so}]\n")
-    str.push(mut out, "    mov BYTE PTR [{dst_reg} + {doff}], r11b\n")
+    x64_mov_rm(mut buf, 1, REG_R11, src_reg, src_off + off)
+    x64_mov_mr(mut buf, 1, dst_reg, dst_off + off, REG_R11)
   }
 }
 
-fn emit_zero_mem(out: mut String, dst_reg: StrView, dst_off: Int, size: Int) -> Nil {
+fn emit_zero_mem(buf: mut X64Buf, dst_reg: Int, dst_off: Int, size: Int) -> Nil {
   let mut off = 0
   let mut rem = size
   while rem >= 8 {
-    let doff = dst_off + off
-    str.push(mut out, "    mov QWORD PTR [{dst_reg} + {doff}], 0\n")
+    x64_mov_mi(mut buf, 8, dst_reg, dst_off + off, 0)
     off += 8
     rem -= 8
   }
   if rem >= 4 {
-    let doff = dst_off + off
-    str.push(mut out, "    mov DWORD PTR [{dst_reg} + {doff}], 0\n")
+    x64_mov_mi(mut buf, 4, dst_reg, dst_off + off, 0)
     off += 4
     rem -= 4
   }
   if rem >= 2 {
-    let doff = dst_off + off
-    str.push(mut out, "    mov WORD PTR [{dst_reg} + {doff}], 0\n")
+    x64_mov_mi(mut buf, 2, dst_reg, dst_off + off, 0)
     off += 2
     rem -= 2
   }
   if rem >= 1 {
-    let doff = dst_off + off
-    str.push(mut out, "    mov BYTE PTR [{dst_reg} + {doff}], 0\n")
+    x64_mov_mi(mut buf, 1, dst_reg, dst_off + off, 0)
   }
 }
 
 fn emit_reg_to_mem(
-  out: mut String,
-  dst_reg: StrView,
+  buf: mut X64Buf,
+  dst_reg: Int,
   dst_off: Int,
-  gp64: StrView,
+  gp_reg: Int,
   nbytes: Int,
   scratch_off: Int,
 ) -> Nil {
@@ -359,118 +342,104 @@ fn emit_reg_to_mem(
     return Nil
   }
   if nbytes == 1 || nbytes == 2 || nbytes == 4 || nbytes == 8 {
-    let rn = reg_for_width(gp64, nbytes)
-    let pq = ptr_qual(nbytes)
-    str.push(mut out, "    mov {pq} [{dst_reg} + {dst_off}], {rn}\n")
+    x64_mov_mr(mut buf, nbytes, dst_reg, dst_off, gp_reg)
   } else {
-    str.push(mut out, "    mov QWORD PTR [rbp - {scratch_off}], {gp64}\n")
-    emit_copy_mem(mut out, dst_reg, dst_off, "rbp", 0 - scratch_off, nbytes)
+    x64_mov_mr(mut buf, 8, REG_RBP, 0 - scratch_off, gp_reg)
+    emit_copy_mem(mut buf, dst_reg, dst_off, REG_RBP, 0 - scratch_off, nbytes)
   }
 }
 
 fn emit_mem_to_reg(
-  out: mut String,
-  gp64: StrView,
-  src_reg: StrView,
+  buf: mut X64Buf,
+  gp_reg: Int,
+  src_reg: Int,
   src_off: Int,
   nbytes: Int,
   scratch_off: Int,
 ) -> Nil {
   if nbytes <= 0 {
-    str.push(mut out, "    xor {reg_for_width(gp64, 4)}, {reg_for_width(gp64, 4)}\n")
+    x64_alu_rr(mut buf, ALU_XOR, 4, gp_reg, gp_reg)
     return Nil
   }
-  if nbytes == 8 {
-    str.push(mut out, "    mov {gp64}, QWORD PTR [{src_reg} + {src_off}]\n")
-  } else if nbytes == 4 {
-    str.push(mut out, "    mov {reg_for_width(gp64, 4)}, DWORD PTR [{src_reg} + {src_off}]\n")
-  } else if nbytes == 2 {
-    str.push(mut out, "    movzx {reg_for_width(gp64, 4)}, WORD PTR [{src_reg} + {src_off}]\n")
-  } else if nbytes == 1 {
-    str.push(mut out, "    movzx {reg_for_width(gp64, 4)}, BYTE PTR [{src_reg} + {src_off}]\n")
+  if nbytes == 8 || nbytes == 4 {
+    x64_mov_rm(mut buf, nbytes, gp_reg, src_reg, src_off)
+  } else if nbytes == 2 || nbytes == 1 {
+    x64_movzx_rm(mut buf, nbytes, 4, gp_reg, src_reg, src_off)
   } else {
-    str.push(mut out, "    mov QWORD PTR [rbp - {scratch_off}], 0\n")
-    emit_copy_mem(mut out, "rbp", 0 - scratch_off, src_reg, src_off, nbytes)
-    str.push(mut out, "    mov {gp64}, QWORD PTR [rbp - {scratch_off}]\n")
+    x64_mov_mi(mut buf, 8, REG_RBP, 0 - scratch_off, 0)
+    emit_copy_mem(mut buf, REG_RBP, 0 - scratch_off, src_reg, src_off, nbytes)
+    x64_mov_rm(mut buf, 8, gp_reg, REG_RBP, 0 - scratch_off)
   }
 }
 
 fn emit_sse_to_mem(
-  out: mut String,
-  dst_reg: StrView,
+  buf: mut X64Buf,
+  dst_reg: Int,
   dst_off: Int,
   xmm_idx: Int,
   nbytes: Int,
   scratch_off: Int,
 ) -> Nil {
   if nbytes <= 4 {
-    str.push(mut out, "    movss DWORD PTR [{dst_reg} + {dst_off}], xmm{xmm_idx}\n")
+    x64_movs_mx(mut buf, True, dst_reg, dst_off, xmm_idx)
   } else if nbytes == 8 {
-    str.push(mut out, "    movsd QWORD PTR [{dst_reg} + {dst_off}], xmm{xmm_idx}\n")
+    x64_movs_mx(mut buf, False, dst_reg, dst_off, xmm_idx)
   } else {
-    str.push(mut out, "    movq QWORD PTR [rbp - {scratch_off}], xmm{xmm_idx}\n")
-    emit_copy_mem(mut out, dst_reg, dst_off, "rbp", 0 - scratch_off, nbytes)
+    x64_movq_mx(mut buf, REG_RBP, 0 - scratch_off, xmm_idx)
+    emit_copy_mem(mut buf, dst_reg, dst_off, REG_RBP, 0 - scratch_off, nbytes)
   }
 }
 
 fn emit_mem_to_sse(
-  out: mut String,
+  buf: mut X64Buf,
   xmm_idx: Int,
-  src_reg: StrView,
+  src_reg: Int,
   src_off: Int,
   nbytes: Int,
   scratch_off: Int,
 ) -> Nil {
   if nbytes <= 4 {
-    str.push(mut out, "    movss xmm{xmm_idx}, DWORD PTR [{src_reg} + {src_off}]\n")
+    x64_movs_xm(mut buf, True, xmm_idx, src_reg, src_off)
   } else if nbytes == 8 {
-    str.push(mut out, "    movsd xmm{xmm_idx}, QWORD PTR [{src_reg} + {src_off}]\n")
+    x64_movs_xm(mut buf, False, xmm_idx, src_reg, src_off)
   } else {
-    str.push(mut out, "    mov QWORD PTR [rbp - {scratch_off}], 0\n")
-    emit_copy_mem(mut out, "rbp", 0 - scratch_off, src_reg, src_off, nbytes)
-    str.push(mut out, "    movq xmm{xmm_idx}, QWORD PTR [rbp - {scratch_off}]\n")
+    x64_mov_mi(mut buf, 8, REG_RBP, 0 - scratch_off, 0)
+    emit_copy_mem(mut buf, REG_RBP, 0 - scratch_off, src_reg, src_off, nbytes)
+    x64_movq_xm(mut buf, xmm_idx, REG_RBP, 0 - scratch_off)
   }
 }
 
-fn emit_load_val(out: mut String, frame: &FnFrame, v: ir.ValueId, r64: StrView, ty: &ir.IrType) -> Nil {
+fn emit_load_val(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, r_dst: Int, ty: &ir.IrType) -> Nil {
   if v.id < 0 || v.id >= vec.len(&frame.alloc.locs) {
     return Nil
   }
-  let b = ir_type_bytes(ty)
+  let b = scalar_bytes(ty)
   case frame.alloc.locs[v.id] {
     LocGp(r) -> {
-      let sr = gp_alloc_name(r)
-      if b == 8 || ir.ir_type_is_agg(ty) {
-        if !str.eq(r64, &sr) {
-          str.push(mut out, "    mov {r64}, {sr}\n")
-        }
-      } else if b == 4 {
-        if !str.eq(r64, &sr) {
-          str.push(mut out, "    mov {reg_for_width(r64, 4)}, {reg_for_width(&sr, 4)}\n")
+      let sr = gp_alloc_reg_id(r)
+      if b == 8 || b == 4 {
+        if r_dst != sr {
+          x64_mov_rr(mut buf, b, r_dst, sr)
         }
       } else {
-        str.push(mut out, "    movzx {reg_for_width(r64, 4)}, {reg_for_width(&sr, b)}\n")
+        x64_movzx_rr(mut buf, b, 4, r_dst, sr)
       }
     }
     LocSpill(sl) -> {
       let off = frame.spill_offs[sl]
-      if b == 8 || ir.ir_type_is_agg(ty) {
-        str.push(mut out, "    mov {r64}, QWORD PTR [rbp - {off}]\n")
-      } else if b == 4 {
-        str.push(mut out, "    mov {reg_for_width(r64, 4)}, DWORD PTR [rbp - {off}]\n")
-      } else if b == 2 {
-        str.push(mut out, "    movzx {reg_for_width(r64, 4)}, WORD PTR [rbp - {off}]\n")
+      if b == 8 || b == 4 {
+        x64_mov_rm(mut buf, b, r_dst, REG_RBP, 0 - off)
       } else {
-        str.push(mut out, "    movzx {reg_for_width(r64, 4)}, BYTE PTR [rbp - {off}]\n")
+        x64_movzx_rm(mut buf, b, 4, r_dst, REG_RBP, 0 - off)
       }
     }
     LocXmm(_) | LocNone -> {
       case val_const_imm(frame, v, 8) {
         Some(imm) -> {
           if imm == 0 {
-            str.push(mut out, "    xor {reg_for_width(r64, 4)}, {reg_for_width(r64, 4)}\n")
+            x64_alu_rr(mut buf, ALU_XOR, 4, r_dst, r_dst)
           } else {
-            str.push(mut out, "    mov {r64}, {imm}\n")
+            x64_mov_r64_imm32(mut buf, r_dst, imm)
           }
         }
         None -> {}
@@ -479,35 +448,31 @@ fn emit_load_val(out: mut String, frame: &FnFrame, v: ir.ValueId, r64: StrView, 
   }
 }
 
-fn emit_store_val(out: mut String, frame: &FnFrame, v: ir.ValueId, r64: StrView, ty: &ir.IrType) -> Nil {
+fn emit_store_val(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, r_src: Int, ty: &ir.IrType) -> Nil {
   if v.id < 0 || v.id >= vec.len(&frame.alloc.locs) {
     return Nil
   }
-  let b = ir_type_bytes(ty)
+  let b = scalar_bytes(ty)
   case frame.alloc.locs[v.id] {
     LocGp(r) -> {
-      let dr = gp_alloc_name(r)
-      if !str.eq(&dr, r64) {
-        if b == 8 || ir.ir_type_is_agg(ty) {
-          str.push(mut out, "    mov {dr}, {r64}\n")
-        } else if b == 4 {
-          str.push(mut out, "    mov {reg_for_width(&dr, 4)}, {reg_for_width(r64, 4)}\n")
+      let dr = gp_alloc_reg_id(r)
+      if dr != r_src {
+        if b == 8 || b == 4 {
+          x64_mov_rr(mut buf, b, dr, r_src)
         } else {
-          str.push(mut out, "    movzx {reg_for_width(&dr, 4)}, {reg_for_width(r64, b)}\n")
+          x64_movzx_rr(mut buf, b, 4, dr, r_src)
         }
       }
     }
     LocSpill(sl) -> {
       let off = frame.spill_offs[sl]
-      let rn = reg_for_width(r64, b)
-      let pq = ptr_qual(b)
-      str.push(mut out, "    mov {pq} [rbp - {off}], {rn}\n")
+      x64_mov_mr(mut buf, b, REG_RBP, 0 - off, r_src)
     }
     LocXmm(_) | LocNone -> {}
   }
 }
 
-fn emit_load_fval(out: mut String, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int, ty: &ir.IrType) -> Nil {
+fn emit_load_fval(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int, ty: &ir.IrType) -> Nil {
   if v.id < 0 || v.id >= vec.len(&frame.alloc.locs) {
     return Nil
   }
@@ -515,21 +480,18 @@ fn emit_load_fval(out: mut String, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int,
     LocXmm(r) -> {
       let sx = r + 2
       if sx != xmm_idx {
-        str.push(mut out, "    movaps xmm{xmm_idx}, xmm{sx}\n")
+        x64_movaps_xx(mut buf, xmm_idx, sx)
       }
     }
     LocSpill(sl) -> {
       let off = frame.spill_offs[sl]
-      case ty {
-        ir.IrF32 -> str.push(mut out, "    movss xmm{xmm_idx}, DWORD PTR [rbp - {off}]\n")
-        _ -> str.push(mut out, "    movsd xmm{xmm_idx}, QWORD PTR [rbp - {off}]\n")
-      }
+      x64_movs_xm(mut buf, ty == ir.IrF32, xmm_idx, REG_RBP, 0 - off)
     }
     LocGp(_) | LocNone -> {}
   }
 }
 
-fn emit_store_fval(out: mut String, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int, ty: &ir.IrType) -> Nil {
+fn emit_store_fval(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int, ty: &ir.IrType) -> Nil {
   if v.id < 0 || v.id >= vec.len(&frame.alloc.locs) {
     return Nil
   }
@@ -537,15 +499,12 @@ fn emit_store_fval(out: mut String, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int
     LocXmm(r) -> {
       let dx = r + 2
       if dx != xmm_idx {
-        str.push(mut out, "    movaps xmm{dx}, xmm{xmm_idx}\n")
+        x64_movaps_xx(mut buf, dx, xmm_idx)
       }
     }
     LocSpill(sl) -> {
       let off = frame.spill_offs[sl]
-      case ty {
-        ir.IrF32 -> str.push(mut out, "    movss DWORD PTR [rbp - {off}], xmm{xmm_idx}\n")
-        _ -> str.push(mut out, "    movsd QWORD PTR [rbp - {off}], xmm{xmm_idx}\n")
-      }
+      x64_movs_mx(mut buf, ty == ir.IrF32, REG_RBP, 0 - off, xmm_idx)
     }
     LocGp(_) | LocNone -> {}
   }
@@ -555,7 +514,7 @@ fn move_loc_eq(a: &MoveLoc, b: &MoveLoc) -> Bool {
   case a {
     MlGp(ra) -> {
       case b {
-        MlGp(rb) -> str.eq(ra, rb)
+        MlGp(rb) -> ra == rb
         _ -> False
       }
     }
@@ -580,52 +539,46 @@ fn move_loc_eq(a: &MoveLoc, b: &MoveLoc) -> Bool {
   }
 }
 
-fn emit_gp_load_from_moveloc(out: mut String, src: &MoveLoc, dst_r64: StrView, bytes: Int) -> Nil {
+fn emit_gp_load_from_moveloc(buf: mut X64Buf, src: &MoveLoc, dst_r: Int, bytes: Int) -> Nil {
   let b = if bytes == 1 || bytes == 2 || bytes == 4 { bytes } else { 8 }
-  let pq = ptr_qual(b)
   case src {
     MlGp(sr) -> {
-      if b == 8 {
-        if !str.eq(sr, dst_r64) {
-          str.push(mut out, "    mov {dst_r64}, {sr}\n")
-        }
-      } else if b == 4 {
-        if !str.eq(sr, dst_r64) {
-          str.push(mut out, "    mov {reg_for_width(dst_r64, 4)}, {reg_for_width(sr, 4)}\n")
+      if b == 8 || b == 4 {
+        if sr != dst_r {
+          x64_mov_rr(mut buf, b, dst_r, sr)
         }
       } else {
-        str.push(mut out, "    movzx {reg_for_width(dst_r64, 4)}, {reg_for_width(sr, b)}\n")
+        x64_movzx_rr(mut buf, b, 4, dst_r, sr)
       }
     }
     MlSpill(so) -> {
       if b == 1 || b == 2 {
-        str.push(mut out, "    movzx {reg_for_width(dst_r64, 4)}, {pq} [rbp - {so}]\n")
+        x64_movzx_rm(mut buf, b, 4, dst_r, REG_RBP, 0 - so)
       } else {
-        str.push(mut out, "    mov {reg_for_width(dst_r64, b)}, {pq} [rbp - {so}]\n")
+        x64_mov_rm(mut buf, b, dst_r, REG_RBP, 0 - so)
       }
     }
     MlStackArg(po) -> {
       if b == 1 || b == 2 {
-        str.push(mut out, "    movzx {reg_for_width(dst_r64, 4)}, {pq} [rbp + {po}]\n")
+        x64_movzx_rm(mut buf, b, 4, dst_r, REG_RBP, po)
       } else {
-        str.push(mut out, "    mov {reg_for_width(dst_r64, b)}, {pq} [rbp + {po}]\n")
+        x64_mov_rm(mut buf, b, dst_r, REG_RBP, po)
       }
     }
     MlXmm(_) -> {}
   }
 }
 
-fn emit_single_gp_move(out: mut String, m: &MoveItem) -> Nil {
+fn emit_single_gp_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
   let b = if m.bytes == 1 || m.bytes == 2 || m.bytes == 4 { m.bytes } else { 8 }
-  let pq = ptr_qual(b)
   case &m.dst {
-    MlGp(dr) -> emit_gp_load_from_moveloc(mut out, &m.src, dr, b)
+    MlGp(dr) -> emit_gp_load_from_moveloc(mut buf, &m.src, dr, b)
     MlSpill(doff) -> {
       case &m.src {
-        MlGp(sr) -> str.push(mut out, "    mov {pq} [rbp - {doff}], {reg_for_width(sr, b)}\n")
+        MlGp(sr) -> x64_mov_mr(mut buf, b, REG_RBP, 0 - doff, sr)
         _ -> {
-          emit_gp_load_from_moveloc(mut out, &m.src, "r10", b)
-          str.push(mut out, "    mov {pq} [rbp - {doff}], {reg_for_width("r10", b)}\n")
+          emit_gp_load_from_moveloc(mut buf, &m.src, REG_R10, b)
+          x64_mov_mr(mut buf, b, REG_RBP, 0 - doff, REG_R10)
         }
       }
     }
@@ -633,7 +586,7 @@ fn emit_single_gp_move(out: mut String, m: &MoveItem) -> Nil {
   }
 }
 
-fn emit_parallel_moves_gp(out: mut String, moves_in: &Vec(MoveItem)) -> Nil {
+fn emit_parallel_moves_gp(buf: mut X64Buf, moves_in: &Vec(MoveItem)) -> Nil {
   let mut pending: Vec(MoveItem) = vec.with_capacity(vec.len(moves_in))
   for m in moves_in {
     if !move_loc_eq(&m.src, &m.dst) {
@@ -657,15 +610,15 @@ fn emit_parallel_moves_gp(out: mut String, moves_in: &Vec(MoveItem)) -> Nil {
       }
     }
     if ready >= 0 {
-      emit_single_gp_move(mut out, &pending[ready])
+      emit_single_gp_move(mut buf, &pending[ready])
       let last = n - 1
       pending[ready] = clone(&pending[last])
       let _ = vec.pop(mut pending)
     } else {
       let saved_src = clone(&pending[0].src)
       let sb = pending[0].bytes
-      let scratch = MlGp(str.to_string("r11"))
-      emit_single_gp_move(mut out, &MoveItem(clone(&saved_src), clone(&scratch), sb))
+      let scratch = MlGp(REG_R11)
+      emit_single_gp_move(mut buf, &MoveItem(clone(&saved_src), clone(&scratch), sb))
       for k in 0..<n {
         if move_loc_eq(&pending[k].src, &saved_src) {
           pending[k].src = clone(&scratch)
@@ -675,35 +628,32 @@ fn emit_parallel_moves_gp(out: mut String, moves_in: &Vec(MoveItem)) -> Nil {
   }
 }
 
-fn emit_single_xmm_move(out: mut String, m: &MoveItem) -> Nil {
+fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
   let is_f32 = m.bytes <= 4
-  let ins = if is_f32 { "movss" } else { "movsd" }
-  let pq = if is_f32 { "DWORD PTR" } else { "QWORD PTR" }
+  let w = if is_f32 { 4 } else { 8 }
   case &m.dst {
     MlXmm(dx) -> {
       case &m.src {
         MlXmm(sx) -> {
           if sx != dx {
-            str.push(mut out, "    movaps xmm{dx}, xmm{sx}\n")
+            x64_movaps_xx(mut buf, dx, sx)
           }
         }
-        MlSpill(so) -> str.push(mut out, "    {ins} xmm{dx}, {pq} [rbp - {so}]\n")
-        MlStackArg(po) -> str.push(mut out, "    {ins} xmm{dx}, {pq} [rbp + {po}]\n")
+        MlSpill(so) -> x64_movs_xm(mut buf, is_f32, dx, REG_RBP, 0 - so)
+        MlStackArg(po) -> x64_movs_xm(mut buf, is_f32, dx, REG_RBP, po)
         MlGp(_) -> {}
       }
     }
     MlSpill(doff) -> {
       case &m.src {
-        MlXmm(sx) -> str.push(mut out, "    {ins} {pq} [rbp - {doff}], xmm{sx}\n")
+        MlXmm(sx) -> x64_movs_mx(mut buf, is_f32, REG_RBP, 0 - doff, sx)
         MlSpill(so) -> {
-          let r10w = if is_f32 { "r10d" } else { "r10" }
-          str.push(mut out, "    mov {r10w}, {pq} [rbp - {so}]\n")
-          str.push(mut out, "    mov {pq} [rbp - {doff}], {r10w}\n")
+          x64_mov_rm(mut buf, w, REG_R10, REG_RBP, 0 - so)
+          x64_mov_mr(mut buf, w, REG_RBP, 0 - doff, REG_R10)
         }
         MlStackArg(po) -> {
-          let r10w = if is_f32 { "r10d" } else { "r10" }
-          str.push(mut out, "    mov {r10w}, {pq} [rbp + {po}]\n")
-          str.push(mut out, "    mov {pq} [rbp - {doff}], {r10w}\n")
+          x64_mov_rm(mut buf, w, REG_R10, REG_RBP, po)
+          x64_mov_mr(mut buf, w, REG_RBP, 0 - doff, REG_R10)
         }
         MlGp(_) -> {}
       }
@@ -712,7 +662,7 @@ fn emit_single_xmm_move(out: mut String, m: &MoveItem) -> Nil {
   }
 }
 
-fn emit_parallel_moves_xmm(out: mut String, moves_in: &Vec(MoveItem), scratch_off: Int) -> Nil {
+fn emit_parallel_moves_xmm(buf: mut X64Buf, moves_in: &Vec(MoveItem), scratch_off: Int) -> Nil {
   let mut pending: Vec(MoveItem) = vec.with_capacity(vec.len(moves_in))
   for m in moves_in {
     if !move_loc_eq(&m.src, &m.dst) {
@@ -736,7 +686,7 @@ fn emit_parallel_moves_xmm(out: mut String, moves_in: &Vec(MoveItem), scratch_of
       }
     }
     if ready >= 0 {
-      emit_single_xmm_move(mut out, &pending[ready])
+      emit_single_xmm_move(mut buf, &pending[ready])
       let last = n - 1
       pending[ready] = clone(&pending[last])
       let _ = vec.pop(mut pending)
@@ -744,7 +694,7 @@ fn emit_parallel_moves_xmm(out: mut String, moves_in: &Vec(MoveItem), scratch_of
       let saved_src = clone(&pending[0].src)
       let sb = pending[0].bytes
       let scratch = MlSpill(scratch_off)
-      emit_single_xmm_move(mut out, &MoveItem(clone(&saved_src), clone(&scratch), sb))
+      emit_single_xmm_move(mut buf, &MoveItem(clone(&saved_src), clone(&scratch), sb))
       for k in 0..<n {
         if move_loc_eq(&pending[k].src, &saved_src) {
           pending[k].src = clone(&scratch)
@@ -811,25 +761,28 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
   )
 }
 
-fn emit_epilogue(out: mut String, frame: &FnFrame) -> Nil {
+fn emit_epilogue(buf: mut X64Buf, frame: &FnFrame) -> Nil {
   if frame.cs_bytes == 0 {
-    str.push(mut out, "    mov rsp, rbp\n    pop rbp\n    ret\n")
+    x64_mov_rr(mut buf, 8, REG_RSP, REG_RBP)
+    x64_pop_r(mut buf, REG_RBP)
+    x64_ret(mut buf)
     return Nil
   }
-  str.push(mut out, "    lea rsp, [rbp - {frame.cs_bytes}]\n")
+  x64_lea_m(mut buf, REG_RSP, REG_RBP, 0 - frame.cs_bytes)
   let mut k = 5
   while k > 0 {
     k -= 1
     if frame.alloc.used_callee_saved[k] {
-      str.push(mut out, "    pop {callee_saved_name(k)}\n")
+      x64_pop_r(mut buf, callee_saved_reg_id(k))
     }
   }
-  str.push(mut out, "    pop rbp\n    ret\n")
+  x64_pop_r(mut buf, REG_RBP)
+  x64_ret(mut buf)
 }
 
-fn emit_prologue_params(out: mut String, f: &ir.IrFn, frame: &FnFrame) -> Nil {
+fn emit_prologue_params(buf: mut X64Buf, f: &ir.IrFn, frame: &FnFrame) -> Nil {
   let mut gp_idx = if frame.sret_off > 0 {
-    str.push(mut out, "    mov QWORD PTR [rbp - {frame.sret_off}], rdi\n")
+    x64_mov_mr(mut buf, 8, REG_RBP, 0 - frame.sret_off, REG_RDI)
     1
   } else {
     0
@@ -874,20 +827,20 @@ fn emit_prologue_params(out: mut String, f: &ir.IrFn, frame: &FnFrame) -> Nil {
             case rc {
               ir.RcSse -> {
                 if sse_idx < 8 {
-                  emit_sse_to_mem(mut out, "rbp", 0 - so, sse_idx, sz, frame.copy_scratch_off)
+                  emit_sse_to_mem(mut buf, REG_RBP, 0 - so, sse_idx, sz, frame.copy_scratch_off)
                   sse_idx += 1
                 } else {
-                  emit_copy_mem(mut out, "rbp", 0 - so, "rbp", stack_off, sz)
+                  emit_copy_mem(mut buf, REG_RBP, 0 - so, REG_RBP, stack_off, sz)
                   stack_off += 8
                 }
               }
               _ -> {
                 if gp_idx < 6 {
-                  let gr = gp_reg64(gp_idx)
-                  emit_reg_to_mem(mut out, "rbp", 0 - so, &gr, sz, frame.copy_scratch_off)
+                  let gr = gp_arg_reg_id(gp_idx)
+                  emit_reg_to_mem(mut buf, REG_RBP, 0 - so, gr, sz, frame.copy_scratch_off)
                   gp_idx += 1
                 } else {
-                  emit_copy_mem(mut out, "rbp", 0 - so, "rbp", stack_off, sz)
+                  emit_copy_mem(mut buf, REG_RBP, 0 - so, REG_RBP, stack_off, sz)
                   stack_off += 8
                 }
               }
@@ -900,30 +853,30 @@ fn emit_prologue_params(out: mut String, f: &ir.IrFn, frame: &FnFrame) -> Nil {
               let sz0 = if sz < 8 { sz } else { 8 }
               let sz1 = sz - 8
               if lo == ir.RcSse {
-                emit_sse_to_mem(mut out, "rbp", 0 - so, sse_idx, sz0, frame.copy_scratch_off)
+                emit_sse_to_mem(mut buf, REG_RBP, 0 - so, sse_idx, sz0, frame.copy_scratch_off)
                 sse_idx += 1
               } else {
-                let gr = gp_reg64(gp_idx)
-                emit_reg_to_mem(mut out, "rbp", 0 - so, &gr, sz0, frame.copy_scratch_off)
+                let gr = gp_arg_reg_id(gp_idx)
+                emit_reg_to_mem(mut buf, REG_RBP, 0 - so, gr, sz0, frame.copy_scratch_off)
                 gp_idx += 1
               }
               if sz1 > 0 {
                 if hi == ir.RcSse {
-                  emit_sse_to_mem(mut out, "rbp", 8 - so, sse_idx, sz1, frame.copy_scratch_off)
+                  emit_sse_to_mem(mut buf, REG_RBP, 8 - so, sse_idx, sz1, frame.copy_scratch_off)
                   sse_idx += 1
                 } else {
-                  let gr = gp_reg64(gp_idx)
-                  emit_reg_to_mem(mut out, "rbp", 8 - so, &gr, sz1, frame.copy_scratch_off)
+                  let gr = gp_arg_reg_id(gp_idx)
+                  emit_reg_to_mem(mut buf, REG_RBP, 8 - so, gr, sz1, frame.copy_scratch_off)
                   gp_idx += 1
                 }
               }
             } else {
-              emit_copy_mem(mut out, "rbp", 0 - so, "rbp", stack_off, sz)
+              emit_copy_mem(mut buf, REG_RBP, 0 - so, REG_RBP, stack_off, sz)
               stack_off += ir.align_up(sz, 8)
             }
           }
           ir.AbiMemory -> {
-            emit_copy_mem(mut out, "rbp", 0 - so, "rbp", stack_off, sz)
+            emit_copy_mem(mut buf, REG_RBP, 0 - so, REG_RBP, stack_off, sz)
             stack_off += ir.align_up(sz, 8)
           }
         }
@@ -931,7 +884,7 @@ fn emit_prologue_params(out: mut String, f: &ir.IrFn, frame: &FnFrame) -> Nil {
       _ -> {
         let b = ir_type_bytes(&p.ty)
         let src = if gp_idx < 6 {
-          let gr = gp_reg64(gp_idx)
+          let gr = gp_arg_reg_id(gp_idx)
           gp_idx += 1
           MlGp(gr)
         } else {
@@ -952,8 +905,8 @@ fn emit_prologue_params(out: mut String, f: &ir.IrFn, frame: &FnFrame) -> Nil {
     }
   }
 
-  emit_parallel_moves_gp(mut out, &gp_moves)
-  emit_parallel_moves_xmm(mut out, &xmm_moves, frame.copy_scratch_off)
+  emit_parallel_moves_gp(mut buf, &gp_moves)
+  emit_parallel_moves_xmm(mut buf, &xmm_moves, frame.copy_scratch_off)
 }
 
 type CallArgLoc {
@@ -964,7 +917,7 @@ type CallArgLoc {
 }
 
 fn emit_call_inst(
-  out: mut String,
+  buf: mut X64Buf,
   frame: &FnFrame,
   dst_opt: &Option(ir.ValueId),
   callee_val: &Option(ir.ValueId),
@@ -1025,30 +978,30 @@ fn emit_call_inst(
             let need_sse = (if lo == ir.RcSse { 1 } else { 0 }) + (if hi == ir.RcSse { 1 } else { 0 })
             if gp_idx + need_gp <= 6 && sse_idx + need_sse <= 8 {
               let l_sse = lo == ir.RcSse
-              let l_reg = if l_sse {
-                let r = sse_idx
+              let lr = if l_sse {
+                let x = sse_idx
                 sse_idx += 1
-                r
+                x
               } else {
-                let r = gp_idx
+                let g = gp_idx
                 gp_idx += 1
-                r
+                g
               }
               let h_sse = hi == ir.RcSse
-              let h_reg = if sz > 8 {
+              let hr = if sz > 8 {
                 if h_sse {
-                  let r = sse_idx
+                  let x = sse_idx
                   sse_idx += 1
-                  r
+                  x
                 } else {
-                  let r = gp_idx
+                  let g = gp_idx
                   gp_idx += 1
-                  r
+                  g
                 }
               } else {
                 0
               }
-              vec.push(mut locs, CalRegTwo(i, l_sse, l_reg, h_sse, h_reg, sz))
+              vec.push(mut locs, CalRegTwo(i, l_sse, lr, h_sse, hr, sz))
             } else {
               vec.push(mut locs, CalStack(i, st_off, sz, True))
               st_off += ir.align_up(sz, 8)
@@ -1075,7 +1028,7 @@ fn emit_call_inst(
 
   let call_stack = ir.align_up(st_off, 16)
   if call_stack > 0 {
-    str.push(mut out, "    sub rsp, {call_stack}\n")
+    x64_alu_ri(mut buf, ALU_SUB, 8, REG_RSP, call_stack)
   }
 
   for loc in &locs {
@@ -1083,20 +1036,14 @@ fn emit_call_inst(
       CalStack(ai, soff, b, is_agg) -> {
         let av = args[ai]
         if is_agg {
-          emit_load_val(mut out, frame, av, "r10", &ir.IrPtr)
-          emit_copy_mem(mut out, "rsp", soff, "r10", 0, b)
+          emit_load_val(mut buf, frame, av, REG_R10, &ir.IrPtr)
+          emit_copy_mem(mut buf, REG_RSP, soff, REG_R10, 0, b)
         } else if ir.ir_type_is_float(&arg_tys[ai]) {
-          emit_load_fval(mut out, frame, av, 0, &arg_tys[ai])
-          if b <= 4 {
-            str.push(mut out, "    movss DWORD PTR [rsp + {soff}], xmm0\n")
-          } else {
-            str.push(mut out, "    movsd QWORD PTR [rsp + {soff}], xmm0\n")
-          }
+          emit_load_fval(mut buf, frame, av, 0, &arg_tys[ai])
+          x64_movs_mx(mut buf, b <= 4, REG_RSP, soff, 0)
         } else {
-          emit_load_val(mut out, frame, av, "r10", &arg_tys[ai])
-          let r10w = reg_for_width("r10", b)
-          let pq = ptr_qual(b)
-          str.push(mut out, "    mov {pq} [rsp + {soff}], {r10w}\n")
+          emit_load_val(mut buf, frame, av, REG_R10, &arg_tys[ai])
+          x64_mov_mr(mut buf, b, REG_RSP, soff, REG_R10)
         }
       }
       _ -> {}
@@ -1109,38 +1056,38 @@ fn emit_call_inst(
       None -> ir.SlotId(0)
     }
     let rso = frame.slot_offs[rs.id]
-    str.push(mut out, "    lea rdi, [rbp - {rso}]\n")
+    x64_lea_m(mut buf, REG_RDI, REG_RBP, 0 - rso)
   }
 
   for loc in &locs {
     case loc {
       CalRegGp(ai, gr, b, is_agg) -> {
         let av = args[ai]
-        let reg64 = gp_reg64(gr)
+        let reg_id = gp_arg_reg_id(gr)
         if is_agg {
           case val_gp_reg(frame, av) {
-            Some(pr) -> emit_mem_to_reg(mut out, &reg64, &pr, 0, b, frame.copy_scratch_off)
+            Some(pr) -> emit_mem_to_reg(mut buf, reg_id, pr, 0, b, frame.copy_scratch_off)
             None -> {
-              emit_load_val(mut out, frame, av, "r10", &ir.IrPtr)
-              emit_mem_to_reg(mut out, &reg64, "r10", 0, b, frame.copy_scratch_off)
+              emit_load_val(mut buf, frame, av, REG_R10, &ir.IrPtr)
+              emit_mem_to_reg(mut buf, reg_id, REG_R10, 0, b, frame.copy_scratch_off)
             }
           }
         } else {
-          emit_load_val(mut out, frame, av, &reg64, &arg_tys[ai])
+          emit_load_val(mut buf, frame, av, reg_id, &arg_tys[ai])
         }
       }
       CalRegSse(ai, xr, b, is_agg) -> {
         let av = args[ai]
         if is_agg {
           case val_gp_reg(frame, av) {
-            Some(pr) -> emit_mem_to_sse(mut out, xr, &pr, 0, b, frame.copy_scratch_off)
+            Some(pr) -> emit_mem_to_sse(mut buf, xr, pr, 0, b, frame.copy_scratch_off)
             None -> {
-              emit_load_val(mut out, frame, av, "r10", &ir.IrPtr)
-              emit_mem_to_sse(mut out, xr, "r10", 0, b, frame.copy_scratch_off)
+              emit_load_val(mut buf, frame, av, REG_R10, &ir.IrPtr)
+              emit_mem_to_sse(mut buf, xr, REG_R10, 0, b, frame.copy_scratch_off)
             }
           }
         } else {
-          emit_load_fval(mut out, frame, av, xr, &arg_tys[ai])
+          emit_load_fval(mut buf, frame, av, xr, &arg_tys[ai])
         }
       }
       CalRegTwo(ai, l_sse, l_reg, h_sse, h_reg, sz) -> {
@@ -1148,24 +1095,22 @@ fn emit_call_inst(
         let ptr_r = case val_gp_reg(frame, av) {
           Some(pr) -> pr
           None -> {
-            emit_load_val(mut out, frame, av, "r10", &ir.IrPtr)
-            str.to_string("r10")
+            emit_load_val(mut buf, frame, av, REG_R10, &ir.IrPtr)
+            REG_R10
           }
         }
         let sz0 = if sz < 8 { sz } else { 8 }
         let sz1 = sz - 8
         if l_sse {
-          emit_mem_to_sse(mut out, l_reg, &ptr_r, 0, sz0, frame.copy_scratch_off)
+          emit_mem_to_sse(mut buf, l_reg, ptr_r, 0, sz0, frame.copy_scratch_off)
         } else {
-          let lg = gp_reg64(l_reg)
-          emit_mem_to_reg(mut out, &lg, &ptr_r, 0, sz0, frame.copy_scratch_off)
+          emit_mem_to_reg(mut buf, gp_arg_reg_id(l_reg), ptr_r, 0, sz0, frame.copy_scratch_off)
         }
         if sz1 > 0 {
           if h_sse {
-            emit_mem_to_sse(mut out, h_reg, &ptr_r, 8, sz1, frame.copy_scratch_off)
+            emit_mem_to_sse(mut buf, h_reg, ptr_r, 8, sz1, frame.copy_scratch_off)
           } else {
-            let hg = gp_reg64(h_reg)
-            emit_mem_to_reg(mut out, &hg, &ptr_r, 8, sz1, frame.copy_scratch_off)
+            emit_mem_to_reg(mut buf, gp_arg_reg_id(h_reg), ptr_r, 8, sz1, frame.copy_scratch_off)
           }
         }
       }
@@ -1173,23 +1118,23 @@ fn emit_call_inst(
     }
   }
 
-  str.push(mut out, "    xor eax, eax\n")
+  x64_alu_rr(mut buf, ALU_XOR, 4, REG_RAX, REG_RAX)
   case callee_val {
     Some(fv) -> {
-      emit_load_val(mut out, frame, fv, "r11", &ir.IrPtr)
-      str.push(mut out, "    call r11\n")
+      emit_load_val(mut buf, frame, fv, REG_R11, &ir.IrPtr)
+      x64_call_r(mut buf, REG_R11)
     }
-    None -> str.push(mut out, "    call {callee}\n")
+    None -> x64_call_sym(mut buf, callee)
   }
   if call_stack > 0 {
-    str.push(mut out, "    add rsp, {call_stack}\n")
+    x64_alu_ri(mut buf, ALU_ADD, 8, REG_RSP, call_stack)
   }
 
   case ret_ty {
     ir.IrVoid -> {}
     ir.IrF32 | ir.IrF64 -> {
       case dst_opt {
-        Some(dv) -> emit_store_fval(mut out, frame, dv, 0, ret_ty)
+        Some(dv) -> emit_store_fval(mut buf, frame, dv, 0, ret_ty)
         None -> {}
       }
     }
@@ -1203,25 +1148,25 @@ fn emit_call_inst(
         ir.AbiMemory -> {}
         ir.AbiOneReg(rc) -> {
           case rc {
-            ir.RcSse -> emit_sse_to_mem(mut out, "rbp", 0 - rso, 0, sz, frame.copy_scratch_off)
-            _ -> emit_reg_to_mem(mut out, "rbp", 0 - rso, "rax", sz, frame.copy_scratch_off)
+            ir.RcSse -> emit_sse_to_mem(mut buf, REG_RBP, 0 - rso, 0, sz, frame.copy_scratch_off)
+            _ -> emit_reg_to_mem(mut buf, REG_RBP, 0 - rso, REG_RAX, sz, frame.copy_scratch_off)
           }
         }
         ir.AbiTwoReg(lo, hi) -> {
           let sz0 = if sz < 8 { sz } else { 8 }
           let sz1 = sz - 8
           if lo == ir.RcSse {
-            emit_sse_to_mem(mut out, "rbp", 0 - rso, 0, sz0, frame.copy_scratch_off)
+            emit_sse_to_mem(mut buf, REG_RBP, 0 - rso, 0, sz0, frame.copy_scratch_off)
           } else {
-            emit_reg_to_mem(mut out, "rbp", 0 - rso, "rax", sz0, frame.copy_scratch_off)
+            emit_reg_to_mem(mut buf, REG_RBP, 0 - rso, REG_RAX, sz0, frame.copy_scratch_off)
           }
           if sz1 > 0 {
             if hi == ir.RcSse {
               let h_xmm = if lo == ir.RcSse { 1 } else { 0 }
-              emit_sse_to_mem(mut out, "rbp", 8 - rso, h_xmm, sz1, frame.copy_scratch_off)
+              emit_sse_to_mem(mut buf, REG_RBP, 8 - rso, h_xmm, sz1, frame.copy_scratch_off)
             } else {
-              let h_gp = if lo == ir.RcInt { "rdx" } else { "rax" }
-              emit_reg_to_mem(mut out, "rbp", 8 - rso, &h_gp, sz1, frame.copy_scratch_off)
+              let h_gp = if lo == ir.RcInt { REG_RDX } else { REG_RAX }
+              emit_reg_to_mem(mut buf, REG_RBP, 8 - rso, h_gp, sz1, frame.copy_scratch_off)
             }
           }
         }
@@ -1229,9 +1174,37 @@ fn emit_call_inst(
     }
     _ -> {
       case dst_opt {
-        Some(dv) -> emit_store_val(mut out, frame, dv, "rax", ret_ty)
+        Some(dv) -> emit_store_val(mut buf, frame, dv, REG_RAX, ret_ty)
         None -> {}
       }
+    }
+  }
+}
+
+fn emit_signed_idiv_body(buf: mut X64Buf, b: Int, is_rem: Bool) -> Nil {
+  if b == 1 {
+    x64_cbw(mut buf)
+    x64_unary_r(mut buf, UNARY_IDIV, 1, REG_RCX)
+    if is_rem {
+      x64_mov_al_ah(mut buf)
+    }
+  } else if b == 2 {
+    x64_cwd(mut buf)
+    x64_unary_r(mut buf, UNARY_IDIV, 2, REG_RCX)
+    if is_rem {
+      x64_mov_rr(mut buf, 2, REG_RAX, REG_RDX)
+    }
+  } else if b == 4 {
+    x64_cdq(mut buf)
+    x64_unary_r(mut buf, UNARY_IDIV, 4, REG_RCX)
+    if is_rem {
+      x64_mov_rr(mut buf, 4, REG_RAX, REG_RDX)
+    }
+  } else {
+    x64_cqo(mut buf)
+    x64_unary_r(mut buf, UNARY_IDIV, 8, REG_RCX)
+    if is_rem {
+      x64_mov_rr(mut buf, 8, REG_RAX, REG_RDX)
     }
   }
 }
@@ -1248,138 +1221,94 @@ fn emit_div_rem(
   is_rem: Bool,
 ) -> Nil {
   let b = ir_type_bytes(ty)
-  emit_load_val(mut ctx.out, frame, lhs, "rax", ty)
-  emit_load_val(mut ctx.out, frame, rhs, "rcx", ty)
-  let rcx_w = reg_for_width("rcx", b)
+  emit_load_val(mut ctx.buf, frame, lhs, REG_RAX, ty)
+  emit_load_val(mut ctx.buf, frame, rhs, REG_RCX, ty)
 
   ctx.need_panic_div0 = True
-  str.push(mut ctx.out, "    test {rcx_w}, {rcx_w}\n")
-  str.push(mut ctx.out, "    jz .L_{frame.fn_lbl}_panic_div0\n")
+  x64_test_rr(mut ctx.buf, b, REG_RCX, REG_RCX)
+  x64_jcc_lbl(mut ctx.buf, CC_E, ctx.lbl_panic_div0)
 
   if signed {
-    let ok_lbl = fresh_lbl(mut ctx, "div_ok")
-    str.push(mut ctx.out, "    cmp {rcx_w}, -1\n")
-    str.push(mut ctx.out, "    jne {ok_lbl}\n")
+    let ok_lbl = x64_new_label(mut ctx.buf)
+    x64_alu_ri(mut ctx.buf, ALU_CMP, b, REG_RCX, -1)
+    x64_jcc_lbl(mut ctx.buf, CC_NE, ok_lbl)
     if b == 1 {
-      str.push(mut ctx.out, "    cmp al, -128\n")
+      x64_alu_ri(mut ctx.buf, ALU_CMP, 1, REG_RAX, -128)
     } else if b == 2 {
-      str.push(mut ctx.out, "    cmp ax, -32768\n")
+      x64_alu_ri(mut ctx.buf, ALU_CMP, 2, REG_RAX, -32768)
     } else if b == 4 {
-      str.push(mut ctx.out, "    cmp eax, -2147483648\n")
+      x64_alu_ri(mut ctx.buf, ALU_CMP, 4, REG_RAX, -2147483648)
     } else {
-      str.push(mut ctx.out, "    movabs r10, -9223372036854775808\n")
-      str.push(mut ctx.out, "    cmp rax, r10\n")
+      x64_movabs_r64_imm64(mut ctx.buf, REG_R10, 0x8000000000000000u64, "-9223372036854775808")
+      x64_alu_rr(mut ctx.buf, ALU_CMP, 8, REG_RAX, REG_R10)
     }
     if checked {
       ctx.need_panic_ovf = True
-      str.push(mut ctx.out, "    je .L_{frame.fn_lbl}_panic_ovf\n")
+      x64_jcc_lbl(mut ctx.buf, CC_E, ctx.lbl_panic_ovf)
     } else {
-      let cont_lbl = fresh_lbl(mut ctx, "div_cont")
-      str.push(mut ctx.out, "    jne {ok_lbl}\n")
+      let cont_lbl = x64_new_label(mut ctx.buf)
+      x64_jcc_lbl(mut ctx.buf, CC_NE, ok_lbl)
       if is_rem {
-        str.push(mut ctx.out, "    xor eax, eax\n")
+        x64_alu_rr(mut ctx.buf, ALU_XOR, 4, REG_RAX, REG_RAX)
       }
-      str.push(mut ctx.out, "    jmp {cont_lbl}\n")
-      str.push(mut ctx.out, "{ok_lbl}:\n")
-      if b == 1 {
-        str.push(mut ctx.out, "    cbw\n    idiv cl\n")
-        if is_rem {
-          str.push(mut ctx.out, "    mov al, ah\n")
-        }
-      } else if b == 2 {
-        str.push(mut ctx.out, "    cwd\n    idiv cx\n")
-        if is_rem {
-          str.push(mut ctx.out, "    mov ax, dx\n")
-        }
-      } else if b == 4 {
-        str.push(mut ctx.out, "    cdq\n    idiv ecx\n")
-        if is_rem {
-          str.push(mut ctx.out, "    mov eax, edx\n")
-        }
-      } else {
-        str.push(mut ctx.out, "    cqo\n    idiv rcx\n")
-        if is_rem {
-          str.push(mut ctx.out, "    mov rax, rdx\n")
-        }
-      }
-      str.push(mut ctx.out, "{cont_lbl}:\n")
-      emit_store_val(mut ctx.out, frame, dst, "rax", ty)
+      x64_jmp_lbl(mut ctx.buf, cont_lbl)
+      x64_bind_label(mut ctx.buf, ok_lbl)
+      emit_signed_idiv_body(mut ctx.buf, b, is_rem)
+      x64_bind_label(mut ctx.buf, cont_lbl)
+      emit_store_val(mut ctx.buf, frame, dst, REG_RAX, ty)
       return Nil
     }
-    str.push(mut ctx.out, "{ok_lbl}:\n")
-    if b == 1 {
-      str.push(mut ctx.out, "    cbw\n    idiv cl\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov al, ah\n")
-      }
-    } else if b == 2 {
-      str.push(mut ctx.out, "    cwd\n    idiv cx\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov ax, dx\n")
-      }
-    } else if b == 4 {
-      str.push(mut ctx.out, "    cdq\n    idiv ecx\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov eax, edx\n")
-      }
-    } else {
-      str.push(mut ctx.out, "    cqo\n    idiv rcx\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov rax, rdx\n")
-      }
-    }
+    x64_bind_label(mut ctx.buf, ok_lbl)
+    emit_signed_idiv_body(mut ctx.buf, b, is_rem)
   } else {
     if b == 1 {
-      str.push(mut ctx.out, "    movzx ax, al\n    div cl\n")
+      x64_movzx_rr(mut ctx.buf, 1, 2, REG_RAX, REG_RAX)
+      x64_unary_r(mut ctx.buf, UNARY_DIV, 1, REG_RCX)
       if is_rem {
-        str.push(mut ctx.out, "    mov al, ah\n")
-      }
-    } else if b == 2 {
-      str.push(mut ctx.out, "    xor edx, edx\n    div cx\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov ax, dx\n")
-      }
-    } else if b == 4 {
-      str.push(mut ctx.out, "    xor edx, edx\n    div ecx\n")
-      if is_rem {
-        str.push(mut ctx.out, "    mov eax, edx\n")
+        x64_mov_al_ah(mut ctx.buf)
       }
     } else {
-      str.push(mut ctx.out, "    xor edx, edx\n    div rcx\n")
+      x64_alu_rr(mut ctx.buf, ALU_XOR, 4, REG_RDX, REG_RDX)
+      x64_unary_r(mut ctx.buf, UNARY_DIV, b, REG_RCX)
       if is_rem {
-        str.push(mut ctx.out, "    mov rax, rdx\n")
+        x64_mov_rr(mut ctx.buf, b, REG_RAX, REG_RDX)
       }
     }
   }
-  emit_store_val(mut ctx.out, frame, dst, "rax", ty)
+  emit_store_val(mut ctx.buf, frame, dst, REG_RAX, ty)
 }
 
-fn gp_rhs_operand(out: mut String, frame: &FnFrame, r: ir.ValueId, bytes: Int) -> String {
+fn gp_rhs_operand(buf: mut X64Buf, frame: &FnFrame, r: ir.ValueId, bytes: Int) -> RhsOp {
   case val_const_imm(frame, r, bytes) {
-    Some(imm) -> return "{imm}"
+    Some(imm) -> return RhsImm(imm)
     None -> {}
   }
   case val_gp_reg(frame, r) {
-    Some(rr) -> return reg_for_width(&rr, bytes)
+    Some(rr) -> return RhsReg(rr)
     None -> {}
   }
   if r.id >= 0 && r.id < vec.len(&frame.alloc.locs) {
     case frame.alloc.locs[r.id] {
-      LocSpill(sl) -> {
-        let so = frame.spill_offs[sl]
-        return "{ptr_qual(bytes)} [rbp - {so}]"
-      }
+      LocSpill(sl) -> return RhsSpill(frame.spill_offs[sl])
       _ -> {}
     }
   }
-  emit_load_val(mut out, frame, r, "rcx", &ir.IrI64)
-  reg_for_width("rcx", bytes)
+  emit_load_val(mut buf, frame, r, REG_RCX, &ir.IrI64)
+  RhsReg(REG_RCX)
+}
+
+fn emit_alu_with_rhs(buf: mut X64Buf, op: Int, width: Int, dst: Int, rhs: &RhsOp) -> Nil {
+  case rhs {
+    RhsReg(rr) -> x64_alu_rr(mut buf, op, width, dst, rr)
+    RhsImm(imm) -> x64_alu_ri(mut buf, op, width, dst, imm)
+    RhsSpill(so) -> x64_alu_rm(mut buf, op, width, dst, REG_RBP, 0 - so)
+  }
 }
 
 fn emit_binary_gp_op(
   ctx: mut EmitCtx,
   frame: &FnFrame,
-  mnem: StrView,
+  alu_op: Int,
   dv: ir.ValueId,
   l: ir.ValueId,
   r: ir.ValueId,
@@ -1388,7 +1317,7 @@ fn emit_binary_gp_op(
   signed: Bool,
 ) -> Nil {
   let b = ir_type_bytes(ty)
-  if str.eq(mnem, "add") && !checked && b == 8 {
+  if alu_op == ALU_ADD && !checked && b == 8 {
     case val_gp_reg(frame, dv) {
       Some(dr) -> {
         case val_gp_reg(frame, l) {
@@ -1396,9 +1325,9 @@ fn emit_binary_gp_op(
             case val_const_imm(frame, r, 8) {
               Some(imm) -> {
                 if imm != 0 {
-                  str.push(mut ctx.out, "    lea {dr}, [{lr} + {imm}]\n")
-                } else if !str.eq(&dr, &lr) {
-                  str.push(mut ctx.out, "    mov {dr}, {lr}\n")
+                  x64_lea_m(mut ctx.buf, dr, lr, imm)
+                } else if dr != lr {
+                  x64_mov_rr(mut ctx.buf, 8, dr, lr)
                 }
                 return Nil
               }
@@ -1414,96 +1343,95 @@ fn emit_binary_gp_op(
 
   let work_reg = case val_gp_reg(frame, dv) {
     Some(dr) -> dr
-    None -> str.to_string("rax")
+    None -> REG_RAX
   }
-  emit_load_val(mut ctx.out, frame, l, &work_reg, ty)
-  let rhs_op = gp_rhs_operand(mut ctx.out, frame, r, b)
-  str.push(mut ctx.out, "    {mnem} {reg_for_width(&work_reg, b)}, {rhs_op}\n")
+  emit_load_val(mut ctx.buf, frame, l, work_reg, ty)
+  let rhs_op = gp_rhs_operand(mut ctx.buf, frame, r, b)
+  emit_alu_with_rhs(mut ctx.buf, alu_op, b, work_reg, &rhs_op)
   if checked {
     ctx.need_panic_ovf = True
-    let jcc = if signed { "jo" } else { "jc" }
-    str.push(mut ctx.out, "    {jcc} .L_{frame.fn_lbl}_panic_ovf\n")
+    x64_jcc_lbl(mut ctx.buf, if signed { CC_O } else { CC_B }, ctx.lbl_panic_ovf)
   }
   if option.is_none(&val_gp_reg(frame, dv)) {
-    emit_store_val(mut ctx.out, frame, dv, &work_reg, ty)
+    emit_store_val(mut ctx.buf, frame, dv, work_reg, ty)
   }
 }
 
 fn emit_cmp_pair(
-  out: mut String,
+  buf: mut X64Buf,
   frame: &FnFrame,
   l: ir.ValueId,
   r: ir.ValueId,
   op_ty: &ir.IrType,
 ) -> Nil {
-  let b = ir_type_bytes(op_ty)
+  let b = scalar_bytes(op_ty)
   case val_gp_reg(frame, l) {
     Some(lr) -> {
-      let rhs_op = gp_rhs_operand(mut out, frame, r, b)
-      str.push(mut out, "    cmp {reg_for_width(&lr, b)}, {rhs_op}\n")
+      let rhs_op = gp_rhs_operand(mut buf, frame, r, b)
+      emit_alu_with_rhs(mut buf, ALU_CMP, b, lr, &rhs_op)
     }
     None -> {
-      emit_load_val(mut out, frame, l, "rax", op_ty)
-      let rhs_op = gp_rhs_operand(mut out, frame, r, b)
-      str.push(mut out, "    cmp {reg_for_width("rax", b)}, {rhs_op}\n")
+      emit_load_val(mut buf, frame, l, REG_RAX, op_ty)
+      let rhs_op = gp_rhs_operand(mut buf, frame, r, b)
+      emit_alu_with_rhs(mut buf, ALU_CMP, b, REG_RAX, &rhs_op)
     }
   }
 }
 
-fn icmp_cc(pred: ir.IrCmpPred, invert: Bool) -> String {
+fn icmp_cc(pred: ir.IrCmpPred, invert: Bool) -> Int {
   if !invert {
     case pred {
-      ir.CmpEq -> str.to_string("e")
-      ir.CmpNe -> str.to_string("ne")
-      ir.CmpSlt -> str.to_string("l")
-      ir.CmpSle -> str.to_string("le")
-      ir.CmpSgt -> str.to_string("g")
-      ir.CmpSge -> str.to_string("ge")
-      ir.CmpUlt -> str.to_string("b")
-      ir.CmpUle -> str.to_string("be")
-      ir.CmpUgt -> str.to_string("a")
-      ir.CmpUge -> str.to_string("ae")
+      ir.CmpEq -> CC_E
+      ir.CmpNe -> CC_NE
+      ir.CmpSlt -> CC_L
+      ir.CmpSle -> CC_LE
+      ir.CmpSgt -> CC_G
+      ir.CmpSge -> CC_GE
+      ir.CmpUlt -> CC_B
+      ir.CmpUle -> CC_BE
+      ir.CmpUgt -> CC_A
+      ir.CmpUge -> CC_AE
     }
   } else {
     case pred {
-      ir.CmpEq -> str.to_string("ne")
-      ir.CmpNe -> str.to_string("e")
-      ir.CmpSlt -> str.to_string("ge")
-      ir.CmpSle -> str.to_string("g")
-      ir.CmpSgt -> str.to_string("le")
-      ir.CmpSge -> str.to_string("l")
-      ir.CmpUlt -> str.to_string("ae")
-      ir.CmpUle -> str.to_string("a")
-      ir.CmpUgt -> str.to_string("be")
-      ir.CmpUge -> str.to_string("b")
+      ir.CmpEq -> CC_NE
+      ir.CmpNe -> CC_E
+      ir.CmpSlt -> CC_GE
+      ir.CmpSle -> CC_G
+      ir.CmpSgt -> CC_LE
+      ir.CmpSge -> CC_L
+      ir.CmpUlt -> CC_AE
+      ir.CmpUle -> CC_A
+      ir.CmpUgt -> CC_BE
+      ir.CmpUge -> CC_B
     }
   }
 }
 
 fn emit_float_bin(
-  out: mut String,
+  buf: mut X64Buf,
   frame: &FnFrame,
-  mnem: StrView,
+  sse_op: Int,
   dv: ir.ValueId,
   l: ir.ValueId,
   r: ir.ValueId,
   ty: &ir.IrType,
 ) -> Nil {
-  let sfx = if ty == ir.IrF32 { "ss" } else { "sd" }
+  let is_f32 = ty == ir.IrF32
   let dx = case val_xmm_num(frame, dv) {
     Some(x) -> x
     None -> 0
   }
-  emit_load_fval(mut out, frame, l, dx, ty)
+  emit_load_fval(mut buf, frame, l, dx, ty)
   case val_xmm_num(frame, r) {
-    Some(rx) -> str.push(mut out, "    {mnem}{sfx} xmm{dx}, xmm{rx}\n")
+    Some(rx) -> x64_sse_op_xx(mut buf, sse_op, is_f32, dx, rx)
     None -> {
-      emit_load_fval(mut out, frame, r, 1, ty)
-      str.push(mut out, "    {mnem}{sfx} xmm{dx}, xmm1\n")
+      emit_load_fval(mut buf, frame, r, 1, ty)
+      x64_sse_op_xx(mut buf, sse_op, is_f32, dx, 1)
     }
   }
   if option.is_none(&val_xmm_num(frame, dv)) {
-    emit_store_fval(mut out, frame, dv, dx, ty)
+    emit_store_fval(mut buf, frame, dv, dx, ty)
   }
 }
 
@@ -1518,20 +1446,20 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let b = ir_type_bytes(&inst.ty)
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
           if v == 0u64 {
-            str.push(mut ctx.out, "    xor {reg_for_width(&dr, 4)}, {reg_for_width(&dr, 4)}\n")
-          } else {
+            x64_alu_rr(mut ctx.buf, ALU_XOR, 4, dr, dr)
+          } else if b == 8 && v > 0xFFFFFFFFu64 {
             let hx = u64_to_hex(v)
-            if b == 8 && v > 0xFFFFFFFFu64 {
-              str.push(mut ctx.out, "    movabs {dr}, {hx}\n")
-            } else {
-              str.push(mut ctx.out, "    mov {reg_for_width(&dr, 4)}, {hx}\n")
-            }
+            x64_movabs_r64_imm64(mut ctx.buf, dr, v, &hx)
+          } else {
+            let lo = bit.and(v, 0xFFFFFFFFu64)
+            let hx = u64_to_hex(lo)
+            x64_mov_r32_u32(mut ctx.buf, dr, lo, &hx)
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -1541,18 +1469,14 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
       case inst.dst {
         Some(dv) -> {
           let is_f32 = inst.ty == ir.IrF32
-          let lbl = intern_float_lit(mut ctx, is_f32, bits)
+          let fref = intern_float_lit(mut ctx, is_f32, bits)
           let dx = case val_xmm_num(frame, dv) {
             Some(x) -> x
             None -> 0
           }
-          if is_f32 {
-            str.push(mut ctx.out, "    movss xmm{dx}, DWORD PTR [rip + {lbl}]\n")
-          } else {
-            str.push(mut ctx.out, "    movsd xmm{dx}, QWORD PTR [rip + {lbl}]\n")
-          }
+          x64_movs_xrip_ro(mut ctx.buf, is_f32, dx, fref.ro_off, &fref.lbl)
           if option.is_none(&val_xmm_num(frame, dv)) {
-            emit_store_fval(mut ctx.out, frame, dv, dx, &inst.ty)
+            emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
           }
         }
         None -> {}
@@ -1563,12 +1487,12 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           case frame.alloc.locs[dv.id] {
             LocGp(r) -> {
-              let dr = gp_alloc_name(r)
-              str.push(mut ctx.out, "    xor {reg_for_width(&dr, 4)}, {reg_for_width(&dr, 4)}\n")
+              let dr = gp_alloc_reg_id(r)
+              x64_alu_rr(mut ctx.buf, ALU_XOR, 4, dr, dr)
             }
             LocSpill(sl) -> {
               let off = frame.spill_offs[sl]
-              str.push(mut ctx.out, "    mov QWORD PTR [rbp - {off}], 0\n")
+              x64_mov_mi(mut ctx.buf, 8, REG_RBP, 0 - off, 0)
             }
             _ -> {}
           }
@@ -1582,11 +1506,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let so = frame.slot_offs[s.id]
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          str.push(mut ctx.out, "    lea {dr}, [rbp - {so}]\n")
+          x64_lea_m(mut ctx.buf, dr, REG_RBP, 0 - so)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrPtr)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
         }
         None -> {}
@@ -1597,11 +1521,12 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          str.push(mut ctx.out, "    lea {dr}, [rip + .Lglob_{g.id}]\n")
+          let ro_off = ctx.glob_offs[g.id]
+          x64_lea_rip_ro(mut ctx.buf, dr, ro_off, ".Lglob_{g.id}")
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrPtr)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
         }
         None -> {}
@@ -1612,28 +1537,28 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
           let br_opt = val_gp_reg(frame, base)
           let or_opt = val_gp_reg(frame, off)
           case br_opt {
             Some(br) -> {
               case or_opt {
-                Some(or_r) -> str.push(mut ctx.out, "    lea {dr}, [{br} + {or_r}]\n")
+                Some(or_r) -> x64_lea_sib(mut ctx.buf, dr, br, or_r)
                 None -> {
-                  emit_load_val(mut ctx.out, frame, off, "rcx", &ir.IrI64)
-                  str.push(mut ctx.out, "    lea {dr}, [{br} + rcx]\n")
+                  emit_load_val(mut ctx.buf, frame, off, REG_RCX, &ir.IrI64)
+                  x64_lea_sib(mut ctx.buf, dr, br, REG_RCX)
                 }
               }
             }
             None -> {
-              emit_load_val(mut ctx.out, frame, base, &dr, &ir.IrPtr)
-              let rhs_op = gp_rhs_operand(mut ctx.out, frame, off, 8)
-              str.push(mut ctx.out, "    add {dr}, {rhs_op}\n")
+              emit_load_val(mut ctx.buf, frame, base, dr, &ir.IrPtr)
+              let rhs_op = gp_rhs_operand(mut ctx.buf, frame, off, 8)
+              emit_alu_with_rhs(mut ctx.buf, ALU_ADD, 8, dr, &rhs_op)
             }
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrPtr)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
         }
         None -> {}
@@ -1644,25 +1569,25 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
           case val_gp_reg(frame, base) {
             Some(br) -> {
               if off != 0 {
-                str.push(mut ctx.out, "    lea {dr}, [{br} + {off}]\n")
-              } else if !str.eq(&dr, &br) {
-                str.push(mut ctx.out, "    mov {dr}, {br}\n")
+                x64_lea_m(mut ctx.buf, dr, br, off)
+              } else if dr != br {
+                x64_mov_rr(mut ctx.buf, 8, dr, br)
               }
             }
             None -> {
-              emit_load_val(mut ctx.out, frame, base, &dr, &ir.IrPtr)
+              emit_load_val(mut ctx.buf, frame, base, dr, &ir.IrPtr)
               if off != 0 {
-                str.push(mut ctx.out, "    add {dr}, {off}\n")
+                x64_alu_ri(mut ctx.buf, ALU_ADD, 8, dr, off)
               }
             }
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrPtr)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
         }
         None -> {}
@@ -1674,8 +1599,8 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let pr = case val_gp_reg(frame, ptr) {
             Some(r) -> r
             None -> {
-              emit_load_val(mut ctx.out, frame, ptr, "r10", &ir.IrPtr)
-              str.to_string("r10")
+              emit_load_val(mut ctx.buf, frame, ptr, REG_R10, &ir.IrPtr)
+              REG_R10
             }
           }
           if ir.ir_type_is_float(ty) {
@@ -1683,31 +1608,23 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
               Some(x) -> x
               None -> 0
             }
-            if ty == ir.IrF32 {
-              str.push(mut ctx.out, "    movss xmm{dx}, DWORD PTR [{pr}]\n")
-            } else {
-              str.push(mut ctx.out, "    movsd xmm{dx}, QWORD PTR [{pr}]\n")
-            }
+            x64_movs_xm(mut ctx.buf, ty == ir.IrF32, dx, pr, 0)
             if option.is_none(&val_xmm_num(frame, dv)) {
-              emit_store_fval(mut ctx.out, frame, dv, dx, ty)
+              emit_store_fval(mut ctx.buf, frame, dv, dx, ty)
             }
           } else {
-            let b = ir_type_bytes(ty)
+            let b = scalar_bytes(ty)
             let dr = case val_gp_reg(frame, dv) {
               Some(r) -> r
-              None -> str.to_string("rax")
+              None -> REG_RAX
             }
-            if b == 8 {
-              str.push(mut ctx.out, "    mov {dr}, QWORD PTR [{pr}]\n")
-            } else if b == 4 {
-              str.push(mut ctx.out, "    mov {reg_for_width(&dr, 4)}, DWORD PTR [{pr}]\n")
-            } else if b == 2 {
-              str.push(mut ctx.out, "    movzx {reg_for_width(&dr, 4)}, WORD PTR [{pr}]\n")
+            if b == 8 || b == 4 {
+              x64_mov_rm(mut ctx.buf, b, dr, pr, 0)
             } else {
-              str.push(mut ctx.out, "    movzx {reg_for_width(&dr, 4)}, BYTE PTR [{pr}]\n")
+              x64_movzx_rm(mut ctx.buf, b, 4, dr, pr, 0)
             }
             if option.is_none(&val_gp_reg(frame, dv)) {
-              emit_store_val(mut ctx.out, frame, dv, &dr, ty)
+              emit_store_val(mut ctx.buf, frame, dv, dr, ty)
             }
           }
         }
@@ -1718,29 +1635,24 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
       let pr = case val_gp_reg(frame, ptr) {
         Some(r) -> r
         None -> {
-          emit_load_val(mut ctx.out, frame, ptr, "r10", &ir.IrPtr)
-          str.to_string("r10")
+          emit_load_val(mut ctx.buf, frame, ptr, REG_R10, &ir.IrPtr)
+          REG_R10
         }
       }
       if ir.ir_type_is_float(ty) {
         let sx = case val_xmm_num(frame, val) {
           Some(x) -> x
           None -> {
-            emit_load_fval(mut ctx.out, frame, val, 0, ty)
+            emit_load_fval(mut ctx.buf, frame, val, 0, ty)
             0
           }
         }
-        if ty == ir.IrF32 {
-          str.push(mut ctx.out, "    movss DWORD PTR [{pr}], xmm{sx}\n")
-        } else {
-          str.push(mut ctx.out, "    movsd QWORD PTR [{pr}], xmm{sx}\n")
-        }
+        x64_movs_mx(mut ctx.buf, ty == ir.IrF32, pr, 0, sx)
       } else {
-        let b = ir_type_bytes(ty)
-        let pq = ptr_qual(b)
+        let b = scalar_bytes(ty)
         case val_const_imm(frame, val, b) {
           Some(imm) -> {
-            str.push(mut ctx.out, "    mov {pq} [{pr}], {imm}\n")
+            x64_mov_mi(mut ctx.buf, b, pr, 0, imm)
             return Nil
           }
           None -> {}
@@ -1748,49 +1660,49 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         let vr = case val_gp_reg(frame, val) {
           Some(r) -> r
           None -> {
-            emit_load_val(mut ctx.out, frame, val, "rax", ty)
-            str.to_string("rax")
+            emit_load_val(mut ctx.buf, frame, val, REG_RAX, ty)
+            REG_RAX
           }
         }
-        str.push(mut ctx.out, "    mov {pq} [{pr}], {reg_for_width(&vr, b)}\n")
+        x64_mov_mr(mut ctx.buf, b, pr, 0, vr)
       }
     }
     ir.OpMemcpy(dst, src, sz) -> {
       let dr = case val_gp_reg(frame, dst) {
         Some(r) -> r
         None -> {
-          emit_load_val(mut ctx.out, frame, dst, "r10", &ir.IrPtr)
-          str.to_string("r10")
+          emit_load_val(mut ctx.buf, frame, dst, REG_R10, &ir.IrPtr)
+          REG_R10
         }
       }
       let sr = case val_gp_reg(frame, src) {
         Some(r) -> r
         None -> {
-          emit_load_val(mut ctx.out, frame, src, "rcx", &ir.IrPtr)
-          str.to_string("rcx")
+          emit_load_val(mut ctx.buf, frame, src, REG_RCX, &ir.IrPtr)
+          REG_RCX
         }
       }
-      emit_copy_mem(mut ctx.out, &dr, 0, &sr, 0, sz)
+      emit_copy_mem(mut ctx.buf, dr, 0, sr, 0, sz)
     }
     ir.OpMemzero(dst, sz) -> {
       let dr = case val_gp_reg(frame, dst) {
         Some(r) -> r
         None -> {
-          emit_load_val(mut ctx.out, frame, dst, "r10", &ir.IrPtr)
-          str.to_string("r10")
+          emit_load_val(mut ctx.buf, frame, dst, REG_R10, &ir.IrPtr)
+          REG_R10
         }
       }
-      emit_zero_mem(mut ctx.out, &dr, 0, sz)
+      emit_zero_mem(mut ctx.buf, dr, 0, sz)
     }
     ir.OpAdd(l, r, signed, checked) -> {
       case inst.dst {
-        Some(dv) -> emit_binary_gp_op(mut ctx, frame, "add", dv, l, r, &inst.ty, checked, signed)
+        Some(dv) -> emit_binary_gp_op(mut ctx, frame, ALU_ADD, dv, l, r, &inst.ty, checked, signed)
         None -> {}
       }
     }
     ir.OpSub(l, r, signed, checked) -> {
       case inst.dst {
-        Some(dv) -> emit_binary_gp_op(mut ctx, frame, "sub", dv, l, r, &inst.ty, checked, signed)
+        Some(dv) -> emit_binary_gp_op(mut ctx, frame, ALU_SUB, dv, l, r, &inst.ty, checked, signed)
         None -> {}
       }
     }
@@ -1801,52 +1713,50 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           if signed && b >= 2 {
             let dr = case val_gp_reg(frame, dv) {
               Some(rg) -> rg
-              None -> str.to_string("rax")
+              None -> REG_RAX
             }
-            let dr_w = reg_for_width(&dr, b)
             case val_const_imm(frame, r, b) {
               Some(imm) -> {
                 let lr = case val_gp_reg(frame, l) {
                   Some(rg) -> rg
                   None -> {
-                    emit_load_val(mut ctx.out, frame, l, "rax", &inst.ty)
-                    str.to_string("rax")
+                    emit_load_val(mut ctx.buf, frame, l, REG_RAX, &inst.ty)
+                    REG_RAX
                   }
                 }
-                str.push(mut ctx.out, "    imul {dr_w}, {reg_for_width(&lr, b)}, {imm}\n")
+                x64_imul_rri(mut ctx.buf, b, dr, lr, imm)
               }
               None -> {
-                emit_load_val(mut ctx.out, frame, l, &dr, &inst.ty)
+                emit_load_val(mut ctx.buf, frame, l, dr, &inst.ty)
                 case val_gp_reg(frame, r) {
-                  Some(rr) -> str.push(mut ctx.out, "    imul {dr_w}, {reg_for_width(&rr, b)}\n")
+                  Some(rr) -> x64_imul_rr(mut ctx.buf, b, dr, rr)
                   None -> {
-                    emit_load_val(mut ctx.out, frame, r, "rcx", &inst.ty)
-                    str.push(mut ctx.out, "    imul {dr_w}, {reg_for_width("rcx", b)}\n")
+                    emit_load_val(mut ctx.buf, frame, r, REG_RCX, &inst.ty)
+                    x64_imul_rr(mut ctx.buf, b, dr, REG_RCX)
                   }
                 }
               }
             }
             if checked {
               ctx.need_panic_ovf = True
-              str.push(mut ctx.out, "    jo .L_{frame.fn_lbl}_panic_ovf\n")
+              x64_jcc_lbl(mut ctx.buf, CC_O, ctx.lbl_panic_ovf)
             }
             if option.is_none(&val_gp_reg(frame, dv)) {
-              emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+              emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
             }
           } else {
-            emit_load_val(mut ctx.out, frame, l, "rax", &inst.ty)
-            emit_load_val(mut ctx.out, frame, r, "rcx", &inst.ty)
+            emit_load_val(mut ctx.buf, frame, l, REG_RAX, &inst.ty)
+            emit_load_val(mut ctx.buf, frame, r, REG_RCX, &inst.ty)
             if signed {
-              str.push(mut ctx.out, "    imul cl\n")
+              x64_unary_r(mut ctx.buf, 5, 1, REG_RCX)
             } else {
-              str.push(mut ctx.out, "    mul {reg_for_width("rcx", b)}\n")
+              x64_unary_r(mut ctx.buf, UNARY_MUL, b, REG_RCX)
             }
             if checked {
               ctx.need_panic_ovf = True
-              let jcc = if signed { "jo" } else { "jc" }
-              str.push(mut ctx.out, "    {jcc} .L_{frame.fn_lbl}_panic_ovf\n")
+              x64_jcc_lbl(mut ctx.buf, if signed { CC_O } else { CC_B }, ctx.lbl_panic_ovf)
             }
-            emit_store_val(mut ctx.out, frame, dv, "rax", &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, REG_RAX, &inst.ty)
           }
         }
         None -> {}
@@ -1870,16 +1780,16 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let b = ir_type_bytes(&inst.ty)
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, &inst.ty)
-          str.push(mut ctx.out, "    neg {reg_for_width(&dr, b)}\n")
+          emit_load_val(mut ctx.buf, frame, v, dr, &inst.ty)
+          x64_unary_r(mut ctx.buf, UNARY_NEG, b, dr)
           if checked {
             ctx.need_panic_ovf = True
-            str.push(mut ctx.out, "    jo .L_{frame.fn_lbl}_panic_ovf\n")
+            x64_jcc_lbl(mut ctx.buf, CC_O, ctx.lbl_panic_ovf)
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -1887,19 +1797,19 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     }
     ir.OpBitAnd(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_binary_gp_op(mut ctx, frame, "and", dv, l, r, &inst.ty, False, False)
+        Some(dv) -> emit_binary_gp_op(mut ctx, frame, ALU_AND, dv, l, r, &inst.ty, False, False)
         None -> {}
       }
     }
     ir.OpBitOr(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_binary_gp_op(mut ctx, frame, "or", dv, l, r, &inst.ty, False, False)
+        Some(dv) -> emit_binary_gp_op(mut ctx, frame, ALU_OR, dv, l, r, &inst.ty, False, False)
         None -> {}
       }
     }
     ir.OpBitXor(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_binary_gp_op(mut ctx, frame, "xor", dv, l, r, &inst.ty, False, False)
+        Some(dv) -> emit_binary_gp_op(mut ctx, frame, ALU_XOR, dv, l, r, &inst.ty, False, False)
         None -> {}
       }
     }
@@ -1909,12 +1819,12 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let b = ir_type_bytes(&inst.ty)
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, &inst.ty)
-          str.push(mut ctx.out, "    not {reg_for_width(&dr, b)}\n")
+          emit_load_val(mut ctx.buf, frame, v, dr, &inst.ty)
+          x64_unary_r(mut ctx.buf, UNARY_NOT, b, dr)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -1927,9 +1837,9 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let bw = b * 8
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, l, &dr, &inst.ty)
+          emit_load_val(mut ctx.buf, frame, l, dr, &inst.ty)
           let const_k = if !checked && r.id >= 0 && r.id < vec.len(&frame.alloc.const_ints) {
             case frame.alloc.const_ints[r.id] {
               Some(rv) -> if rv < u64(bw) { Some(int(rv)) } else { None }
@@ -1939,19 +1849,19 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
             None
           }
           case const_k {
-            Some(k) -> str.push(mut ctx.out, "    shl {reg_for_width(&dr, b)}, {k}\n")
+            Some(k) -> x64_shift_ri(mut ctx.buf, SH_SHL, b, dr, k)
             None -> {
-              emit_load_val(mut ctx.out, frame, r, "rcx", &ir.IrI64)
+              emit_load_val(mut ctx.buf, frame, r, REG_RCX, &ir.IrI64)
               if checked {
                 ctx.need_panic_shf = True
-                str.push(mut ctx.out, "    cmp rcx, {bw}\n")
-                str.push(mut ctx.out, "    jae .L_{frame.fn_lbl}_panic_shf\n")
+                x64_alu_ri(mut ctx.buf, ALU_CMP, 8, REG_RCX, bw)
+                x64_jcc_lbl(mut ctx.buf, CC_AE, ctx.lbl_panic_shf)
               }
-              str.push(mut ctx.out, "    shl {reg_for_width(&dr, b)}, cl\n")
+              x64_shift_cl(mut ctx.buf, SH_SHL, b, dr)
             }
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -1962,12 +1872,12 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let b = ir_type_bytes(&inst.ty)
           let bw = b * 8
-          let opm = if signed { "sar" } else { "shr" }
+          let sh_op = if signed { SH_SAR } else { SH_SHR }
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, l, &dr, &inst.ty)
+          emit_load_val(mut ctx.buf, frame, l, dr, &inst.ty)
           let const_k = if !checked && r.id >= 0 && r.id < vec.len(&frame.alloc.const_ints) {
             case frame.alloc.const_ints[r.id] {
               Some(rv) -> if rv < u64(bw) { Some(int(rv)) } else { None }
@@ -1977,19 +1887,19 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
             None
           }
           case const_k {
-            Some(k) -> str.push(mut ctx.out, "    {opm} {reg_for_width(&dr, b)}, {k}\n")
+            Some(k) -> x64_shift_ri(mut ctx.buf, sh_op, b, dr, k)
             None -> {
-              emit_load_val(mut ctx.out, frame, r, "rcx", &ir.IrI64)
+              emit_load_val(mut ctx.buf, frame, r, REG_RCX, &ir.IrI64)
               if checked {
                 ctx.need_panic_shf = True
-                str.push(mut ctx.out, "    cmp rcx, {bw}\n")
-                str.push(mut ctx.out, "    jae .L_{frame.fn_lbl}_panic_shf\n")
+                x64_alu_ri(mut ctx.buf, ALU_CMP, 8, REG_RCX, bw)
+                x64_jcc_lbl(mut ctx.buf, CC_AE, ctx.lbl_panic_shf)
               }
-              str.push(mut ctx.out, "    {opm} {reg_for_width(&dr, b)}, cl\n")
+              x64_shift_cl(mut ctx.buf, sh_op, b, dr)
             }
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -1997,43 +1907,44 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     }
     ir.OpFAdd(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_float_bin(mut ctx.out, frame, "add", dv, l, r, &inst.ty)
+        Some(dv) -> emit_float_bin(mut ctx.buf, frame, SSE_ADD, dv, l, r, &inst.ty)
         None -> {}
       }
     }
     ir.OpFSub(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_float_bin(mut ctx.out, frame, "sub", dv, l, r, &inst.ty)
+        Some(dv) -> emit_float_bin(mut ctx.buf, frame, SSE_SUB, dv, l, r, &inst.ty)
         None -> {}
       }
     }
     ir.OpFMul(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_float_bin(mut ctx.out, frame, "mul", dv, l, r, &inst.ty)
+        Some(dv) -> emit_float_bin(mut ctx.buf, frame, SSE_MUL, dv, l, r, &inst.ty)
         None -> {}
       }
     }
     ir.OpFDiv(l, r) -> {
       case inst.dst {
-        Some(dv) -> emit_float_bin(mut ctx.out, frame, "div", dv, l, r, &inst.ty)
+        Some(dv) -> emit_float_bin(mut ctx.buf, frame, SSE_DIV, dv, l, r, &inst.ty)
         None -> {}
       }
     }
     ir.OpFNeg(v) -> {
       case inst.dst {
         Some(dv) -> {
+          let is_f32 = inst.ty == ir.IrF32
           let dx = case val_xmm_num(frame, dv) {
             Some(x) -> x
             None -> 0
           }
-          emit_load_fval(mut ctx.out, frame, v, dx, &inst.ty)
-          if inst.ty == ir.IrF32 {
-            str.push(mut ctx.out, "    xorps xmm{dx}, XMMWORD PTR [rip + .Lf32_sign]\n")
+          emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
+          if is_f32 {
+            x64_xorp_xrip_ro(mut ctx.buf, True, dx, ctx.ro_f32_sign, ".Lf32_sign")
           } else {
-            str.push(mut ctx.out, "    xorpd xmm{dx}, XMMWORD PTR [rip + .Lf64_sign]\n")
+            x64_xorp_xrip_ro(mut ctx.buf, False, dx, ctx.ro_f64_sign, ".Lf64_sign")
           }
           if option.is_none(&val_xmm_num(frame, dv)) {
-            emit_store_fval(mut ctx.out, frame, dv, dx, &inst.ty)
+            emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
           }
         }
         None -> {}
@@ -2042,15 +1953,15 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     ir.OpICmp(pred, l, r, op_ty) -> {
       case inst.dst {
         Some(dv) -> {
-          emit_cmp_pair(mut ctx.out, frame, l, r, op_ty)
+          emit_cmp_pair(mut ctx.buf, frame, l, r, op_ty)
           let cc = icmp_cc(pred, False)
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          str.push(mut ctx.out, "    set{cc} {reg_for_width(&dr, 1)}\n")
+          x64_setcc_r(mut ctx.buf, cc, dr)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrI8)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrI8)
           }
         }
         None -> {}
@@ -2059,36 +1970,40 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     ir.OpFCmp(pred, l, r, op_ty) -> {
       case inst.dst {
         Some(dv) -> {
-          let sfx = if op_ty == ir.IrF32 { "ss" } else { "sd" }
+          let is_f32 = op_ty == ir.IrF32
           let swap = pred == ir.FCmpLt || pred == ir.FCmpLe
           let lhs_v = if swap { r } else { l }
           let rhs_v = if swap { l } else { r }
           let lx = case val_xmm_num(frame, lhs_v) {
             Some(x) -> x
             None -> {
-              emit_load_fval(mut ctx.out, frame, lhs_v, 0, op_ty)
+              emit_load_fval(mut ctx.buf, frame, lhs_v, 0, op_ty)
               0
             }
           }
           let rx = case val_xmm_num(frame, rhs_v) {
             Some(x) -> x
             None -> {
-              emit_load_fval(mut ctx.out, frame, rhs_v, 1, op_ty)
+              emit_load_fval(mut ctx.buf, frame, rhs_v, 1, op_ty)
               1
             }
           }
-          str.push(mut ctx.out, "    ucomi{sfx} xmm{lx}, xmm{rx}\n")
+          x64_ucomi_xx(mut ctx.buf, is_f32, lx, rx)
           case pred {
             ir.FCmpEq -> {
-              str.push(mut ctx.out, "    sete al\n    setnp dl\n    and al, dl\n")
+              x64_setcc_r(mut ctx.buf, CC_E, REG_RAX)
+              x64_setcc_r(mut ctx.buf, CC_NP, REG_RDX)
+              x64_alu_rr(mut ctx.buf, ALU_AND, 1, REG_RAX, REG_RDX)
             }
             ir.FCmpNe -> {
-              str.push(mut ctx.out, "    setne al\n    setp dl\n    or al, dl\n")
+              x64_setcc_r(mut ctx.buf, CC_NE, REG_RAX)
+              x64_setcc_r(mut ctx.buf, CC_P, REG_RDX)
+              x64_alu_rr(mut ctx.buf, ALU_OR, 1, REG_RAX, REG_RDX)
             }
-            ir.FCmpGt | ir.FCmpLt -> str.push(mut ctx.out, "    seta al\n")
-            ir.FCmpGe | ir.FCmpLe -> str.push(mut ctx.out, "    setae al\n")
+            ir.FCmpGt | ir.FCmpLt -> x64_setcc_r(mut ctx.buf, CC_A, REG_RAX)
+            ir.FCmpGe | ir.FCmpLe -> x64_setcc_r(mut ctx.buf, CC_AE, REG_RAX)
           }
-          emit_store_val(mut ctx.out, frame, dv, "rax", &ir.IrI8)
+          emit_store_val(mut ctx.buf, frame, dv, REG_RAX, &ir.IrI8)
         }
         None -> {}
       }
@@ -2099,18 +2014,14 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let fb = ir_type_bytes(from_ty)
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, from_ty)
-          if fb == 1 {
-            str.push(mut ctx.out, "    movsx {dr}, {reg_for_width(&dr, 1)}\n")
-          } else if fb == 2 {
-            str.push(mut ctx.out, "    movsx {dr}, {reg_for_width(&dr, 2)}\n")
-          } else if fb == 4 {
-            str.push(mut ctx.out, "    movsxd {dr}, {reg_for_width(&dr, 4)}\n")
+          emit_load_val(mut ctx.buf, frame, v, dr, from_ty)
+          if fb == 1 || fb == 2 || fb == 4 {
+            x64_movsx_rr(mut ctx.buf, fb, dr, dr)
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -2121,11 +2032,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, from_ty)
+          emit_load_val(mut ctx.buf, frame, v, dr, from_ty)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -2136,11 +2047,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, from_ty)
+          emit_load_val(mut ctx.buf, frame, v, dr, from_ty)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -2149,37 +2060,38 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     ir.OpIntToFloat(v, from_ty, signed) -> {
       case inst.dst {
         Some(dv) -> {
-          emit_load_val(mut ctx.out, frame, v, "rax", from_ty)
+          emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
           let fb = ir_type_bytes(from_ty)
-          let dst_sfx = if inst.ty == ir.IrF32 { "ss" } else { "sd" }
+          let is_f32 = inst.ty == ir.IrF32
           let dx = case val_xmm_num(frame, dv) {
             Some(x) -> x
             None -> 0
           }
           if signed {
-            if fb == 1 {
-              str.push(mut ctx.out, "    movsx rax, al\n")
-            } else if fb == 2 {
-              str.push(mut ctx.out, "    movsx rax, ax\n")
-            } else if fb == 4 {
-              str.push(mut ctx.out, "    movsxd rax, eax\n")
+            if fb == 1 || fb == 2 || fb == 4 {
+              x64_movsx_rr(mut ctx.buf, fb, REG_RAX, REG_RAX)
             }
-            str.push(mut ctx.out, "    cvtsi2{dst_sfx} xmm{dx}, rax\n")
+            x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
           } else if fb < 8 {
-            str.push(mut ctx.out, "    cvtsi2{dst_sfx} xmm{dx}, rax\n")
+            x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
           } else {
-            let hi_lbl = fresh_lbl(mut ctx, "u2f_hi")
-            let dn_lbl = fresh_lbl(mut ctx, "u2f_dn")
-            str.push(mut ctx.out, "    test rax, rax\n    js {hi_lbl}\n")
-            str.push(mut ctx.out, "    cvtsi2{dst_sfx} xmm{dx}, rax\n    jmp {dn_lbl}\n")
-            str.push(mut ctx.out, "{hi_lbl}:\n")
-            str.push(mut ctx.out, "    mov rcx, rax\n    and ecx, 1\n    shr rax, 1\n    or rax, rcx\n")
-            str.push(mut ctx.out, "    cvtsi2{dst_sfx} xmm{dx}, rax\n")
-            str.push(mut ctx.out, "    add{dst_sfx} xmm{dx}, xmm{dx}\n")
-            str.push(mut ctx.out, "{dn_lbl}:\n")
+            let hi_lbl = x64_new_label(mut ctx.buf)
+            let dn_lbl = x64_new_label(mut ctx.buf)
+            x64_test_rr(mut ctx.buf, 8, REG_RAX, REG_RAX)
+            x64_jcc_lbl(mut ctx.buf, CC_S, hi_lbl)
+            x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
+            x64_jmp_lbl(mut ctx.buf, dn_lbl)
+            x64_bind_label(mut ctx.buf, hi_lbl)
+            x64_mov_rr(mut ctx.buf, 8, REG_RCX, REG_RAX)
+            x64_alu_ri(mut ctx.buf, ALU_AND, 4, REG_RCX, 1)
+            x64_shift_ri(mut ctx.buf, SH_SHR, 8, REG_RAX, 1)
+            x64_alu_rr(mut ctx.buf, ALU_OR, 8, REG_RAX, REG_RCX)
+            x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
+            x64_sse_op_xx(mut ctx.buf, SSE_ADD, is_f32, dx, dx)
+            x64_bind_label(mut ctx.buf, dn_lbl)
           }
           if option.is_none(&val_xmm_num(frame, dv)) {
-            emit_store_fval(mut ctx.out, frame, dv, dx, &inst.ty)
+            emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
           }
         }
         None -> {}
@@ -2188,29 +2100,31 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     ir.OpFloatToInt(v, from_ty, signed) -> {
       case inst.dst {
         Some(dv) -> {
-          emit_load_fval(mut ctx.out, frame, v, 0, from_ty)
-          let src_sfx = if from_ty == ir.IrF32 { "ss" } else { "sd" }
+          emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
+          let is_f32 = from_ty == ir.IrF32
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
           if signed || ir_type_bytes(&inst.ty) < 8 {
-            str.push(mut ctx.out, "    cvtt{src_sfx}2si {dr}, xmm0\n")
+            x64_cvtts2si_rx(mut ctx.buf, is_f32, dr, 0)
           } else {
-            let hi_lbl = fresh_lbl(mut ctx, "f2u_hi")
-            let dn_lbl = fresh_lbl(mut ctx, "f2u_dn")
-            let lim_lbl = if from_ty == ir.IrF32 { ".Lf32_2p63" } else { ".Lf64_2p63" }
-            let pq = if from_ty == ir.IrF32 { "DWORD PTR" } else { "QWORD PTR" }
-            str.push(mut ctx.out, "    ucomi{src_sfx} xmm0, {pq} [rip + {lim_lbl}]\n    jae {hi_lbl}\n")
-            str.push(mut ctx.out, "    cvtt{src_sfx}2si {dr}, xmm0\n    jmp {dn_lbl}\n")
-            str.push(mut ctx.out, "{hi_lbl}:\n")
-            str.push(mut ctx.out, "    sub{src_sfx} xmm0, {pq} [rip + {lim_lbl}]\n")
-            str.push(mut ctx.out, "    cvtt{src_sfx}2si {dr}, xmm0\n")
-            str.push(mut ctx.out, "    btc {dr}, 63\n")
-            str.push(mut ctx.out, "{dn_lbl}:\n")
+            let hi_lbl = x64_new_label(mut ctx.buf)
+            let dn_lbl = x64_new_label(mut ctx.buf)
+            let lim_off = if is_f32 { ctx.ro_f32_2p63 } else { ctx.ro_f64_2p63 }
+            let lim_lbl = if is_f32 { ".Lf32_2p63" } else { ".Lf64_2p63" }
+            x64_ucomi_xrip_ro(mut ctx.buf, is_f32, 0, lim_off, &lim_lbl)
+            x64_jcc_lbl(mut ctx.buf, CC_AE, hi_lbl)
+            x64_cvtts2si_rx(mut ctx.buf, is_f32, dr, 0)
+            x64_jmp_lbl(mut ctx.buf, dn_lbl)
+            x64_bind_label(mut ctx.buf, hi_lbl)
+            x64_sse_op_xrip_ro(mut ctx.buf, SSE_SUB, is_f32, 0, lim_off, &lim_lbl)
+            x64_cvtts2si_rx(mut ctx.buf, is_f32, dr, 0)
+            x64_btc_ri(mut ctx.buf, dr, 63)
+            x64_bind_label(mut ctx.buf, dn_lbl)
           }
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -2226,19 +2140,19 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
           let sx = case val_xmm_num(frame, v) {
             Some(x) -> x
             None -> {
-              emit_load_fval(mut ctx.out, frame, v, 0, from_ty)
+              emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
               0
             }
           }
           if from_ty == ir.IrF32 && inst.ty == ir.IrF64 {
-            str.push(mut ctx.out, "    cvtss2sd xmm{dx}, xmm{sx}\n")
+            x64_cvtss2sd(mut ctx.buf, dx, sx)
           } else if from_ty == ir.IrF64 && inst.ty == ir.IrF32 {
-            str.push(mut ctx.out, "    cvtsd2ss xmm{dx}, xmm{sx}\n")
+            x64_cvtsd2ss(mut ctx.buf, dx, sx)
           } else if dx != sx {
-            str.push(mut ctx.out, "    movaps xmm{dx}, xmm{sx}\n")
+            x64_movaps_xx(mut ctx.buf, dx, sx)
           }
           if option.is_none(&val_xmm_num(frame, dv)) {
-            emit_store_fval(mut ctx.out, frame, dv, dx, &inst.ty)
+            emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
           }
         }
         None -> {}
@@ -2249,11 +2163,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          emit_load_val(mut ctx.out, frame, v, &dr, &ir.IrI64)
+          emit_load_val(mut ctx.buf, frame, v, dr, &ir.IrI64)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &inst.ty)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &inst.ty)
           }
         }
         None -> {}
@@ -2261,7 +2175,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     }
     ir.OpCall(callee, args, arg_tys, ret_ty, ret_slot) -> {
       emit_call_inst(
-        mut ctx.out,
+        mut ctx.buf,
         frame,
         &inst.dst,
         &None,
@@ -2277,11 +2191,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         Some(dv) -> {
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
-            None -> str.to_string("rax")
+            None -> REG_RAX
           }
-          str.push(mut ctx.out, "    lea {dr}, [rip + {name}]\n")
+          x64_lea_rip_sym(mut ctx.buf, dr, name)
           if option.is_none(&val_gp_reg(frame, dv)) {
-            emit_store_val(mut ctx.out, frame, dv, &dr, &ir.IrPtr)
+            emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
         }
         None -> {}
@@ -2289,7 +2203,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     }
     ir.OpCallIndirect(fn_ptr, args, arg_tys, ret_ty, ret_slot) -> {
       emit_call_inst(
-        mut ctx.out,
+        mut ctx.buf,
         frame,
         &inst.dst,
         &Some(fn_ptr),
@@ -2301,15 +2215,16 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
       )
     }
     ir.OpPanic(g) -> {
-      str.push(mut ctx.out, "    lea rdi, [rip + .Lglob_{g.id}]\n")
-      str.push(mut ctx.out, "    xor eax, eax\n")
-      str.push(mut ctx.out, "    call el_panic\n")
+      let ro_off = ctx.glob_offs[g.id]
+      x64_lea_rip_ro(mut ctx.buf, REG_RDI, ro_off, ".Lglob_{g.id}")
+      x64_alu_rr(mut ctx.buf, ALU_XOR, 4, REG_RAX, REG_RAX)
+      x64_call_sym(mut ctx.buf, "el_panic")
     }
   }
 }
 
 fn emit_branch_args(
-  out: mut String,
+  buf: mut X64Buf,
   f: &ir.IrFn,
   frame: &FnFrame,
   target: ir.BlockId,
@@ -2346,24 +2261,23 @@ fn emit_branch_args(
       }
     }
   }
-  emit_parallel_moves_gp(mut out, &gp_moves)
-  emit_parallel_moves_xmm(mut out, &xmm_moves, frame.copy_scratch_off)
+  emit_parallel_moves_gp(mut buf, &gp_moves)
+  emit_parallel_moves_xmm(mut buf, &xmm_moves, frame.copy_scratch_off)
 }
 
 fn emit_term(
-  out: mut String,
+  buf: mut X64Buf,
   f: &ir.IrFn,
   frame: &FnFrame,
-  bb_id: Int,
   next_bb_id: Int,
   fused_icmp: &Option(ir.IrOp),
   term: &ir.IrTerm,
 ) -> Nil {
   case term {
     ir.TermBr(target, args) -> {
-      emit_branch_args(mut out, f, frame, target, args)
+      emit_branch_args(mut buf, f, frame, target, args)
       if target.id != next_bb_id {
-        str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{target.id}\n")
+        x64_jmp_lbl(mut buf, target.id)
       }
     }
     ir.TermCondBr(_, then_bb, then_args, else_bb, else_args) -> {
@@ -2371,10 +2285,10 @@ fn emit_term(
         Some(op) -> {
           case op {
             ir.OpICmp(pred, l, r, op_ty) -> {
-              emit_cmp_pair(mut out, frame, l, r, op_ty)
+              emit_cmp_pair(mut buf, frame, l, r, op_ty)
               CondPair(icmp_cc(pred, False), icmp_cc(pred, True))
             }
-            _ -> CondPair(str.to_string("nz"), str.to_string("z"))
+            _ -> CondPair(CC_NE, CC_E)
           }
         }
         None -> {
@@ -2383,58 +2297,58 @@ fn emit_term(
             _ -> ir.ValueId(0)
           }
           case val_gp_reg(frame, cond) {
-            Some(cr) -> str.push(mut out, "    test {reg_for_width(&cr, 1)}, {reg_for_width(&cr, 1)}\n")
+            Some(cr) -> x64_test_rr(mut buf, 1, cr, cr)
             None -> {
-              emit_load_val(mut out, frame, cond, "rax", &ir.IrI8)
-              str.push(mut out, "    test al, al\n")
+              emit_load_val(mut buf, frame, cond, REG_RAX, &ir.IrI8)
+              x64_test_rr(mut buf, 1, REG_RAX, REG_RAX)
             }
           }
-          CondPair(str.to_string("nz"), str.to_string("z"))
+          CondPair(CC_NE, CC_E)
         }
       }
       let CondPair(cc, inv_cc) = cp
       if vec.is_empty(then_args) && vec.is_empty(else_args) {
         if then_bb.id == next_bb_id {
-          str.push(mut out, "    j{inv_cc} .L_{frame.fn_lbl}_bb{else_bb.id}\n")
+          x64_jcc_lbl(mut buf, inv_cc, else_bb.id)
         } else if else_bb.id == next_bb_id {
-          str.push(mut out, "    j{cc} .L_{frame.fn_lbl}_bb{then_bb.id}\n")
+          x64_jcc_lbl(mut buf, cc, then_bb.id)
         } else {
-          str.push(mut out, "    j{cc} .L_{frame.fn_lbl}_bb{then_bb.id}\n")
-          str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{else_bb.id}\n")
+          x64_jcc_lbl(mut buf, cc, then_bb.id)
+          x64_jmp_lbl(mut buf, else_bb.id)
         }
       } else if vec.is_empty(then_args) {
-        str.push(mut out, "    j{cc} .L_{frame.fn_lbl}_bb{then_bb.id}\n")
-        emit_branch_args(mut out, f, frame, else_bb, else_args)
+        x64_jcc_lbl(mut buf, cc, then_bb.id)
+        emit_branch_args(mut buf, f, frame, else_bb, else_args)
         if else_bb.id != next_bb_id {
-          str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{else_bb.id}\n")
+          x64_jmp_lbl(mut buf, else_bb.id)
         }
       } else {
-        let mid_lbl = ".L_{frame.fn_lbl}_bb{bb_id}_cbt"
-        str.push(mut out, "    j{cc} {mid_lbl}\n")
-        emit_branch_args(mut out, f, frame, else_bb, else_args)
-        str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{else_bb.id}\n")
-        str.push(mut out, "{mid_lbl}:\n")
-        emit_branch_args(mut out, f, frame, then_bb, then_args)
+        let mid_lbl = x64_new_label(mut buf)
+        x64_jcc_lbl(mut buf, cc, mid_lbl)
+        emit_branch_args(mut buf, f, frame, else_bb, else_args)
+        x64_jmp_lbl(mut buf, else_bb.id)
+        x64_bind_label(mut buf, mid_lbl)
+        emit_branch_args(mut buf, f, frame, then_bb, then_args)
         if then_bb.id != next_bb_id {
-          str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{then_bb.id}\n")
+          x64_jmp_lbl(mut buf, then_bb.id)
         }
       }
     }
     ir.TermSwitch(val, val_ty, cases, default_bb) -> {
       let b = ir_type_bytes(val_ty)
-      let rn = case val_gp_reg(frame, val) {
-        Some(vr) -> reg_for_width(&vr, b)
+      let reg = case val_gp_reg(frame, val) {
+        Some(vr) -> vr
         None -> {
-          emit_load_val(mut out, frame, val, "rax", val_ty)
-          reg_for_width("rax", b)
+          emit_load_val(mut buf, frame, val, REG_RAX, val_ty)
+          REG_RAX
         }
       }
       for c in cases {
-        str.push(mut out, "    cmp {rn}, {c.val}\n")
-        str.push(mut out, "    je .L_{frame.fn_lbl}_bb{c.target.id}\n")
+        x64_alu_ri(mut buf, ALU_CMP, b, reg, c.val)
+        x64_jcc_lbl(mut buf, CC_E, c.target.id)
       }
       if default_bb.id != next_bb_id {
-        str.push(mut out, "    jmp .L_{frame.fn_lbl}_bb{default_bb.id}\n")
+        x64_jmp_lbl(mut buf, default_bb.id)
       }
     }
     ir.TermRet(val_opt) -> {
@@ -2442,88 +2356,107 @@ fn emit_term(
         Some(rv) -> {
           case &f.ret_ty {
             ir.IrVoid -> {}
-            ir.IrF32 | ir.IrF64 -> emit_load_fval(mut out, frame, rv, 0, &f.ret_ty)
+            ir.IrF32 | ir.IrF64 -> emit_load_fval(mut buf, frame, rv, 0, &f.ret_ty)
             ir.IrAgg(sz, _, abi) -> {
               let pr = case val_gp_reg(frame, rv) {
                 Some(r) -> r
                 None -> {
-                  emit_load_val(mut out, frame, rv, "r10", &ir.IrPtr)
-                  str.to_string("r10")
+                  emit_load_val(mut buf, frame, rv, REG_R10, &ir.IrPtr)
+                  REG_R10
                 }
               }
               case abi {
                 ir.AbiMemory -> {
-                  str.push(mut out, "    mov rcx, QWORD PTR [rbp - {frame.sret_off}]\n")
-                  emit_copy_mem(mut out, "rcx", 0, &pr, 0, sz)
-                  str.push(mut out, "    mov rax, rcx\n")
+                  x64_mov_rm(mut buf, 8, REG_RCX, REG_RBP, 0 - frame.sret_off)
+                  emit_copy_mem(mut buf, REG_RCX, 0, pr, 0, sz)
+                  x64_mov_rr(mut buf, 8, REG_RAX, REG_RCX)
                 }
                 ir.AbiOneReg(rc) -> {
                   case rc {
-                    ir.RcSse -> emit_mem_to_sse(mut out, 0, &pr, 0, sz, frame.copy_scratch_off)
-                    _ -> emit_mem_to_reg(mut out, "rax", &pr, 0, sz, frame.copy_scratch_off)
+                    ir.RcSse -> emit_mem_to_sse(mut buf, 0, pr, 0, sz, frame.copy_scratch_off)
+                    _ -> emit_mem_to_reg(mut buf, REG_RAX, pr, 0, sz, frame.copy_scratch_off)
                   }
                 }
                 ir.AbiTwoReg(lo, hi) -> {
                   let sz0 = if sz < 8 { sz } else { 8 }
                   let sz1 = sz - 8
                   if lo == ir.RcSse {
-                    emit_mem_to_sse(mut out, 0, &pr, 0, sz0, frame.copy_scratch_off)
+                    emit_mem_to_sse(mut buf, 0, pr, 0, sz0, frame.copy_scratch_off)
                   } else {
-                    emit_mem_to_reg(mut out, "rax", &pr, 0, sz0, frame.copy_scratch_off)
+                    emit_mem_to_reg(mut buf, REG_RAX, pr, 0, sz0, frame.copy_scratch_off)
                   }
                   if sz1 > 0 {
                     if hi == ir.RcSse {
                       let h_xmm = if lo == ir.RcSse { 1 } else { 0 }
-                      emit_mem_to_sse(mut out, h_xmm, &pr, 8, sz1, frame.copy_scratch_off)
+                      emit_mem_to_sse(mut buf, h_xmm, pr, 8, sz1, frame.copy_scratch_off)
                     } else {
-                      let h_gp = if lo == ir.RcInt { "rdx" } else { "rax" }
-                      emit_mem_to_reg(mut out, &h_gp, &pr, 8, sz1, frame.copy_scratch_off)
+                      let h_gp = if lo == ir.RcInt { REG_RDX } else { REG_RAX }
+                      emit_mem_to_reg(mut buf, h_gp, pr, 8, sz1, frame.copy_scratch_off)
                     }
                   }
                 }
               }
             }
-            _ -> emit_load_val(mut out, frame, rv, "rax", &f.ret_ty)
+            _ -> emit_load_val(mut buf, frame, rv, REG_RAX, &f.ret_ty)
           }
         }
         None -> {}
       }
-      emit_epilogue(mut out, frame)
+      emit_epilogue(mut buf, frame)
     }
-    ir.TermUnreachable -> str.push(mut out, "    ud2\n")
+    ir.TermUnreachable -> x64_ud2(mut buf)
   }
+}
+
+fn emit_panic_stub(buf: mut X64Buf, lbl_id: Int, ro_off: Int, ro_lbl: StrView) -> Nil {
+  x64_bind_label(mut buf, lbl_id)
+  x64_lea_rip_ro(mut buf, REG_RDI, ro_off, ro_lbl)
+  x64_alu_rr(mut buf, ALU_XOR, 4, REG_RAX, REG_RAX)
+  x64_call_sym(mut buf, "el_panic")
 }
 
 fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
   let fn_idx = ctx.fn_idx
   ctx.fn_idx += 1
-  ctx.local_lbl_id = 0
   ctx.need_panic_ovf = False
   ctx.need_panic_div0 = False
   ctx.need_panic_shf = False
 
+  let nb = vec.len(&f.blocks)
+  ctx.lbl_panic_ovf = nb
+  ctx.lbl_panic_div0 = nb + 1
+  ctx.lbl_panic_shf = nb + 2
+
   let frame = build_fn_frame(f, fn_idx)
-  if f.is_exported {
-    str.push(mut ctx.out, ".globl {f.name}\n")
+  x64_begin_fn(mut ctx.buf, ".L_{frame.fn_lbl}", nb + 3)
+
+  if ctx.buf.emit_bin {
+    buf_align_nop(mut ctx.buf.code, 16)
+  } else {
+    if f.is_exported {
+      str.push(mut ctx.buf.asm, ".globl {f.name}\n")
+    }
+    str.push(mut ctx.buf.asm, ".type {f.name}, @function\n")
+    str.push(mut ctx.buf.asm, "{f.name}:\n")
   }
-  str.push(mut ctx.out, ".type {f.name}, @function\n")
-  str.push(mut ctx.out, "{f.name}:\n")
-  str.push(mut ctx.out, "    push rbp\n    mov rbp, rsp\n")
+  let fn_start = vec.len(&ctx.buf.code)
+
+  x64_push_r(mut ctx.buf, REG_RBP)
+  x64_mov_rr(mut ctx.buf, 8, REG_RBP, REG_RSP)
   for k in 0..<5 {
     if frame.alloc.used_callee_saved[k] {
-      str.push(mut ctx.out, "    push {callee_saved_name(k)}\n")
+      x64_push_r(mut ctx.buf, callee_saved_reg_id(k))
     }
   }
   if frame.sub_rsp_size > 0 {
-    str.push(mut ctx.out, "    sub rsp, {frame.sub_rsp_size}\n")
+    x64_alu_ri(mut ctx.buf, ALU_SUB, 8, REG_RSP, frame.sub_rsp_size)
   }
 
-  emit_prologue_params(mut ctx.out, f, &frame)
+  emit_prologue_params(mut ctx.buf, f, &frame)
 
-  let nb = vec.len(&f.blocks)
   for bi in 0..<nb {
     let b = &f.blocks[bi]
-    str.push(mut ctx.out, ".L_{frame.fn_lbl}_bb{b.id.id}:\n")
+    x64_bind_label(mut ctx.buf, b.id.id)
     let ni = vec.len(&b.insts)
     let is_fused = frame.alloc.fused_icmp_blk[bi]
     let limit = if is_fused { ni - 1 } else { ni }
@@ -2536,22 +2469,26 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
       None
     }
     let next_bb_id = if bi + 1 < nb { f.blocks[bi + 1].id.id } else { -1 }
-    emit_term(mut ctx.out, f, &frame, b.id.id, next_bb_id, &fused_op, &b.term)
+    emit_term(mut ctx.buf, f, &frame, next_bb_id, &fused_op, &b.term)
   }
 
   if ctx.need_panic_ovf {
-    str.push(mut ctx.out, ".L_{frame.fn_lbl}_panic_ovf:\n")
-    str.push(mut ctx.out, "    lea rdi, [rip + .Lpanic_ovf]\n    xor eax, eax\n    call el_panic\n")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_ovf, ctx.ro_panic_ovf, ".Lpanic_ovf")
   }
   if ctx.need_panic_div0 {
-    str.push(mut ctx.out, ".L_{frame.fn_lbl}_panic_div0:\n")
-    str.push(mut ctx.out, "    lea rdi, [rip + .Lpanic_div0]\n    xor eax, eax\n    call el_panic\n")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_div0, ctx.ro_panic_div0, ".Lpanic_div0")
   }
   if ctx.need_panic_shf {
-    str.push(mut ctx.out, ".L_{frame.fn_lbl}_panic_shf:\n")
-    str.push(mut ctx.out, "    lea rdi, [rip + .Lpanic_shf]\n    xor eax, eax\n    call el_panic\n")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_shf, ctx.ro_panic_shf, ".Lpanic_shf")
   }
-  str.push(mut ctx.out, ".size {f.name}, .-{f.name}\n\n")
+
+  x64_finish_fn_labels(mut ctx.buf)
+  let fn_end = vec.len(&ctx.buf.code)
+  vec.push(mut ctx.fn_syms, ElfFnSym(clone(&f.name), f.is_exported, fn_start, fn_end - fn_start))
+
+  if !ctx.buf.emit_bin {
+    str.push(mut ctx.buf.asm, ".size {f.name}, .-{f.name}\n\n")
+  }
 }
 
 fn emit_global_bytes(out: mut String, g: &ir.IrGlobal) -> Nil {
@@ -2578,38 +2515,56 @@ fn emit_global_bytes(out: mut String, g: &ir.IrGlobal) -> Nil {
   str.push(mut out, "\n")
 }
 
-pub fn emit_module(m: &ir.IrModule) -> String {
-  let mut ctx = emit_ctx_new()
-  let mut text_ctx = emit_ctx_new()
-  str.push(mut text_ctx.out, ".section .text\n")
-  for f in &m.functions {
-    emit_fn(mut text_ctx, f)
+fn emit_module_internal(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
+  let mut ctx = emit_ctx_new(m, emit_bin)
+  if !emit_bin {
+    str.push(mut ctx.buf.asm, ".section .text\n")
   }
+  for f in &m.functions {
+    emit_fn(mut ctx, f)
+  }
+  ctx
+}
 
-  str.push(mut ctx.out, ".intel_syntax noprefix\n")
-  str.push(mut ctx.out, ".section .rodata\n")
-  str.push(mut ctx.out, ".Lpanic_ovf:\n    .asciz \"integer overflow\"\n")
-  str.push(mut ctx.out, ".Lpanic_div0:\n    .asciz \"division by zero\"\n")
-  str.push(mut ctx.out, ".Lpanic_shf:\n    .asciz \"shift amount out of range\"\n")
-  str.push(mut ctx.out, ".align 16\n")
-  str.push(mut ctx.out, ".Lf64_sign:\n    .quad 0x8000000000000000\n    .quad 0\n")
-  str.push(mut ctx.out, ".Lf32_sign:\n    .long 0x80000000\n    .long 0\n    .long 0\n    .long 0\n")
-  str.push(mut ctx.out, ".Lf64_2p63:\n    .quad 0x43e0000000000000\n")
-  str.push(mut ctx.out, ".Lf32_2p63:\n    .long 0x5f000000\n")
+pub fn emit_module(m: &ir.IrModule) -> String {
+  let ctx = emit_module_internal(m, False)
+  let mut out = str.with_capacity(16384 + str.len(&ctx.buf.asm))
+  str.push(mut out, ".intel_syntax noprefix\n")
+  str.push(mut out, ".section .rodata\n")
+  str.push(mut out, ".Lpanic_ovf:\n    .asciz \"integer overflow\"\n")
+  str.push(mut out, ".Lpanic_div0:\n    .asciz \"division by zero\"\n")
+  str.push(mut out, ".Lpanic_shf:\n    .asciz \"shift amount out of range\"\n")
+  str.push(mut out, ".align 16\n")
+  str.push(mut out, ".Lf64_sign:\n    .quad 0x8000000000000000\n    .quad 0\n")
+  str.push(mut out, ".Lf32_sign:\n    .long 0x80000000\n    .long 0\n    .long 0\n    .long 0\n")
+  str.push(mut out, ".Lf64_2p63:\n    .quad 0x43e0000000000000\n")
+  str.push(mut out, ".Lf32_2p63:\n    .long 0x5f000000\n")
 
   for g in &m.globals {
-    emit_global_bytes(mut ctx.out, g)
+    emit_global_bytes(mut out, g)
   }
-  for fl in &text_ctx.flts {
+  for fl in &ctx.flts {
     if fl.is_f32 {
-      str.push(mut ctx.out, ".align 4\n{fl.label}:\n    .long {u64_to_hex(fl.bits)}\n")
+      str.push(mut out, ".align 4\n{fl.label}:\n    .long {u64_to_hex(fl.bits)}\n")
     } else {
-      str.push(mut ctx.out, ".align 8\n{fl.label}:\n    .quad {u64_to_hex(fl.bits)}\n")
+      str.push(mut out, ".align 8\n{fl.label}:\n    .quad {u64_to_hex(fl.bits)}\n")
     }
   }
-  str.push(mut ctx.out, "\n")
-  str.push(mut ctx.out, &text_ctx.out)
-  str.push(mut ctx.out, ".section .note.GNU-stack,\"\",@progbits\n")
-  let EmitCtx(out, _, _, _, _, _, _, _) = ctx
+  str.push(mut out, "\n")
+  str.push(mut out, &ctx.buf.asm)
+  str.push(mut out, ".section .note.GNU-stack,\"\",@progbits\n")
   out
+}
+
+pub fn emit_module_elf(m: &ir.IrModule) -> Vec(U8) {
+  let ctx = emit_module_internal(m, True)
+  let EmitCtx(buf, _, rodata, _, _, _, _, _, _, _, _, _, _, fn_syms, _, _, _, _, _, _) = ctx
+  let X64Buf(_, code, _, ro_relocs, sym_refs, _, _, _) = buf
+  build_elf64_obj(
+    code,
+    &rodata,
+    &fn_syms,
+    &ro_relocs,
+    &sym_refs,
+  )
 }
