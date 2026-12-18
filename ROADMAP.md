@@ -31,6 +31,7 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 5. Performance & Codegen
 
+- [ ] **Native backend codegen & runtime optimization (close gap with `gcc -O2`)** — Milestone 4 baseline: native `--release` compiles 2x–9x faster than `gcc -O2`, while generated binary runtime is ~1.31x of `gcc -O2` (`1.36s` vs `1.04s` on `elephant check compiler/main.elph`). Next session: profile hotspots with `objdump`/`perf`, then implement SROA/wider SSA inlining, loop-induction BCE & overflow elision, live-range splitting & better caller-saved register utilization, x86_64 memory-operand/addressing-mode folding, `--gc-sections` dead-stripping for smaller binaries, and replacing remaining `std/*_rt.h` shims with direct Linux syscalls/`libc`.
 - [ ] **Multi-workload benchmark & asm audit** *(do before the other perf items)* — Elephant `--release` vs C (`gcc -O2`) and Go with `hyperfine` + `objdump`: integer/sorting/sieve loops, matrix multiply, `Map`/string processing, `Box` vs `Arena` vs `Pool` trees, float/math.
 - [ ] **Emit C `restrict` on `mut` parameters** — the single-writer borrow checker makes this sound; enables load hoisting and vectorization.
 - [ ] **Mark `el_panic` `__attribute__((cold, noreturn))`** in `runtime/elephant_rt.h`.
