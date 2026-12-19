@@ -733,6 +733,10 @@ fn display_fn_params(params: &Vec(FnParamType), hide_vars: Bool) -> String {
   str.join(&parts, ", ")
 }
 
+pub fn is_tuple_type_name(name: StrView) -> Bool {
+  str.starts_with(name, "__Tuple")
+}
+
 fn display_inner(ty: &Type, hide_vars: Bool) -> String {
   case ty {
     TyInt -> "Int"
@@ -825,7 +829,11 @@ fn display_inner(ty: &Type, hide_vars: Bool) -> String {
           vec.push(mut parts, display_inner(a, hide_vars))
         }
         let joined = str.join(&parts, ", ")
-        "{name}({joined})"
+        if is_tuple_type_name(name) {
+          "({joined})"
+        } else {
+          "{name}({joined})"
+        }
       }
     }
     TyParam(p) -> clone(p)
@@ -1068,6 +1076,21 @@ pub fn type_env_new() -> TypeEnv {
   vec.push(mut res_vars, VariantSig("Ok", ok_fn, ok_ft, dspan))
   vec.push(mut res_vars, VariantSig("Err", err_fn, err_ft, dspan))
   register_sig(mut env, TypeSig("Result", res_tp, res_vars, dspan))
+
+  for arity in 2..=16 {
+    let tname = "__Tuple{arity}"
+    let mut tp: Vec(String) = vec.with_capacity(arity)
+    let mut fnames: Vec(Option(String)) = vec.with_capacity(arity)
+    let mut ftypes: Vec(Type) = vec.with_capacity(arity)
+    for i in 0..<arity {
+      vec.push(mut tp, "t{i}")
+      vec.push(mut fnames, Some("{i}"))
+      vec.push(mut ftypes, TyParam("t{i}"))
+    }
+    let mut vars: Vec(VariantSig) = vec.with_capacity(1)
+    vec.push(mut vars, VariantSig(clone(&tname), fnames, ftypes, dspan))
+    register_sig(mut env, TypeSig(tname, tp, vars, dspan))
+  }
 
   env
 }
@@ -1629,6 +1652,15 @@ fn lookup_record_field_inner(
           }
         }
         if found_idx < 0 {
+          if is_tuple_type_name(name) {
+            let disp = type_display(cur_ty)
+            return Err(
+              span.diag_new(
+                "tuple `{disp}` has no element `.{field}` (valid indices: 0..<{nfields})",
+                sp,
+              ),
+            )
+          }
           let mut diag = span.diag_new("record `{name}` has no field `{field}`", sp)
           let mut cands: Vec(String) = vec.new()
           for fn_opt in &sig.variants[0].field_names {

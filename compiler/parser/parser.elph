@@ -155,6 +155,7 @@ type PatAtomDispatch {
   PadNil
   PadStringLit
   PadUpperIdent
+  PadLParen
   PadOther
 }
 
@@ -280,7 +281,9 @@ fn expr_is_empty_ctor(e: &ast.Expr) -> Bool {
 }
 
 fn is_pattern_param_start(p: &Parser) -> Bool {
-  peek_is_upper_ident(p) || (peek_is_ident(p) && peek_next_is(p, &lexer.TkDot))
+  peek_is_upper_ident(p)
+    || check(p, &lexer.TkLParen)
+    || (peek_is_ident(p) && peek_next_is(p, &lexer.TkDot))
 }
 
 fn next_starts_spawn_expr(p: &Parser) -> Bool {
@@ -896,6 +899,53 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
     )
   }
 
+  if check(&p, &lexer.TkLParen) {
+    let start = advance(mut p)
+    if check(&p, &lexer.TkRParen) {
+      return Err(
+        span.diag_new(
+          "empty tuple type `()` is not supported; use `Nil` instead",
+          span.span_merge(start, peek_span(&p)),
+        ),
+      )
+    }
+    let mut args: Vec(ast.TypeExpr) = vec.new()
+    while !check(&p, &lexer.TkRParen) {
+      vec.push(mut args, parse_type_expr(mut p)?)
+      if !eat(mut p, &lexer.TkComma) {
+        break
+      }
+    }
+    let end = expect(mut p, &lexer.TkRParen, "`)`")?
+    let n = vec.len(&args)
+    if n < 2 {
+      return Err(
+        span.diag_new(
+          "single-element tuple `(T)` is not supported; use `T` directly (tuples require at least 2 elements)",
+          span.span_merge(start, end),
+        ),
+      )
+    }
+    if n > 16 {
+      return Err(
+        span.diag_new(
+          "tuples support at most 16 elements",
+          span.span_merge(start, end),
+        ),
+      )
+    }
+    return Ok(
+      ast.TypeExpr(
+        None,
+        "__Tuple{n}",
+        args,
+        None,
+        None,
+        span.span_merge(start, end),
+      ),
+    )
+  }
+
   if check(&p, &lexer.TkFn) {
     let start = advance(mut p)
     let sig_span = parse_fn_type_sig(mut p)?
@@ -1326,10 +1376,17 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
       ctor_had_parens = False
       let nidx = peek_idx(&p)
       let nsp = p.tokens[nidx].span
+      let mut tup_idx = 0u64
+      let mut tup_has_suf = False
       let tag = case &p.tokens[nidx].kind {
         lexer.TkIdent(_) -> 0
         lexer.TkUpperIdent(_) -> 1
-        _ -> 2
+        lexer.TkIntLit(iv, isuf) -> {
+          tup_idx = iv
+          tup_has_suf = option.is_some(&isuf)
+          2
+        }
+        _ -> 3
       }
       if tag == 0 {
         let field = take_ident_str(mut p)
@@ -1372,6 +1429,14 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
             )
           }
         }
+      } else if tag == 2 {
+        let _ = advance(mut p)
+        if tup_has_suf {
+          return Err(span.diag_new("tuple index cannot have a type suffix", nsp))
+        }
+        let field = u64.to_string(tup_idx)
+        let full_span = span.span_merge(expr.span, nsp)
+        expr = ast.Expr(ast.EkFieldAccess(box.new(expr), field), full_span)
       } else {
         let got = lexer.token_kind_display(&p.tokens[nidx].kind)
         return Err(
@@ -1612,10 +1677,53 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
     }
     PdLParen -> {
       let _ = advance(mut p)
+      if check(&p, &lexer.TkRParen) {
+        return Err(
+          span.diag_new(
+            "empty tuple `()` is not supported; use `Nil` instead",
+            span.span_merge(sp, peek_span(&p)),
+          ),
+        )
+      }
       let mut inner = parse_expr(mut p, 0)?
-      let end = expect(mut p, &lexer.TkRParen, "`)`")?
-      inner.span = span.span_merge(sp, end)
-      Ok(inner)
+      if eat(mut p, &lexer.TkComma) {
+        let mut ctor_args: Vec(ast.ConstructorArg) = vec.new()
+        vec.push(mut ctor_args, ast.ConstructorArg(None, inner))
+        while !check(&p, &lexer.TkRParen) {
+          vec.push(mut ctor_args, ast.ConstructorArg(None, parse_expr(mut p, 0)?))
+          if !eat(mut p, &lexer.TkComma) {
+            break
+          }
+        }
+        let end = expect(mut p, &lexer.TkRParen, "`)`")?
+        let n = vec.len(&ctor_args)
+        if n < 2 {
+          return Err(
+            span.diag_new(
+              "tuples require at least 2 elements",
+              span.span_merge(sp, end),
+            ),
+          )
+        }
+        if n > 16 {
+          return Err(
+            span.diag_new(
+              "tuples support at most 16 elements",
+              span.span_merge(sp, end),
+            ),
+          )
+        }
+        Ok(
+          ast.Expr(
+            ast.EkConstructor(None, "__Tuple{n}", ctor_args),
+            span.span_merge(sp, end),
+          ),
+        )
+      } else {
+        let end = expect(mut p, &lexer.TkRParen, "`)`")?
+        inner.span = span.span_merge(sp, end)
+        Ok(inner)
+      }
     }
     PdLBracket -> {
       let _ = advance(mut p)
@@ -2004,6 +2112,7 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
     lexer.TkNil -> PadNil
     lexer.TkStringLit(_) -> PadStringLit
     lexer.TkUpperIdent(_) -> PadUpperIdent
+    lexer.TkLParen -> PadLParen
     _ -> PadOther
   }
   case dispatch {
@@ -2128,6 +2237,56 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
       Ok(
         ast.Pattern(
           ast.PkConstructor(None, name, args, has_rest),
+          span.span_merge(sp, end),
+        ),
+      )
+    }
+    PadLParen -> {
+      let _ = advance(mut p)
+      if check(&p, &lexer.TkRParen) {
+        return Err(
+          span.diag_new(
+            "empty tuple `()` is not supported; use `Nil` instead",
+            span.span_merge(sp, peek_span(&p)),
+          ),
+        )
+      }
+      let mut pat_args: Vec(ast.PatternArg) = vec.new()
+      while !check(&p, &lexer.TkRParen) {
+        if check(&p, &lexer.TkDotDot) {
+          return Err(
+            span.diag_new(
+              "tuple patterns must match all elements (use `_` for ignored elements)",
+              peek_span(&p),
+            ),
+          )
+        }
+        vec.push(mut pat_args, ast.PatternArg(None, parse_pattern(mut p)?))
+        if !eat(mut p, &lexer.TkComma) {
+          break
+        }
+      }
+      let end = expect(mut p, &lexer.TkRParen, "`)`")?
+      let n = vec.len(&pat_args)
+      if n < 2 {
+        return Err(
+          span.diag_new(
+            "tuple patterns require at least 2 elements",
+            span.span_merge(sp, end),
+          ),
+        )
+      }
+      if n > 16 {
+        return Err(
+          span.diag_new(
+            "tuples support at most 16 elements",
+            span.span_merge(sp, end),
+          ),
+        )
+      }
+      Ok(
+        ast.Pattern(
+          ast.PkConstructor(None, "__Tuple{n}", pat_args, False),
           span.span_merge(sp, end),
         ),
       )
@@ -2308,6 +2467,11 @@ test "parser constructs and error diagnostics" {
   assert(result.is_err(&parse_source("extern fn bad(Pair(a): Pair) -> Nil")))
   assert(result.is_err(&parse_source("extern fn bad() = \"1bad\"")))
   assert(result.is_err(&parse_source("extern foo \"x\"")))
+  assert(result.is_err(&parse_source("fn f() -> Nil {{ let _ = () }}")))
+  assert(result.is_err(&parse_source("fn f() -> Nil {{ let _ = (1,) }}")))
+  assert(result.is_err(&parse_source("fn f(_x: (Int)) -> Nil {{ Nil }}")))
+  assert(result.is_err(&parse_source("fn f() -> Nil {{ let (a, ..) = (1, 2) }}")))
+  assert(result.is_err(&parse_source("fn f(t: (Int, Int)) -> Int {{ t.0u8 }}")))
 }
 
 test "parser parses all examples and compiler sources" {
