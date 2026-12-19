@@ -184,6 +184,12 @@ pub fn check_bit_call(
     types.BfBitXor
   } else if str.eq(fn_name, "bit.shl") {
     types.BfBitShl
+  } else if str.eq(fn_name, "bit.wrapping_add") {
+    types.BfWrappingAdd
+  } else if str.eq(fn_name, "bit.wrapping_sub") {
+    types.BfWrappingSub
+  } else if str.eq(fn_name, "bit.wrapping_mul") {
+    types.BfWrappingMul
   } else {
     types.BfBitShr
   }
@@ -289,6 +295,10 @@ fn is_special_mod_fn(qname: StrView) -> Bool {
     || str.eq(qname, "bit.not")
     || str.eq(qname, "bit.shl")
     || str.eq(qname, "bit.shr")
+    || str.eq(qname, "bit.wrapping_add")
+    || str.eq(qname, "bit.wrapping_sub")
+    || str.eq(qname, "bit.wrapping_mul")
+    || str.eq(qname, "vec.from")
 }
 
 fn is_once_closure_builtin(b: &Option(types.BuiltinFn)) -> Bool {
@@ -333,6 +343,112 @@ fn expr_is_non_clonable_fn(c: mut Checker, expr: &types.TypedExpr) -> Bool {
   }
 }
 
+fn vec_call_expr(fn_field: StrView, args: Vec(ast.Expr), sp: span.Span) -> ast.Expr {
+  let callee = ast.Expr(
+    ast.EkFieldAccess(box.new(ast.Expr(ast.EkVar("vec"), sp)), str.to_string(fn_field)),
+    sp,
+  )
+  let mut call_args: Vec(ast.CallArg) = vec.with_capacity(vec.len(&args))
+  for a in args {
+    vec.push(mut call_args, ast.CallArg(None, a))
+  }
+  ast.Expr(ast.EkCall(box.new(callee), call_args), sp)
+}
+
+fn check_vec_from_call(
+  c: mut Checker,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let argc = vec.len(args)
+  if argc != 1 {
+    return Err(span.diag_new("function `vec.from` expects 1 argument, found {argc}", sp))
+  }
+  case &args[0].value.kind {
+    ast.EkArrayLit(elems) -> {
+      let n = vec.len(elems)
+      let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
+      vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(n), None), sp))
+      let mut acc = vec_call_expr("with_capacity", cap_args, sp)
+      for e in elems {
+        let mut with_args: Vec(ast.Expr) = vec.with_capacity(2)
+        vec.push(mut with_args, acc)
+        vec.push(mut with_args, clone(e))
+        acc = vec_call_expr("with", with_args, e.span)
+      }
+      check_expr(mut c, &acc)
+    }
+    ast.EkArrayRepeat(val, len_expr) -> {
+      let count = resolve_array_len(len_expr, &c.consts, args[0].value.span)?
+      let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
+      vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(count), None), sp))
+      let mut push_args: Vec(ast.Expr) = vec.with_capacity(2)
+      vec.push(
+        mut push_args,
+        ast.Expr(
+          ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__vec_from_out")), sp))),
+          sp,
+        ),
+      )
+      vec.push(mut push_args, ast.Expr(ast.EkVar(str.to_string("__vec_from_val")), val.span))
+      let mut loop_stmts: Vec(ast.Stmt) = vec.with_capacity(1)
+      vec.push(mut loop_stmts, ast.StmtExpr(vec_call_expr("push", push_args, sp)))
+      let loop_body = ast.Block(loop_stmts, None, sp)
+      let iter = ast.IterRange(
+        ast.Expr(ast.EkInt(0u64, None), sp),
+        ast.Expr(ast.EkInt(u64(count), None), sp),
+        False,
+      )
+      let mut stmts: Vec(ast.Stmt) = vec.with_capacity(3)
+      vec.push(
+        mut stmts,
+        ast.StmtLet(str.to_string("__vec_from_val"), False, None, box.unbox(clone(val)), val.span),
+      )
+      vec.push(
+        mut stmts,
+        ast.StmtLet(
+          str.to_string("__vec_from_out"),
+          True,
+          None,
+          vec_call_expr("with_capacity", cap_args, sp),
+          sp,
+        ),
+      )
+      vec.push(mut stmts, ast.StmtFor(str.to_string("_"), sp, iter, loop_body, sp))
+      let block_expr = ast.Expr(
+        ast.EkBlock(
+          ast.Block(stmts, Some(box.new(ast.Expr(ast.EkVar(str.to_string("__vec_from_out")), sp))), sp),
+        ),
+        sp,
+      )
+      let res = check_expr(mut c, &block_expr)?
+      case &res.ty {
+        types.TyVec(inner) -> {
+          let r_in = unifier_resolve(mut c.unifier, inner)
+          vec.push(
+            mut c.copy_checks,
+            TypeSpanMsgCheck(r_in, val.span, "array repeat `[val; N]`"),
+          )
+        }
+        _ -> {}
+      }
+      Ok(res)
+    }
+    _ -> {
+      Err(
+        span.diag_with_help(
+          span.diag_new(
+            "`vec.from` expects an array literal such as `vec.from([1, 2, 3])` or `vec.from([0; 4])`",
+            args[0].value.span,
+          ),
+          "to build a `Vec` from another collection, use `vec.new()` with `vec.push` or `vec.with`",
+        ),
+      )
+    }
+  }
+}
+
 pub fn check_call(
   c: mut Checker,
   callee: &ast.Expr,
@@ -347,6 +463,9 @@ pub fn check_call(
   if str.eq(&fn_name, "arr.as_slice") || str.eq(&fn_name, "arr.slice") {
     return check_arr_slice_call(mut c, &fn_name, args, sp)
   }
+  if str.eq(&fn_name, "vec.from") {
+    return check_vec_from_call(mut c, args, sp)
+  }
   if str.eq(&fn_name, "assert") {
     return check_assert_call(mut c, args, sp)
   }
@@ -359,6 +478,9 @@ pub fn check_call(
     || str.eq(&fn_name, "bit.not")
     || str.eq(&fn_name, "bit.shl")
     || str.eq(&fn_name, "bit.shr")
+    || str.eq(&fn_name, "bit.wrapping_add")
+    || str.eq(&fn_name, "bit.wrapping_sub")
+    || str.eq(&fn_name, "bit.wrapping_mul")
   {
     return check_bit_call(mut c, &fn_name, args, sp)
   }

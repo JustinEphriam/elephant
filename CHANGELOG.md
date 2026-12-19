@@ -27,6 +27,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 - Inferred capability constraints for generics (no `where` clauses), with multi-hop diagnostics.
 - `Box(T)` auto-deref on field access; scoped local `&` aliases (`let v = &vec[i]`); `case mut x`.
 - String literal bindings coerce to `StrView`; `let v: StrView = "lit"`.
+- **Language ergonomics batch** — `bit.wrapping_add` / `bit.wrapping_sub` / `bit.wrapping_mul` (no-panic modular arithmetic on every integer type, C, native, and `const` evaluation); raw string literals `r"..."` / `r#"..."#` (including inside `{...}` interpolations); disjoint field borrows in `for` loops (`for x in &s.a` and `for x in vec.as_slice(&s.a)` freeze only `s.a`, so `mut s.b` and `s.n += x` are allowed); recursive `Copy` element binding for `for x in &[...]` literals (including nested arrays and `Option(Int)`); top-level `const` fixed-size arrays (flat, nested, `[v; N]`, annotated `[U8; 3]`); `vec.from([...])` and `vec.from([val; N])` (including pipe support); `..` rest patterns (`let P(a, b, ..) = &p`) covered by regression tests.
 - Ergonomic `spawn` captures (`spawn clone(ch, wg) { ... }`, `spawn f(args)`).
 - Compile-time overflow/bounds mode switch (`--checked` / `--release`).
 - Short-circuit `&&` / `||` conditional move tracking with drop flags (matching `if` / `else` soundness).

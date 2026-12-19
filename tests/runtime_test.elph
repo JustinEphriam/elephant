@@ -7,6 +7,15 @@ import "std:time"
 
 const RT_CONST_N = 4
 const RT_CONST_FLAG = True
+const RT_CONST_FLAT = [1, 2, 3]
+const RT_CONST_LINES = [[0, 1, 2], [3, 4, 5]]
+const RT_CONST_BYTES: [U8; 3] = [1, 2, 255]
+const RT_CONST_ZEROS = [0; 4]
+const RT_CONST_ROWS: [[Int; RT_CONST_N]; 2] = [[7; RT_CONST_N], [8; RT_CONST_N]]
+const RT_WRAP_U64: U64 = bit.wrapping_add(18446744073709551615u64, 2u64)
+const RT_WRAP_SUB: U8 = bit.wrapping_sub(5u8, 10u8)
+const RT_WRAP_MUL: Int = bit.wrapping_mul(9223372036854775807, 3)
+const RT_WRAP_I8: I8 = bit.wrapping_add(127i8, 1i8)
 const RT_EMBED_HELLO = embed_str("../examples/hello.elph")
 
 type RtBoxedExpr {
@@ -359,6 +368,163 @@ test "structural eq hashing debug interp numerics bit and embed" {
 
   assert(RT_CONST_FLAG)
   assert(str.contains(RT_EMBED_HELLO, "Target still owned: "))
+}
+
+test "wrapping arithmetic builtins" {
+  let max64: U64 = 18446744073709551615u64
+  assert_eq(bit.wrapping_add(max64, 2u64), 1u64)
+  assert_eq(bit.wrapping_sub(0u64, 1u64), max64)
+  assert_eq(bit.wrapping_mul(max64, 2u64), 18446744073709551614u64)
+  let imax: Int = 9223372036854775807
+  assert_eq(bit.wrapping_add(imax, 1), -9223372036854775807 - 1)
+  assert_eq(imax |> bit.wrapping_mul(3), 9223372036854775805)
+  let u32max: U32 = 4294967295u32
+  assert_eq(bit.wrapping_add(u32max, 1u32), 0u32)
+  assert_eq(bit.wrapping_sub(5u32, 10u32), 4294967291u32)
+  let i32max: I32 = 2147483647i32
+  assert_eq(int(bit.wrapping_add(i32max, 1i32)), -2147483648)
+  assert_eq(int(bit.wrapping_add(250u8, 10u8)), 4)
+  assert_eq(RT_WRAP_U64, 1u64)
+  assert_eq(int(RT_WRAP_SUB), 251)
+  assert_eq(RT_WRAP_MUL, 9223372036854775805)
+  assert_eq(int(RT_WRAP_I8), -128)
+}
+
+test "raw string literals" {
+  let plain = r"a\nb {x} }"
+  assert_eq(str.len(plain), 10)
+  assert_eq(plain[1], '\\')
+  let quoted = r#"say "hi" \d+"#
+  assert_eq(str.as_view(&quoted), "say \"hi\" \\d+")
+  let deep = r##"a"#b"##
+  assert_eq(str.as_view(&deep), "a\"#b")
+  let r = 5
+  assert_eq(r, 5)
+  let in_interp1 = "{r#"a"b"#}"
+  assert_eq(str.as_view(&in_interp1), "a\"b")
+  let in_interp2 = "{r"\"}"
+  assert_eq(str.as_view(&in_interp2), "\\")
+  let in_interp3 = "{r"}"}"
+  assert_eq(str.as_view(&in_interp3), "}}")
+}
+
+type RtFieldLoop {
+  RtFieldLoop(src: Vec(Int), dst: Vec(Int), total: Int)
+}
+
+fn rt_field_loop_push(v: mut Vec(Int), x: Int) -> Nil {
+  vec.push(mut v, x * 2)
+}
+
+type RtWide {
+  RtWide(a: Int, b: Int, c: Int, label: String)
+}
+
+test "disjoint field borrows in for loops and rest patterns" {
+  let mut s = RtFieldLoop(vec.new(), vec.new(), 0)
+  vec.push(mut s.src, 1)
+  vec.push(mut s.src, 2)
+  vec.push(mut s.src, 3)
+  for x in &s.src {
+    vec.push(mut s.dst, x)
+    rt_field_loop_push(mut s.dst, x)
+    s.total += x
+  }
+  assert_eq(s.total, 6)
+  assert_eq(vec.len(&s.dst), 6)
+
+  for x in vec.as_slice(&s.src) {
+    vec.push(mut s.dst, x)
+  }
+  assert_eq(vec.len(&s.dst), 9)
+
+  let w = RtWide(1, 2, 3, "w")
+  let RtWide(a, b, ..) = &w
+  assert_eq(a + b, 3)
+  let RtWide(c:, ..) = &w
+  assert_eq(c, 3)
+  case &w {
+    RtWide(label:, ..) -> assert_eq(str.as_view(label), "w")
+  }
+}
+
+fn rt_take_pair_arr(a: [Int; 2]) -> Int {
+  a[0] + a[1]
+}
+
+fn rt_take_opt_int(o: Option(Int)) -> Int {
+  case o {
+    Some(v) -> v
+    None -> 0
+  }
+}
+
+test "copy element binding over borrowed array literals" {
+  let mut t: Map(Int, Int) = map.new()
+  for x in &[1, 2, 3] {
+    map.set(mut t, x, x * 2)
+  }
+  assert_eq(map.len(&t), 3)
+  assert_eq(map.get(&t, &2), Some(4))
+  let mut total = 0.0
+  for f in &[1.5, 2.5] {
+    total += f
+  }
+  assert(total > 3.9 && total < 4.1)
+
+  let mut row_sum = 0
+  for row in &[[1, 2], [3, 4]] {
+    row_sum += rt_take_pair_arr(row)
+  }
+  assert_eq(row_sum, 10)
+
+  let mut opt_sum = 0
+  for o in &[Some(1), None, Some(4)] {
+    opt_sum += rt_take_opt_int(o)
+  }
+  assert_eq(opt_sum, 5)
+
+  let mut byte_sum = 0
+  for b in &[1, 2, 3] {
+    let bx: U8 = b
+    byte_sum += int(bx)
+  }
+  assert_eq(byte_sum, 6)
+}
+
+test "const fixed size arrays including nested" {
+  assert_eq(RT_CONST_FLAT[1], 2)
+  assert_eq(RT_CONST_LINES[1][2], 5)
+  assert_eq(int(RT_CONST_BYTES[2]), 255)
+  assert_eq(RT_CONST_ZEROS[3], 0)
+  assert_eq(RT_CONST_ROWS[1][3], 8)
+  let mut total = 0
+  for row in &RT_CONST_LINES {
+    for x in &row {
+      total += x
+    }
+  }
+  assert_eq(total, 15)
+}
+
+test "vec from array literal" {
+  let v = vec.from([1, 2, 3])
+  assert_eq(vec.len(&v), 3)
+  assert_eq(v[2], 3)
+  let names: Vec(String) = vec.from(["a", "b"])
+  assert_eq(str.as_view(&names[1]), "b")
+  let mut grown = vec.from([10u8])
+  vec.push(mut grown, 20u8)
+  assert_eq(vec.len(&grown), 2)
+  let zeros = vec.from([0; 4])
+  assert_eq(vec.len(&zeros), 4)
+  assert_eq(zeros[3], 0)
+  let sevens = vec.from([7u8; RT_CONST_N])
+  assert_eq(vec.len(&sevens), 4)
+  assert_eq(int(sevens[2]), 7)
+  let piped = [4, 5, 6] |> vec.from
+  assert_eq(vec.len(&piped), 3)
+  assert_eq(piped[0], 4)
 }
 
 test "arena pool mutex chan waitgroup and thread scope" {

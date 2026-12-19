@@ -16,11 +16,8 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Wrapping arithmetic builtins** — `wrapping_add` / `wrapping_sub` / `wrapping_mul` on `Int`/`U64`/`U32` (reuses existing unchecked IR ops; useful for hashes, encoders, and systems code).
-- [ ] **Raw string literals (`r"..."` / `r#"..."#`)** — lexer-only support skipping escapes and `{...}` interpolation for tests, regexes, and codegen.
-- [ ] **Struct destructuring `..` wildcard** — allow `let Foo(a, b, ..) = x` / `let Foo { a, b, .. } = x` in `let` and `case` patterns without listing trailing `_` placeholders.
-- [ ] **Disjoint field borrows in `for` loops** — track `for x in &s.a` at the field place (`s.a`) in `borrowcheck` so sibling fields (`mut s.b`) can be mutated inside the loop.
-- [ ] **Anonymous tuples `(A, B)`** *(design decision)* — decide whether to add lightweight tuples (desugared to anonymous structs) or keep named records only.
+- [ ] **Anonymous tuples `(A, B)`** *(design decision)* — decide whether to add lightweight tuples (desugared to anonymous structs) or keep named records only. Motivation: small multi-value returns currently need a throwaway record type.
+- [ ] **`String` to `StrView` coercion for owned variables** *(design decision)* — `io.println(row)` with an owned `String` variable requires `&row`, while literals and temporaries coerce silently. Decide whether to relax this or keep the explicit `&`.
 - [ ] **Doc comments & `elephant doc`** — `///` comments, with inferred generic capabilities and ownership modes in signatures.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 

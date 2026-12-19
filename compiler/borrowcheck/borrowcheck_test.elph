@@ -12,6 +12,13 @@ fn bc_source(src: StrView) -> Result(CheckedModule, span.Diagnostic) {
   borrowcheck_module(&tm)
 }
 
+fn assert_bc_ok(src: StrView) -> Nil {
+  case bc_source(src) {
+    Ok(_) -> Nil
+    Err(d) -> assert(False, "unexpected borrowcheck failure: {d.message}")
+  }
+}
+
 fn assert_bc_err(src: StrView, substr: StrView) -> Nil {
   case bc_source(src) {
     Ok(_) -> assert(False, "expected borrowcheck failure containing `{substr}`")
@@ -205,6 +212,29 @@ test "borrowcheck negative diagnostics" {
   assert_bc_err(
     "extern fn c_pair(a: mut I32, b: mut I32) -> Nil\nfn main() -> Nil {{\n  let mut x: I32 = 1i32\n  c_pair(mut x, mut x)\n}}\n",
     "cannot borrow `x` as `mut`",
+  )
+  assert_bc_ok(
+    "type S {{ S(a: Vec(Int), b: Vec(Int), n: Int) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new(), 0)\n  for x in &s.a {{\n    vec.push(mut s.b, x)\n    s.n += x\n  }}\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.b, x)\n  }}\n}}\n",
+  )
+  assert_bc_err(
+    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in &s.a {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
+    "borrowed by a `for` loop",
+  )
+  assert_bc_err(
+    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn touch(s: mut S) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    touch(mut s)\n  }}\n}}\n",
+    "borrowed by a `for` loop",
+  )
+  assert_bc_err(
+    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    s.a = vec.new()\n  }}\n}}\n",
+    "borrowed by a `for` loop",
+  )
+  assert_bc_err(
+    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    let _t = s\n  }}\n}}\n",
+    "borrowed by a `for` loop",
+  )
+  assert_bc_err(
+    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
+    "borrowed by a `for` loop",
   )
 }
 

@@ -316,6 +316,45 @@ fn scan_escaped_nested_string(
   Ok(Nil)
 }
 
+fn scan_nested_raw_string(
+  source: StrView,
+  cur: mut LexCursor,
+  hashes: Int,
+  str_start: Int,
+  out: mut String,
+) -> Result(Nil, span.Diagnostic) {
+  let len = str.len(source)
+  str.push_byte(mut out, 'r')
+  for _ in 0..<hashes {
+    str.push_byte(mut out, '#')
+  }
+  str.push_byte(mut out, '"')
+  cur.pos = str_start + 1 + hashes + 1
+  while cur.pos < len {
+    let ch = source[cur.pos]
+    if ch == '"' {
+      let mut k = 0
+      while k < hashes && cur.pos + 1 + k < len && source[cur.pos + 1 + k] == '#' {
+        k += 1
+      }
+      if k == hashes {
+        str.push_byte(mut out, '"')
+        for _ in 0..<hashes {
+          str.push_byte(mut out, '#')
+        }
+        cur.pos += 1 + hashes
+        return Ok(Nil)
+      }
+    }
+    if ch == '\n' {
+      cur.newline_before = True
+    }
+    let clen = push_utf8_char(mut out, source, cur.pos, len)
+    cur.pos += clen
+  }
+  Err(span.diag_new("unterminated raw string literal", span.Span(str_start, cur.pos)))
+}
+
 fn scan_interp_expr(
   source: StrView,
   cur: mut LexCursor,
@@ -326,6 +365,23 @@ fn scan_interp_expr(
   let mut out = ""
   while cur.pos < len && depth > 0 {
     let b = source[cur.pos]
+    if b == 'r'
+      && (str.is_empty(&out) || !is_ident_cont(out[str.len(&out) - 1]))
+      && cur.pos + 1 < len
+      && (source[cur.pos + 1] == '"' || source[cur.pos + 1] == '#')
+    {
+      let mut hashes = 0
+      let mut j = cur.pos + 1
+      while j < len && source[j] == '#' {
+        hashes += 1
+        j += 1
+      }
+      if j < len && source[j] == '"' {
+        let p = cur.pos
+        scan_nested_raw_string(source, mut cur, hashes, p, mut out)?
+        continue
+      }
+    }
     if b == '"' {
       let p = cur.pos
       scan_nested_string(source, mut cur, p, mut out)?
@@ -505,6 +561,43 @@ pub fn lex(source: StrView) -> Result(Vec(Token), span.Diagnostic) {
     }
 
     let start = i
+
+    if b == 'r' && i + 1 < len && (source[i + 1] == '"' || source[i + 1] == '#') {
+      let mut hashes = 0
+      let mut j = i + 1
+      while j < len && source[j] == '#' {
+        hashes += 1
+        j += 1
+      }
+      if j < len && source[j] == '"' {
+        let tok_newline = newline_before
+        i = j + 1
+        let mut s = ""
+        let mut closed = False
+        while i < len {
+          let ch = source[i]
+          if ch == '"' {
+            let mut k = 0
+            while k < hashes && i + 1 + k < len && source[i + 1 + k] == '#' {
+              k += 1
+            }
+            if k == hashes {
+              i += 1 + hashes
+              closed = True
+              break
+            }
+          }
+          let clen = push_utf8_char(mut s, source, i, len)
+          i += clen
+        }
+        if !closed {
+          return Err(span.diag_new("unterminated raw string literal", span.Span(start, len)))
+        }
+        vec.push(mut tokens, Token(TkStringLit(s), span.Span(start, i), tok_newline))
+        newline_before = False
+        continue
+      }
+    }
 
     if b == '"' {
       let tok_newline = newline_before
@@ -1135,6 +1228,31 @@ test "lexer tokens operators numbers chars strings and interp" {
   assert_eq(ext_toks[0].kind, TkExtern)
   assert_eq(ext_toks[1].kind, TkFn)
   assert_eq(token_kind_display(&TkExtern), "`extern`")
+
+  let raw_toks = case lex("r\"a\\nb {{x}}\" r#\"say \"hi\"\"#") {
+    Ok(t) -> t
+    Err(d) -> {
+      assert(False, "failed raw string lex: {d.message}")
+      vec.new()
+    }
+  }
+  assert_eq(raw_toks[0].kind, TkStringLit("a\\nb {{x}}"))
+  assert_eq(raw_toks[1].kind, TkStringLit("say \"hi\""))
+
+  let raw_interp_toks = case lex("\"{{r#\"a\"b\"#}} {{r\"\\\\\"}} {{r\"}}\"}}\"") {
+    Ok(t) -> t
+    Err(d) -> {
+      assert(False, "failed raw string in interp lex: {d.message}")
+      vec.new()
+    }
+  }
+  case &raw_interp_toks[0].kind {
+    TkStringInterp(parts) -> assert_eq(vec.len(parts), 5)
+    _ -> assert(False, "expected TkStringInterp for raw strings in interp")
+  }
+
+  assert(result.is_err(&lex("r#\"unterminated")))
+  assert(result.is_err(&lex("\"{{r#\"unterminated\"}}")))
 }
 
 test "lexer handles all examples and compiler sources" {

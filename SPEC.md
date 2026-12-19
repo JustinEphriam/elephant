@@ -26,6 +26,7 @@ Consequences to keep in mind:
 
 - **File extension**: `.elph`
 - **Comments**: Line comments begin with `//` and extend to the end of the line.
+- **Raw string literals**: `r"..."` and `r#"..."#` (any number of `#`) take their contents verbatim: no escapes and no `{...}` interpolation, and they may span multiple lines. The literal ends at the first `"` followed by the same number of `#` as the opening delimiter (`r#"say "hi" \d+"#`). They are plain `String` literals (also usable inside `{...}` interpolations) and coerce to `StrView` like any other literal.
 - **Strings & Interpolation**: String literals support escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` as well as `{{`/`}}` for literal braces. Unescaped `{expr}` interpolates values without moving variables (`"files={n}"` prints `String` directly and formats other types structurally). Interpolation expressions `{...}` may contain nested string literals (`"{f("x")}"` or `"{f(\"x\")}"`) and nested interpolations.
 - **Identifiers**:
   - Lowercase identifiers (`[a-z_][a-zA-Z0-9_]*`): variables, function names, field labels, module prefixes, and generic type parameters.
@@ -34,7 +35,7 @@ Consequences to keep in mind:
   `pub`, `fn`, `type`, `const`, `import`, `extern`, `let`, `mut`, `case`, `if`, `else`, `while`, `for`, `in`, `defer`, `break`, `continue`, `return`, `spawn`, `True`, `False`, `Nil`
 - **Operators & Delimiters**:
   - Arithmetic: `+`, `-`, `*`, `/`, `%`
-  - Bitwise (`bit` module): `bit.and(a, b)`, `bit.or(a, b)`, `bit.xor(a, b)`, `bit.not(a)`, `bit.shl(a, n)`, `bit.shr(a, n)` (pipe-friendly with `|>`; `bit.shl` and `bit.shr` panic on negative or out-of-range shift counts)
+  - Bitwise (`bit` module): `bit.and(a, b)`, `bit.or(a, b)`, `bit.xor(a, b)`, `bit.not(a)`, `bit.shl(a, n)`, `bit.shr(a, n)`, `bit.wrapping_add(a, b)`, `bit.wrapping_sub(a, b)`, `bit.wrapping_mul(a, b)` (pipe-friendly with `|>`; `bit.shl` and `bit.shr` panic on negative or out-of-range shift counts; the `wrapping_*` forms never panic and wrap modulo the width of the integer type)
   - String concatenation: `<>`
   - Range: `..<` (exclusive), `..=` (inclusive)
   - Pipe: `|>`
@@ -131,7 +132,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 - **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), or destructure the whole record via `case`.
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
-- **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy).
+- **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy; `Copy` elements, including unsuffixed numeric literals as in `for x in &[1, 2, 3]`, bind `x` by value, so `map.set(mut t, x, 1)` works without a clone).
 - **Direct container indexing**: `v[i]`, `arr[i]`, `s[i]` (byte `Int`), `m[&k]`, `p[h]` (generational `Handle(a)`), and `a[r]` (generation-checked `ArenaRef(a)`) perform bounds/key/generation-checked lookups. On `let mut` / `mut` containers, `v[i] = x`, `v[i] += 1`, `m[&k] = x`, `m[&k].field = y`, `p[h] = x`, `a[r] = x`, container place borrows (`&v[i]`, `mut v[i]`, `&p[h]`, `mut p[h]`, `&a[r]`, `mut a[r]`), and `case &m[&k]` / `case &p[h]` / `case &a[r]` follow the same freezing, aliasing, and no-partial-move rules as record fields (with disjoint field containers such as `mut p.left[0]` and `mut p.right[0]` permitted).
 
 ---
@@ -139,7 +140,7 @@ Single-variant ADTs with named fields support direct `.field` access (including 
 ## 3. Bindings, Ownership & Implicit Drop
 
 ### 3.1 `let`, `let mut`, and Top-Level `const`
-- `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants, `embed_str("relative/path")`, and `pub const` across packages).
+- `pub const NAME = expr` / `const NAME: Type = expr`: compile-time constant declarations supporting `Int`, `Float`, `Bool`, `Nil`, and `String` literals and constant expressions (including references to other constants, `embed_str("relative/path")`, and `pub const` across packages). Fixed-size arrays of `Copy` elements are constants too, including nested arrays and repeats (`const LINES = [[0, 1, 2], [3, 4, 5]]`, `const ZEROS = [0; 8]`, `const BYTES: [U8; 3] = [1, 2, 255]`); each use materializes a fresh `[T; N]` value, so index it directly (`LINES[1][2]`) or iterate with `for x in &LINES`.
 - `let x = expr` creates an immutable binding.
 - `let mut x = expr` creates a mutable binding that can be reassigned (`x = new_expr`, or compound updates `+=`, `-=`, `*=`, `/=`, `%=` on mutable bindings/fields) or borrowed exclusively (`mut x`).
 - Shadowing with `let` is allowed (and creates a distinct variable binding):
@@ -264,7 +265,7 @@ for owned in items {
 }
 ```
 - `for i in start..<end`: half-open integer range (`start <= i < end`). `for i in start..=end`: inclusive integer range (`start <= i <= end`). `continue` advances to the next integer safely (including up to `Int::MAX`).
-- `for item in &vec` / `for item in &pool`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing the container against mutation, moves, or `mut` borrows for the loop body (`for item in &pool` visits all currently occupied slots).
+- `for item in &vec` / `for item in &pool`: zero-copy borrowed iteration (`Copy` elements bind by copy; Move elements bind as `&T`) while freezing the iterated place against mutation, moves, or `mut` borrows for the loop body (`for item in &pool` visits all currently occupied slots). When the iterated place is a record field (`for x in &s.a` or `for x in vec.as_slice(&s.a)`), only that field is frozen: sibling fields can be mutated or passed as `mut` inside the loop (`vec.push(mut s.b, x)`, `s.n += x`), while `s.a`, its sub-places, and the whole of `s` stay frozen.
 - `for item in vec`: consuming iteration moving elements out one by one; any unvisited elements are automatically dropped on `break` or early `return`.
 - Outer Move variables may be borrowed (`&x` or `mut x`) inside `while` and `for` loops. They may also be moved inside the loop body if they are definitely reassigned on every path before the end of the body and before every `continue` (`lhs = Bin(op, box.new(lhs), box.new(rhs))`); otherwise the move is rejected. A `break` taken while the variable is moved leaves it partially moved after the loop (dropped via drop flag, unusable until reassigned). Outer variables cannot be moved in a `while` condition.
 - Loop-local Move variables are dropped at the end of every iteration.
@@ -303,6 +304,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.with_capacity(cap: Int) -> Vec(a)`
   - `vec.push(v: mut Vec(a), item: a) -> Nil`
   - `vec.with(v: Vec(a), item: a) -> Vec(a)`
+  - `vec.from([e1, e2, ...]) -> Vec(a)` / `vec.from([val; N]) -> Vec(a)` *(builds a `Vec` from a non-empty array literal or `Copy` repeat literal, pre-sized to its length; other expressions are rejected)*
   - `vec.pop(v: mut Vec(a)) -> Option(a)`
   - `vec.len(v: &Vec(a)) -> Int`
   - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
@@ -459,6 +461,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `bit.not(a: T) -> T` *(for any integer type `T`)*
   - `bit.shl(a: T, shift: S) -> T` *(integer shift left; panics on negative or out-of-range `shift`)*
   - `bit.shr(a: T, shift: S) -> T` *(integer shift right; panics on negative or out-of-range `shift`)*
+  - `bit.wrapping_add(a: T, b: T) -> T`, `bit.wrapping_sub(a: T, b: T) -> T`, `bit.wrapping_mul(a: T, b: T) -> T` *(for any integer type `T`; two's-complement wraparound with no overflow panic, in checked, `--release`, and `const` contexts; useful for hashes, encoders, and PRNGs)*
 - **Conversions & Numeric Parsers (`int`, `u64`, `float`, `bool`)**:
   - Explicit numeric conversions: `i8(x)`, `i16(x)`, `i32(x)`, `i64(x)`, `int(x)`, `u8(x)`, `byte(x)`, `u16(x)`, `u32(x)`, `u64(x)`, `f32(x)`, `f64(x)`, `float(x)` (accept any numeric type, including via `|>`)
   - `int.to_string(n: Int) -> String`

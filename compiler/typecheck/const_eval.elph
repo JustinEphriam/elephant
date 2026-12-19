@@ -9,6 +9,7 @@ pub type ConstVal {
   CvBool(val: Bool)
   CvNil
   CvString(val: String)
+  CvArray(elems: Vec(ConstVal), len: Int)
 }
 
 pub type ConstEntry {
@@ -32,7 +33,130 @@ pub fn const_val_ty(v: &ConstVal) -> types.Type {
     CvBool(_) -> types.TyBool
     CvNil -> types.TyNil
     CvString(_) -> types.TyString
+    CvArray(elems, len) -> types.TyArray(box.new(const_val_ty(&elems[0])), len)
   }
+}
+
+fn const_val_is_flexible(v: &ConstVal) -> Bool {
+  case v {
+    CvInt(_, None) | CvFloat(_, None) -> True
+    CvArray(elems, _) -> {
+      for e in elems {
+        if const_val_is_flexible(e) {
+          return True
+        }
+      }
+      False
+    }
+    _ -> False
+  }
+}
+
+fn const_type_mismatch(expected: &types.Type, found: &types.Type, sp: span.Span) -> span.Diagnostic {
+  let exp_s = types.type_display(expected)
+  let found_s = types.type_display(found)
+  span.diag_new("type mismatch in const: expected `{exp_s}`, found `{found_s}`", sp)
+}
+
+fn coerce_const_to(
+  v: ConstVal,
+  ty: &types.Type,
+  sp: span.Span,
+) -> Result(ConstVal, span.Diagnostic) {
+  case v {
+    CvInt(n, None) -> {
+      if types.is_int(ty) {
+        check_int_range(ty, n, sp)?
+        Ok(CvInt(n, Some(clone(ty))))
+      } else {
+        Err(const_type_mismatch(ty, &types.TyInt, sp))
+      }
+    }
+    CvFloat(f, None) -> {
+      if types.is_float(ty) {
+        Ok(CvFloat(f, Some(clone(ty))))
+      } else {
+        Err(const_type_mismatch(ty, &types.TyFloat, sp))
+      }
+    }
+    CvArray(elems, len) -> {
+      case ty {
+        types.TyArray(inner, n) -> {
+          if n != len {
+            return Err(const_type_mismatch(ty, &types.TyArray(box.new(const_val_ty(&elems[0])), len), sp))
+          }
+          let mut out: Vec(ConstVal) = vec.with_capacity(vec.len(&elems))
+          for e in elems {
+            vec.push(mut out, coerce_const_to(e, inner, sp)?)
+          }
+          Ok(CvArray(out, len))
+        }
+        _ -> {
+          let actual = const_val_ty(&CvArray(elems, len))
+          Err(const_type_mismatch(ty, &actual, sp))
+        }
+      }
+    }
+    other -> {
+      let actual = const_val_ty(&other)
+      if actual != ty {
+        return Err(const_type_mismatch(ty, &actual, sp))
+      }
+      Ok(other)
+    }
+  }
+}
+
+fn default_const_val(v: ConstVal, sp: span.Span) -> Result(ConstVal, span.Diagnostic) {
+  case v {
+    CvInt(n, None) -> {
+      check_int_range(&types.TyInt, n, sp)?
+      Ok(CvInt(n, Some(types.TyInt)))
+    }
+    CvFloat(f, None) -> Ok(CvFloat(f, Some(types.TyFloat)))
+    CvArray(elems, len) -> {
+      let mut out: Vec(ConstVal) = vec.with_capacity(vec.len(&elems))
+      for e in elems {
+        vec.push(mut out, default_const_val(e, sp)?)
+      }
+      Ok(CvArray(out, len))
+    }
+    other -> Ok(other)
+  }
+}
+
+fn unify_const_array_elems(
+  elems: Vec(ConstVal),
+  sp: span.Span,
+) -> Result(Vec(ConstVal), span.Diagnostic) {
+  let mut hint: Option(types.Type) = None
+  for e in &elems {
+    if !const_val_is_flexible(e) {
+      hint = Some(const_val_ty(e))
+      break
+    }
+  }
+  let first_ty = case &hint {
+    Some(t) -> clone(t)
+    None -> const_val_ty(&elems[0])
+  }
+  let mut out: Vec(ConstVal) = vec.with_capacity(vec.len(&elems))
+  for e in elems {
+    let coerced = case &hint {
+      Some(t) -> coerce_const_to(e, t, sp)?
+      None -> e
+    }
+    let ety = const_val_ty(&coerced)
+    if ety != first_ty {
+      let exp_s = types.type_display(&first_ty)
+      let found_s = types.type_display(&ety)
+      return Err(
+        span.diag_new("array elements in const must share one type: expected `{exp_s}`, found `{found_s}`", sp),
+      )
+    }
+    vec.push(mut out, coerced)
+  }
+  Ok(out)
 }
 
 pub fn const_val_to_typed_expr(v: &ConstVal, sp: span.Span) -> types.TypedExpr {
@@ -42,6 +166,18 @@ pub fn const_val_to_typed_expr(v: &ConstVal, sp: span.Span) -> types.TypedExpr {
     CvBool(b) -> types.TekBool(b)
     CvNil -> types.TekNil
     CvString(s) -> types.TekString(clone(s))
+    CvArray(elems, len) -> {
+      let elem_ty = const_val_ty(&elems[0])
+      if vec.len(elems) == 1 && len > 1 {
+        types.TekArrayRepeat(elem_ty, box.new(const_val_to_typed_expr(&elems[0], sp)), len)
+      } else {
+        let mut typed: Vec(types.TypedExpr) = vec.with_capacity(vec.len(elems))
+        for e in elems {
+          vec.push(mut typed, const_val_to_typed_expr(e, sp))
+        }
+        types.TekArrayLit(elem_ty, typed)
+      }
+    }
   }
   types.TypedExpr(kind, const_val_ty(v), sp)
 }
@@ -114,6 +250,34 @@ fn signed_from_bits(sign: Bool, bits: U64) -> Option(ast.SignedInt) {
   } else {
     Some(ast.signed_neg((18446744073709551615u64 - bits) + 1u64))
   }
+}
+
+fn const_wrap_add64(a: U64, b: U64) -> U64 {
+  let rem = 18446744073709551615u64 - a
+  if b > rem {
+    b - rem - 1u64
+  } else {
+    a + b
+  }
+}
+
+fn const_wrap_sub64(a: U64, b: U64) -> U64 {
+  if a >= b {
+    a - b
+  } else {
+    (18446744073709551615u64 - (b - a)) + 1u64
+  }
+}
+
+fn const_wrap_mul64(a: U64, b: U64) -> U64 {
+  let al = bit.and(a, 0xFFFFFFFFu64)
+  let ah = bit.shr(a, 32)
+  let bl = bit.and(b, 0xFFFFFFFFu64)
+  let bh = bit.shr(b, 32)
+  let p0 = al * bl
+  let m1 = bit.shl(bit.and(al * bh, 0xFFFFFFFFu64), 32)
+  let m2 = bit.shl(bit.and(ah * bl, 0xFFFFFFFFu64), 32)
+  const_wrap_add64(const_wrap_add64(p0, m1), m2)
 }
 
 pub fn mask_const_int(val: ast.SignedInt, ty: &types.Type) -> ast.SignedInt {
@@ -282,6 +446,9 @@ fn eval_const_bit_call(
     || str.eq(op, "xor")
     || str.eq(op, "shl")
     || str.eq(op, "shr")
+    || str.eq(op, "wrapping_add")
+    || str.eq(op, "wrapping_sub")
+    || str.eq(op, "wrapping_mul")
   let argc = vec.len(args)
   if argc != expected && is_known_op {
     return Err(
@@ -433,6 +600,44 @@ fn eval_const_bit_call(
     let ls = types.type_display(&const_val_ty(&lv))
     let rs = types.type_display(&const_val_ty(&rv))
     Err(span.diag_new("invalid operands `{ls}` and `{rs}` for `bit.{op}` in const expression", sp))
+  } else if str.eq(op, "wrapping_add") || str.eq(op, "wrapping_sub") || str.eq(op, "wrapping_mul") {
+    let lv = eval_const_expr(&args[0].value, defs, def_idx, env, mut visiting, mut resolved)?
+    let rv = eval_const_expr(&args[1].value, defs, def_idx, env, mut visiting, mut resolved)?
+    case &lv {
+      CvInt(a, ta) -> {
+        case &rv {
+          CvInt(b, tb) -> {
+            let ty_opt = merge_const_num_types(ta, tb, sp)?
+            let eff_ty = case &ty_opt {
+              Some(ty) -> clone(ty)
+              None -> types.TyInt
+            }
+            if option.is_none(ta) {
+              check_int_range(&eff_ty, a, args[0].value.span)?
+            }
+            if option.is_none(tb) {
+              check_int_range(&eff_ty, b, args[1].value.span)?
+            }
+            let abits = signed_to_u64_bits(a)
+            let bbits = signed_to_u64_bits(b)
+            let rbits = if str.eq(op, "wrapping_add") {
+              const_wrap_add64(abits, bbits)
+            } else if str.eq(op, "wrapping_sub") {
+              const_wrap_sub64(abits, bbits)
+            } else {
+              const_wrap_mul64(abits, bbits)
+            }
+            let masked = mask_const_int(ast.signed_pos(rbits), &eff_ty)
+            return Ok(CvInt(masked, Some(eff_ty)))
+          }
+          _ -> {}
+        }
+      }
+      _ -> {}
+    }
+    let ls = types.type_display(&const_val_ty(&lv))
+    let rs = types.type_display(&const_val_ty(&rv))
+    Err(span.diag_new("invalid operands `{ls}` and `{rs}` for `bit.{op}` in const expression", sp))
   } else {
     Err(span.diag_new("expression is not a compile-time constant", sp))
   }
@@ -501,6 +706,12 @@ pub fn eval_const_by_name(
             )
           }
         }
+        CvArray(elems, alen) -> {
+          if types.contains_view(&ann) {
+            return Err(span.diag_new("cannot use second-class view type in `const`", cd_span))
+          }
+          coerce_const_to(CvArray(elems, alen), &ann, cd_span)?
+        }
         other -> {
           let actual = const_val_ty(&other)
           if ann != actual {
@@ -529,6 +740,7 @@ pub fn eval_const_by_name(
           CvInt(n, Some(types.TyInt))
         }
         CvFloat(f, None) -> CvFloat(f, Some(types.TyFloat))
+        CvArray(elems, alen) -> default_const_val(CvArray(elems, alen), cd_span)?
         other -> other
       }
       let dty = const_val_ty(&defaulted)
@@ -684,6 +896,46 @@ pub fn eval_const_expr(
     ast.EkBool(v) -> Ok(CvBool(v))
     ast.EkNil -> Ok(CvNil)
     ast.EkString(s) -> Ok(CvString(clone(s)))
+    ast.EkArrayLit(elems) -> {
+      if vec.is_empty(elems) {
+        return Err(span.diag_new("fixed-size array length must be at least 1", sp))
+      }
+      let mut vals: Vec(ConstVal) = vec.with_capacity(vec.len(elems))
+      for e in elems {
+        vec.push(mut vals, eval_const_expr(e, defs, def_idx, env, mut visiting, mut resolved)?)
+      }
+      let unified = unify_const_array_elems(vals, sp)?
+      let elem_ty = const_val_ty(&unified[0])
+      if !types.is_copy(env, &elem_ty) {
+        let disp = types.type_display(&elem_ty)
+        return Err(
+          span.diag_with_help(
+            span.diag_new("const array elements must be `Copy`, found `{disp}`", sp),
+            "use a `const` for each element, or build the array inside a function",
+          ),
+        )
+      }
+      let n = vec.len(&unified)
+      Ok(CvArray(unified, n))
+    }
+    ast.EkArrayRepeat(value, len) -> {
+      case len {
+        ast.ArrayLenConst(None, lname, _) -> {
+          if map.has(def_idx, lname) {
+            let _ = eval_const_by_name(lname, defs, def_idx, env, mut visiting, mut resolved)?
+          }
+        }
+        _ -> {}
+      }
+      let count = resolve_array_len(len, &resolved, sp)?
+      let v = eval_const_expr(value, defs, def_idx, env, mut visiting, mut resolved)?
+      if !types.is_copy(env, &const_val_ty(&v)) {
+        return Err(span.diag_new("array repeat `[val; N]` in const requires a `Copy` value", sp))
+      }
+      let mut one: Vec(ConstVal) = vec.with_capacity(1)
+      vec.push(mut one, v)
+      Ok(CvArray(one, count))
+    }
     ast.EkVar(name) -> {
       if map.has(def_idx, name) {
         let ConstEntry(_, val) = eval_const_by_name(
@@ -917,6 +1169,7 @@ pub fn eval_const_expr(
             _ -> {}
           }
         }
+        CvArray(_, _) -> {}
       }
       let ls = types.type_display(&const_val_ty(&lv))
       let rs = types.type_display(&const_val_ty(&rv))
