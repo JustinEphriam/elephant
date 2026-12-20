@@ -235,6 +235,7 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
   - `Copy` fields bind as owned copies.
   - Move fields bind as shared borrows (`&FieldType`).
   - While inside the arms of `case &x`, `x` is **frozen** (cannot be moved, mutated, or borrowed as `mut`).
+- **Borrowed tuple scrutinees `case (&a, &b)`** (and `mut` / mixed forms such as `case (mut a, &b)` or `case (&a, owned_opt)`): destructures multiple places or values in a single `case`, `let`, `let ... else`, or `while let` without constructing a tuple of references (second-class borrows remain banned from tuple values). Each element keeps its own borrow/move mode, pairwise aliasing/exclusivity is enforced across all elements (same rules as function call arguments), and borrowed tuple scrutinees must be matched with a tuple pattern (or `_`).
 - **In-place mutable `case mut expr`**: matches a `let mut` / `mut` place without moving or cloning.
   - All bound payload variables (`Copy` and `Move`) bind as disjoint `mut` borrows pointing directly into `expr`'s payload (allowing in-place mutation such as `n += 1`, `str.push(mut s, "!")`, or `mem.swap(mut a, mut b)`).
   - While inside the arms of `case mut x`, `x` is **frozen** against direct moves, reassignment, or re-borrowing. Also supported in `let ... else` and `while let` (`let Some(v) = mut opt else { ... }`).
@@ -307,6 +308,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - **Vectors (`vec`)**:
   - `vec.new() -> Vec(a)`
   - `vec.with_capacity(cap: Int) -> Vec(a)`
+  - `vec.repeat(val: a, count: Int) -> Vec(a)` *(requires `a` to be `Clone`; panics if `count < 0`, drops `val` if `count == 0`, clones `val` for indices `0..count-2` and moves `val` into the last slot)*
   - `vec.push(v: mut Vec(a), item: a) -> Nil`
   - `vec.with(v: Vec(a), item: a) -> Vec(a)`
   - `vec.from([e1, e2, ...]) -> Vec(a)` / `vec.from([val; N]) -> Vec(a)` *(builds a `Vec` from a non-empty array literal or `Copy` repeat literal, pre-sized to its length; other expressions are rejected)*

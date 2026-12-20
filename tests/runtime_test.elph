@@ -1339,3 +1339,134 @@ test "c ffi libc calls cstr rawptr vec buffers and read write" {
   let sv_ptr = ffi.str_ptr(str.as_view(&owned_s))
   assert(sv_ptr == ffi.to_raw(borrowed_cs))
 }
+
+type RtTupleBox {
+  RtTupleBox(left: Option(String), right: Option(String))
+}
+
+test "vec repeat copy move zero and one" {
+  let ints = vec.repeat(-1, 5)
+  assert_eq(vec.len(&ints), 5)
+  assert_eq(ints[0], -1)
+  assert_eq(ints[4], -1)
+
+  let flags = vec.repeat(True, 3)
+  assert_eq(vec.len(&flags), 3)
+  assert(flags[0] && flags[1] && flags[2])
+
+  let opts_c: Vec(Option(Int)) = vec.repeat(Some(42), 4)
+  assert_eq(vec.len(&opts_c), 4)
+  assert_eq(opts_c[3], Some(42))
+
+  let empty_i = vec.repeat(7, 0)
+  assert_eq(vec.len(&empty_i), 0)
+
+  let empty_s = vec.repeat(str.to_string("dropped"), 0)
+  assert_eq(vec.len(&empty_s), 0)
+
+  let one_s = vec.repeat(str.to_string("only"), 1)
+  assert_eq(vec.len(&one_s), 1)
+  assert_eq(&one_s[0], &"only")
+
+  let mut strs = vec.repeat(str.to_string("hi"), 3)
+  assert_eq(vec.len(&strs), 3)
+  str.push(mut strs[0], "!")
+  assert_eq(&strs[0], &"hi!")
+  assert_eq(&strs[1], &"hi")
+  assert_eq(&strs[2], &"hi")
+
+  let nested = vec.repeat(vec.repeat(9, 2), 3)
+  assert_eq(vec.len(&nested), 3)
+  assert_eq(nested[2][1], 9)
+
+  let opt_strs: Vec(Option(String)) = vec.repeat(Some(str.to_string("ok")), 2)
+  assert_eq(vec.len(&opt_strs), 2)
+  assert_eq(opt_strs[0], Some(str.to_string("ok")))
+  assert_eq(opt_strs[1], Some(str.to_string("ok")))
+}
+
+test "borrowed tuple scrutinees in case let else and while let" {
+  let a: Option(String) = Some(str.to_string("hello"))
+  let b: Option(String) = Some(str.to_string("world"))
+  let combined = case (&a, &b) {
+    (Some(x), Some(y)) -> "{x} {y}"
+    _ -> str.to_string("none")
+  }
+  assert_eq(&combined, &"hello world")
+  assert_eq(a, Some(str.to_string("hello")))
+  assert_eq(b, Some(str.to_string("world")))
+
+  let va = vec.from([Some(str.to_string("aa")), None])
+  let vb = vec.from([None, Some(str.to_string("bb"))])
+  let idx_hit = case (&va[0], &vb[1]) {
+    (Some(x), Some(y)) -> "{x}:{y}"
+    _ -> str.to_string("miss")
+  }
+  assert_eq(&idx_hit, &"aa:bb")
+
+  let mut ma: Option(String) = Some(str.to_string("go"))
+  let rb: Option(String) = Some(str.to_string("!"))
+  case (mut ma, &rb) {
+    (Some(s), Some(sfx)) -> str.push(mut s, sfx)
+    _ -> {}
+  }
+  assert_eq(ma, Some(str.to_string("go!")))
+
+  let mut pair_box = RtTupleBox(Some(str.to_string("L")), Some(str.to_string("R")))
+  case (mut pair_box.left, mut pair_box.right) {
+    (Some(l), Some(r)) -> {
+      str.push(mut l, "1")
+      str.push(mut r, "2")
+    }
+    _ -> {}
+  }
+  assert_eq(pair_box.left, Some(str.to_string("L1")))
+  assert_eq(pair_box.right, Some(str.to_string("R2")))
+
+  let mixed_bound = case (&a, Some(str.to_string("owned"))) {
+    (Some(x), Some(y)) -> "{x}+{y}"
+    _ -> str.to_string("nope")
+  }
+  assert_eq(&mixed_bound, &"hello+owned")
+
+  let mixed_wild = case (&a, Some(str.to_string("drop_me"))) {
+    (None, Some(y)) -> str.len(&y)
+    _ -> 99
+  }
+  assert_eq(mixed_wild, 99)
+
+  let c: Option(Int) = Some(7)
+  let tri = case (&a, &b, &c) {
+    (Some(x), Some(y), Some(n)) -> "{x}-{y}-{n}"
+    _ -> str.to_string("")
+  }
+  assert_eq(&tri, &"hello-world-7")
+
+  let n1: Option(String) = None
+  let or_res = case (&n1, &b) {
+    (Some(s), _) | (_, Some(s)) -> str.to_string(s)
+    _ -> str.to_string("empty")
+  }
+  assert_eq(&or_res, &"world")
+
+  let mut wl_flag = True
+  let mut wl_cnt = 0
+  let mut wl_a: Option(String) = Some(str.to_string("x"))
+  while let (Some(s), True) = (mut wl_a, wl_flag) {
+    str.push(mut s, "y")
+    wl_cnt += 1
+    if wl_cnt == 2 {
+      wl_flag = False
+    }
+  }
+  assert_eq(wl_cnt, 2)
+  assert_eq(wl_a, Some(str.to_string("xyy")))
+
+  let le_out = {
+    let (Some(x), Some(y)) = (&a, &b) else {
+      return Nil
+    }
+    str.len(x) + str.len(y)
+  }
+  assert_eq(le_out, 10)
+}

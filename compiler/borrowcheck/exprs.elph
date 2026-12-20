@@ -65,8 +65,8 @@ pub fn check_expr_move(
     types.TekConstructor(type_name, type_args, variant_idx, variant_name, args) -> {
       check_constructor_move(mut bc, env, type_name, type_args, variant_idx, variant_name, args)?
     }
-    types.TekCase(scrutinee, scrutinee_mode, scrutinee_var, arms) -> {
-      check_case(mut bc, env, scrutinee, scrutinee_mode, scrutinee_var, arms)?
+    types.TekCase(scrutinee, scrut_mode, scrut_var, tup_modes, tup_vars, arms) -> {
+      check_case(mut bc, env, scrutinee, scrut_mode, scrut_var, tup_modes, tup_vars, arms)?
     }
     types.TekIf(cond, then_branch, else_branch) -> {
       check_if(mut bc, env, cond, then_branch, else_branch)?
@@ -855,8 +855,31 @@ pub fn collect_expr_alias_uses(
         }
       }
     }
-    types.TekCase(scrutinee, mode, scrut_var, arms) -> {
-      if mode == ast.ModeMut {
+    types.TekCase(scrutinee, mode, scrut_var, tup_modes, tup_vars, arms) -> {
+      if !vec.is_empty(tup_modes) {
+        case &scrutinee.kind {
+          types.TekConstructor(_, _, _, _, elems) -> {
+            let ne = vec.len(elems)
+            for ei in 0..<ne {
+              let em = tup_modes[ei]
+              if em == ast.ModeMut || em == ast.ModeRef {
+                let uk = if em == ast.ModeMut { UkMut } else { UkRef }
+                case tup_vars[ei] {
+                  Some(vid) -> {
+                    if map.has(&bc.vars, &vid.id) {
+                      vec.push(mut out, AliasUse(vid, vec.new(), uk, elems[ei].span, clone(&bc.vars[vid.id].name)))
+                    }
+                  }
+                  None -> collect_expr_alias_uses(bc, env, &elems[ei], mut out)
+                }
+              } else {
+                collect_expr_alias_uses(bc, env, &elems[ei], mut out)
+              }
+            }
+          }
+          _ -> collect_expr_alias_uses(bc, env, scrutinee, mut out)
+        }
+      } else if mode == ast.ModeMut {
         case scrut_var {
           Some(vid) -> {
             if map.has(&bc.vars, &vid.id) {
@@ -1411,6 +1434,7 @@ fn check_case_arm_inner(
   env: &types.TypeEnv,
   arm: &types.TypedCaseArm,
   scrutinee_borrowed: Bool,
+  tuple_elem_modes: &Vec(ast.ParamMode),
   allow_wildcard_scrutinee: Bool,
   scrut_view_srcs: &Vec(ViewSource),
   arm_depth: Int,
@@ -1418,7 +1442,14 @@ fn check_case_arm_inner(
   let cpat = if allow_wildcard_scrutinee {
     CheckedPattern(CpkWildcard(None), clone(&arm.pattern.ty), arm.pattern.span)
   } else {
-    bind_pattern_with_views(mut bc, env, &arm.pattern, scrutinee_borrowed, scrut_view_srcs)?
+    bind_pattern_with_views_and_modes(
+      mut bc,
+      env,
+      &arm.pattern,
+      scrutinee_borrowed,
+      tuple_elem_modes,
+      scrut_view_srcs,
+    )?
   }
   let cbody = check_expr_move(mut bc, env, &arm.body)?
   let diverged = expr_diverges(&cbody)
@@ -1434,19 +1465,82 @@ fn check_case(
   scrutinee: &types.TypedExpr,
   scrutinee_mode: ast.ParamMode,
   scrutinee_var: Option(types.VarId),
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  tuple_elem_vars: &Vec(Option(types.VarId)),
   arms: &Vec(types.TypedCaseArm),
 ) -> Result(CheckedExprKind, span.Diagnostic) {
+  let is_tup_borrow = !vec.is_empty(tuple_elem_modes)
   let is_borrowed = scrutinee_mode != ast.ModeOwned
   let is_mut = scrutinee_mode == ast.ModeMut
   let mut scrutinee_moves_var: Option(types.VarId) = None
-  let scrut_view_srcs = collect_view_sources(&bc, scrutinee)
-  let scrut_c = if is_borrowed {
+  let mut scrut_view_srcs: Vec(ViewSource) = vec.new()
+  let scrut_c = if is_tup_borrow {
+    case &scrutinee.kind {
+      types.TekConstructor(tname, targs, vidx, vname, elems) -> {
+        let ne = vec.len(elems)
+        let mut seen: Vec(AliasUse) = vec.new()
+        for ei in 0..<ne {
+          let ae = &elems[ei]
+          let em = tuple_elem_modes[ei]
+          let mut sub_uses: Vec(AliasUse) = vec.new()
+          case types.extract_typed_place(ae) {
+            Some(_) -> collect_place_index_uses(bc, env, ae, mut sub_uses)
+            None -> collect_expr_alias_uses(bc, env, ae, mut sub_uses)
+          }
+          check_uses_against_seen(&seen, &sub_uses)?
+          if types.is_view(&ae.ty) {
+            let vsrcs = collect_view_sources(bc, ae)
+            for vs in vsrcs {
+              let ViewSource(sid, spath, sname) = vs
+              check_and_push_alias(mut seen, sid, spath, UkRef, ae.span, sname)?
+            }
+          }
+          case types.extract_typed_place(ae) {
+            Some(types.TypedPlace(id, name, _, path)) -> {
+              let ukind = case em {
+                ast.ModeMut -> UkMut
+                ast.ModeRef -> UkRef
+                ast.ModeOwned -> {
+                  if types.is_copy(env, &ae.ty) { UkCopyMove } else { UkMove }
+                }
+              }
+              check_and_push_alias(mut seen, id, path, ukind, ae.span, name)?
+            }
+            None -> {}
+          }
+        }
+        let mut checked_elems: Vec(CheckedExpr) = vec.with_capacity(ne)
+        for ei in 0..<ne {
+          let ae = &elems[ei]
+          let em = tuple_elem_modes[ei]
+          let evsrcs = collect_view_sources(&bc, ae)
+          for vs in evsrcs {
+            vec.push(mut scrut_view_srcs, vs)
+          }
+          let ce = if em != ast.ModeOwned && option.is_some(&types.extract_typed_place(ae)) {
+            check_place_borrowed(mut bc, env, ae, em == ast.ModeMut)?
+          } else {
+            check_expr_move(mut bc, env, ae)?
+          }
+          vec.push(mut checked_elems, ce)
+        }
+        CheckedExpr(
+          CekConstructor(clone(tname), clone(targs), vidx, clone(vname), checked_elems),
+          clone(&scrutinee.ty),
+          scrutinee.span,
+        )
+      }
+      _ -> return Err(span.diag_new("internal error: expected tuple constructor for borrowed tuple scrutinee", scrutinee.span))
+    }
+  } else if is_borrowed {
+    scrut_view_srcs = collect_view_sources(&bc, scrutinee)
     if option.is_some(&types.extract_typed_place(scrutinee)) {
       check_place_borrowed(mut bc, env, scrutinee, is_mut)?
     } else {
       check_expr_move(mut bc, env, scrutinee)?
     }
   } else {
+    scrut_view_srcs = collect_view_sources(&bc, scrutinee)
     case &scrutinee.kind {
       types.TekVar(id, _, _) -> {
         if !types.is_copy(env, &scrutinee.ty) {
@@ -1464,7 +1558,26 @@ fn check_case(
     }
   }
 
-  if is_borrowed {
+  if is_tup_borrow {
+    let nt = vec.len(tuple_elem_modes)
+    for ti in 0..<nt {
+      let em = tuple_elem_modes[ti]
+      if em != ast.ModeOwned {
+        case tuple_elem_vars[ti] {
+          Some(vid) -> {
+            if map.has(&bc.vars, &vid.id) {
+              if em == ast.ModeMut {
+                vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+              } else {
+                vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+              }
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+  } else if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
@@ -1518,6 +1631,7 @@ fn check_case(
       env,
       arm,
       is_borrowed,
+      tuple_elem_modes,
       is_wild_move_arm,
       &scrut_view_srcs,
       arm_depth,
@@ -1588,6 +1702,39 @@ fn check_case(
             let _ = vec.pop(mut bc.vars[src.id.id].view_freeze_spans)
           }
         }
+        if is_tup_borrow {
+          let nt = vec.len(tuple_elem_modes)
+          for ti in 0..<nt {
+            let em = tuple_elem_modes[ti]
+            if em != ast.ModeOwned {
+              case tuple_elem_vars[ti] {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    if em == ast.ModeMut {
+                      let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+                    } else {
+                      let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+                    }
+                  }
+                }
+                None -> {}
+              }
+            }
+          }
+        } else if is_borrowed {
+          case scrutinee_var {
+            Some(vid) -> {
+              if map.has(&bc.vars, &vid.id) {
+                if is_mut {
+                  let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+                } else {
+                  let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+                }
+              }
+            }
+            None -> {}
+          }
+        }
         return Err(e)
       }
     }
@@ -1601,7 +1748,26 @@ fn check_case(
     }
   }
 
-  if is_borrowed {
+  if is_tup_borrow {
+    let nt = vec.len(tuple_elem_modes)
+    for ti in 0..<nt {
+      let em = tuple_elem_modes[ti]
+      if em != ast.ModeOwned {
+        case tuple_elem_vars[ti] {
+          Some(vid) -> {
+            if map.has(&bc.vars, &vid.id) {
+              if em == ast.ModeMut {
+                let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+              } else {
+                let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+              }
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+  } else if is_borrowed {
     case scrutinee_var {
       Some(vid) -> {
         if map.has(&bc.vars, &vid.id) {
@@ -1620,6 +1786,7 @@ fn check_case(
     box.new(scrut_c),
     scrutinee_mode,
     scrutinee_moves_var,
+    clone(tuple_elem_modes),
     arm_results,
   ))
 }

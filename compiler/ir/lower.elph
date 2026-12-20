@@ -1289,6 +1289,297 @@ fn lower_pattern_binds(
   }
 }
 
+fn lower_tuple_pattern_cond(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  pat: &borrowcheck.CheckedPattern,
+  elem_ptrs: &Vec(ValueId),
+) -> Result(ValueId, String) {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(_) -> Ok(ir_emit(mut f, cur_bb, IrI8, OpConstInt(1u64)))
+    borrowcheck.CpkOr(alts) -> {
+      if vec.is_empty(alts) {
+        return Ok(ir_emit(mut f, cur_bb, IrI8, OpConstInt(0u64)))
+      }
+      let true_bb = ir_add_block(mut f, "tor_true")
+      let false_bb = ir_add_block(mut f, "tor_false")
+      let done_bb = ir_add_block(mut f, "tor_done")
+      let res_v = ir_add_block_param(mut f, done_bb, IrI8)
+      let na = vec.len(alts)
+      for i in 0..<na {
+        let c = lower_tuple_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &alts[i], elem_ptrs)?
+        if i == na - 1 {
+          ir_set_term(mut f, cur_bb, TermCondBr(c, true_bb, vec.new(), false_bb, vec.new()))
+        } else {
+          let next_bb = ir_add_block(mut f, "tor_next")
+          ir_set_term(mut f, cur_bb, TermCondBr(c, true_bb, vec.new(), next_bb, vec.new()))
+          cur_bb = next_bb
+        }
+      }
+      let one = ir_emit(mut f, true_bb, IrI8, OpConstInt(1u64))
+      let mut targs: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut targs, one)
+      ir_set_term(mut f, true_bb, TermBr(done_bb, targs))
+      let zero = ir_emit(mut f, false_bb, IrI8, OpConstInt(0u64))
+      let mut fargs: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut fargs, zero)
+      ir_set_term(mut f, false_bb, TermBr(done_bb, fargs))
+      cur_bb = done_bb
+      Ok(res_v)
+    }
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      let na = vec.len(args)
+      if na == 0 {
+        return Ok(ir_emit(mut f, cur_bb, IrI8, OpConstInt(1u64)))
+      }
+      let true_bb = ir_add_block(mut f, "tand_true")
+      let false_bb = ir_add_block(mut f, "tand_false")
+      let done_bb = ir_add_block(mut f, "tand_done")
+      let res_v = ir_add_block_param(mut f, done_bb, IrI8)
+      for i in 0..<na {
+        let c = lower_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &args[i], elem_ptrs[i])?
+        if i == na - 1 {
+          ir_set_term(mut f, cur_bb, TermCondBr(c, true_bb, vec.new(), false_bb, vec.new()))
+        } else {
+          let next_bb = ir_add_block(mut f, "tand_next")
+          ir_set_term(mut f, cur_bb, TermCondBr(c, next_bb, vec.new(), false_bb, vec.new()))
+          cur_bb = next_bb
+        }
+      }
+      let one = ir_emit(mut f, true_bb, IrI8, OpConstInt(1u64))
+      let mut targs: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut targs, one)
+      ir_set_term(mut f, true_bb, TermBr(done_bb, targs))
+      let zero = ir_emit(mut f, false_bb, IrI8, OpConstInt(0u64))
+      let mut fargs: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut fargs, zero)
+      ir_set_term(mut f, false_bb, TermBr(done_bb, fargs))
+      cur_bb = done_bb
+      Ok(res_v)
+    }
+    _ -> Ok(ir_emit(mut f, cur_bb, IrI8, OpConstInt(1u64)))
+  }
+}
+
+fn lower_tuple_pattern_binds(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  fl: mut FnLower,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  pat: &borrowcheck.CheckedPattern,
+  elem_ptrs: &Vec(ValueId),
+  elem_exprs: &Vec(borrowcheck.CheckedExpr),
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  assign_only: Bool,
+) -> Result(Nil, String) {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(_) -> {
+      let ne = vec.len(elem_exprs)
+      for fi in 0..<ne {
+        if tuple_elem_modes[fi] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[fi].ty) {
+          emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, elem_ptrs[fi], &elem_exprs[fi].ty)
+        }
+      }
+      Ok(Nil)
+    }
+    borrowcheck.CpkOr(alts) -> {
+      let mut any_binds = False
+      for a in alts {
+        if pattern_needs_binds(prog, a) {
+          any_binds = True
+          break
+        }
+      }
+      if !any_binds {
+        return Ok(Nil)
+      }
+      if !assign_only && !vec.is_empty(alts) {
+        prealloc_pattern_vars(&prog.env, mut fl, mut f, &alts[0], True)
+      }
+      let done_bb = ir_add_block(mut f, "tbind_or_done")
+      let na = vec.len(alts)
+      for i in 0..<na {
+        if i == na - 1 {
+          lower_tuple_pattern_binds(
+            mut ctx,
+            prog,
+            mut fl,
+            mut f,
+            mut cur_bb,
+            &alts[i],
+            elem_ptrs,
+            elem_exprs,
+            tuple_elem_modes,
+            True,
+          )?
+          ir_set_term(mut f, cur_bb, TermBr(done_bb, vec.new()))
+        } else {
+          let cond = lower_tuple_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &alts[i], elem_ptrs)?
+          let then_bb = ir_add_block(mut f, "tbind_or_hit")
+          let else_bb = ir_add_block(mut f, "tbind_or_miss")
+          ir_set_term(mut f, cur_bb, TermCondBr(cond, then_bb, vec.new(), else_bb, vec.new()))
+          let mut tbb = then_bb
+          lower_tuple_pattern_binds(
+            mut ctx,
+            prog,
+            mut fl,
+            mut f,
+            mut tbb,
+            &alts[i],
+            elem_ptrs,
+            elem_exprs,
+            tuple_elem_modes,
+            True,
+          )?
+          ir_set_term(mut f, tbb, TermBr(done_bb, vec.new()))
+          cur_bb = else_bb
+        }
+      }
+      cur_bb = done_bb
+      Ok(Nil)
+    }
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      let na = vec.len(args)
+      for fi in 0..<na {
+        let e_is_ptr = tuple_elem_modes[fi] != ast.ModeOwned
+        lower_pattern_binds(mut ctx, prog, mut fl, mut f, mut cur_bb, &args[fi], elem_ptrs[fi], e_is_ptr, assign_only)?
+      }
+      Ok(Nil)
+    }
+    _ -> Ok(Nil)
+  }
+}
+
+fn lower_tuple_case_expr(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  fl: mut FnLower,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  scrutinee: &borrowcheck.CheckedExpr,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  arms: &Vec(borrowcheck.CheckedCaseArm),
+  res_ty: &types.Type,
+) -> Result(LoweredVal, String) {
+  let elem_exprs = case &scrutinee.kind {
+    borrowcheck.CekConstructor(_, _, _, _, elems) -> clone(elems)
+    _ -> return Err("IR lowering error: expected tuple constructor for borrowed tuple case")
+  }
+  let ne = vec.len(&elem_exprs)
+  let mut place_drops: Vec(TempDropItem) = vec.new()
+  let mut temp_scruts: Vec(TempDropItem) = vec.new()
+  let mut elem_ptrs: Vec(ValueId) = vec.with_capacity(ne)
+  let temp_mark = vec.len(&fl.active_temps)
+
+  for ei in 0..<ne {
+    let ae = &elem_exprs[ei]
+    let e_is_ptr = tuple_elem_modes[ei] != ast.ModeOwned
+    let ep = if e_is_ptr {
+      let p_opt = lower_place_ptr(mut ctx, prog, mut fl, mut f, mut cur_bb, ae, mut place_drops)?
+      case p_opt {
+        Some(p) -> {
+          let mut is_var = False
+          case &ae.kind {
+            borrowcheck.CekVar(_, _, _, _) -> is_var = True
+            _ -> {}
+          }
+          if !is_var && !types.is_copy(&prog.env, &ae.ty) {
+            let mut already_tracked = False
+            case &ae.kind {
+              borrowcheck.CekFieldAccess(_, _, _, _) | borrowcheck.CekIndex(_, _, _, _, _, _) -> {
+                already_tracked = True
+              }
+              _ -> {}
+            }
+            if !already_tracked {
+              let td = TempDropItem(p, clone(&ae.ty))
+              vec.push(mut fl.active_temps, clone(&td))
+              vec.push(mut temp_scruts, td)
+            }
+          }
+          p
+        }
+        None -> {
+          truncate_active_temps(mut fl, temp_mark)
+          return Ok(LvNever)
+        }
+      }
+    } else {
+      let slv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, ae)?
+      case &slv {
+        LvNever -> {
+          truncate_active_temps(mut fl, temp_mark)
+          return Ok(LvNever)
+        }
+        _ -> {}
+      }
+      lv_to_ptr(&prog.env, mut f, cur_bb, &slv, &ae.ty)
+    }
+    vec.push(mut elem_ptrs, ep)
+  }
+
+  let res_slot = alloc_slot_for_ty(&prog.env, mut f, "case_res", res_ty)
+  let res_ptr = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(res_slot))
+  let done_bb = ir_add_block(mut f, "case_done")
+  let mut any_reachable = False
+
+  let n_arms = vec.len(arms)
+  let last_idx = n_arms - 1
+  for idx in 0..<n_arms {
+    let arm_bb = if idx == last_idx {
+      cur_bb
+    } else {
+      let c = lower_tuple_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &arms[idx].pattern, &elem_ptrs)?
+      let hit_bb = ir_add_block(mut f, "arm_{idx}")
+      let miss_bb = ir_add_block(mut f, "miss_{idx}")
+      ir_set_term(mut f, cur_bb, TermCondBr(c, hit_bb, vec.new(), miss_bb, vec.new()))
+      cur_bb = miss_bb
+      hit_bb
+    }
+
+    let mut abb = arm_bb
+    lower_tuple_pattern_binds(
+      mut ctx,
+      prog,
+      mut fl,
+      mut f,
+      mut abb,
+      &arms[idx].pattern,
+      &elem_ptrs,
+      &elem_exprs,
+      tuple_elem_modes,
+      False,
+    )?
+    let body_lv = lower_expr(mut ctx, prog, mut fl, mut f, mut abb, &arms[idx].body)?
+    case &body_lv {
+      LvNever -> {}
+      _ -> {
+        any_reachable = True
+        store_lv_to_ptr(&prog.env, mut f, abb, res_ptr, &body_lv, res_ty)
+        emit_drops(mut ctx, prog, mut fl, mut f, mut abb, &arms[idx].end_drops)?
+        ir_set_term(mut f, abb, TermBr(done_bb, vec.new()))
+      }
+    }
+  }
+
+  truncate_active_temps(mut fl, temp_mark)
+  if !any_reachable {
+    ir_set_term(mut f, done_bb, TermUnreachable)
+    cur_bb = done_bb
+    return Ok(LvNever)
+  }
+
+  cur_bb = done_bb
+  for td in &temp_scruts {
+    emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, td.ptr, &td.ty)
+  }
+  emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, &place_drops)
+  Ok(copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, res_ptr, res_ty))
+}
+
 fn lower_case_expr(
   ctx: mut LowerCtx,
   prog: &mono.MonoProgram,
@@ -1298,9 +1589,23 @@ fn lower_case_expr(
   scrutinee: &borrowcheck.CheckedExpr,
   scrutinee_mode: ast.ParamMode,
   scrutinee_moves_var: &Option(types.VarId),
+  tuple_elem_modes: &Vec(ast.ParamMode),
   arms: &Vec(borrowcheck.CheckedCaseArm),
   res_ty: &types.Type,
 ) -> Result(LoweredVal, String) {
+  if !vec.is_empty(tuple_elem_modes) {
+    return lower_tuple_case_expr(
+      mut ctx,
+      prog,
+      mut fl,
+      mut f,
+      mut cur_bb,
+      scrutinee,
+      tuple_elem_modes,
+      arms,
+      res_ty,
+    )
+  }
   let is_ptr = scrutinee_mode != ast.ModeOwned
   let mut place_drops: Vec(TempDropItem) = vec.new()
   let mut temp_scrut: Option(TempDropItem) = None
@@ -1462,6 +1767,10 @@ fn lower_builtin_call(
     types.BfVecWithCapacity -> {
       let cap = lv_to_scalar(mut f, cur_bb, &arg_lvs[0])
       Ok(emit_vec_with_capacity(mut ctx, prog, mut f, mut cur_bb, &type_args[0], ret_ty, cap))
+    }
+    types.BfVecRepeat -> {
+      let cnt = lv_to_scalar(mut f, cur_bb, &arg_lvs[1])
+      Ok(emit_vec_repeat(mut ctx, prog, mut f, mut cur_bb, &type_args[0], ret_ty, &arg_lvs[0], cnt))
     }
     types.BfVecPush -> {
       let vp = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
@@ -3145,7 +3454,7 @@ fn lower_expr(
       truncate_active_temps(mut fl, temp_mark)
       Ok(LvAggSlot(sl, base_p, ir_type_of(&prog.env, &expr.ty)))
     }
-    borrowcheck.CekCase(scrutinee, scrutinee_mode, scrutinee_moves_var, arms) -> {
+    borrowcheck.CekCase(scrutinee, scrutinee_mode, scrutinee_moves_var, tuple_elem_modes, arms) -> {
       lower_case_expr(
         mut ctx,
         prog,
@@ -3155,6 +3464,7 @@ fn lower_expr(
         scrutinee,
         scrutinee_mode,
         scrutinee_moves_var,
+        tuple_elem_modes,
         arms,
         &expr.ty,
       )

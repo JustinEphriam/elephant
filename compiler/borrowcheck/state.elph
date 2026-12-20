@@ -790,7 +790,7 @@ pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(V
       }
       out
     }
-    types.TekCase(_, _, _, arms) -> {
+    types.TekCase(_, _, _, _, _, arms) -> {
       let mut out: Vec(ViewSource) = vec.new()
       for arm in arms {
         let more = collect_view_sources(bc, &arm.body)
@@ -977,7 +977,8 @@ pub fn bind_pattern(
   borrowed: Bool,
 ) -> Result(CheckedPattern, span.Diagnostic) {
   let empty_srcs: Vec(ViewSource) = vec.new()
-  bind_pattern_inner(mut bc, env, pat, borrowed, True, &empty_srcs)
+  let empty_modes: Vec(ast.ParamMode) = vec.new()
+  bind_pattern_inner(mut bc, env, pat, borrowed, &empty_modes, True, &empty_srcs)
 }
 
 pub fn bind_pattern_with_views(
@@ -987,7 +988,19 @@ pub fn bind_pattern_with_views(
   borrowed: Bool,
   scrut_view_srcs: &Vec(ViewSource),
 ) -> Result(CheckedPattern, span.Diagnostic) {
-  bind_pattern_inner(mut bc, env, pat, borrowed, True, scrut_view_srcs)
+  let empty_modes: Vec(ast.ParamMode) = vec.new()
+  bind_pattern_inner(mut bc, env, pat, borrowed, &empty_modes, True, scrut_view_srcs)
+}
+
+pub fn bind_pattern_with_views_and_modes(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  pat: &types.TypedPattern,
+  borrowed: Bool,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  scrut_view_srcs: &Vec(ViewSource),
+) -> Result(CheckedPattern, span.Diagnostic) {
+  bind_pattern_inner(mut bc, env, pat, borrowed, tuple_elem_modes, True, scrut_view_srcs)
 }
 
 pub fn bind_pattern_inner(
@@ -995,12 +1008,14 @@ pub fn bind_pattern_inner(
   env: &types.TypeEnv,
   pat: &types.TypedPattern,
   borrowed: Bool,
+  tuple_elem_modes: &Vec(ast.ParamMode),
   register_vars: Bool,
   scrut_view_srcs: &Vec(ViewSource),
 ) -> Result(CheckedPattern, span.Diagnostic) {
+  let empty_modes: Vec(ast.ParamMode) = vec.new()
   let kind = case &pat.kind {
     types.TpkWildcard -> {
-      let drop_temp_id = if !borrowed && !types.is_copy(env, &pat.ty) {
+      let drop_temp_id = if !borrowed && vec.is_empty(tuple_elem_modes) && !types.is_copy(env, &pat.ty) {
         Some(fresh_synth_id(mut bc))
       } else {
         None
@@ -1039,6 +1054,7 @@ pub fn bind_pattern_inner(
             env,
             &alts[i],
             borrowed,
+            tuple_elem_modes,
             register_vars && i == 0,
             scrut_view_srcs,
           )?,
@@ -1047,11 +1063,20 @@ pub fn bind_pattern_inner(
       CpkOr(calts)
     }
     types.TpkConstructor(type_name, type_args, variant_idx, variant_name, args, pat_borrowed) -> {
-      let mut cargs: Vec(CheckedPattern) = vec.with_capacity(vec.len(args))
-      for a in args {
+      let use_tup_modes = !vec.is_empty(tuple_elem_modes)
+        && types.is_tuple_type_name(type_name)
+        && vec.len(args) == vec.len(tuple_elem_modes)
+      let na = vec.len(args)
+      let mut cargs: Vec(CheckedPattern) = vec.with_capacity(na)
+      for i in 0..<na {
+        let elem_borrowed = if use_tup_modes {
+          tuple_elem_modes[i] != ast.ModeOwned
+        } else {
+          pat_borrowed
+        }
         vec.push(
           mut cargs,
-          bind_pattern_inner(mut bc, env, a, pat_borrowed, register_vars, scrut_view_srcs)?,
+          bind_pattern_inner(mut bc, env, &args[i], elem_borrowed, &empty_modes, register_vars, scrut_view_srcs)?,
         )
       }
       CpkConstructor(

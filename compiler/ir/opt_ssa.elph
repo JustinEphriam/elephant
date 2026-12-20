@@ -4,10 +4,7 @@ type Mem2RegPhi {
 
 fn split_switch_merge_edges(f: mut IrFn) -> Nil {
   let orig_n = vec.len(&f.blocks)
-  let mut in_cnt: Vec(Int) = vec.with_capacity(orig_n)
-  for _ in 0..<orig_n {
-    vec.push(mut in_cnt, 0)
-  }
+  let mut in_cnt = vec.repeat(0, orig_n)
   for b in &f.blocks {
     case &b.term {
       TermBr(t, _) -> in_cnt[t.id] = in_cnt[t.id] + 1
@@ -205,14 +202,9 @@ pub fn mem2reg_fn(f: mut IrFn) -> Bool {
     }
   }
 
-  let mut promotable: Vec(Bool) = vec.with_capacity(n_slots)
-  let mut has_access: Vec(Bool) = vec.with_capacity(n_slots)
-  let mut slot_ty: Vec(Option(IrType)) = vec.with_capacity(n_slots)
-  for _ in 0..<n_slots {
-    vec.push(mut promotable, True)
-    vec.push(mut has_access, False)
-    vec.push(mut slot_ty, None)
-  }
+  let mut promotable = vec.repeat(True, n_slots)
+  let mut has_access = vec.repeat(False, n_slots)
+  let mut slot_ty: Vec(Option(IrType)) = vec.repeat(None, n_slots)
   for p in &f.params {
     case p.slot {
       Some(s) -> promotable[s.id] = False
@@ -221,10 +213,7 @@ pub fn mem2reg_fn(f: mut IrFn) -> Bool {
   }
 
   let nv = f.next_val
-  let mut addr_of_slot: Vec(Int) = vec.with_capacity(nv)
-  for _ in 0..<nv {
-    vec.push(mut addr_of_slot, -1)
-  }
+  let mut addr_of_slot = vec.repeat(-1, nv)
   for b in &f.blocks {
     for inst in &b.insts {
       case &inst.op {
@@ -337,10 +326,7 @@ pub fn mem2reg_fn(f: mut IrFn) -> Bool {
   let df = cfg_dom_frontiers(&cfg)
   let nb = vec.len(&f.blocks)
 
-  let mut is_switch_target: Vec(Bool) = vec.with_capacity(nb)
-  for _ in 0..<nb {
-    vec.push(mut is_switch_target, False)
-  }
+  let mut is_switch_target = vec.repeat(False, nb)
   for b in &f.blocks {
     case &b.term {
       TermSwitch(_, _, cases, def_bb) -> {
@@ -1567,16 +1553,10 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
 
   let mut changed = False
   let mut repl = opt_make_ident_repl(nv)
-  let mut cmp_defs: Vec(Option(IrOp)) = vec.with_capacity(nv)
-  let mut sel_defs: Vec(Option(SelDef)) = vec.with_capacity(nv)
-  let mut ptr_imm_base: Vec(Int) = vec.with_capacity(nv)
-  let mut ptr_imm_off: Vec(Int) = vec.with_capacity(nv)
-  for _ in 0..<nv {
-    vec.push(mut cmp_defs, None)
-    vec.push(mut sel_defs, None)
-    vec.push(mut ptr_imm_base, -1)
-    vec.push(mut ptr_imm_off, 0)
-  }
+  let mut cmp_defs: Vec(Option(IrOp)) = vec.repeat(None, nv)
+  let mut sel_defs: Vec(Option(SelDef)) = vec.repeat(None, nv)
+  let mut ptr_imm_base = vec.repeat(-1, nv)
+  let mut ptr_imm_off = vec.repeat(0, nv)
   for bi in 0..<nb {
     if !exec[bi] {
       continue
@@ -2044,51 +2024,41 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             repl_op = Some(OpICmp(flip_cmp_pred(pred), r, l, clone(op_ty)))
             changed = True
           } else if l.id >= 0 && l.id < nv && r.id >= 0 && r.id < nv {
-            case &sel_defs[l.id] {
-              Some(sd) -> {
-                case &lats[r.id] {
-                  LatInt(rv) -> {
-                    if sd.tv.id >= 0 && sd.tv.id < nv && sd.fv.id >= 0 && sd.fv.id < nv {
-                      case &lats[sd.tv.id] {
-                        LatInt(kt) -> {
-                          case &lats[sd.fv.id] {
-                            LatInt(kf) -> {
-                              let obw = ir_type_bit_width(op_ty)
-                              let rt = eval_sccp_icmp(pred, kt, rv, obw)
-                              let rf = eval_sccp_icmp(pred, kf, rv, obw)
-                              if rt == rf {
-                                repl_op = Some(OpConstInt(if rt { 1u64 } else { 0u64 }))
-                                changed = True
-                              } else if rt && !rf {
-                                repl[dv.id] = opt_resolve_val(&repl, sd.cond.id)
-                                drop_inst = True
-                                changed = True
-                              } else {
-                                case try_invert_cmp_op(&cmp_defs, sd.cond.id, &repl) {
-                                  Some(inv) -> {
-                                    repl_op = Some(inv)
-                                    changed = True
-                                  }
-                                  None -> {
-                                    let one_v = ir_fresh_val(mut f)
-                                    pre_const = Some(IrInst(Some(one_v), IrI8, OpConstInt(1u64)))
-                                    repl_op = Some(OpBitXor(ValueId(opt_resolve_val(&repl, sd.cond.id)), one_v))
-                                    changed = True
-                                  }
-                                }
-                              }
-                            }
-                            _ -> {}
+            case (&sel_defs[l.id], &lats[r.id]) {
+              (Some(sd), LatInt(rv)) -> {
+                if sd.tv.id >= 0 && sd.tv.id < nv && sd.fv.id >= 0 && sd.fv.id < nv {
+                  case (&lats[sd.tv.id], &lats[sd.fv.id]) {
+                    (LatInt(kt), LatInt(kf)) -> {
+                      let obw = ir_type_bit_width(op_ty)
+                      let rt = eval_sccp_icmp(pred, kt, rv, obw)
+                      let rf = eval_sccp_icmp(pred, kf, rv, obw)
+                      if rt == rf {
+                        repl_op = Some(OpConstInt(if rt { 1u64 } else { 0u64 }))
+                        changed = True
+                      } else if rt && !rf {
+                        repl[dv.id] = opt_resolve_val(&repl, sd.cond.id)
+                        drop_inst = True
+                        changed = True
+                      } else {
+                        case try_invert_cmp_op(&cmp_defs, sd.cond.id, &repl) {
+                          Some(inv) -> {
+                            repl_op = Some(inv)
+                            changed = True
+                          }
+                          None -> {
+                            let one_v = ir_fresh_val(mut f)
+                            pre_const = Some(IrInst(Some(one_v), IrI8, OpConstInt(1u64)))
+                            repl_op = Some(OpBitXor(ValueId(opt_resolve_val(&repl, sd.cond.id)), one_v))
+                            changed = True
                           }
                         }
-                        _ -> {}
                       }
                     }
+                    _ -> {}
                   }
-                  _ -> {}
                 }
               }
-              None -> {}
+              _ -> {}
             }
           }
         }

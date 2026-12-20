@@ -2972,6 +2972,95 @@ fn emit_vec_with_capacity(
   lv
 }
 
+fn emit_vec_repeat(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  elem_ty: &types.Type,
+  vec_ty: &types.Type,
+  val_lv: &LoweredVal,
+  count_val: ValueId,
+) -> LoweredVal {
+  let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+  let is_neg = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpSlt, count_val, zero, IrI64))
+  emit_cond_panic(mut ctx, mut f, mut cur_bb, is_neg, "vec.repeat count cannot be negative")
+
+  let lv = emit_vec_new(&prog.env, mut f, cur_bb, vec_ty)
+  let vp = lv_to_ptr(&prog.env, mut f, cur_bb, &lv, vec_ty)
+  let is_zero = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpEq, count_val, zero, IrI64))
+  let zero_bb = ir_add_block(mut f, "vrep_zero")
+  let alloc_bb = ir_add_block(mut f, "vrep_alloc")
+  let done_bb = ir_add_block(mut f, "vrep_done")
+  ir_set_term(mut f, cur_bb, TermCondBr(is_zero, zero_bb, vec.new(), alloc_bb, vec.new()))
+
+  let mut zbb = zero_bb
+  if !types.is_copy(&prog.env, elem_ty) {
+    let val_p = lv_to_ptr(&prog.env, mut f, zbb, val_lv, elem_ty)
+    emit_drop_at_ptr(mut ctx, prog, mut f, mut zbb, val_p, elem_ty)
+  }
+  ir_set_term(mut f, zbb, TermBr(done_bb, vec.new()))
+
+  let mut abb = alloc_bb
+  emit_vec_reserve(mut ctx, prog, mut f, abb, elem_ty, vp, count_val)
+  let len_p = ir_emit(mut f, abb, IrPtr, OpPtrAddImm(vp, 8))
+  ir_emit_void(mut f, abb, OpStore(len_p, count_val, IrI64))
+  let data_p = ir_emit(mut f, abb, IrPtr, OpLoad(vp, IrPtr))
+  let esz = size_of(&prog.env, elem_ty)
+  let stride = ir_emit(mut f, abb, IrI64, OpConstInt(u64(esz)))
+  let one = ir_emit(mut f, abb, IrI64, OpConstInt(1u64))
+
+  if types.is_copy(&prog.env, elem_ty) {
+    let hdr_bb = ir_add_block(mut f, "vrep_hdr")
+    let body_bb = ir_add_block(mut f, "vrep_body")
+    let mut init_args: Vec(ValueId) = vec.with_capacity(1)
+    vec.push(mut init_args, zero)
+    ir_set_term(mut f, abb, TermBr(hdr_bb, init_args))
+
+    let i_v = ir_add_block_param(mut f, hdr_bb, IrI64)
+    let more = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, i_v, count_val, IrI64))
+    ir_set_term(mut f, hdr_bb, TermCondBr(more, body_bb, vec.new(), done_bb, vec.new()))
+
+    let off = ir_emit(mut f, body_bb, IrI64, OpMul(i_v, stride, True, False))
+    let dst = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
+    store_lv_to_ptr(&prog.env, mut f, body_bb, dst, val_lv, elem_ty)
+    let ni = ir_emit(mut f, body_bb, IrI64, OpAdd(i_v, one, True, False))
+    let mut next_args: Vec(ValueId) = vec.with_capacity(1)
+    vec.push(mut next_args, ni)
+    ir_set_term(mut f, body_bb, TermBr(hdr_bb, next_args))
+  } else {
+    let val_p = lv_to_ptr(&prog.env, mut f, abb, val_lv, elem_ty)
+    let last_v = ir_emit(mut f, abb, IrI64, OpSub(count_val, one, True, False))
+    let hdr_bb = ir_add_block(mut f, "vrep_hdr")
+    let body_bb = ir_add_block(mut f, "vrep_body")
+    let last_bb = ir_add_block(mut f, "vrep_last")
+    let mut init_args: Vec(ValueId) = vec.with_capacity(1)
+    vec.push(mut init_args, zero)
+    ir_set_term(mut f, abb, TermBr(hdr_bb, init_args))
+
+    let i_v = ir_add_block_param(mut f, hdr_bb, IrI64)
+    let more = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, i_v, last_v, IrI64))
+    ir_set_term(mut f, hdr_bb, TermCondBr(more, body_bb, vec.new(), last_bb, vec.new()))
+
+    let mut bbb = body_bb
+    let off = ir_emit(mut f, bbb, IrI64, OpMul(i_v, stride, True, False))
+    let dst = ir_emit(mut f, bbb, IrPtr, OpPtrAdd(data_p, off))
+    emit_clone_into_ptr(mut ctx, prog, mut f, mut bbb, dst, val_p, elem_ty)
+    let ni = ir_emit(mut f, bbb, IrI64, OpAdd(i_v, one, True, False))
+    let mut next_args: Vec(ValueId) = vec.with_capacity(1)
+    vec.push(mut next_args, ni)
+    ir_set_term(mut f, bbb, TermBr(hdr_bb, next_args))
+
+    let loff = ir_emit(mut f, last_bb, IrI64, OpMul(last_v, stride, True, False))
+    let ldst = ir_emit(mut f, last_bb, IrPtr, OpPtrAdd(data_p, loff))
+    store_lv_to_ptr(&prog.env, mut f, last_bb, ldst, val_lv, elem_ty)
+    ir_set_term(mut f, last_bb, TermBr(done_bb, vec.new()))
+  }
+
+  cur_bb = done_bb
+  lv
+}
+
 fn emit_vec_push(
   ctx: mut LowerCtx,
   prog: &mono.MonoProgram,

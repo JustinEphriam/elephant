@@ -3,7 +3,13 @@ import "../ast"
 import "../types"
 
 pub type ScrutineeResult {
-  ScrutineeResult(scrutinee: types.TypedExpr, mode: ast.ParamMode, var_id: Option(types.VarId))
+  ScrutineeResult(
+    scrutinee: types.TypedExpr,
+    mode: ast.ParamMode,
+    var_id: Option(types.VarId),
+    tuple_elem_modes: Vec(ast.ParamMode),
+    tuple_elem_vars: Vec(Option(types.VarId)),
+  )
 }
 
 type CtorLookupInfo {
@@ -15,7 +21,7 @@ type CtorLookupInfo {
   )
 }
 
-pub fn check_case_scrutinee(
+fn check_case_scrutinee_single(
   c: mut Checker,
   scrutinee: &ast.Expr,
   ctx: StrView,
@@ -34,7 +40,7 @@ pub fn check_case_scrutinee(
                 ),
               )
             }
-            Ok(ScrutineeResult(inner_t, ast.ModeMut, Some(pl.id)))
+            Ok(ScrutineeResult(inner_t, ast.ModeMut, Some(pl.id), vec.new(), vec.new()))
           }
           None -> {
             Err(
@@ -50,7 +56,7 @@ pub fn check_case_scrutinee(
           Some(pl) -> Some(pl.id)
           None -> None
         }
-        Ok(ScrutineeResult(inner_t, ast.ModeRef, vid))
+        Ok(ScrutineeResult(inner_t, ast.ModeRef, vid, vec.new(), vec.new()))
       }
     }
     _ -> {
@@ -66,10 +72,68 @@ pub fn check_case_scrutinee(
         None -> None
       }
       case borrowed_var {
-        Some(vid) -> Ok(ScrutineeResult(s, ast.ModeRef, Some(vid)))
-        None -> Ok(ScrutineeResult(s, ast.ModeOwned, None))
+        Some(vid) -> Ok(ScrutineeResult(s, ast.ModeRef, Some(vid), vec.new(), vec.new()))
+        None -> Ok(ScrutineeResult(s, ast.ModeOwned, None, vec.new(), vec.new()))
       }
     }
+  }
+}
+
+pub fn check_case_scrutinee(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+  ctx: StrView,
+) -> Result(ScrutineeResult, span.Diagnostic) {
+  case &scrutinee.kind {
+    ast.EkConstructor(None, name, ctor_args) -> {
+      if types.is_tuple_type_name(name) && !vec.is_empty(ctor_args) {
+        let mut is_borrowed_tup = False
+        for a in ctor_args {
+          case &a.value.kind {
+            ast.EkBorrow(_, _) -> {
+              is_borrowed_tup = True
+              break
+            }
+            ast.EkVar(vname) -> {
+              case lookup_or_capture_binding(mut c, vname, a.value.span) {
+                Some(info) -> {
+                  let rty = unifier_resolve(mut c.unifier, &info.ty)
+                  if info.mode != ast.ModeOwned && !types.is_copy(&c.env, &rty) {
+                    is_borrowed_tup = True
+                    break
+                  }
+                }
+                None -> {}
+              }
+            }
+            _ -> {}
+          }
+        }
+        if is_borrowed_tup {
+          let n = vec.len(ctor_args)
+          let mut elem_exprs: Vec(types.TypedExpr) = vec.with_capacity(n)
+          let mut elem_tys: Vec(types.Type) = vec.with_capacity(n)
+          let mut elem_modes: Vec(ast.ParamMode) = vec.with_capacity(n)
+          let mut elem_vars: Vec(Option(types.VarId)) = vec.with_capacity(n)
+          for a in ctor_args {
+            let ScrutineeResult(et, em, ev, _, _) = check_case_scrutinee_single(mut c, &a.value, ctx)?
+            vec.push(mut elem_tys, clone(&et.ty))
+            vec.push(mut elem_exprs, et)
+            vec.push(mut elem_modes, em)
+            vec.push(mut elem_vars, ev)
+          }
+          let tup_ty = types.TyAdt(clone(name), clone(&elem_tys))
+          let scrut_t = types.TypedExpr(
+            types.TekConstructor(clone(name), elem_tys, 0, clone(name), elem_exprs),
+            tup_ty,
+            scrutinee.span,
+          )
+          return Ok(ScrutineeResult(scrut_t, ast.ModeRef, None, elem_modes, elem_vars))
+        }
+      }
+      check_case_scrutinee_single(mut c, scrutinee, ctx)
+    }
+    _ -> check_case_scrutinee_single(mut c, scrutinee, ctx)
   }
 }
 
@@ -82,7 +146,7 @@ pub fn check_case(
   if vec.is_empty(arms) {
     return Err(span.diag_new("`case` expression must have at least one arm", sp))
   }
-  let ScrutineeResult(scrut_t, scrut_mode, scrut_var) = check_case_scrutinee(
+  let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
     mut c,
     scrutinee,
     "`case`",
@@ -91,7 +155,13 @@ pub fn check_case(
   let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(arms))
   for arm in arms {
     push_scope(mut c)
-    let typed_pat = check_pattern(mut c, &arm.pattern, &scrut_t.ty, scrut_mode)?
+    let typed_pat = check_pattern_with_tuple_modes(
+      mut c,
+      &arm.pattern,
+      &scrut_t.ty,
+      scrut_mode,
+      &tup_modes,
+    )?
     let body_t = check_expr(mut c, &arm.body)?
     reject_raw_borrow_expr(mut c, &body_t)?
     pop_scope(mut c)
@@ -144,7 +214,7 @@ pub fn check_case(
   let final_ty = if all_div { types.TyNever } else { result_ty }
   Ok(
     types.TypedExpr(
-      types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, typed_arms),
+      types.TekCase(box.new(scrut_t), scrut_mode, scrut_var, tup_modes, tup_vars, typed_arms),
       final_ty,
       sp,
     ),
@@ -164,8 +234,19 @@ pub fn check_pattern(
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
 ) -> Result(types.TypedPattern, span.Diagnostic) {
+  let empty_modes: Vec(ast.ParamMode) = vec.new()
+  check_pattern_with_tuple_modes(mut c, pat, expected_ty, scrut_mode, &empty_modes)
+}
+
+pub fn check_pattern_with_tuple_modes(
+  c: mut Checker,
+  pat: &ast.Pattern,
+  expected_ty: &types.Type,
+  scrut_mode: ast.ParamMode,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+) -> Result(types.TypedPattern, span.Diagnostic) {
   let mut seen: Map(String, span.Span) = map.new()
-  check_pattern_inner(mut c, pat, expected_ty, scrut_mode, mut seen)
+  check_pattern_inner(mut c, pat, expected_ty, scrut_mode, tuple_elem_modes, mut seen)
 }
 
 fn check_pattern_inner(
@@ -173,14 +254,24 @@ fn check_pattern_inner(
   pat: &ast.Pattern,
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
+  tuple_elem_modes: &Vec(ast.ParamMode),
   seen: mut Map(String, span.Span),
 ) -> Result(types.TypedPattern, span.Diagnostic) {
+  let empty_modes: Vec(ast.ParamMode) = vec.new()
   let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
   case &pat.kind {
     ast.PkWildcard -> {
       Ok(types.TypedPattern(types.TpkWildcard, resolved_exp, pat.span))
     }
     ast.PkVar(name) -> {
+      if !vec.is_empty(tuple_elem_modes) {
+        return Err(
+          span.diag_new(
+            "cannot bind a borrowed tuple scrutinee to a single variable; destructure it with a tuple pattern like `(a, b)`",
+            pat.span,
+          ),
+        )
+      }
       if map.has(&seen, name) {
         return Err(span.diag_new("duplicate binding `{name}` in pattern", pat.span))
       }
@@ -246,9 +337,9 @@ fn check_pattern_inner(
     }
     ast.PkRange(start, end, inclusive) -> {
       let mut s_seen: Map(String, span.Span) = map.new()
-      let start_t = check_pattern_inner(mut c, start, &resolved_exp, scrut_mode, mut s_seen)?
+      let start_t = check_pattern_inner(mut c, start, &resolved_exp, scrut_mode, &empty_modes, mut s_seen)?
       let mut e_seen: Map(String, span.Span) = map.new()
-      let end_t = check_pattern_inner(mut c, end, &resolved_exp, scrut_mode, mut e_seen)?
+      let end_t = check_pattern_inner(mut c, end, &resolved_exp, scrut_mode, &empty_modes, mut e_seen)?
       let sv = case extract_pat_int(&start_t) {
         Some(v) -> v
         None -> {
@@ -290,7 +381,7 @@ fn check_pattern_inner(
     ast.PkOr(alts) -> {
       push_scope(mut c)
       let mut first_seen = clone(&seen)
-      let first_pat = check_pattern_inner(mut c, &alts[0], &resolved_exp, scrut_mode, mut first_seen)?
+      let first_pat = check_pattern_inner(mut c, &alts[0], &resolved_exp, scrut_mode, tuple_elem_modes, mut first_seen)?
       let b0 = pop_scope_bindings(mut c)
       let n_alts = vec.len(alts)
       let mut typed_alts: Vec(types.TypedPattern) = vec.with_capacity(n_alts)
@@ -300,7 +391,7 @@ fn check_pattern_inner(
       for idx in 1..<n_alts {
         push_scope(mut c)
         let mut alt_seen = clone(&seen)
-        let pi = check_pattern_inner(mut c, &alts[idx], &resolved_exp, scrut_mode, mut alt_seen)?
+        let pi = check_pattern_inner(mut c, &alts[idx], &resolved_exp, scrut_mode, tuple_elem_modes, mut alt_seen)?
         let bi = pop_scope_bindings(mut c)
 
         let mut missing: Vec(String) = vec.new()
@@ -429,14 +520,18 @@ fn check_pattern_inner(
       unifier_unify_exact(mut c.unifier, &adt_ty, &resolved_exp, pat.span)?
 
       let n_vfields = vec.len(&vfields)
+      let use_tup_modes = !vec.is_empty(tuple_elem_modes)
+        && types.is_tuple_type_name(name)
+        && n_vfields == vec.len(tuple_elem_modes)
       let mut typed_args: Vec(types.TypedPattern) = vec.with_capacity(n_vfields)
       for i in 0..<n_vfields {
         let concrete_fty = types.substitute_type(&vfields[i], &sub)
+        let field_mode = if use_tup_modes { tuple_elem_modes[i] } else { scrut_mode }
         case field_to_arg[i] {
           Some(arg_idx) -> {
             vec.push(
               mut typed_args,
-              check_pattern_inner(mut c, &args[arg_idx].pattern, &concrete_fty, scrut_mode, mut seen)?,
+              check_pattern_inner(mut c, &args[arg_idx].pattern, &concrete_fty, field_mode, &empty_modes, mut seen)?,
             )
           }
           None -> {

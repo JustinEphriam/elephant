@@ -3,12 +3,17 @@ import "../types"
 import "../borrowcheck"
 import "../mono"
 
+type PatVarInfo {
+  PatVarInfo(id: Int, ty: types.Type, mode: ast.ParamMode)
+}
+
 pub fn emit_case(
   g: mut Codegen,
   prog: &mono.MonoProgram,
   scrutinee: &borrowcheck.CheckedExpr,
   scrutinee_mode: ast.ParamMode,
   scrutinee_moves_var: Option(types.VarId),
+  tuple_elem_modes: &Vec(ast.ParamMode),
   arms: &Vec(borrowcheck.CheckedCaseArm),
   res_ty: &types.Type,
   drop_flags: &Map(Int, Nil),
@@ -16,6 +21,20 @@ pub fn emit_case(
   buf: mut String,
   depth: Int,
 ) -> String {
+  if !vec.is_empty(tuple_elem_modes) {
+    return emit_tuple_case(
+      mut g,
+      prog,
+      scrutinee,
+      tuple_elem_modes,
+      arms,
+      res_ty,
+      drop_flags,
+      ret_sink,
+      mut buf,
+      depth,
+    )
+  }
   let is_ptr = scrutinee_mode != ast.ModeOwned
   let is_mut = scrutinee_mode == ast.ModeMut
   let mut place_drops: Vec(TempDrop) = vec.new()
@@ -299,28 +318,325 @@ fn pattern_needs_binds(prog: &mono.MonoProgram, pat: &borrowcheck.CheckedPattern
   }
 }
 
+fn emit_tuple_case(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  scrutinee: &borrowcheck.CheckedExpr,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  arms: &Vec(borrowcheck.CheckedCaseArm),
+  res_ty: &types.Type,
+  drop_flags: &Map(Int, Nil),
+  ret_sink: StrView,
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let elem_exprs = case &scrutinee.kind {
+    borrowcheck.CekConstructor(_, _, _, _, elems) -> clone(elems)
+    _ -> return "el_nil()"
+  }
+  let ne = vec.len(&elem_exprs)
+  let mut place_drops: Vec(TempDrop) = vec.new()
+  let mut temp_scrut_drops: Vec(TempDrop) = vec.new()
+  let mut elem_c_exprs: Vec(String) = vec.with_capacity(ne)
+  let temp_mark = vec.len(&g.active_temps)
+
+  for ei in 0..<ne {
+    let ae = &elem_exprs[ei]
+    let e_is_ptr = tuple_elem_modes[ei] != ast.ModeOwned
+    let e_is_mut = tuple_elem_modes[ei] == ast.ModeMut
+    let ce = if e_is_ptr {
+      let mut diverged = False
+      case emit_place_ptr(
+        mut g,
+        prog,
+        ae,
+        e_is_mut,
+        drop_flags,
+        ret_sink,
+        mut buf,
+        depth,
+        mut place_drops,
+        mut diverged,
+      ) {
+        Some(ptr) -> {
+          let sptr = fresh_tmp(mut g)
+          let scty = mono.c_type_name(&ae.ty)
+          indent(mut buf, depth)
+          if e_is_mut {
+            str.push(mut buf, "{scty}* {sptr} = {ptr};\n")
+          } else {
+            str.push(mut buf, "const {scty}* {sptr} = {ptr};\n")
+          }
+          sptr
+        }
+        None -> {
+          if diverged {
+            truncate_temps(mut g, temp_mark)
+            return "el_nil()"
+          }
+          let val = emit_expr(mut g, prog, ae, drop_flags, ret_sink, mut buf, depth)
+          if borrowcheck.expr_diverges(ae) {
+            truncate_temps(mut g, temp_mark)
+            return "el_nil()"
+          }
+          let tmp = fresh_tmp(mut g)
+          let scty = mono.c_type_name(&ae.ty)
+          indent(mut buf, depth)
+          str.push(mut buf, "{scty} {tmp} = {val};\n")
+          if !types.is_copy(&prog.env, &ae.ty) {
+            let td = TempDrop(clone(&tmp), clone(&ae.ty))
+            vec.push(mut g.active_temps, clone(&td))
+            vec.push(mut temp_scrut_drops, td)
+          }
+          "&{tmp}"
+        }
+      }
+    } else {
+      let val = emit_expr(mut g, prog, ae, drop_flags, ret_sink, mut buf, depth)
+      if borrowcheck.expr_diverges(ae) {
+        truncate_temps(mut g, temp_mark)
+        return "el_nil()"
+      }
+      let tmp = fresh_tmp(mut g)
+      let scty = mono.c_type_name(&ae.ty)
+      indent(mut buf, depth)
+      str.push(mut buf, "{scty} {tmp} = {val};\n")
+      tmp
+    }
+    if e_is_mut && !expr_is_indexed_place(ae) {
+      case checked_expr_root_var(ae) {
+        Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
+        None -> {}
+      }
+    }
+    vec.push(mut elem_c_exprs, ce)
+  }
+
+  let res = fresh_tmp(mut g)
+  let rcty = mono.c_type_name(res_ty)
+  indent(mut buf, depth)
+  str.push(mut buf, "{rcty} {res} = {{0}};\n")
+
+  let before_arms = clone(&g.proven_len_vars)
+  let mut joined = clone(&g.proven_len_vars)
+  let n_arms = vec.len(arms)
+  let last_idx = n_arms - 1
+  for idx in 0..<n_arms {
+    g.proven_len_vars = clone(&before_arms)
+    indent(mut buf, depth)
+    if idx == 0 && n_arms == 1 {
+      str.push(mut buf, "{{\n")
+    } else if idx == 0 {
+      let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
+      str.push(mut buf, "if ({cond}) {{\n")
+    } else if idx == last_idx {
+      str.push(mut buf, "else {{\n")
+    } else {
+      let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
+      str.push(mut buf, "else if ({cond}) {{\n")
+    }
+
+    emit_tuple_pattern_binds(
+      prog,
+      &arms[idx].pattern,
+      &elem_c_exprs,
+      &elem_exprs,
+      tuple_elem_modes,
+      drop_flags,
+      mut buf,
+      depth + 1,
+      False,
+    )
+    let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
+    if !borrowcheck.expr_diverges(&arms[idx].body) {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "{res} = {body_val};\n")
+      emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+    }
+
+    intersect_len_vars(mut joined, &g.proven_len_vars)
+    indent(mut buf, depth)
+    str.push(mut buf, "}}\n")
+  }
+  g.proven_len_vars = joined
+  truncate_temps(mut g, temp_mark)
+
+  for td in &temp_scrut_drops {
+    let d = c_drop_stmt(prog, &td.ty, "&{td.name}")
+    if str.len(&d) > 0 {
+      indent(mut buf, depth)
+      str.push(mut buf, "{d};\n")
+    }
+  }
+  emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+  res
+}
+
+fn tuple_pattern_cond(
+  prog: &mono.MonoProgram,
+  pat: &borrowcheck.CheckedPattern,
+  elem_c_exprs: &Vec(String),
+  tuple_elem_modes: &Vec(ast.ParamMode),
+) -> String {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(_) -> "true"
+    borrowcheck.CpkOr(alts) -> {
+      let mut parts: Vec(String) = vec.with_capacity(vec.len(alts))
+      for alt in alts {
+        let c = tuple_pattern_cond(prog, alt, elem_c_exprs, tuple_elem_modes)
+        if str.eq(&c, "true") {
+          return "true"
+        }
+        vec.push(mut parts, "({c})")
+      }
+      let joined = str.join(&parts, " || ")
+      "({joined})"
+    }
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      let mut conds: Vec(String) = vec.new()
+      let na = vec.len(args)
+      for fi in 0..<na {
+        let sub_c = pattern_cond(prog, &args[fi], &elem_c_exprs[fi], tuple_elem_modes[fi] != ast.ModeOwned)
+        if !str.eq(&sub_c, "true") {
+          vec.push(mut conds, sub_c)
+        }
+      }
+      if vec.is_empty(&conds) {
+        "true"
+      } else {
+        str.join(&conds, " && ")
+      }
+    }
+    _ -> "true"
+  }
+}
+
+fn emit_tuple_pattern_binds(
+  prog: &mono.MonoProgram,
+  pat: &borrowcheck.CheckedPattern,
+  elem_c_exprs: &Vec(String),
+  elem_exprs: &Vec(borrowcheck.CheckedExpr),
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  drop_flags: &Map(Int, Nil),
+  buf: mut String,
+  depth: Int,
+  assign_only: Bool,
+) -> Nil {
+  case &pat.kind {
+    borrowcheck.CpkWildcard(_) -> {
+      let ne = vec.len(elem_exprs)
+      for fi in 0..<ne {
+        if tuple_elem_modes[fi] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[fi].ty) {
+          let d = c_drop_stmt(prog, &elem_exprs[fi].ty, "&{elem_c_exprs[fi]}")
+          if str.len(&d) > 0 {
+            indent(mut buf, depth)
+            str.push(mut buf, "{d};\n")
+          }
+        }
+      }
+    }
+    borrowcheck.CpkOr(alts) -> {
+      let mut any_binds = False
+      for a in alts {
+        if pattern_needs_binds(prog, a) {
+          any_binds = True
+          break
+        }
+      }
+      if !any_binds {
+        return Nil
+      }
+      if !assign_only {
+        let mut vars: Vec(PatVarInfo) = vec.new()
+        let mut seen: Map(Int, Nil) = map.new()
+        if vec.len(alts) > 0 {
+          collect_pattern_vars(&alts[0], mut vars, mut seen)
+        }
+        for vi in &vars {
+          let cty = mono.c_type_name(&vi.ty)
+          indent(mut buf, depth)
+          if vi.mode == ast.ModeMut {
+            str.push(mut buf, "{cty}* v_{vi.id} = NULL;\n")
+          } else if vi.mode == ast.ModeRef {
+            str.push(mut buf, "const {cty}* v_{vi.id} = NULL;\n")
+          } else {
+            str.push(mut buf, "{cty} v_{vi.id} = {{0}};\n")
+            if map.has(drop_flags, &vi.id) {
+              indent(mut buf, depth)
+              str.push(mut buf, "bool v_{vi.id}__moved = false;\n")
+            }
+          }
+        }
+      }
+      let na = vec.len(alts)
+      for i in 0..<na {
+        indent(mut buf, depth)
+        if i == 0 {
+          let cond = tuple_pattern_cond(prog, &alts[i], elem_c_exprs, tuple_elem_modes)
+          str.push(mut buf, "if ({cond}) {{\n")
+        } else if i == na - 1 {
+          str.push(mut buf, "else {{\n")
+        } else {
+          let cond = tuple_pattern_cond(prog, &alts[i], elem_c_exprs, tuple_elem_modes)
+          str.push(mut buf, "else if ({cond}) {{\n")
+        }
+        emit_tuple_pattern_binds(
+          prog,
+          &alts[i],
+          elem_c_exprs,
+          elem_exprs,
+          tuple_elem_modes,
+          drop_flags,
+          mut buf,
+          depth + 1,
+          True,
+        )
+        indent(mut buf, depth)
+        str.push(mut buf, "}}\n")
+      }
+    }
+    borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
+      let na = vec.len(args)
+      for fi in 0..<na {
+        let e_is_ptr = tuple_elem_modes[fi] != ast.ModeOwned
+        let e_is_mut = tuple_elem_modes[fi] == ast.ModeMut
+        emit_pattern_binds_inner(
+          prog,
+          &args[fi],
+          &elem_c_exprs[fi],
+          e_is_ptr,
+          e_is_mut,
+          drop_flags,
+          mut buf,
+          depth,
+          assign_only,
+        )
+      }
+    }
+    _ -> {}
+  }
+}
+
 fn collect_pattern_vars(
   pat: &borrowcheck.CheckedPattern,
-  vars: mut Vec(TempDrop),
-  ids: mut Vec(Int),
+  vars: mut Vec(PatVarInfo),
   seen: mut Map(Int, Nil),
 ) -> Nil {
   case &pat.kind {
-    borrowcheck.CpkVar(id, _, _) -> {
+    borrowcheck.CpkVar(id, _, mode) -> {
       if !map.has(&seen, &id.id) {
         map.set(mut seen, id.id, Nil)
-        vec.push(mut ids, id.id)
-        vec.push(mut vars, TempDrop("v_{id.id}", clone(&pat.ty)))
+        vec.push(mut vars, PatVarInfo(id.id, clone(&pat.ty), mode))
       }
     }
     borrowcheck.CpkConstructor(_, _, _, _, args, _) -> {
       for a in args {
-        collect_pattern_vars(a, mut vars, mut ids, mut seen)
+        collect_pattern_vars(a, mut vars, mut seen)
       }
     }
     borrowcheck.CpkOr(alts) -> {
       if vec.len(alts) > 0 {
-        collect_pattern_vars(&alts[0], mut vars, mut ids, mut seen)
+        collect_pattern_vars(&alts[0], mut vars, mut seen)
       }
     }
     _ -> {}
@@ -406,26 +722,23 @@ fn emit_pattern_binds_inner(
         return Nil
       }
       if !assign_only {
-        let mut vars: Vec(TempDrop) = vec.new()
-        let mut ids: Vec(Int) = vec.new()
+        let mut vars: Vec(PatVarInfo) = vec.new()
         let mut seen: Map(Int, Nil) = map.new()
         if vec.len(alts) > 0 {
-          collect_pattern_vars(&alts[0], mut vars, mut ids, mut seen)
+          collect_pattern_vars(&alts[0], mut vars, mut seen)
         }
-        let nv = vec.len(&vars)
-        for vi in 0..<nv {
-          let cty = mono.c_type_name(&vars[vi].ty)
-          let vid = ids[vi]
+        for vi in &vars {
+          let cty = mono.c_type_name(&vi.ty)
           indent(mut buf, depth)
-          if is_mut {
-            str.push(mut buf, "{cty}* v_{vid} = NULL;\n")
-          } else if is_ptr && !types.is_copy(&prog.env, &vars[vi].ty) {
-            str.push(mut buf, "const {cty}* v_{vid} = NULL;\n")
+          if vi.mode == ast.ModeMut {
+            str.push(mut buf, "{cty}* v_{vi.id} = NULL;\n")
+          } else if vi.mode == ast.ModeRef {
+            str.push(mut buf, "const {cty}* v_{vi.id} = NULL;\n")
           } else {
-            str.push(mut buf, "{cty} v_{vid} = {{0}};\n")
-            if !is_ptr && map.has(drop_flags, &vid) {
+            str.push(mut buf, "{cty} v_{vi.id} = {{0}};\n")
+            if !is_ptr && map.has(drop_flags, &vi.id) {
               indent(mut buf, depth)
-              str.push(mut buf, "bool v_{vid}__moved = false;\n")
+              str.push(mut buf, "bool v_{vi.id}__moved = false;\n")
             }
           }
         }
