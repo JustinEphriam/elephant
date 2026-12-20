@@ -198,8 +198,24 @@ fn ensure_vec_sort_by_helper(
   let eal = align_of(&prog.env, elem_ty)
   let stride = ir_emit(mut hf, init_bb, IrI64, OpConstInt(u64(esz)))
   let data_p = ir_emit(mut hf, init_bb, IrPtr, OpLoad(v_ptr, IrPtr))
-  let tmp_sl = ir_add_slot(mut hf, "sb_tmp", esz, eal)
-  let tmp_p = ir_emit(mut hf, init_bb, IrPtr, OpSlotAddr(tmp_sl))
+  let scalar_swap_ty = if esz == 1 {
+    Some(IrI8)
+  } else if esz == 2 {
+    Some(IrI16)
+  } else if esz == 4 {
+    Some(IrI32)
+  } else if esz == 8 {
+    Some(IrI64)
+  } else {
+    None
+  }
+  let tmp_p = case &scalar_swap_ty {
+    Some(_) -> ir_emit(mut hf, init_bb, IrPtr, OpConstNull)
+    None -> {
+      let tmp_sl = ir_add_slot(mut hf, "sb_tmp", esz, eal)
+      ir_emit(mut hf, init_bb, IrPtr, OpSlotAddr(tmp_sl))
+    }
+  }
 
   let start_sl = ir_add_slot(mut hf, "sb_start", 8, 8)
   let start_sp = ir_emit(mut hf, init_bb, IrPtr, OpSlotAddr(start_sl))
@@ -248,9 +264,19 @@ fn ensure_vec_sort_by_helper(
   ir_emit_void(mut hf, pop_root_bb, OpStore(end_sp, next_end, IrI64))
   let e_off = ir_emit(mut hf, pop_root_bb, IrI64, OpMul(next_end, stride, False, False))
   let e_ptr = ir_emit(mut hf, pop_root_bb, IrPtr, OpPtrAdd(data_p, e_off))
-  ir_emit_void(mut hf, pop_root_bb, OpMemcpy(tmp_p, e_ptr, esz))
-  ir_emit_void(mut hf, pop_root_bb, OpMemcpy(e_ptr, data_p, esz))
-  ir_emit_void(mut hf, pop_root_bb, OpMemcpy(data_p, tmp_p, esz))
+  case &scalar_swap_ty {
+    Some(sty) -> {
+      let va = ir_emit(mut hf, pop_root_bb, clone(sty), OpLoad(e_ptr, clone(sty)))
+      let vb = ir_emit(mut hf, pop_root_bb, clone(sty), OpLoad(data_p, clone(sty)))
+      ir_emit_void(mut hf, pop_root_bb, OpStore(e_ptr, vb, clone(sty)))
+      ir_emit_void(mut hf, pop_root_bb, OpStore(data_p, va, clone(sty)))
+    }
+    None -> {
+      ir_emit_void(mut hf, pop_root_bb, OpMemcpy(tmp_p, e_ptr, esz))
+      ir_emit_void(mut hf, pop_root_bb, OpMemcpy(e_ptr, data_p, esz))
+      ir_emit_void(mut hf, pop_root_bb, OpMemcpy(data_p, tmp_p, esz))
+    }
+  }
   ir_set_term(mut hf, pop_root_bb, TermBr(sift_prep, vec.new()))
 
   let init_root = ir_emit(mut hf, sift_prep, IrI64, OpLoad(start_sp, IrI64))
@@ -307,9 +333,19 @@ fn ensure_vec_sort_by_helper(
   let need_swap = ir_emit(mut hf, cmp_root, IrI8, OpICmp(CmpSlt, cr_ret, zero, IrI64))
   ir_set_term(mut hf, cmp_root, TermCondBr(need_swap, swap_down, vec.new(), outer_hdr, vec.new()))
 
-  ir_emit_void(mut hf, swap_down, OpMemcpy(tmp_p, rp, esz))
-  ir_emit_void(mut hf, swap_down, OpMemcpy(rp, chp, esz))
-  ir_emit_void(mut hf, swap_down, OpMemcpy(chp, tmp_p, esz))
+  case &scalar_swap_ty {
+    Some(sty) -> {
+      let va = ir_emit(mut hf, swap_down, clone(sty), OpLoad(rp, clone(sty)))
+      let vb = ir_emit(mut hf, swap_down, clone(sty), OpLoad(chp, clone(sty)))
+      ir_emit_void(mut hf, swap_down, OpStore(rp, vb, clone(sty)))
+      ir_emit_void(mut hf, swap_down, OpStore(chp, va, clone(sty)))
+    }
+    None -> {
+      ir_emit_void(mut hf, swap_down, OpMemcpy(tmp_p, rp, esz))
+      ir_emit_void(mut hf, swap_down, OpMemcpy(rp, chp, esz))
+      ir_emit_void(mut hf, swap_down, OpMemcpy(chp, tmp_p, esz))
+    }
+  }
   ir_emit_void(mut hf, swap_down, OpStore(root_sp, ch_idx, IrI64))
   ir_set_term(mut hf, swap_down, TermBr(sift_hdr, vec.new()))
 
@@ -503,9 +539,10 @@ fn emit_str_split(
   let done_bb = ir_add_block(mut f, "sp_done")
   ir_set_term(mut f, cur_bb, TermCondBr(sep_empty, empty_sep_bb, vec.new(), loop_prep, vec.new()))
 
-  let whole_s = emit_call_1_agg(&prog.env, mut f, empty_sep_bb, "el_str_view_to_string", svp, clone(&sv_ty), &types.TyString)
-  emit_vec_push(mut ctx, prog, mut f, empty_sep_bb, &types.TyString, out_vp, &whole_s)
-  ir_set_term(mut f, empty_sep_bb, TermBr(done_bb, vec.new()))
+  let mut esb = empty_sep_bb
+  let whole_s = emit_call_1_agg(&prog.env, mut f, esb, "el_str_view_to_string", svp, clone(&sv_ty), &types.TyString)
+  emit_vec_push(mut ctx, prog, mut f, mut esb, &types.TyString, out_vp, &whole_s)
+  ir_set_term(mut f, esb, TermBr(done_bb, vec.new()))
 
   let start_sl = ir_add_slot(mut f, "sp_start", 8, 8)
   let start_sp = ir_emit(mut f, loop_prep, IrPtr, OpSlotAddr(start_sl))
@@ -536,7 +573,7 @@ fn emit_str_split(
   let st_v = ir_emit(mut f, ebb, IrI64, OpLoad(start_sp, IrI64))
   let part_len = ir_emit(mut f, ebb, IrI64, OpSub(iv, st_v, True, False))
   let part_s = emit_sub_str_slot(&prog.env, mut f, mut ebb, s_data, st_v, part_len)
-  emit_vec_push(mut ctx, prog, mut f, ebb, &types.TyString, out_vp, &part_s)
+  emit_vec_push(mut ctx, prog, mut f, mut ebb, &types.TyString, out_vp, &part_s)
   let next_start = ir_emit(mut f, ebb, IrI64, OpAdd(iv, sep_len, True, False))
   ir_emit_void(mut f, ebb, OpStore(i_sp, next_start, IrI64))
   ir_emit_void(mut f, ebb, OpStore(start_sp, next_start, IrI64))
@@ -551,7 +588,7 @@ fn emit_str_split(
   let st_last = ir_emit(mut f, tbb, IrI64, OpLoad(start_sp, IrI64))
   let rem_len = ir_emit(mut f, tbb, IrI64, OpSub(s_len, st_last, True, False))
   let last_s = emit_sub_str_slot(&prog.env, mut f, mut tbb, s_data, st_last, rem_len)
-  emit_vec_push(mut ctx, prog, mut f, tbb, &types.TyString, out_vp, &last_s)
+  emit_vec_push(mut ctx, prog, mut f, mut tbb, &types.TyString, out_vp, &last_s)
   ir_set_term(mut f, tbb, TermBr(done_bb, vec.new()))
 
   cur_bb = done_bb
@@ -642,7 +679,7 @@ fn emit_str_lines(
   let mut ebb = emit_bb
   let line_len = ir_emit(mut f, ebb, IrI64, OpSub(tend_v, pos_v, True, False))
   let line_s = emit_sub_str_slot(&prog.env, mut f, mut ebb, s_data, pos_v, line_len)
-  emit_vec_push(mut ctx, prog, mut f, ebb, &types.TyString, out_vp, &line_s)
+  emit_vec_push(mut ctx, prog, mut f, mut ebb, &types.TyString, out_vp, &line_s)
   let next_step = ir_add_block(mut f, "ln_next")
   ir_set_term(mut f, ebb, TermCondBr(has_nl, next_step, vec.new(), done_bb, vec.new()))
 
@@ -695,7 +732,7 @@ fn lower_builtin_call_m2(
   case kind {
     types.BfVecWith -> {
       let vp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
-      emit_vec_push(mut ctx, prog, mut f, cur_bb, &type_args[0], vp, &arg_lvs[1])
+      emit_vec_push(mut ctx, prog, mut f, mut cur_bb, &type_args[0], vp, &arg_lvs[1])
       Ok(clone(&arg_lvs[0]))
     }
     types.BfVecExtendSlice -> {
@@ -727,7 +764,7 @@ fn lower_builtin_call_m2(
       let ep = ir_emit(mut f, bdy, IrPtr, OpPtrAdd(dp, off))
       let mut bbb = bdy
       let cl_lv = emit_clone_from_ptr(mut ctx, prog, mut f, mut bbb, ep, &type_args[0])
-      emit_vec_push(mut ctx, prog, mut f, bbb, &type_args[0], vp, &cl_lv)
+      emit_vec_push(mut ctx, prog, mut f, mut bbb, &type_args[0], vp, &cl_lv)
       let one = ir_emit(mut f, bbb, IrI64, OpConstInt(1u64))
       let ni = ir_emit(mut f, bbb, IrI64, OpAdd(idx, one, True, False))
       let mut na: Vec(ValueId) = vec.with_capacity(1)
@@ -1089,13 +1126,14 @@ fn lower_builtin_call_m2(
       let ep = ir_emit(mut f, bdy, IrPtr, OpPtrAdd(dp, off))
       let mut cargs: Vec(LoweredVal) = vec.with_capacity(1)
       vec.push(mut cargs, LvScalar(ep, IrPtr))
-      let mapped = emit_call_fn_val(&prog.env, mut f, bdy, fp, &pmodes, &ptys, &cargs, &type_args[1])
-      emit_vec_push(mut ctx, prog, mut f, bdy, &type_args[1], out_vp, &mapped)
-      let one = ir_emit(mut f, bdy, IrI64, OpConstInt(1u64))
-      let ni = ir_emit(mut f, bdy, IrI64, OpAdd(iv, one, True, False))
+      let mut bbb = bdy
+      let mapped = emit_call_fn_val(&prog.env, mut f, bbb, fp, &pmodes, &ptys, &cargs, &type_args[1])
+      emit_vec_push(mut ctx, prog, mut f, mut bbb, &type_args[1], out_vp, &mapped)
+      let one = ir_emit(mut f, bbb, IrI64, OpConstInt(1u64))
+      let ni = ir_emit(mut f, bbb, IrI64, OpAdd(iv, one, True, False))
       let mut na: Vec(ValueId) = vec.with_capacity(1)
       vec.push(mut na, ni)
-      ir_set_term(mut f, bdy, TermBr(hdr, na))
+      ir_set_term(mut f, bbb, TermBr(hdr, na))
 
       cur_bb = done
       Ok(out_lv)
@@ -1139,7 +1177,7 @@ fn lower_builtin_call_m2(
 
       let mut pbb = push_bb
       let ce = emit_clone_from_ptr(mut ctx, prog, mut f, mut pbb, ep, &type_args[0])
-      emit_vec_push(mut ctx, prog, mut f, pbb, &type_args[0], out_vp, &ce)
+      emit_vec_push(mut ctx, prog, mut f, mut pbb, &type_args[0], out_vp, &ce)
       ir_set_term(mut f, pbb, TermBr(step_bb, vec.new()))
 
       let one = ir_emit(mut f, step_bb, IrI64, OpConstInt(1u64))

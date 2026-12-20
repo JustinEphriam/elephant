@@ -150,6 +150,12 @@ fn gvn_expr_key(ty: &IrType, op: &IrOp, repl: &Vec(Int)) -> Option(String) {
       let b = opt_resolve_val(repl, r.id)
       Some("fcmp:{pk}:{ot}:{a}:{b}")
     }
+    OpSelect(c, tv, fv) -> {
+      let rc = opt_resolve_val(repl, c.id)
+      let rt = opt_resolve_val(repl, tv.id)
+      let rf = opt_resolve_val(repl, fv.id)
+      Some("sel:{tk}:{rc}:{rt}:{rf}")
+    }
     OpSext(v, ft) -> Some("sext:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
     OpZext(v, ft) -> Some("zext:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
     OpTrunc(v, ft) -> Some("trunc:{tk}:{ir_type_key(ft)}:{opt_resolve_val(repl, v.id)}")
@@ -167,6 +173,7 @@ type PtrBase {
   PbSlot(sid: Int, off: Int, exact: Bool)
   PbParam(vid: Int, off: Int, exact: Bool)
   PbDeref(src_kind: Int, src_id: Int)
+  PbIndexed(base_vid: Int, stride: Int, off: Int)
 }
 
 type AliasInfo {
@@ -218,6 +225,12 @@ fn ptr_base_eq(a: &PtrBase, b: &PtrBase) -> Bool {
         _ -> False
       }
     }
+    PbIndexed(b1, s1, o1) -> {
+      case b {
+        PbIndexed(b2, s2, o2) -> b1 == b2 && s1 == s2 && o1 == o2
+        _ -> False
+      }
+    }
   }
 }
 
@@ -238,6 +251,13 @@ fn ptr_base_offset(b: &PtrBase, delta: Int, is_exact: Bool) -> PtrBase {
       }
     }
     PbDeref(k, id) -> PbDeref(k, id)
+    PbIndexed(bv, s, o) -> {
+      if is_exact && o + delta >= 0 && o + delta < s {
+        PbIndexed(bv, s, o + delta)
+      } else {
+        PbUnknown
+      }
+    }
     PbUnknown -> PbUnknown
   }
 }
@@ -246,12 +266,76 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
   let nv = f.next_val
   let ns = vec.len(&f.slots)
   let mut bases: Vec(PtrBase) = vec.with_capacity(nv)
+  let mut const_ints: Vec(Option(U64)) = vec.with_capacity(nv)
+  let mut mul_stride: Vec(Int) = vec.with_capacity(nv)
   for _ in 0..<nv {
     vec.push(mut bases, PbUnknown)
+    vec.push(mut const_ints, None)
+    vec.push(mut mul_stride, 0)
   }
   let mut slot_escaped: Vec(Bool) = vec.with_capacity(ns)
   for _ in 0..<ns {
     vec.push(mut slot_escaped, False)
+  }
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case inst.dst {
+        Some(dv) -> {
+          if dv.id >= 0 && dv.id < nv {
+            case &inst.op {
+              OpConstInt(v) -> const_ints[dv.id] = Some(v)
+              _ -> {}
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case inst.dst {
+        Some(dv) -> {
+          if dv.id >= 0 && dv.id < nv {
+            case &inst.op {
+              OpMul(l, r, _, _) -> {
+                let cv = if r.id >= 0 && r.id < nv {
+                  const_ints[r.id]
+                } else {
+                  None
+                }
+                let cv2 = case cv {
+                  Some(x) -> Some(x)
+                  None -> if l.id >= 0 && l.id < nv { const_ints[l.id] } else { None }
+                }
+                case cv2 {
+                  Some(c) -> {
+                    if c > 0u64 && c <= 4096u64 {
+                      mul_stride[dv.id] = int(c)
+                    }
+                  }
+                  None -> {}
+                }
+              }
+              OpShl(_, r, _) -> {
+                if r.id >= 0 && r.id < nv {
+                  case const_ints[r.id] {
+                    Some(sh) -> {
+                      if sh >= 1u64 && sh <= 12u64 {
+                        mul_stride[dv.id] = int(bit.shl(1u64, int(sh)))
+                      }
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        None -> {}
+      }
+    }
   }
   for p in &f.params {
     if p.ty == IrPtr {
@@ -286,8 +370,10 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
                   PbUnknown
                 }
               }
-              OpPtrAdd(base, _) -> {
-                if base.id >= 0 && base.id < nv {
+              OpPtrAdd(base, off_v) -> {
+                if off_v.id >= 0 && off_v.id < nv && mul_stride[off_v.id] > 0 {
+                  PbIndexed(base.id, mul_stride[off_v.id], 0)
+                } else if base.id >= 0 && base.id < nv {
                   ptr_base_offset(&bases[base.id], 0, False)
                 } else {
                   PbUnknown
@@ -424,6 +510,17 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
           True
         }
         PbDeref(2, v2) -> v1 != v2
+        _ -> True
+      }
+    }
+    PbIndexed(b1, s1, o1) -> {
+      case &b2 {
+        PbIndexed(b2v, s2, o2) -> {
+          if b1 == b2v && s1 == s2 && s1 > 0 && o1 >= 0 && o2 >= 0 && o1 + sz1 <= s1 && o2 + sz2 <= s1 {
+            return !(o1 + sz1 <= o2 || o2 + sz2 <= o1)
+          }
+          True
+        }
         _ -> True
       }
     }
@@ -625,6 +722,29 @@ pub fn licm_fn(f: mut IrFn) -> Bool {
     let cfg = build_cfg_info(f)
     let ai = build_alias_info(f)
     let nv = f.next_val
+    let mut val_uses: Vec(Int) = vec.with_capacity(nv)
+    for _ in 0..<nv {
+      vec.push(mut val_uses, 0)
+    }
+    let mut u_tmp: Vec(Int) = vec.new()
+    for blk in &f.blocks {
+      for inst in &blk.insts {
+        vec.clear(mut u_tmp)
+        opt_collect_op_uses(&inst.op, mut u_tmp)
+        for u in &u_tmp {
+          if u >= 0 && u < nv {
+            val_uses[u] = val_uses[u] + 1
+          }
+        }
+      }
+      vec.clear(mut u_tmp)
+      opt_collect_term_uses(&blk.term, mut u_tmp)
+      for u in &u_tmp {
+        if u >= 0 && u < nv {
+          val_uses[u] = val_uses[u] + 1
+        }
+      }
+    }
     let mut did_split = False
 
     let nr = vec.len(&cfg.rpo)
@@ -775,7 +895,24 @@ pub fn licm_fn(f: mut IrFn) -> Bool {
                       break
                     }
                   }
-                  if all_out { Some(dv.id) } else { None }
+                  if all_out {
+                    let is_fused_cmp = case &inst.op {
+                      OpICmp(_, _, _, _) | OpFCmp(_, _, _, _) -> {
+                        if dv.id >= 0 && dv.id < nv && val_uses[dv.id] == 1 {
+                          case &f.blocks[b].term {
+                            TermCondBr(c, _, _, _, _) -> c.id == dv.id
+                            _ -> False
+                          }
+                        } else {
+                          False
+                        }
+                      }
+                      _ -> False
+                    }
+                    if is_fused_cmp { None } else { Some(dv.id) }
+                  } else {
+                    None
+                  }
                 }
                 None -> None
               }
@@ -1181,6 +1318,7 @@ fn optimize_fn_level1(f: mut IrFn) -> Nil {
 fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = cfg_cleanup_fn(mut f)
   let _ = copy_slot_elide_fn(mut f)
+  let _ = rodata_slot_elide_fn(mut f)
   run_sroa_fixpoint(mut f)
   let _ = mem2reg_fn(mut f)
   let _ = sccp_simplify_fn(mut f)
@@ -1189,6 +1327,7 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = licm_fn(mut f)
   let _ = sccp_simplify_fn(mut f)
   let _ = gvn_cse_fn(mut f)
+  let _ = if_convert_select_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
   place_cold_blocks_fn(mut f)
@@ -1209,6 +1348,8 @@ pub fn optimize_module(m: mut IrModule, opt_level: Int) -> Nil {
 
   for i in 0..<nf {
     let _ = cfg_cleanup_fn(mut m.functions[i])
+    let _ = copy_slot_elide_fn(mut m.functions[i])
+    let _ = rodata_slot_elide_fn(mut m.functions[i])
     run_sroa_fixpoint(mut m.functions[i])
     let _ = mem2reg_fn(mut m.functions[i])
     let _ = sccp_simplify_fn(mut m.functions[i])

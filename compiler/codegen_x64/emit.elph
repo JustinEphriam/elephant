@@ -55,6 +55,7 @@ type MoveLoc {
   MlSpill(off: Int)
   MlStackArg(off: Int)
   MlImm(imm: Int)
+  MlImm64(val: U64)
   MlSlotAddr(off: Int)
 }
 
@@ -267,6 +268,12 @@ fn val_move_loc_gp(frame: &FnFrame, v: ir.ValueId) -> Option(MoveLoc) {
   case frame.alloc.locs[v.id] {
     LocGp(r) -> Some(MlGp(gp_alloc_reg_id(r)))
     LocSpill(sl) -> Some(MlSpill(frame.spill_offs[sl]))
+    LocNone -> {
+      case frame.alloc.const_ints[v.id] {
+        Some(uv) -> Some(MlImm64(uv))
+        None -> None
+      }
+    }
     _ -> None
   }
 }
@@ -606,6 +613,12 @@ fn move_loc_eq(a: &MoveLoc, b: &MoveLoc) -> Bool {
         _ -> False
       }
     }
+    MlImm64(va) -> {
+      case b {
+        MlImm64(vb) -> va == vb
+        _ -> False
+      }
+    }
     MlSlotAddr(oa) -> {
       case b {
         MlSlotAddr(ob) -> oa == ob
@@ -617,7 +630,7 @@ fn move_loc_eq(a: &MoveLoc, b: &MoveLoc) -> Bool {
 
 fn move_src_is_const_like(src: &MoveLoc) -> Bool {
   case src {
-    MlImm(_) | MlSlotAddr(_) -> True
+    MlImm(_) | MlImm64(_) | MlSlotAddr(_) -> True
     _ -> False
   }
 }
@@ -657,6 +670,9 @@ fn emit_gp_load_from_moveloc(buf: mut X64Buf, src: &MoveLoc, dst_r: Int, bytes: 
         x64_mov_r64_imm32(mut buf, dst_r, imm)
       }
     }
+    MlImm64(uv) -> {
+      emit_load_u64_const(mut buf, dst_r, uv)
+    }
     MlSlotAddr(off) -> {
       x64_lea_m(mut buf, dst_r, REG_RBP, off)
     }
@@ -672,13 +688,17 @@ fn emit_single_gp_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
       case &m.src {
         MlGp(sr) -> x64_mov_mr(mut buf, b, REG_RBP, 0 - doff, sr)
         MlImm(imm) -> x64_mov_mi(mut buf, b, REG_RBP, 0 - doff, imm)
+        MlImm64(uv) -> {
+          emit_load_u64_const(mut buf, REG_RAX, uv)
+          x64_mov_mr(mut buf, b, REG_RBP, 0 - doff, REG_RAX)
+        }
         _ -> {
           emit_gp_load_from_moveloc(mut buf, &m.src, REG_R10, b)
           x64_mov_mr(mut buf, b, REG_RBP, 0 - doff, REG_R10)
         }
       }
     }
-    MlXmm(_) | MlStackArg(_) | MlImm(_) | MlSlotAddr(_) -> {}
+    MlXmm(_) | MlStackArg(_) | MlImm(_) | MlImm64(_) | MlSlotAddr(_) -> {}
   }
 }
 
@@ -743,7 +763,7 @@ fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
         }
         MlSpill(so) -> x64_movs_xm(mut buf, is_f32, dx, REG_RBP, 0 - so)
         MlStackArg(po) -> x64_movs_xm(mut buf, is_f32, dx, REG_RBP, po)
-        MlGp(_) | MlImm(_) | MlSlotAddr(_) -> {}
+        MlGp(_) | MlImm(_) | MlImm64(_) | MlSlotAddr(_) -> {}
       }
     }
     MlSpill(doff) -> {
@@ -757,10 +777,10 @@ fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
           x64_mov_rm(mut buf, w, REG_R10, REG_RBP, po)
           x64_mov_mr(mut buf, w, REG_RBP, 0 - doff, REG_R10)
         }
-        MlGp(_) | MlImm(_) | MlSlotAddr(_) -> {}
+        MlGp(_) | MlImm(_) | MlImm64(_) | MlSlotAddr(_) -> {}
       }
     }
-    MlGp(_) | MlStackArg(_) | MlImm(_) | MlSlotAddr(_) -> {}
+    MlGp(_) | MlStackArg(_) | MlImm(_) | MlImm64(_) | MlSlotAddr(_) -> {}
   }
 }
 
@@ -1818,7 +1838,7 @@ fn emit_float_bin(
   }
 }
 
-fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
+fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, fused_sel_icmp: &Option(ir.IrOp)) -> Nil {
   case inst.dst {
     Some(dv) -> {
       if dv.id >= 0 && dv.id < vec.len(&frame.alloc.imm_only) && frame.alloc.imm_only[dv.id] {
@@ -1834,6 +1854,12 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
     ir.OpConstInt(v) -> {
       case inst.dst {
         Some(dv) -> {
+          if dv.id >= 0 && dv.id < vec.len(&frame.alloc.locs) {
+            case frame.alloc.locs[dv.id] {
+              LocNone -> return Nil
+              _ -> {}
+            }
+          }
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
             None -> REG_RAX
@@ -1920,30 +1946,56 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
             Some(r) -> r
             None -> REG_RAX
           }
-          let br_opt = val_gp_reg(frame, base)
-          let or_opt = val_gp_reg(frame, off)
-          case br_opt {
-            Some(br) -> {
-              case or_opt {
-                Some(or_r) -> x64_lea_sib(mut ctx.buf, dr, br, or_r)
-                None -> {
-                  emit_load_val(mut ctx.buf, frame, off, REG_RCX, &ir.IrI64)
-                  x64_lea_sib(mut ctx.buf, dr, br, REG_RCX)
+          let mut sib_emitted = False
+          if dv.id >= 0 && dv.id < vec.len(&frame.alloc.addr_modes) && off.id >= 0 && off.id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[off.id] {
+            case &frame.alloc.addr_modes[dv.id] {
+              AmSib(b_id, i_id, sc, disp) -> {
+                let br = case val_gp_reg(frame, ir.ValueId(b_id)) {
+                  Some(r) -> r
+                  None -> {
+                    emit_load_val(mut ctx.buf, frame, ir.ValueId(b_id), REG_R10, &ir.IrPtr)
+                    REG_R10
+                  }
+                }
+                let ir_reg = case val_gp_reg(frame, ir.ValueId(i_id)) {
+                  Some(r) -> r
+                  None -> {
+                    emit_load_val(mut ctx.buf, frame, ir.ValueId(i_id), REG_R11, &ir.IrI64)
+                    REG_R11
+                  }
+                }
+                x64_lea_sib_scaled(mut ctx.buf, dr, br, ir_reg, sc, disp)
+                sib_emitted = True
+              }
+              _ -> {}
+            }
+          }
+          if !sib_emitted {
+            let br_opt = val_gp_reg(frame, base)
+            let or_opt = val_gp_reg(frame, off)
+            case br_opt {
+              Some(br) -> {
+                case or_opt {
+                  Some(or_r) -> x64_lea_sib(mut ctx.buf, dr, br, or_r)
+                  None -> {
+                    emit_load_val(mut ctx.buf, frame, off, REG_RCX, &ir.IrI64)
+                    x64_lea_sib(mut ctx.buf, dr, br, REG_RCX)
+                  }
                 }
               }
-            }
-            None -> {
-              let r_clobbers = case or_opt {
-                Some(or_r) -> or_r == dr
-                None -> False
-              }
-              if r_clobbers {
-                emit_load_val(mut ctx.buf, frame, base, REG_R10, &ir.IrPtr)
-                x64_lea_sib(mut ctx.buf, dr, REG_R10, dr)
-              } else {
-                emit_load_val(mut ctx.buf, frame, base, dr, &ir.IrPtr)
-                let rhs_op = gp_rhs_operand(mut ctx.buf, frame, off, 8)
-                emit_alu_with_rhs(mut ctx.buf, ALU_ADD, 8, dr, &rhs_op)
+              None -> {
+                let r_clobbers = case or_opt {
+                  Some(or_r) -> or_r == dr
+                  None -> False
+                }
+                if r_clobbers {
+                  emit_load_val(mut ctx.buf, frame, base, REG_R10, &ir.IrPtr)
+                  x64_lea_sib(mut ctx.buf, dr, REG_R10, dr)
+                } else {
+                  emit_load_val(mut ctx.buf, frame, base, dr, &ir.IrPtr)
+                  let rhs_op = gp_rhs_operand(mut ctx.buf, frame, off, 8)
+                  emit_alu_with_rhs(mut ctx.buf, ALU_ADD, 8, dr, &rhs_op)
+                }
               }
             }
           }
@@ -2561,6 +2613,84 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst) -> Nil {
         None -> {}
       }
     }
+    ir.OpSelect(cond, tv, fv) -> {
+      case inst.dst {
+        Some(dv) -> {
+          let b = scalar_bytes(&inst.ty)
+          let cmov_w = if b == 8 { 8 } else { 4 }
+          let dr_opt = val_gp_reg(frame, dv)
+          let dr = case dr_opt {
+            Some(rg) -> rg
+            None -> REG_R10
+          }
+          let mut aliases_in = case val_gp_reg(frame, tv) {
+            Some(tr) -> tr == dr
+            None -> False
+          }
+          if !aliases_in {
+            case fused_sel_icmp {
+              Some(op) -> {
+                case op {
+                  ir.OpICmp(_, l, r, _) -> {
+                    if val_gp_reg(frame, l) == Some(dr) || val_gp_reg(frame, r) == Some(dr) {
+                      aliases_in = True
+                    }
+                  }
+                  _ -> {}
+                }
+              }
+              None -> {
+                if val_gp_reg(frame, cond) == Some(dr) {
+                  aliases_in = True
+                }
+              }
+            }
+          }
+          let dst_r = if aliases_in { REG_R10 } else { dr }
+          let tr_r = case val_gp_reg(frame, tv) {
+            Some(tr) -> {
+              if tr != dst_r {
+                tr
+              } else {
+                emit_load_val(mut ctx.buf, frame, tv, REG_R11, &inst.ty)
+                REG_R11
+              }
+            }
+            None -> {
+              emit_load_val(mut ctx.buf, frame, tv, REG_R11, &inst.ty)
+              REG_R11
+            }
+          }
+          emit_load_val(mut ctx.buf, frame, fv, dst_r, &inst.ty)
+          let cc = case fused_sel_icmp {
+            Some(op) -> {
+              case op {
+                ir.OpICmp(pred, l, r, op_ty) -> {
+                  emit_cmp_pair(mut ctx.buf, frame, l, r, op_ty)
+                  icmp_cc(pred, False)
+                }
+                _ -> CC_NE
+              }
+            }
+            None -> {
+              case val_gp_reg(frame, cond) {
+                Some(cr) -> x64_test_rr(mut ctx.buf, 1, cr, cr)
+                None -> {
+                  emit_load_val(mut ctx.buf, frame, cond, REG_RAX, &ir.IrI8)
+                  x64_test_rr(mut ctx.buf, 1, REG_RAX, REG_RAX)
+                }
+              }
+              CC_NE
+            }
+          }
+          x64_cmovcc_rr(mut ctx.buf, cc, cmov_w, dst_r, tr_r)
+          if option.is_none(&dr_opt) || dst_r != dr {
+            emit_store_val(mut ctx.buf, frame, dv, dst_r, &inst.ty)
+          }
+        }
+        None -> {}
+      }
+    }
     ir.OpFCmp(pred, l, r, op_ty) -> {
       case inst.dst {
         Some(dv) -> {
@@ -2869,6 +2999,60 @@ fn emit_branch_args(
   emit_parallel_moves_xmm(mut buf, &xmm_moves, frame.copy_scratch_off)
 }
 
+fn branch_args_is_noop(
+  f: &ir.IrFn,
+  frame: &FnFrame,
+  target: ir.BlockId,
+  args: &Vec(ir.ValueId),
+) -> Bool {
+  let n = vec.len(args)
+  if n == 0 {
+    return True
+  }
+  for k in 0..<n {
+    let bp = &f.blocks[target.id].params[k]
+    if ir.ir_type_is_float(&bp.ty) {
+      case val_move_loc_xmm(frame, bp.val) {
+        Some(dst) -> {
+          case val_move_loc_xmm(frame, args[k]) {
+            Some(src) -> {
+              if !move_loc_eq(&src, &dst) {
+                return False
+              }
+            }
+            None -> {}
+          }
+        }
+        None -> {}
+      }
+    } else {
+      case val_move_loc_gp(frame, bp.val) {
+        Some(dst) -> {
+          let src_opt = case val_slot_addr_off(frame, args[k]) {
+            Some(off) -> Some(MlSlotAddr(off))
+            None -> {
+              case val_const_imm(frame, args[k], 8) {
+                Some(imm) -> Some(MlImm(imm))
+                None -> val_move_loc_gp(frame, args[k])
+              }
+            }
+          }
+          case src_opt {
+            Some(src) -> {
+              if !move_loc_eq(&src, &dst) {
+                return False
+              }
+            }
+            None -> {}
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  True
+}
+
 fn emit_term(
   buf: mut X64Buf,
   f: &ir.IrFn,
@@ -2937,7 +3121,9 @@ fn emit_term(
         }
       }
       let CondPair(cc, inv_cc) = cp
-      if vec.is_empty(then_args) && vec.is_empty(else_args) {
+      let then_noop = branch_args_is_noop(f, frame, then_bb, then_args)
+      let else_noop = branch_args_is_noop(f, frame, else_bb, else_args)
+      if then_noop && else_noop {
         if then_bb.id == next_bb_id {
           x64_jcc_lbl(mut buf, inv_cc, else_bb.id)
         } else if else_bb.id == next_bb_id {
@@ -2946,13 +3132,13 @@ fn emit_term(
           x64_jcc_lbl(mut buf, cc, then_bb.id)
           x64_jmp_lbl(mut buf, else_bb.id)
         }
-      } else if vec.is_empty(then_args) {
+      } else if then_noop {
         x64_jcc_lbl(mut buf, cc, then_bb.id)
         emit_branch_args(mut buf, f, frame, else_bb, else_args)
         if else_bb.id != next_bb_id {
           x64_jmp_lbl(mut buf, else_bb.id)
         }
-      } else if vec.is_empty(else_args) {
+      } else if else_noop {
         x64_jcc_lbl(mut buf, inv_cc, else_bb.id)
         emit_branch_args(mut buf, f, frame, then_bb, then_args)
         if then_bb.id != next_bb_id {
@@ -3099,7 +3285,30 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
     let is_fused = frame.alloc.fused_icmp_blk[bi] || frame.alloc.fused_fcmp_blk[bi]
     let limit = if is_fused { ni - 1 } else { ni }
     for ii in 0..<limit {
-      emit_inst(mut ctx, &frame, &b.insts[ii])
+      let mut fused_sel_icmp: Option(ir.IrOp) = None
+      if ii > 0 {
+        case &b.insts[ii].op {
+          ir.OpSelect(cond, _, _) -> {
+            if cond.id >= 0 && cond.id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[cond.id] {
+              case &b.insts[ii - 1].op {
+                ir.OpICmp(_, _, _, _) -> {
+                  case b.insts[ii - 1].dst {
+                    Some(cv) -> {
+                      if cv.id == cond.id {
+                        fused_sel_icmp = Some(clone(&b.insts[ii - 1].op))
+                      }
+                    }
+                    None -> {}
+                  }
+                }
+                _ -> {}
+              }
+            }
+          }
+          _ -> {}
+        }
+      }
+      emit_inst(mut ctx, &frame, &b.insts[ii], &fused_sel_icmp)
     }
     let fused_op = if is_fused {
       Some(clone(&b.insts[ni - 1].op))

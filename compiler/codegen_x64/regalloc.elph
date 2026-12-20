@@ -38,6 +38,7 @@ type LiveInterval {
     crosses_call: Bool,
     crosses_rdx_clobber: Bool,
     used_at_call: Bool,
+    is_const_int: Bool,
   )
 }
 
@@ -332,6 +333,11 @@ fn run_linear_scan(
       continue
     }
 
+    if is_gp && iv.is_const_int && iv.crosses_call {
+      locs[iv.vid] = LocNone
+      continue
+    }
+
     let lo_r = if is_gp {
       if iv.crosses_call || iv.used_at_call { 5 } else { 0 }
     } else {
@@ -368,13 +374,21 @@ fn run_linear_scan(
         if should_evict {
           let evicted = active[best_idx]
           let r = active_reg[best_idx]
-          let sl = assign_spill_slot(mut spill_end, slot_base, evicted.start, evicted.end)
-          locs[evicted.vid] = LocSpill(sl)
+          if is_gp && evicted.is_const_int {
+            locs[evicted.vid] = LocNone
+          } else {
+            let sl = assign_spill_slot(mut spill_end, slot_base, evicted.start, evicted.end)
+            locs[evicted.vid] = LocSpill(sl)
+          }
           active[best_idx] = iv
           locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
         } else {
-          let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
-          locs[iv.vid] = LocSpill(sl)
+          if is_gp && iv.is_const_int {
+            locs[iv.vid] = LocNone
+          } else {
+            let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
+            locs[iv.vid] = LocSpill(sl)
+          }
         }
       }
     }
@@ -1152,11 +1166,30 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             scaled_ok[base.id] = False
           }
           if off.id >= 0 && off.id < nv && scaled_ok[off.id] {
-            let dst_folded = case inst.dst {
-              Some(dv) -> folded_val[dv.id]
+            let dst_ok = case inst.dst {
+              Some(dv) -> {
+                if folded_val[dv.id] {
+                  True
+                } else {
+                  case &addr_modes[dv.id] {
+                    AmSib(b0, i0, _, _) -> {
+                      b0 >= 0
+                        && b0 < nv
+                        && i0 >= 0
+                        && i0 < nv
+                        && !imm_only[b0]
+                        && !imm_only[i0]
+                        && addr_mode_is_none(&addr_modes[b0])
+                        && addr_mode_is_none(&addr_modes[i0])
+                        && !scaled_ok[b0]
+                    }
+                    _ -> False
+                  }
+                }
+              }
               None -> False
             }
-            if !dst_folded {
+            if !dst_ok {
               scaled_ok[off.id] = False
             }
           }
@@ -1183,6 +1216,32 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   for v in 0..<nv {
     if scaled_ok[v] {
       folded_val[v] = True
+    }
+  }
+
+  for b in &f.blocks {
+    let ni = vec.len(&b.insts)
+    for ii in 1..<ni {
+      case &b.insts[ii].op {
+        ir.OpSelect(cond, _, _) -> {
+          if cond.id >= 0 && cond.id < nv && use_count[cond.id] == 1 {
+            case &b.insts[ii - 1].op {
+              ir.OpICmp(_, _, _, _) -> {
+                case b.insts[ii - 1].dst {
+                  Some(cv) -> {
+                    if cv.id == cond.id && !folded_val[cv.id] && !imm_only[cv.id] {
+                      folded_val[cv.id] = True
+                    }
+                  }
+                  None -> {}
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
     }
   }
 
@@ -1476,6 +1535,47 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
       }
       vec.clear(mut raw_uses)
       ir.opt_collect_op_uses(&inst.op, mut raw_uses)
+      case &inst.op {
+        ir.OpPtrAdd(_, off) -> {
+          case inst.dst {
+            Some(dv) -> {
+              if !folded_val[dv.id] && off.id >= 0 && off.id < nv && folded_val[off.id] {
+                case &addr_modes[dv.id] {
+                  AmSib(b0, i0, _, _) -> {
+                    vec.clear(mut raw_uses)
+                    vec.push(mut raw_uses, b0)
+                    vec.push(mut raw_uses, i0)
+                  }
+                  _ -> {}
+                }
+              }
+            }
+            None -> {}
+          }
+        }
+        ir.OpSelect(cond, tv, fv) -> {
+          if ii > 0 && cond.id >= 0 && cond.id < nv && folded_val[cond.id] {
+            case &blk.insts[ii - 1].op {
+              ir.OpICmp(_, l, r, _) -> {
+                case blk.insts[ii - 1].dst {
+                  Some(cv) -> {
+                    if cv.id == cond.id {
+                      vec.clear(mut raw_uses)
+                      vec.push(mut raw_uses, l.id)
+                      vec.push(mut raw_uses, r.id)
+                      vec.push(mut raw_uses, tv.id)
+                      vec.push(mut raw_uses, fv.id)
+                    }
+                  }
+                  None -> {}
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
       vec.clear(mut tmp_uses)
       for ru in &raw_uses {
         collect_effective_use(ru, nv, &addr_modes, &folded_val, mut tmp_uses)
@@ -1647,7 +1747,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     let crosses_rdx = has_call_between(&rdx_clobber_positions, st, en)
     let at_call = used_at_call_val[v]
     let w = if spill_weight[v] < 1 { 1 } else { spill_weight[v] }
-    let iv = LiveInterval(v, st, en, w, is_float[v], crosses, crosses_rdx, at_call)
+    let is_ci = option.is_some(&const_ints[v])
+    let iv = LiveInterval(v, st, en, w, is_float[v], crosses, crosses_rdx, at_call, is_ci)
     if is_float[v] {
       vec.push(mut xmm_ivs, iv)
     } else {
