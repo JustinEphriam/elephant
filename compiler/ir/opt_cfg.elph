@@ -648,6 +648,14 @@ fn vals_contain_id(vs: &Vec(ValueId), vid: Int) -> Bool {
   False
 }
 
+type JtCmp {
+  JtCmp(pred: IrCmpPred, rhs: U64, bw: Int)
+}
+
+type SelConstInfo {
+  SelConstInfo(cond: ValueId, t_val: U64, f_val: U64)
+}
+
 type JtTarget {
   JtTarget(
     param_vid: Int,
@@ -655,7 +663,15 @@ type JtTarget {
     ta: Vec(ValueId),
     eb: BlockId,
     ea: Vec(ValueId),
+    cmp_info: Option(JtCmp),
   )
+}
+
+fn jt_eval_const(jt: &JtTarget, cv: U64) -> Bool {
+  case &jt.cmp_info {
+    None -> cv != 0u64
+    Some(ci) -> eval_sccp_icmp(ci.pred, cv, ci.rhs, ci.bw)
+  }
 }
 
 fn jump_thread_fn(f: mut IrFn) -> Bool {
@@ -665,9 +681,11 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
   }
   let nv = f.next_val
   let mut const_int_of: Vec(Option(U64)) = vec.with_capacity(nv)
+  let mut sel_const_of: Vec(Option(SelConstInfo)) = vec.with_capacity(nv)
   let mut use_count: Vec(Int) = vec.with_capacity(nv)
   for _ in 0..<nv {
     vec.push(mut const_int_of, None)
+    vec.push(mut sel_const_of, None)
     vec.push(mut use_count, 0)
   }
   let mut uses: Vec(Int) = vec.new()
@@ -698,32 +716,113 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
       }
     }
   }
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpSelect(sc, tv, fv) -> {
+          case inst.dst {
+            Some(dv) -> {
+              if dv.id >= 0 && dv.id < nv && tv.id >= 0 && tv.id < nv && fv.id >= 0 && fv.id < nv {
+                case (const_int_of[tv.id], const_int_of[fv.id]) {
+                  (Some(kt), Some(kf)) -> {
+                    sel_const_of[dv.id] = Some(SelConstInfo(sc, kt, kf))
+                  }
+                  _ -> {}
+                }
+              }
+            }
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
 
   let mut cands: Vec(Option(JtTarget)) = vec.with_capacity(n)
   let mut any_cand = False
   for bi in 0..<n {
-    let cand = if bi != 0
-      && vec.len(&f.blocks[bi].params) == 1
-      && vec.is_empty(&f.blocks[bi].insts) {
+    let mut cand: Option(JtTarget) = None
+    if bi != 0 && vec.len(&f.blocks[bi].params) == 1 {
       let pvid = f.blocks[bi].params[0].val.id
-      case &f.blocks[bi].term {
-        TermCondBr(cond, tb, ta, eb, ea) -> {
-          if cond.id == pvid
-            && use_count[pvid] == 1
-            && tb.id != bi
-            && eb.id != bi
-            && !vals_contain_id(ta, pvid)
-            && !vals_contain_id(ea, pvid) {
-            any_cand = True
-            Some(JtTarget(pvid, tb, clone(ta), eb, clone(ea)))
-          } else {
-            None
+      let ni = vec.len(&f.blocks[bi].insts)
+      if ni == 0 {
+        case &f.blocks[bi].term {
+          TermCondBr(cond, tb, ta, eb, ea) -> {
+            if cond.id == pvid
+              && use_count[pvid] == 1
+              && tb.id != bi
+              && eb.id != bi
+              && !vals_contain_id(ta, pvid)
+              && !vals_contain_id(ea, pvid) {
+              any_cand = True
+              cand = Some(JtTarget(pvid, tb, clone(ta), eb, clone(ea), None))
+            }
+          }
+          _ -> {}
+        }
+      } else if ni <= 2 && use_count[pvid] == 1 {
+        let mut prefix_const = True
+        for k in 0..<(ni - 1) {
+          case &f.blocks[bi].insts[k].op {
+            OpConstInt(_) -> {}
+            _ -> {
+              prefix_const = False
+              break
+            }
           }
         }
-        _ -> None
+        if prefix_const {
+          let last_inst = &f.blocks[bi].insts[ni - 1]
+          case &f.blocks[bi].term {
+            TermCondBr(cond, tb, ta, eb, ea) -> {
+              let mut no_esc = tb.id != bi
+                && eb.id != bi
+                && !vals_contain_id(ta, pvid)
+                && !vals_contain_id(ea, pvid)
+              if no_esc {
+                for k in 0..<ni {
+                  case f.blocks[bi].insts[k].dst {
+                    Some(dv) -> {
+                      if vals_contain_id(ta, dv.id) || vals_contain_id(ea, dv.id) {
+                        no_esc = False
+                        break
+                      }
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              if no_esc && last_inst.dst == Some(cond) && cond.id >= 0 && cond.id < nv && use_count[cond.id] == 1 {
+                case &last_inst.op {
+                  OpICmp(pred, l, r, op_ty) -> {
+                    let obw = ir_type_bit_width(op_ty)
+                    if l.id == pvid && r.id >= 0 && r.id < nv {
+                      case const_int_of[r.id] {
+                        Some(rk) -> {
+                          any_cand = True
+                          cand = Some(JtTarget(pvid, tb, clone(ta), eb, clone(ea), Some(JtCmp(pred, rk, obw))))
+                        }
+                        None -> {}
+                      }
+                    } else if r.id == pvid && l.id >= 0 && l.id < nv {
+                      case const_int_of[l.id] {
+                        Some(lk) -> {
+                          any_cand = True
+                          cand = Some(JtTarget(pvid, tb, clone(ta), eb, clone(ea), Some(JtCmp(flip_cmp_pred(pred), lk, obw))))
+                        }
+                        None -> {}
+                      }
+                    }
+                  }
+                  _ -> {}
+                }
+              }
+            }
+            _ -> {}
+          }
+        }
       }
-    } else {
-      None
     }
     vec.push(mut cands, cand)
   }
@@ -739,15 +838,44 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
           case &cands[t.id] {
             Some(jt) -> {
               let av = args[0]
-              case const_int_of[av.id] {
-                Some(cv) -> {
-                  if cv != 0u64 {
-                    Some(TermBr(jt.tb, clone(&jt.ta)))
-                  } else {
-                    Some(TermBr(jt.eb, clone(&jt.ea)))
+              if av.id >= 0 && av.id < nv {
+                case const_int_of[av.id] {
+                  Some(cv) -> {
+                    if jt_eval_const(jt, cv) {
+                      Some(TermBr(jt.tb, clone(&jt.ta)))
+                    } else {
+                      Some(TermBr(jt.eb, clone(&jt.ea)))
+                    }
+                  }
+                  None -> {
+                    case &sel_const_of[av.id] {
+                      Some(sc) -> {
+                        let rt = jt_eval_const(jt, sc.t_val)
+                        let rf = jt_eval_const(jt, sc.f_val)
+                        if rt == rf {
+                          if rt {
+                            Some(TermBr(jt.tb, clone(&jt.ta)))
+                          } else {
+                            Some(TermBr(jt.eb, clone(&jt.ea)))
+                          }
+                        } else if rt && !rf {
+                          Some(TermCondBr(sc.cond, jt.tb, clone(&jt.ta), jt.eb, clone(&jt.ea)))
+                        } else {
+                          Some(TermCondBr(sc.cond, jt.eb, clone(&jt.ea), jt.tb, clone(&jt.ta)))
+                        }
+                      }
+                      None -> {
+                        if option.is_none(&jt.cmp_info) {
+                          Some(TermCondBr(av, jt.tb, clone(&jt.ta), jt.eb, clone(&jt.ea)))
+                        } else {
+                          None
+                        }
+                      }
+                    }
                   }
                 }
-                None -> Some(TermCondBr(av, jt.tb, clone(&jt.ta), jt.eb, clone(&jt.ea)))
+              } else {
+                None
               }
             }
             None -> None
@@ -762,12 +890,12 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
         let mut neb = eb
         let mut nea = clone(ea)
         let mut mod_t = False
-        if tb.id != bi && vec.len(ta) == 1 {
+        if tb.id != bi && vec.len(ta) == 1 && ta[0].id >= 0 && ta[0].id < nv {
           case &cands[tb.id] {
             Some(jt) -> {
               case const_int_of[ta[0].id] {
                 Some(cv) -> {
-                  if cv != 0u64 {
+                  if jt_eval_const(jt, cv) {
                     ntb = jt.tb
                     nta = clone(&jt.ta)
                   } else {
@@ -776,18 +904,36 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
                   }
                   mod_t = True
                 }
-                None -> {}
+                None -> {
+                  case &sel_const_of[ta[0].id] {
+                    Some(sc) -> {
+                      let rt = jt_eval_const(jt, sc.t_val)
+                      let rf = jt_eval_const(jt, sc.f_val)
+                      if rt == rf {
+                        if rt {
+                          ntb = jt.tb
+                          nta = clone(&jt.ta)
+                        } else {
+                          ntb = jt.eb
+                          nta = clone(&jt.ea)
+                        }
+                        mod_t = True
+                      }
+                    }
+                    None -> {}
+                  }
+                }
               }
             }
             None -> {}
           }
         }
-        if eb.id != bi && vec.len(ea) == 1 {
+        if eb.id != bi && vec.len(ea) == 1 && ea[0].id >= 0 && ea[0].id < nv {
           case &cands[eb.id] {
             Some(jt) -> {
               case const_int_of[ea[0].id] {
                 Some(cv) -> {
-                  if cv != 0u64 {
+                  if jt_eval_const(jt, cv) {
                     neb = jt.tb
                     nea = clone(&jt.ta)
                   } else {
@@ -796,7 +942,25 @@ fn jump_thread_fn(f: mut IrFn) -> Bool {
                   }
                   mod_t = True
                 }
-                None -> {}
+                None -> {
+                  case &sel_const_of[ea[0].id] {
+                    Some(sc) -> {
+                      let rt = jt_eval_const(jt, sc.t_val)
+                      let rf = jt_eval_const(jt, sc.f_val)
+                      if rt == rf {
+                        if rt {
+                          neb = jt.tb
+                          nea = clone(&jt.ta)
+                        } else {
+                          neb = jt.eb
+                          nea = clone(&jt.ea)
+                        }
+                        mod_t = True
+                      }
+                    }
+                    None -> {}
+                  }
+                }
               }
             }
             None -> {}
@@ -836,6 +1000,8 @@ fn is_cheap_pure_gp_op(op: &IrOp) -> Bool {
     | OpBitOr(_, _)
     | OpBitXor(_, _)
     | OpBitNot(_)
+    | OpICmp(_, _, _, _)
+    | OpSelect(_, _, _)
     | OpSext(_, _)
     | OpZext(_, _)
     | OpTrunc(_, _) -> True
@@ -861,20 +1027,20 @@ fn if_conv_check_arm(
     return None
   }
   let ni = vec.len(&blk.insts)
-  if ni > 1 {
+  if ni > 2 {
     return None
   }
   if ni > 0 && pred_cnt[arm_id] != 1 {
     return None
   }
-  if ni == 1 {
-    let inst = &blk.insts[0]
+  for k in 0..<ni {
+    let inst = &blk.insts[k]
     if !is_select_gp_ty(&inst.ty) || !is_cheap_pure_gp_op(&inst.op) {
       return None
     }
     case inst.dst {
       Some(dv) -> {
-        if dv.id < 0 || dv.id >= nv || use_count[dv.id] != 1 {
+        if dv.id < 0 || dv.id >= nv {
           return None
         }
       }
@@ -886,19 +1052,96 @@ fn if_conv_check_arm(
       if t.id != m_id {
         return None
       }
-      if ni == 1 {
-        case blk.insts[0].dst {
-          Some(dv) -> {
-            if !vals_contain_id(args, dv.id) {
-              return None
+      if ni > 0 {
+        let mut tmp_uses: Vec(Int) = vec.new()
+        for k in 0..<ni {
+          case blk.insts[k].dst {
+            Some(dv) -> {
+              let mut internal_uses = 0
+              for j in (k + 1)..<ni {
+                vec.clear(mut tmp_uses)
+                opt_collect_op_uses(&blk.insts[j].op, mut tmp_uses)
+                for u in &tmp_uses {
+                  if u == dv.id {
+                    internal_uses += 1
+                  }
+                }
+              }
+              for a in args {
+                if a.id == dv.id {
+                  internal_uses += 1
+                }
+              }
+              if internal_uses == 0 || internal_uses != use_count[dv.id] {
+                return None
+              }
             }
+            None -> return None
           }
-          None -> return None
         }
       }
       Some(clone(args))
     }
     _ -> None
+  }
+}
+
+fn if_conv_append_arm_insts(
+  f: mut IrFn,
+  bi: Int,
+  cond: ValueId,
+  arm_insts: Vec(IrInst),
+) -> Nil {
+  if vec.is_empty(&arm_insts) {
+    return Nil
+  }
+  let mut hoist_cond = False
+  let bi_len = vec.len(&f.blocks[bi].insts)
+  if bi_len > 0 {
+    let last_i = &f.blocks[bi].insts[bi_len - 1]
+    if last_i.dst == Some(cond) {
+      let is_icmp = case &last_i.op {
+        OpICmp(_, _, _, _) -> True
+        _ -> False
+      }
+      if is_icmp {
+        let mut used_in_arm = False
+        let mut tmp_uses: Vec(Int) = vec.new()
+        for ai in &arm_insts {
+          vec.clear(mut tmp_uses)
+          opt_collect_op_uses(&ai.op, mut tmp_uses)
+          for u in &tmp_uses {
+            if u == cond.id {
+              used_in_arm = True
+              break
+            }
+          }
+          if used_in_arm {
+            break
+          }
+        }
+        hoist_cond = !used_in_arm
+      }
+    }
+  }
+  if hoist_cond {
+    case vec.pop(mut f.blocks[bi].insts) {
+      Some(cond_inst) -> {
+        for inst in arm_insts {
+          vec.push(mut f.blocks[bi].insts, inst)
+        }
+        vec.push(mut f.blocks[bi].insts, cond_inst)
+      }
+      None -> {
+        for inst in arm_insts {
+          vec.push(mut f.blocks[bi].insts, inst)
+        }
+      }
+    }
+  } else {
+    for inst in arm_insts {
+      vec.push(mut f.blocks[bi].insts, inst)
+    }
   }
 }
 
@@ -980,13 +1223,9 @@ pub fn if_convert_select_fn(f: mut IrFn) -> Bool {
                       let nbp = vec.len(&f.blocks[mid].params)
                       if vec.len(&t_margs) == nbp && vec.len(&e_margs) == nbp {
                         let t_insts = mem.replace(mut f.blocks[tid].insts, vec.new())
-                        for inst in t_insts {
-                          vec.push(mut f.blocks[bi].insts, inst)
-                        }
+                        if_conv_append_arm_insts(mut f, bi, cond, t_insts)
                         let e_insts = mem.replace(mut f.blocks[eid].insts, vec.new())
-                        for inst in e_insts {
-                          vec.push(mut f.blocks[bi].insts, inst)
-                        }
+                        if_conv_append_arm_insts(mut f, bi, cond, e_insts)
                         let mut sel_args: Vec(ValueId) = vec.with_capacity(nbp)
                         for k in 0..<nbp {
                           let tv = t_margs[k]
@@ -1018,9 +1257,7 @@ pub fn if_convert_select_fn(f: mut IrFn) -> Bool {
                 let nbp = vec.len(&f.blocks[eid].params)
                 if vec.len(&t_margs) == nbp && vec.len(&ea) == nbp {
                   let t_insts = mem.replace(mut f.blocks[tid].insts, vec.new())
-                  for inst in t_insts {
-                    vec.push(mut f.blocks[bi].insts, inst)
-                  }
+                  if_conv_append_arm_insts(mut f, bi, cond, t_insts)
                   let mut sel_args: Vec(ValueId) = vec.with_capacity(nbp)
                   for k in 0..<nbp {
                     let tv = t_margs[k]
@@ -1048,9 +1285,7 @@ pub fn if_convert_select_fn(f: mut IrFn) -> Bool {
                 let nbp = vec.len(&f.blocks[tid].params)
                 if vec.len(&e_margs) == nbp && vec.len(&ta) == nbp {
                   let e_insts = mem.replace(mut f.blocks[eid].insts, vec.new())
-                  for inst in e_insts {
-                    vec.push(mut f.blocks[bi].insts, inst)
-                  }
+                  if_conv_append_arm_insts(mut f, bi, cond, e_insts)
                   let mut sel_args: Vec(ValueId) = vec.with_capacity(nbp)
                   for k in 0..<nbp {
                     let tv = ta[k]
@@ -1080,13 +1315,28 @@ pub fn if_convert_select_fn(f: mut IrFn) -> Bool {
   any_changed
 }
 
-pub fn place_cold_blocks_fn(f: mut IrFn) -> Nil {
+fn int_vec_has(vs: &Vec(Int), x: Int) -> Bool {
+  for v in vs {
+    if v == x {
+      return True
+    }
+  }
+  False
+}
+
+fn is_ret_blk(f: &IrFn, bi: Int) -> Bool {
+  case &f.blocks[bi].term {
+    TermRet(_) | TermUnreachable -> True
+    _ -> False
+  }
+}
+
+pub fn layout_blocks_fn(f: mut IrFn) -> Nil {
   let n = vec.len(&f.blocks)
   if n < 3 {
     return Nil
   }
   let mut is_cold: Vec(Bool) = vec.with_capacity(n)
-  let mut any_cold = False
   for bi in 0..<n {
     let mut cold = False
     if bi != 0 {
@@ -1115,27 +1365,209 @@ pub fn place_cold_blocks_fn(f: mut IrFn) -> Nil {
         }
       }
     }
-    if cold {
-      any_cold = True
-    }
     vec.push(mut is_cold, cold)
-  }
-  if !any_cold {
-    return Nil
   }
 
   let cfg = build_cfg_info(f)
+  let mut loop_depth: Vec(Int) = vec.with_capacity(n)
+  let mut hdr_of: Vec(Int) = vec.with_capacity(n)
+  let mut hdr_size: Vec(Int) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut loop_depth, 0)
+    vec.push(mut hdr_of, -1)
+    vec.push(mut hdr_size, 1000000000)
+  }
+  for h in 0..<n {
+    if cfg.rpo_pos[h] < 0 {
+      continue
+    }
+    let mut back_srcs: Vec(Int) = vec.new()
+    for p in &cfg.preds[h] {
+      if cfg_dominates(&cfg, h, p) {
+        vec.push(mut back_srcs, p)
+      }
+    }
+    if vec.is_empty(&back_srcs) {
+      continue
+    }
+    let mut in_loop: Vec(Bool) = vec.with_capacity(n)
+    for _ in 0..<n {
+      vec.push(mut in_loop, False)
+    }
+    in_loop[h] = True
+    let mut q: Vec(Int) = vec.new()
+    for bs in &back_srcs {
+      if !in_loop[bs] {
+        in_loop[bs] = True
+        vec.push(mut q, bs)
+      }
+    }
+    let mut qi = 0
+    while qi < vec.len(&q) {
+      let cur_b = q[qi]
+      qi += 1
+      for p in &cfg.preds[cur_b] {
+        if !in_loop[p] {
+          in_loop[p] = True
+          vec.push(mut q, p)
+        }
+      }
+    }
+    let mut irreducible = False
+    let mut lsz = 0
+    for bi in 0..<n {
+      if in_loop[bi] {
+        if !cfg_dominates(&cfg, h, bi) {
+          irreducible = True
+          break
+        }
+        lsz += 1
+      }
+    }
+    if irreducible {
+      continue
+    }
+    for bi in 0..<n {
+      if in_loop[bi] {
+        loop_depth[bi] = loop_depth[bi] + 1
+        if lsz < hdr_size[bi] {
+          hdr_size[bi] = lsz
+          hdr_of[bi] = h
+        }
+      }
+    }
+  }
+
   let mut order: Vec(Int) = vec.with_capacity(n)
   let mut placed: Vec(Bool) = vec.with_capacity(n)
   for _ in 0..<n {
     vec.push(mut placed, False)
   }
-  for b in &cfg.rpo {
-    if !is_cold[b] && !placed[b] {
-      placed[b] = True
-      vec.push(mut order, b)
+  placed[0] = True
+  vec.push(mut order, 0)
+  let mut cur = 0
+
+  while True {
+    while True {
+      let mut cand_succs: Vec(Int) = vec.new()
+      case &f.blocks[cur].term {
+        TermBr(t, _) -> {
+          if t.id >= 0 && t.id < n && !placed[t.id] && !is_cold[t.id] {
+            vec.push(mut cand_succs, t.id)
+          }
+        }
+        TermCondBr(_, tb, _, eb, _) -> {
+          if tb.id >= 0 && tb.id < n && !placed[tb.id] && !is_cold[tb.id] {
+            vec.push(mut cand_succs, tb.id)
+          }
+          if eb.id >= 0 && eb.id < n && eb.id != tb.id && !placed[eb.id] && !is_cold[eb.id] {
+            vec.push(mut cand_succs, eb.id)
+          }
+        }
+        TermSwitch(_, _, cases, def_bb) -> {
+          for c in cases {
+            let sid = c.target.id
+            if sid >= 0 && sid < n && !placed[sid] && !is_cold[sid] && !int_vec_has(&cand_succs, sid) {
+              vec.push(mut cand_succs, sid)
+            }
+          }
+          let did = def_bb.id
+          if did >= 0 && did < n && !placed[did] && !is_cold[did] && !int_vec_has(&cand_succs, did) {
+            vec.push(mut cand_succs, did)
+          }
+        }
+        TermRet(_) | TermUnreachable -> {}
+      }
+
+      if vec.is_empty(&cand_succs) {
+        break
+      }
+
+      let cur_d = loop_depth[cur]
+      let mut has_same_or_deeper = False
+      if cur_d > 0 {
+        for s in &cand_succs {
+          if loop_depth[s] >= cur_d {
+            has_same_or_deeper = True
+            break
+          }
+        }
+        if !has_same_or_deeper {
+          let cur_h = hdr_of[cur]
+          let mut more_in_loop = False
+          for x in 0..<n {
+            if !placed[x] && !is_cold[x] && cfg.rpo_pos[x] >= 0 {
+              if hdr_of[x] == cur_h || (loop_depth[x] >= cur_d && hdr_of[x] >= 0 && placed[hdr_of[x]]) {
+                more_in_loop = True
+                break
+              }
+            }
+          }
+          if more_in_loop {
+            break
+          }
+        }
+      }
+
+      let mut best = -1
+      let mut best_d = -1
+      let mut best_non_ret = False
+      let mut best_rpo = 1000000000
+      for s in &cand_succs {
+        if has_same_or_deeper && loop_depth[s] < cur_d {
+          continue
+        }
+        let sd = loop_depth[s]
+        let s_non_ret = !is_ret_blk(f, s)
+        let srpo = if cfg.rpo_pos[s] >= 0 { cfg.rpo_pos[s] } else { 1000000000 }
+        let better = if best < 0 {
+          True
+        } else if sd != best_d {
+          sd > best_d
+        } else if s_non_ret != best_non_ret {
+          s_non_ret
+        } else {
+          srpo < best_rpo
+        }
+        if better {
+          best = s
+          best_d = sd
+          best_non_ret = s_non_ret
+          best_rpo = srpo
+        }
+      }
+      if best < 0 {
+        break
+      }
+      placed[best] = True
+      vec.push(mut order, best)
+      cur = best
     }
+
+    let mut seed = -1
+    let mut seed_d = 0
+    for b in &cfg.rpo {
+      if !placed[b] && !is_cold[b] && loop_depth[b] > seed_d && hdr_of[b] >= 0 && placed[hdr_of[b]] {
+        seed = b
+        seed_d = loop_depth[b]
+      }
+    }
+    if seed < 0 {
+      for b in &cfg.rpo {
+        if !placed[b] && !is_cold[b] {
+          seed = b
+          break
+        }
+      }
+    }
+    if seed < 0 {
+      break
+    }
+    placed[seed] = True
+    vec.push(mut order, seed)
+    cur = seed
   }
+
   for b in 0..<n {
     if !is_cold[b] && !placed[b] {
       placed[b] = True
@@ -1191,6 +1623,10 @@ pub fn place_cold_blocks_fn(f: mut IrFn) -> Nil {
       None -> {}
     }
   }
+}
+
+pub fn place_cold_blocks_fn(f: mut IrFn) -> Nil {
+  layout_blocks_fn(mut f)
 }
 
 pub fn cfg_cleanup_fn(f: mut IrFn) -> Bool {

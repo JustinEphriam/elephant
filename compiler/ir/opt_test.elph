@@ -614,3 +614,225 @@ test "ir opt devirt specialize_fn_ptr pb_indexed param no_alias and shared empty
   assert(if_convert_select_fn(mut m3.functions[0]))
   assert(result.is_ok(&verify_module(&m3)))
 }
+
+test "wave 4 jump thread select cmp sccp nested if_conv cross-block gvn rotate and layout" {
+  let mut m_jt = ir_module_new("jt_sel_cmp")
+  let mut f_jt = ir_fn_new("jt_sel_cmp", True, IrI64)
+  let c0 = ir_add_scalar_param(mut f_jt, "c0", IrI8)
+  let c1 = ir_add_scalar_param(mut f_jt, "c1", IrI8)
+  let b0 = ir_add_block(mut f_jt, "entry")
+  let b_lt = ir_add_block(mut f_jt, "lt")
+  let b_ge = ir_add_block(mut f_jt, "ge")
+  let b_chk = ir_add_block(mut f_jt, "chk")
+  let b_yes = ir_add_block(mut f_jt, "yes")
+  let b_no = ir_add_block(mut f_jt, "no")
+  let p_res = ir_add_block_param(mut f_jt, b_chk, IrI64)
+  let km1 = ir_emit(mut f_jt, b0, IrI64, OpConstInt(0xFFFFFFFFFFFFFFFFu64))
+  let k0 = ir_emit(mut f_jt, b0, IrI64, OpConstInt(0u64))
+  let k1 = ir_emit(mut f_jt, b0, IrI64, OpConstInt(1u64))
+  ir_set_term(mut f_jt, b0, TermCondBr(c0, b_lt, vec.new(), b_ge, vec.new()))
+  let mut a_lt: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut a_lt, km1)
+  ir_set_term(mut f_jt, b_lt, TermBr(b_chk, a_lt))
+  let sv = ir_emit(mut f_jt, b_ge, IrI64, OpSelect(c1, k1, k0))
+  let mut a_ge: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut a_ge, sv)
+  ir_set_term(mut f_jt, b_ge, TermBr(b_chk, a_ge))
+  let cz = ir_emit(mut f_jt, b_chk, IrI64, OpConstInt(0u64))
+  let is_neg = ir_emit(mut f_jt, b_chk, IrI8, OpICmp(CmpSlt, p_res, cz, IrI64))
+  ir_set_term(mut f_jt, b_chk, TermCondBr(is_neg, b_yes, vec.new(), b_no, vec.new()))
+  let r1 = ir_emit(mut f_jt, b_yes, IrI64, OpConstInt(11u64))
+  ir_set_term(mut f_jt, b_yes, TermRet(Some(r1)))
+  let r2 = ir_emit(mut f_jt, b_no, IrI64, OpConstInt(22u64))
+  ir_set_term(mut f_jt, b_no, TermRet(Some(r2)))
+  vec.push(mut m_jt.functions, f_jt)
+  assert(jump_thread_fn(mut m_jt.functions[0]))
+  let _ = cfg_cleanup_fn(mut m_jt.functions[0])
+  assert(result.is_ok(&verify_module(&m_jt)))
+  let mut found_chk_icmp = False
+  for b in &m_jt.functions[0].blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpICmp(CmpSlt, _, _, _) -> found_chk_icmp = True
+        _ -> {}
+      }
+    }
+  }
+  assert(!found_chk_icmp, "jt kept CmpSlt")
+
+  let mut m_sc = ir_module_new("sccp_sel_cmp")
+  let mut f_sc = ir_fn_new("sccp_sel_cmp", True, IrI64)
+  let sa = ir_add_scalar_param(mut f_sc, "a", IrI64)
+  let sb = ir_add_scalar_param(mut f_sc, "b", IrI64)
+  let s_ent = ir_add_block(mut f_sc, "entry")
+  let skm1 = ir_emit(mut f_sc, s_ent, IrI64, OpConstInt(0xFFFFFFFFFFFFFFFFu64))
+  let sk0 = ir_emit(mut f_sc, s_ent, IrI64, OpConstInt(0u64))
+  let sk1 = ir_emit(mut f_sc, s_ent, IrI64, OpConstInt(1u64))
+  let sk2 = ir_emit(mut f_sc, s_ent, IrI64, OpConstInt(2u64))
+  let sc_lt = ir_emit(mut f_sc, s_ent, IrI8, OpICmp(CmpSlt, sa, sb, IrI64))
+  let sel1 = ir_emit(mut f_sc, s_ent, IrI64, OpSelect(sc_lt, skm1, sk1))
+  let r_same = ir_emit(mut f_sc, s_ent, IrI8, OpICmp(CmpSlt, sel1, sk0, IrI64))
+  let r_inv = ir_emit(mut f_sc, s_ent, IrI8, OpICmp(CmpSge, sel1, sk0, IrI64))
+  let sel2 = ir_emit(mut f_sc, s_ent, IrI64, OpSelect(sc_lt, sk1, sk2))
+  let r_const = ir_emit(mut f_sc, s_ent, IrI8, OpICmp(CmpSlt, sel2, sk0, IrI64))
+  let e1 = ir_emit(mut f_sc, s_ent, IrI64, OpZext(r_same, IrI8))
+  let e2 = ir_emit(mut f_sc, s_ent, IrI64, OpZext(r_inv, IrI8))
+  let e3 = ir_emit(mut f_sc, s_ent, IrI64, OpZext(r_const, IrI8))
+  let s12 = ir_emit(mut f_sc, s_ent, IrI64, OpAdd(e1, e2, False, False))
+  let s123 = ir_emit(mut f_sc, s_ent, IrI64, OpAdd(s12, e3, False, False))
+  ir_set_term(mut f_sc, s_ent, TermRet(Some(s123)))
+  vec.push(mut m_sc.functions, f_sc)
+  assert(sccp_simplify_fn(mut m_sc.functions[0]), "sccp did not simplify")
+  let _ = dce_fn(mut m_sc.functions[0])
+  assert(result.is_ok(&verify_module(&m_sc)), "sccp verify failed")
+  let mut sel_left = 0
+  let mut sge_found = False
+  for inst in &m_sc.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpSelect(_, _, _) -> sel_left += 1
+      OpICmp(CmpSge, _, _, _) -> sge_found = True
+      _ -> {}
+    }
+  }
+  assert_eq(sel_left, 0)
+  assert(sge_found, "sccp missing sge")
+
+  let mut m_ic = ir_module_new("nested_if_conv")
+  let mut f_ic = ir_fn_new("nested_if_conv", True, IrI64)
+  let ia = ir_add_scalar_param(mut f_ic, "a", IrI64)
+  let ib = ir_add_scalar_param(mut f_ic, "b", IrI64)
+  let ic0 = ir_add_block(mut f_ic, "entry")
+  let ic_t = ir_add_block(mut f_ic, "t")
+  let ic_e = ir_add_block(mut f_ic, "e")
+  let ic_m = ir_add_block(mut f_ic, "m")
+  let imv = ir_add_block_param(mut f_ic, ic_m, IrI64)
+  let ikm1 = ir_emit(mut f_ic, ic0, IrI64, OpConstInt(0xFFFFFFFFFFFFFFFFu64))
+  let ik0 = ir_emit(mut f_ic, ic0, IrI64, OpConstInt(0u64))
+  let ik1 = ir_emit(mut f_ic, ic0, IrI64, OpConstInt(1u64))
+  let ilt = ir_emit(mut f_ic, ic0, IrI8, OpICmp(CmpSlt, ia, ib, IrI64))
+  ir_set_term(mut f_ic, ic0, TermCondBr(ilt, ic_t, vec.new(), ic_e, vec.new()))
+  let mut it_a: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut it_a, ikm1)
+  ir_set_term(mut f_ic, ic_t, TermBr(ic_m, it_a))
+  let igt = ir_emit(mut f_ic, ic_e, IrI8, OpICmp(CmpSgt, ia, ib, IrI64))
+  let isel = ir_emit(mut f_ic, ic_e, IrI64, OpSelect(igt, ik1, ik0))
+  let mut ie_a: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut ie_a, isel)
+  ir_set_term(mut f_ic, ic_e, TermBr(ic_m, ie_a))
+  ir_set_term(mut f_ic, ic_m, TermRet(Some(imv)))
+  vec.push(mut m_ic.functions, f_ic)
+  assert(if_convert_select_fn(mut m_ic.functions[0]), "nested if_conv failed")
+  assert(result.is_ok(&verify_module(&m_ic)), "nested if_conv verify failed")
+  let ic_insts = &m_ic.functions[0].blocks[0].insts
+  let ic_len = vec.len(ic_insts)
+  let mut adj_ok = False
+  for ii in 1..<ic_len {
+    case &ic_insts[ii].op {
+      OpSelect(sc, _, _) -> {
+        if sc.id == ilt.id {
+          case &ic_insts[ii - 1].op {
+            OpICmp(CmpSlt, _, _, _) -> adj_ok = True
+            _ -> {}
+          }
+        }
+      }
+      _ -> {}
+    }
+  }
+  assert(adj_ok, "nested if_conv broke icmp adjacency")
+
+  let mut m_gvn = ir_module_new("xblk_gvn")
+  let mut f_gvn = ir_fn_new("xblk_gvn", True, IrI64)
+  let gp = ir_add_scalar_param(mut f_gvn, "p", IrPtr)
+  let gc = ir_add_scalar_param(mut f_gvn, "c", IrI8)
+  let gsl = ir_add_slot(mut f_gvn, "local", 8, 8)
+  let gb0 = ir_add_block(mut f_gvn, "entry")
+  let gb1 = ir_add_block(mut f_gvn, "b1")
+  let gb2 = ir_add_block(mut f_gvn, "b2")
+  let gv1 = ir_emit(mut f_gvn, gb0, IrI64, OpLoad(gp, IrI64))
+  let gsp = ir_emit(mut f_gvn, gb0, IrPtr, OpSlotAddr(gsl))
+  ir_emit_void(mut f_gvn, gb0, OpStore(gsp, gv1, IrI64))
+  ir_set_term(mut f_gvn, gb0, TermCondBr(gc, gb1, vec.new(), gb2, vec.new()))
+  let gv2 = ir_emit(mut f_gvn, gb1, IrI64, OpLoad(gp, IrI64))
+  let gs1 = ir_emit(mut f_gvn, gb1, IrI64, OpAdd(gv1, gv2, False, False))
+  ir_set_term(mut f_gvn, gb1, TermBr(gb2, vec.new()))
+  let gv3 = ir_emit(mut f_gvn, gb2, IrI64, OpLoad(gp, IrI64))
+  let gs2 = ir_emit(mut f_gvn, gb2, IrI64, OpAdd(gv1, gv3, False, False))
+  let _ = gs1
+  ir_set_term(mut f_gvn, gb2, TermRet(Some(gs2)))
+  vec.push(mut m_gvn.functions, f_gvn)
+  assert(gvn_cse_fn(mut m_gvn.functions[0]), "xblk gvn failed")
+  assert(result.is_ok(&verify_module(&m_gvn)), "xblk gvn verify failed")
+  let mut load_cnt = 0
+  for b in &m_gvn.functions[0].blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpLoad(_, _) -> load_cnt += 1
+        _ -> {}
+      }
+    }
+  }
+  assert_eq(load_cnt, 1)
+
+  let mut m_rot = ir_module_new("rot_loop")
+  let mut f_rot = ir_fn_new("rot_loop", True, IrI64)
+  let rn = ir_add_scalar_param(mut f_rot, "n", IrI64)
+  let rb0 = ir_add_block(mut f_rot, "entry")
+  let rbh = ir_add_block(mut f_rot, "hdr")
+  let rbb = ir_add_block(mut f_rot, "body")
+  let rbe = ir_add_block(mut f_rot, "exit")
+  let rz = ir_emit(mut f_rot, rb0, IrI64, OpConstInt(0u64))
+  let ro = ir_emit(mut f_rot, rb0, IrI64, OpConstInt(1u64))
+  let mut r_ia: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut r_ia, rz)
+  vec.push(mut r_ia, rz)
+  ir_set_term(mut f_rot, rb0, TermBr(rbh, r_ia))
+  let ri = ir_add_block_param(mut f_rot, rbh, IrI64)
+  let rsum = ir_add_block_param(mut f_rot, rbh, IrI64)
+  let rcond = ir_emit(mut f_rot, rbh, IrI8, OpICmp(CmpSlt, ri, rn, IrI64))
+  let mut r_ea: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut r_ea, rsum)
+  ir_set_term(mut f_rot, rbh, TermCondBr(rcond, rbb, vec.new(), rbe, r_ea))
+  let rns = ir_emit(mut f_rot, rbb, IrI64, OpAdd(rsum, ri, False, False))
+  let rni = ir_emit(mut f_rot, rbb, IrI64, OpAdd(ri, ro, False, False))
+  let mut r_la: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut r_la, rni)
+  vec.push(mut r_la, rns)
+  ir_set_term(mut f_rot, rbb, TermBr(rbh, r_la))
+  let r_out = ir_add_block_param(mut f_rot, rbe, IrI64)
+  ir_set_term(mut f_rot, rbe, TermRet(Some(r_out)))
+  vec.push(mut m_rot.functions, f_rot)
+  assert(rotate_loops_fn(mut m_rot.functions[0]), "rotate_loops failed")
+  assert(result.is_ok(&verify_module(&m_rot)), "rotate_loops verify failed")
+  let body_is_cond = case &m_rot.functions[0].blocks[2].term {
+    TermCondBr(_, _, _, _, _) -> True
+    _ -> False
+  }
+  assert(body_is_cond, "rotated body not condbr")
+
+  let mut m_lay = ir_module_new("lay_loop")
+  let mut f_lay = ir_fn_new("lay_loop", True, IrI64)
+  let ln = ir_add_scalar_param(mut f_lay, "n", IrI64)
+  let lb0 = ir_add_block(mut f_lay, "entry")
+  let lbh = ir_add_block(mut f_lay, "hdr")
+  let lbe = ir_add_block(mut f_lay, "exit")
+  let lbb = ir_add_block(mut f_lay, "body")
+  let lz = ir_emit(mut f_lay, lb0, IrI64, OpConstInt(0u64))
+  let lo = ir_emit(mut f_lay, lb0, IrI64, OpConstInt(1u64))
+  let mut l_ia: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut l_ia, lz)
+  ir_set_term(mut f_lay, lb0, TermBr(lbh, l_ia))
+  let li = ir_add_block_param(mut f_lay, lbh, IrI64)
+  let lcond = ir_emit(mut f_lay, lbh, IrI8, OpICmp(CmpSlt, li, ln, IrI64))
+  ir_set_term(mut f_lay, lbh, TermCondBr(lcond, lbe, vec.new(), lbb, vec.new()))
+  ir_set_term(mut f_lay, lbe, TermRet(Some(li)))
+  let lni = ir_emit(mut f_lay, lbb, IrI64, OpAdd(li, lo, False, False))
+  let mut l_la: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut l_la, lni)
+  ir_set_term(mut f_lay, lbb, TermBr(lbh, l_la))
+  vec.push(mut m_lay.functions, f_lay)
+  layout_blocks_fn(mut m_lay.functions[0])
+  assert(result.is_ok(&verify_module(&m_lay)), "layout verify failed")
+  assert_eq(&m_lay.functions[0].blocks[2].name, &"body")
+  assert_eq(&m_lay.functions[0].blocks[3].name, &"exit")
+}

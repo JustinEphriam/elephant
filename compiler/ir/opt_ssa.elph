@@ -1444,6 +1444,10 @@ type ShiftCandidate {
   ShiftCandidate(base: ValueId, shift: Int)
 }
 
+type SelDef {
+  SelDef(cond: ValueId, tv: ValueId, fv: ValueId)
+}
+
 pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
   let nb = vec.len(&f.blocks)
   if nb == 0 {
@@ -1564,10 +1568,12 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
   let mut changed = False
   let mut repl = opt_make_ident_repl(nv)
   let mut cmp_defs: Vec(Option(IrOp)) = vec.with_capacity(nv)
+  let mut sel_defs: Vec(Option(SelDef)) = vec.with_capacity(nv)
   let mut ptr_imm_base: Vec(Int) = vec.with_capacity(nv)
   let mut ptr_imm_off: Vec(Int) = vec.with_capacity(nv)
   for _ in 0..<nv {
     vec.push(mut cmp_defs, None)
+    vec.push(mut sel_defs, None)
     vec.push(mut ptr_imm_base, -1)
     vec.push(mut ptr_imm_off, 0)
   }
@@ -1581,6 +1587,9 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
           case &inst.op {
             OpICmp(_, _, _, _) | OpFCmp(_, _, _, _) -> {
               cmp_defs[dv.id] = Some(clone(&inst.op))
+            }
+            OpSelect(sc, tv, fv) -> {
+              sel_defs[dv.id] = Some(SelDef(sc, tv, fv))
             }
             _ -> {}
           }
@@ -2034,6 +2043,53 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
           } else if lat_is_const_int_or_null(&lats, l.id) && !lat_is_const_int_or_null(&lats, r.id) {
             repl_op = Some(OpICmp(flip_cmp_pred(pred), r, l, clone(op_ty)))
             changed = True
+          } else if l.id >= 0 && l.id < nv && r.id >= 0 && r.id < nv {
+            case &sel_defs[l.id] {
+              Some(sd) -> {
+                case &lats[r.id] {
+                  LatInt(rv) -> {
+                    if sd.tv.id >= 0 && sd.tv.id < nv && sd.fv.id >= 0 && sd.fv.id < nv {
+                      case &lats[sd.tv.id] {
+                        LatInt(kt) -> {
+                          case &lats[sd.fv.id] {
+                            LatInt(kf) -> {
+                              let obw = ir_type_bit_width(op_ty)
+                              let rt = eval_sccp_icmp(pred, kt, rv, obw)
+                              let rf = eval_sccp_icmp(pred, kf, rv, obw)
+                              if rt == rf {
+                                repl_op = Some(OpConstInt(if rt { 1u64 } else { 0u64 }))
+                                changed = True
+                              } else if rt && !rf {
+                                repl[dv.id] = opt_resolve_val(&repl, sd.cond.id)
+                                drop_inst = True
+                                changed = True
+                              } else {
+                                case try_invert_cmp_op(&cmp_defs, sd.cond.id, &repl) {
+                                  Some(inv) -> {
+                                    repl_op = Some(inv)
+                                    changed = True
+                                  }
+                                  None -> {
+                                    let one_v = ir_fresh_val(mut f)
+                                    pre_const = Some(IrInst(Some(one_v), IrI8, OpConstInt(1u64)))
+                                    repl_op = Some(OpBitXor(ValueId(opt_resolve_val(&repl, sd.cond.id)), one_v))
+                                    changed = True
+                                  }
+                                }
+                              }
+                            }
+                            _ -> {}
+                          }
+                        }
+                        _ -> {}
+                      }
+                    }
+                  }
+                  _ -> {}
+                }
+              }
+              None -> {}
+            }
           }
         }
         OpSelect(cond, tv, fv) -> {

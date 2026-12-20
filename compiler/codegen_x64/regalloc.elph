@@ -248,37 +248,59 @@ fn alloc_from_pool(
   iv: &LiveInterval,
   hint_reg: &Vec(Int),
   partners: &Vec(Vec(Int)),
+  avoid_val: &Vec(Int),
   locs: &Vec(ValLoc),
   reg_busy: &Vec(Bool),
   is_gp: Bool,
   lo_r: Int,
   hi_r: Int,
 ) -> Option(Int) {
+  let av = avoid_val[iv.vid]
+  let avoid_r = if av >= 0 && av < vec.len(locs) {
+    case locs[av] {
+      LocGp(r) -> if is_gp { r } else { -1 }
+      LocXmm(r) -> if !is_gp { r } else { -1 }
+      _ -> -1
+    }
+  } else {
+    -1
+  }
   let h = hint_reg[iv.vid]
-  if h >= lo_r && h <= hi_r && !reg_busy[h] && reg_allowed(is_gp, h, iv.crosses_rdx_clobber) {
+  if h >= lo_r && h <= hi_r && h != avoid_r && !reg_busy[h] && reg_allowed(is_gp, h, iv.crosses_rdx_clobber) {
     return Some(h)
   }
   for pv in &partners[iv.vid] {
     case locs[pv] {
       LocGp(r) -> {
-        if is_gp && r >= lo_r && r <= hi_r && !reg_busy[r] && reg_allowed(True, r, iv.crosses_rdx_clobber) {
+        if is_gp && r >= lo_r && r <= hi_r && r != avoid_r && !reg_busy[r] && reg_allowed(True, r, iv.crosses_rdx_clobber) {
           return Some(r)
         }
       }
       LocXmm(r) -> {
-        if !is_gp && r >= lo_r && r <= hi_r && !reg_busy[r] {
+        if !is_gp && r >= lo_r && r <= hi_r && r != avoid_r && !reg_busy[r] {
           return Some(r)
         }
       }
       _ -> {}
     }
   }
+  let mut fallback_r = -1
   for r in lo_r..=hi_r {
     if !reg_busy[r] && reg_allowed(is_gp, r, iv.crosses_rdx_clobber) {
-      return Some(r)
+      if r == avoid_r {
+        if fallback_r < 0 {
+          fallback_r = r
+        }
+      } else {
+        return Some(r)
+      }
     }
   }
-  None
+  if fallback_r >= 0 {
+    Some(fallback_r)
+  } else {
+    None
+  }
 }
 
 fn assign_spill_slot(spill_end: mut Vec(Int), slot_base: Int, start: Int, end: Int) -> Int {
@@ -299,6 +321,7 @@ fn run_linear_scan(
   n_regs: Int,
   hint_reg: &Vec(Int),
   partners: &Vec(Vec(Int)),
+  avoid_val: &Vec(Int),
   locs: mut Vec(ValLoc),
   n_spills: mut Int,
 ) -> Nil {
@@ -345,7 +368,7 @@ fn run_linear_scan(
     }
     let hi_r = n_regs - 1
 
-    case alloc_from_pool(&iv, hint_reg, partners, &locs, &reg_busy, is_gp, lo_r, hi_r) {
+    case alloc_from_pool(&iv, hint_reg, partners, avoid_val, &locs, &reg_busy, is_gp, lo_r, hi_r) {
       Some(r) -> {
         reg_busy[r] = True
         locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
@@ -1402,8 +1425,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
         ir.OpDiv(_, _, _, _) | ir.OpRem(_, _, _, _) -> {
           vec.push(mut rdx_clobber_positions, ipos)
         }
-        ir.OpMul(_, _, signed, _) -> {
-          if !signed || regalloc_type_bytes(&inst.ty) < 2 {
+        ir.OpMul(_, _, signed, checked) -> {
+          if (!signed && checked) || regalloc_type_bytes(&inst.ty) < 2 {
             vec.push(mut rdx_clobber_positions, ipos)
           }
         }
@@ -1695,6 +1718,10 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
   }
 
+  let mut avoid_val: Vec(Int) = vec.with_capacity(nv)
+  for _ in 0..<nv {
+    vec.push(mut avoid_val, -1)
+  }
   for bi in 0..<nb {
     let blk = &f.blocks[bi]
     let ni = vec.len(&blk.insts)
@@ -1705,6 +1732,18 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
         Some(dv) -> {
           if !defined[dv.id] || imm_only[dv.id] || folded_val[dv.id] {
             continue
+          }
+          case &inst.op {
+            ir.OpSub(l, r, _, _)
+            | ir.OpFSub(l, r)
+            | ir.OpFDiv(l, r)
+            | ir.OpShl(l, r, _)
+            | ir.OpShr(l, r, _, _) -> {
+              if r.id >= 0 && r.id < nv && r.id != l.id {
+                avoid_val[dv.id] = r.id
+              }
+            }
+            _ -> {}
           }
           let lhs_opt = case &inst.op {
             ir.OpAdd(l, _, _, _)
@@ -1719,6 +1758,15 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             | ir.OpFSub(l, _)
             | ir.OpFMul(l, _)
             | ir.OpFDiv(l, _) -> Some(l.id)
+            ir.OpSelect(_, tv, fv) -> {
+              if fv.id >= 0 && fv.id < nv && fv.id != dv.id && iv_end[fv.id] <= ipos {
+                Some(fv.id)
+              } else if tv.id >= 0 && tv.id < nv && tv.id != dv.id && iv_end[tv.id] <= ipos {
+                Some(tv.id)
+              } else {
+                None
+              }
+            }
             _ -> None
           }
           case lhs_opt {
@@ -1760,8 +1808,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   sort_intervals(mut xmm_ivs)
 
   let mut n_spills = 0
-  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, mut locs, mut n_spills)
-  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, mut locs, mut n_spills)
+  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills)
+  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills)
 
   let mut used_cs: Vec(Bool) = vec.with_capacity(5)
   for _ in 0..<5 {

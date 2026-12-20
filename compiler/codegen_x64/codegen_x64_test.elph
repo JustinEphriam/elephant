@@ -1802,3 +1802,89 @@ test "signed i64 constant div and rem strength reduction matches idiv" {
     check_div_rem_const_vs_dyn(v, z)
   }
 }
+
+fn sel_in_place_fv(a: Int, b: Int, pred: Int) -> Int {
+  let mut res = b
+  if pred == 0 && a < b {
+    res = a
+  } else if pred == 1 && a > b {
+    res = a
+  } else if pred == 2 && a == b {
+    res = a
+  } else if pred == 3 && a != b {
+    res = a
+  } else if pred == 4 && a <= b {
+    res = a
+  } else if pred == 5 && a >= b {
+    res = a
+  }
+  res
+}
+
+test "unsigned unchecked mul uses imul, select in-place, and multi-byte nop align" {
+  let mut m = ir.ir_module_new("u_imul")
+  let mut f = ir.ir_fn_new("u_imul", True, ir.IrI64)
+  let x = ir.ir_add_scalar_param(mut f, "x", ir.IrI64)
+  let bb = ir.ir_add_block(mut f, "entry")
+  let c = ir.ir_emit(mut f, bb, ir.IrI64, ir.OpConstInt(0xbf58476d1ce4e5b9u64))
+  let r = ir.ir_emit(mut f, bb, ir.IrI64, ir.OpMul(x, c, False, False))
+  ir.ir_set_term(mut f, bb, ir.TermRet(Some(r)))
+  vec.push(mut m.functions, f)
+  let asm = emit_module(&m)
+  assert(str.contains(&asm, "imul "), "expected imul for unsigned unchecked mul")
+  assert(!str.contains(&asm, "\n    mul "), "unexpected unsigned mul instruction")
+
+  let mut sm_x = 0x123456789abcdef0u64
+  sm_x = bit.wrapping_mul(bit.xor(sm_x, bit.shr(sm_x, 30)), 0xbf58476d1ce4e5b9u64)
+  sm_x = bit.wrapping_mul(bit.xor(sm_x, bit.shr(sm_x, 27)), 0x94d049bb133111ebu64)
+  sm_x = bit.xor(sm_x, bit.shr(sm_x, 31))
+  assert_eq(sm_x, 0x9629f58e8ec5b906u64)
+
+  assert_eq(sel_in_place_fv(3, 5, 0), 3)
+  assert_eq(sel_in_place_fv(7, 5, 0), 5)
+  assert_eq(sel_in_place_fv(7, 5, 1), 7)
+  assert_eq(sel_in_place_fv(3, 5, 1), 5)
+  assert_eq(sel_in_place_fv(5, 5, 2), 5)
+  assert_eq(sel_in_place_fv(3, 5, 2), 5)
+  assert_eq(sel_in_place_fv(3, 5, 3), 3)
+  assert_eq(sel_in_place_fv(5, 5, 3), 5)
+  assert_eq(sel_in_place_fv(5, 5, 4), 5)
+  assert_eq(sel_in_place_fv(7, 5, 4), 5)
+  assert_eq(sel_in_place_fv(5, 5, 5), 5)
+  assert_eq(sel_in_place_fv(3, 5, 5), 5)
+
+  let mut all_nops: Vec(U8) = vec.new()
+  for pad in 1..=15 {
+    let mut tmp_b: Vec(U8) = vec.new()
+    for _ in 0..<(16 - pad) {
+      vec.push(mut tmp_b, 0x90u8)
+    }
+    buf_align_nop(mut tmp_b, 16)
+    assert_eq(vec.len(&tmp_b), 16)
+    for idx in (16 - pad)..<16 {
+      vec.push(mut all_nops, tmp_b[idx])
+    }
+  }
+  let nop_path = "/tmp/elph_w4_nops.bin"
+  case fs.write_bytes(nop_path, vec.as_slice(&all_nops)) {
+    Ok(_) -> {}
+    Err(e) -> assert(False, "write nops failed: {e}")
+  }
+  let mut od_args: Vec(String) = vec.new()
+  vec.push(mut od_args, "-D")
+  vec.push(mut od_args, "-b")
+  vec.push(mut od_args, "binary")
+  vec.push(mut od_args, "-m")
+  vec.push(mut od_args, "i386:x86-64")
+  vec.push(mut od_args, str.to_string(nop_path))
+  let od_out = case os.exec_capture("objdump", vec.as_slice(&od_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "objdump failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  let _ = fs.remove(nop_path)
+  assert_eq(od_out.status, 0)
+  assert(!str.contains(&od_out.stdout, "(bad)"), "objdump found bad nop instruction")
+}

@@ -415,11 +415,36 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
             mark_slot_escaped(&bases, mut slot_escaped, v.id)
           }
         }
-        OpCallIndirect(_, args, _, _, _) -> {
+        OpCall(cname, args, _, _, rslot) -> {
+          if !str.starts_with(cname, "el_ir_") && !str.starts_with(cname, "el_fn_") {
+            for a in args {
+              if a.id >= 0 && a.id < nv {
+                mark_slot_escaped(&bases, mut slot_escaped, a.id)
+              }
+            }
+            case rslot {
+              Some(rs) -> {
+                if rs.id >= 0 && rs.id < ns {
+                  slot_escaped[rs.id] = True
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpCallIndirect(_, args, _, _, rslot) -> {
           for a in args {
             if a.id >= 0 && a.id < nv {
               mark_slot_escaped(&bases, mut slot_escaped, a.id)
             }
+          }
+          case rslot {
+            Some(rs) -> {
+              if rs.id >= 0 && rs.id < ns {
+                slot_escaped[rs.id] = True
+              }
+            }
+            None -> {}
           }
         }
         _ -> {}
@@ -500,6 +525,7 @@ fn ptrs_may_alias_resolved(
           }
           True
         }
+        PbParam(_, _, _) -> False
         PbDeref(_, _) -> {
           if s1 >= 0 && s1 < vec.len(&ai.slot_escaped) {
             ai.slot_escaped[s1]
@@ -537,6 +563,7 @@ fn ptrs_may_alias_resolved(
           True
         }
         PbDeref(2, v2) -> v1 != v2
+        PbSlot(_, _, _) -> False
         _ -> True
       }
     }
@@ -590,11 +617,14 @@ fn gvn_dfs(
   ai: &AliasInfo,
   b: Int,
   expr_tbl: mut Map(String, Int),
+  in_mem_tbl: Vec(MemTblEntry),
+  fn_has_call: Bool,
+  fn_writes: &Vec(MemWriteInfo),
   repl: mut Vec(Int),
   changed: mut Bool,
 ) -> Nil {
   let mut undo_keys: Vec(String) = vec.new()
-  let mut mem_tbl: Vec(MemTblEntry) = vec.new()
+  let mut mem_tbl = in_mem_tbl
 
   let old_insts = mem.replace(mut f.blocks[b].insts, vec.new())
   let mut kept: Vec(IrInst) = vec.with_capacity(vec.len(&old_insts))
@@ -684,7 +714,27 @@ fn gvn_dfs(
   f.blocks[b].insts = kept
 
   for child in &cfg.dom_children[b] {
-    gvn_dfs(mut f, cfg, ai, child, mut expr_tbl, mut repl, mut changed)
+    let child_mem = if vec.len(&cfg.preds[child]) == 1 && cfg.preds[child][0] == b {
+      clone(&mem_tbl)
+    } else if !fn_has_call && !vec.is_empty(&mem_tbl) {
+      let mut kept_m: Vec(MemTblEntry) = vec.new()
+      for e in &mem_tbl {
+        let mut aliased = False
+        for w in fn_writes {
+          if ptrs_may_alias(ai, e.ptr_vid, e.sz, w.ptr_vid, w.sz) {
+            aliased = True
+            break
+          }
+        }
+        if !aliased {
+          vec.push(mut kept_m, clone(e))
+        }
+      }
+      kept_m
+    } else {
+      vec.new()
+    }
+    gvn_dfs(mut f, cfg, ai, child, mut expr_tbl, child_mem, fn_has_call, fn_writes, mut repl, mut changed)
   }
 
   for k in &undo_keys {
@@ -698,14 +748,325 @@ pub fn gvn_cse_fn(f: mut IrFn) -> Bool {
   }
   let cfg = build_cfg_info(f)
   let ai = build_alias_info(f)
+  let mut fn_has_call = False
+  let mut fn_writes: Vec(MemWriteInfo) = vec.new()
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> fn_has_call = True
+        OpStore(ptr, _, ty) -> vec.push(mut fn_writes, MemWriteInfo(ptr.id, opt_type_bytes(ty)))
+        OpMemcpy(dst, _, sz) | OpMemzero(dst, sz) -> vec.push(mut fn_writes, MemWriteInfo(dst.id, sz))
+        _ -> {}
+      }
+    }
+  }
   let mut expr_tbl: Map(String, Int) = map.new()
   let mut repl = opt_make_ident_repl(f.next_val)
   let mut changed = False
-  gvn_dfs(mut f, &cfg, &ai, 0, mut expr_tbl, mut repl, mut changed)
+  gvn_dfs(mut f, &cfg, &ai, 0, mut expr_tbl, vec.new(), fn_has_call, &fn_writes, mut repl, mut changed)
   if changed {
     opt_apply_repl(mut f, &repl)
   }
   changed
+}
+
+pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
+  let mut any_changed = False
+  let mut restarts = 0
+  while restarts < 8 {
+    restarts += 1
+    let nb = vec.len(&f.blocks)
+    if nb < 2 {
+      return any_changed
+    }
+    let cfg = build_cfg_info(f)
+    let mut rotated = False
+    for h in 0..<nb {
+      if cfg.rpo_pos[h] < 0 {
+        continue
+      }
+      let mut back_srcs: Vec(Int) = vec.new()
+      for p in &cfg.preds[h] {
+        if cfg_dominates(&cfg, h, p) {
+          vec.push(mut back_srcs, p)
+        }
+      }
+      if vec.is_empty(&back_srcs) {
+        continue
+      }
+
+      let mut in_loop: Vec(Bool) = vec.with_capacity(nb)
+      for _ in 0..<nb {
+        vec.push(mut in_loop, False)
+      }
+      in_loop[h] = True
+      let mut q: Vec(Int) = vec.new()
+      for bs in &back_srcs {
+        if !in_loop[bs] {
+          in_loop[bs] = True
+          vec.push(mut q, bs)
+        }
+      }
+      let mut qi = 0
+      while qi < vec.len(&q) {
+        let cur = q[qi]
+        qi += 1
+        for p in &cfg.preds[cur] {
+          if !in_loop[p] {
+            in_loop[p] = True
+            vec.push(mut q, p)
+          }
+        }
+      }
+
+      let mut irreducible = False
+      for bi in 0..<nb {
+        if in_loop[bi] && !cfg_dominates(&cfg, h, bi) {
+          irreducible = True
+          break
+        }
+      }
+      if irreducible {
+        continue
+      }
+
+      if vec.len(&f.blocks[h].insts) > 6 {
+        continue
+      }
+      let mut h_pure = True
+      for inst in &f.blocks[h].insts {
+        if !opt_op_is_hoistable(&inst.op) {
+          h_pure = False
+          break
+        }
+      }
+      if !h_pure {
+        continue
+      }
+
+      let h_br = case &f.blocks[h].term {
+        TermCondBr(_, tb, _, eb, _) -> {
+          if tb.id != eb.id {
+            Some((tb.id, eb.id))
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+      let (t_id, e_id) = case h_br {
+        Some(pair) -> pair
+        None -> continue
+      }
+      let t_in = in_loop[t_id]
+      let e_in = in_loop[e_id]
+      if t_in == e_in {
+        continue
+      }
+      let body_is_then = t_in
+      let body_id = if body_is_then { t_id } else { e_id }
+      if body_id == h || vec.len(&cfg.preds[body_id]) != 1 || cfg.preds[body_id][0] != h {
+        continue
+      }
+      let mut body_dom_all = True
+      for bi in 0..<nb {
+        if in_loop[bi] && bi != h && !cfg_dominates(&cfg, body_id, bi) {
+          body_dom_all = False
+          break
+        }
+      }
+      if !body_dom_all {
+        continue
+      }
+
+      let n_hp = vec.len(&f.blocks[h].params)
+      let mut latches_ok = True
+      for l in &back_srcs {
+        if l == h {
+          latches_ok = False
+          break
+        }
+        case &f.blocks[l].term {
+          TermBr(t, largs) -> {
+            if t.id != h || vec.len(largs) != n_hp {
+              latches_ok = False
+              break
+            }
+          }
+          _ -> {
+            latches_ok = False
+            break
+          }
+        }
+      }
+      if !latches_ok {
+        continue
+      }
+
+      let orig_nv = f.next_val
+      let mut is_h_inst: Vec(Bool) = vec.with_capacity(orig_nv)
+      let mut h_param_idx: Vec(Int) = vec.with_capacity(orig_nv)
+      for _ in 0..<orig_nv {
+        vec.push(mut is_h_inst, False)
+        vec.push(mut h_param_idx, -1)
+      }
+      for inst in &f.blocks[h].insts {
+        case inst.dst {
+          Some(dv) -> {
+            if dv.id >= 0 && dv.id < orig_nv {
+              is_h_inst[dv.id] = True
+            }
+          }
+          None -> {}
+        }
+      }
+      for k in 0..<n_hp {
+        let pvid = f.blocks[h].params[k].val.id
+        if pvid >= 0 && pvid < orig_nv {
+          h_param_idx[pvid] = k
+        }
+      }
+
+      let mut param_used_in_body: Vec(Bool) = vec.with_capacity(n_hp)
+      for _ in 0..<n_hp {
+        vec.push(mut param_used_in_body, False)
+      }
+      let mut uses_ok = True
+      let mut tmp_uses: Vec(Int) = vec.new()
+      for bi in 0..<nb {
+        if bi == h {
+          continue
+        }
+        for inst in &f.blocks[bi].insts {
+          vec.clear(mut tmp_uses)
+          opt_collect_op_uses(&inst.op, mut tmp_uses)
+          for u in &tmp_uses {
+            if u >= 0 && u < orig_nv {
+              if is_h_inst[u] {
+                uses_ok = False
+                break
+              }
+              let pk = h_param_idx[u]
+              if pk >= 0 {
+                if !in_loop[bi] {
+                  uses_ok = False
+                  break
+                }
+                param_used_in_body[pk] = True
+              }
+            }
+          }
+          if !uses_ok {
+            break
+          }
+        }
+        if !uses_ok {
+          break
+        }
+        vec.clear(mut tmp_uses)
+        opt_collect_term_uses(&f.blocks[bi].term, mut tmp_uses)
+        for u in &tmp_uses {
+          if u >= 0 && u < orig_nv {
+            if is_h_inst[u] {
+              uses_ok = False
+              break
+            }
+            let pk = h_param_idx[u]
+            if pk >= 0 {
+              if !in_loop[bi] {
+                uses_ok = False
+                break
+              }
+              param_used_in_body[pk] = True
+            }
+          }
+        }
+        if !uses_ok {
+          break
+        }
+      }
+      if !uses_ok {
+        continue
+      }
+
+      let mut body_repl = opt_make_ident_repl(orig_nv)
+      let mut any_promoted = False
+      for k in 0..<n_hp {
+        if param_used_in_body[k] {
+          let pty = clone(&f.blocks[h].params[k].ty)
+          let pval = f.blocks[h].params[k].val
+          let new_bp = ir_fresh_val(mut f)
+          vec.push(mut f.blocks[body_id].params, IrBlockParam(new_bp, pty))
+          body_repl[pval.id] = new_bp.id
+          case mut f.blocks[h].term {
+            TermCondBr(_, _, ta, _, ea) -> {
+              if body_is_then {
+                vec.push(mut ta, pval)
+              } else {
+                vec.push(mut ea, pval)
+              }
+            }
+            _ -> {}
+          }
+          any_promoted = True
+        }
+      }
+      if any_promoted {
+        for bi in 0..<nb {
+          if in_loop[bi] && bi != h {
+            let ni = vec.len(&f.blocks[bi].insts)
+            for ii in 0..<ni {
+              opt_remap_op(mut f.blocks[bi].insts[ii].op, &body_repl, False)
+            }
+            opt_remap_term(mut f.blocks[bi].term, &body_repl, False)
+          }
+        }
+      }
+
+      let h_insts = clone(&f.blocks[h].insts)
+      let h_term = clone(&f.blocks[h].term)
+      let h_params = clone(&f.blocks[h].params)
+      for l in &back_srcs {
+        let largs = case &f.blocks[l].term {
+          TermBr(_, args) -> clone(args)
+          _ -> vec.new()
+        }
+        let mut lmap = opt_make_ident_repl(orig_nv)
+        for k in 0..<n_hp {
+          let pvid = h_params[k].val.id
+          if pvid >= 0 && pvid < orig_nv {
+            lmap[pvid] = largs[k].id
+          }
+        }
+        for hi in &h_insts {
+          let mut ci = clone(hi)
+          opt_remap_op(mut ci.op, &lmap, False)
+          case mut ci.dst {
+            Some(dv) -> {
+              let nv_id = ir_fresh_val(mut f)
+              if dv.id >= 0 && dv.id < orig_nv {
+                lmap[dv.id] = nv_id.id
+              }
+              dv = nv_id
+            }
+            None -> {}
+          }
+          vec.push(mut f.blocks[l].insts, ci)
+        }
+        let mut nt = clone(&h_term)
+        opt_remap_term(mut nt, &lmap, False)
+        f.blocks[l].term = nt
+      }
+
+      rotated = True
+      any_changed = True
+      break
+    }
+    if !rotated {
+      break
+    }
+  }
+  any_changed
 }
 
 fn licm_split_cond_preheader(f: mut IrFn, pre: Int, h: Int) -> Option(Int) {
@@ -1526,14 +1887,25 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     let _ = dce_fn(mut f)
   }
   let _ = cfg_cleanup_fn(mut f)
-  let _ = gvn_cse_fn(mut f)
-  let _ = licm_fn(mut f)
-  let _ = sccp_simplify_fn(mut f)
-  let _ = gvn_cse_fn(mut f)
-  let _ = if_convert_select_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
-  place_cold_blocks_fn(mut f)
+  let _ = gvn_cse_fn(mut f)
+  let _ = licm_fn(mut f)
+  if rotate_loops_fn(mut f) {
+    let _ = cfg_cleanup_fn(mut f)
+  }
+  let _ = sccp_simplify_fn(mut f)
+  let _ = gvn_cse_fn(mut f)
+  if if_convert_select_fn(mut f) {
+    if sccp_simplify_fn(mut f) {
+      let _ = dce_fn(mut f)
+      let _ = cfg_cleanup_fn(mut f)
+      let _ = if_convert_select_fn(mut f)
+    }
+  }
+  let _ = dce_fn(mut f)
+  let _ = cfg_cleanup_fn(mut f)
+  layout_blocks_fn(mut f)
   compact_fn(mut f)
 }
 

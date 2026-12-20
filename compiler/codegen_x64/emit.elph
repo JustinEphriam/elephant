@@ -2361,7 +2361,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, fused_sel_icmp
       case inst.dst {
         Some(dv) -> {
           let b = ir_type_bytes(&inst.ty)
-          if signed && b >= 2 {
+          if (signed || !checked) && b >= 2 {
             let dr = case val_gp_reg(frame, dv) {
               Some(rg) -> rg
               None -> REG_RAX
@@ -2690,11 +2690,82 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, fused_sel_icmp
           let b = scalar_bytes(&inst.ty)
           let cmov_w = if b == 8 { 8 } else { 4 }
           let dr_opt = val_gp_reg(frame, dv)
+          let tv_opt = val_gp_reg(frame, tv)
+          let fv_opt = val_gp_reg(frame, fv)
+          if (b == 4 || b == 8) && option.is_some(&dr_opt) && dr_opt == fv_opt {
+            let dr = option.unwrap_or(dr_opt, REG_R10)
+            if tv_opt == Some(dr) {
+              return Nil
+            }
+            let tr_r = case tv_opt {
+              Some(tr) -> tr
+              None -> {
+                emit_load_val(mut ctx.buf, frame, tv, REG_R11, &inst.ty)
+                REG_R11
+              }
+            }
+            let cc = case fused_sel_icmp {
+              Some(op) -> {
+                case op {
+                  ir.OpICmp(pred, l, r, op_ty) -> {
+                    emit_cmp_pair(mut ctx.buf, frame, l, r, op_ty)
+                    icmp_cc(pred, False)
+                  }
+                  _ -> CC_NE
+                }
+              }
+              None -> {
+                case val_gp_reg(frame, cond) {
+                  Some(cr) -> x64_test_rr(mut ctx.buf, 1, cr, cr)
+                  None -> {
+                    emit_load_val(mut ctx.buf, frame, cond, REG_RAX, &ir.IrI8)
+                    x64_test_rr(mut ctx.buf, 1, REG_RAX, REG_RAX)
+                  }
+                }
+                CC_NE
+              }
+            }
+            x64_cmovcc_rr(mut ctx.buf, cc, cmov_w, dr, tr_r)
+            return Nil
+          }
+          if (b == 4 || b == 8) && option.is_some(&dr_opt) && dr_opt == tv_opt {
+            let dr = option.unwrap_or(dr_opt, REG_R10)
+            let fr_r = case fv_opt {
+              Some(fr) -> fr
+              None -> {
+                emit_load_val(mut ctx.buf, frame, fv, REG_R11, &inst.ty)
+                REG_R11
+              }
+            }
+            let cc = case fused_sel_icmp {
+              Some(op) -> {
+                case op {
+                  ir.OpICmp(pred, l, r, op_ty) -> {
+                    emit_cmp_pair(mut ctx.buf, frame, l, r, op_ty)
+                    icmp_cc(pred, False)
+                  }
+                  _ -> CC_NE
+                }
+              }
+              None -> {
+                case val_gp_reg(frame, cond) {
+                  Some(cr) -> x64_test_rr(mut ctx.buf, 1, cr, cr)
+                  None -> {
+                    emit_load_val(mut ctx.buf, frame, cond, REG_RAX, &ir.IrI8)
+                    x64_test_rr(mut ctx.buf, 1, REG_RAX, REG_RAX)
+                  }
+                }
+                CC_NE
+              }
+            }
+            x64_cmovcc_rr(mut ctx.buf, cc_invert(cc), cmov_w, dr, fr_r)
+            return Nil
+          }
           let dr = case dr_opt {
             Some(rg) -> rg
             None -> REG_R10
           }
-          let mut aliases_in = case val_gp_reg(frame, tv) {
+          let mut aliases_in = case tv_opt {
             Some(tr) -> tr == dr
             None -> False
           }
@@ -2718,7 +2789,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, fused_sel_icmp
             }
           }
           let dst_r = if aliases_in { REG_R10 } else { dr }
-          let tr_r = case val_gp_reg(frame, tv) {
+          let tr_r = case tv_opt {
             Some(tr) -> {
               if tr != dst_r {
                 tr
@@ -3349,8 +3420,48 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
 
   emit_prologue_params(mut ctx.buf, f, &frame)
 
+  let mut is_loop_hdr: Vec(Bool) = vec.with_capacity(nb)
+  for _ in 0..<nb {
+    vec.push(mut is_loop_hdr, False)
+  }
+  for pj in 0..<nb {
+    case &f.blocks[pj].term {
+      ir.TermBr(t, _) -> {
+        if t.id > 0 && t.id <= pj && t.id < nb {
+          is_loop_hdr[t.id] = True
+        }
+      }
+      ir.TermCondBr(_, tb, _, eb, _) -> {
+        if tb.id > 0 && tb.id <= pj && tb.id < nb {
+          is_loop_hdr[tb.id] = True
+        }
+        if eb.id > 0 && eb.id <= pj && eb.id < nb {
+          is_loop_hdr[eb.id] = True
+        }
+      }
+      ir.TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          if c.target.id > 0 && c.target.id <= pj && c.target.id < nb {
+            is_loop_hdr[c.target.id] = True
+          }
+        }
+        if def_bb.id > 0 && def_bb.id <= pj && def_bb.id < nb {
+          is_loop_hdr[def_bb.id] = True
+        }
+      }
+      ir.TermRet(_) | ir.TermUnreachable -> {}
+    }
+  }
+
   for bi in 0..<nb {
     let b = &f.blocks[bi]
+    if is_loop_hdr[bi] {
+      if ctx.buf.emit_bin {
+        buf_align_nop(mut ctx.buf.code, 16)
+      } else {
+        str.push(mut ctx.buf.asm, ".p2align 4,,15\n")
+      }
+    }
     x64_bind_label(mut ctx.buf, b.id.id)
     let ni = vec.len(&b.insts)
     let is_fused = frame.alloc.fused_icmp_blk[bi] || frame.alloc.fused_fcmp_blk[bi]
