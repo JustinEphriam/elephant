@@ -1457,6 +1457,41 @@ fn emit_signed_idiv_body(buf: mut X64Buf, b: Int, is_rem: Bool) -> Nil {
   }
 }
 
+type SignedDivMagic {
+  SignedDivMagic(magic: U64, shift: Int, add_n: Bool)
+}
+
+pub fn compute_signed_div_magic_i64(du: U64) -> SignedDivMagic {
+  let two63 = 0x8000000000000000u64
+  let nc = (two63 - 1u64) - (two63 % du)
+  let mut p = 63
+  let mut q1 = two63 / nc
+  let mut r1 = two63 - q1 * nc
+  let mut q2 = two63 / du
+  let mut r2 = two63 - q2 * du
+  while True {
+    p += 1
+    q1 = q1 + q1
+    r1 = r1 + r1
+    if r1 >= nc {
+      q1 = q1 + 1u64
+      r1 = r1 - nc
+    }
+    q2 = q2 + q2
+    r2 = r2 + r2
+    if r2 >= du {
+      q2 = q2 + 1u64
+      r2 = r2 - du
+    }
+    let delta = du - r2
+    if q1 > delta || (q1 == delta && r1 != 0u64) {
+      break
+    }
+  }
+  let m = q2 + 1u64
+  SignedDivMagic(m, p - 64, m >= two63)
+}
+
 fn emit_div_rem(
   ctx: mut EmitCtx,
   frame: &FnFrame,
@@ -1489,7 +1524,7 @@ fn emit_div_rem(
     None -> False
   }
 
-  if signed && !is_rem && (b == 4 || b == 8) {
+  if signed && (b == 4 || b == 8) {
     case const_rhs {
       Some(rv) -> {
         let masked = if b == 4 { bit.and(rv, 0xFFFFFFFFu64) } else { rv }
@@ -1502,6 +1537,9 @@ fn emit_div_rem(
             k += 1
           }
           emit_load_val(mut ctx.buf, frame, lhs, REG_RAX, ty)
+          if is_rem {
+            x64_mov_rr(mut ctx.buf, b, REG_R10, REG_RAX)
+          }
           x64_mov_rr(mut ctx.buf, b, REG_RCX, REG_RAX)
           if k == 1 {
             x64_shift_ri(mut ctx.buf, SH_SHR, b, REG_RCX, bw - 1)
@@ -1511,6 +1549,39 @@ fn emit_div_rem(
           }
           x64_alu_rr(mut ctx.buf, ALU_ADD, b, REG_RAX, REG_RCX)
           x64_shift_ri(mut ctx.buf, SH_SAR, b, REG_RAX, k)
+          if is_rem {
+            x64_shift_ri(mut ctx.buf, SH_SHL, b, REG_RAX, k)
+            x64_alu_rr(mut ctx.buf, ALU_SUB, b, REG_R10, REG_RAX)
+            x64_mov_rr(mut ctx.buf, b, REG_RAX, REG_R10)
+          }
+          emit_store_val(mut ctx.buf, frame, dst, REG_RAX, ty)
+          return Nil
+        }
+        if b == 8 && rv >= 3u64 && rv <= 0x3FFFFFFFFFFFFFFFu64 && bit.and(rv, rv - 1u64) != 0u64 {
+          let dm = compute_signed_div_magic_i64(rv)
+          emit_load_val(mut ctx.buf, frame, lhs, REG_R10, ty)
+          emit_load_u64_const(mut ctx.buf, REG_RAX, dm.magic)
+          x64_unary_r(mut ctx.buf, UNARY_IMUL, 8, REG_R10)
+          if dm.add_n {
+            x64_alu_rr(mut ctx.buf, ALU_ADD, 8, REG_RDX, REG_R10)
+          }
+          if dm.shift > 0 {
+            x64_shift_ri(mut ctx.buf, SH_SAR, 8, REG_RDX, dm.shift)
+          }
+          x64_mov_rr(mut ctx.buf, 8, REG_RAX, REG_R10)
+          x64_shift_ri(mut ctx.buf, SH_SHR, 8, REG_RAX, 63)
+          x64_alu_rr(mut ctx.buf, ALU_ADD, 8, REG_RAX, REG_RDX)
+          if is_rem {
+            case imm_for_width(rv, 8) {
+              Some(imm) -> x64_imul_rri(mut ctx.buf, 8, REG_RAX, REG_RAX, imm)
+              None -> {
+                emit_load_u64_const(mut ctx.buf, REG_RCX, rv)
+                x64_imul_rr(mut ctx.buf, 8, REG_RAX, REG_RCX)
+              }
+            }
+            x64_alu_rr(mut ctx.buf, ALU_SUB, 8, REG_R10, REG_RAX)
+            x64_mov_rr(mut ctx.buf, 8, REG_RAX, REG_R10)
+          }
           emit_store_val(mut ctx.buf, frame, dst, REG_RAX, ty)
           return Nil
         }

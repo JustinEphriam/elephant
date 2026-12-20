@@ -487,3 +487,130 @@ test "ir opt rodata slot elide padded sroa if convert select and pb_indexed licm
   assert(licm_fn(mut m4.functions[0]))
   assert(result.is_ok(&verify_module(&m4)))
 }
+
+test "ir opt devirt specialize_fn_ptr pb_indexed param no_alias and shared empty if_conv" {
+  let mut m = ir_module_new("devirt_spec")
+  let mut clos = ir_fn_new("el_clos_cmp", False, IrI64)
+  let a = ir_add_scalar_param(mut clos, "a", IrI64)
+  let b = ir_add_scalar_param(mut clos, "b", IrI64)
+  let cbb = ir_add_block(mut clos, "entry")
+  let diff = ir_emit(mut clos, cbb, IrI64, OpSub(a, b, True, False))
+  ir_set_term(mut clos, cbb, TermRet(Some(diff)))
+  vec.push(mut m.functions, clos)
+
+  let mut hof = ir_fn_new("apply2", False, IrI64)
+  let fp = ir_add_scalar_param(mut hof, "fp", IrPtr)
+  let x = ir_add_scalar_param(mut hof, "x", IrI64)
+  let y = ir_add_scalar_param(mut hof, "y", IrI64)
+  let hbb = ir_add_block(mut hof, "entry")
+  let mut iargs: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut iargs, x)
+  vec.push(mut iargs, y)
+  let mut itys: Vec(IrType) = vec.with_capacity(2)
+  vec.push(mut itys, IrI64)
+  vec.push(mut itys, IrI64)
+  let irv = ir_emit(mut hof, hbb, IrI64, OpCallIndirect(fp, iargs, itys, IrI64, None))
+  ir_set_term(mut hof, hbb, TermRet(Some(irv)))
+  vec.push(mut m.functions, hof)
+
+  let mut main_f = ir_fn_new("main_fn", True, IrI64)
+  let mx = ir_add_scalar_param(mut main_f, "x", IrI64)
+  let my = ir_add_scalar_param(mut main_f, "y", IrI64)
+  let mbb = ir_add_block(mut main_f, "entry")
+  let fa = ir_emit(mut main_f, mbb, IrPtr, OpFnAddr(str.to_string("el_clos_cmp")))
+  let mut cargs: Vec(ValueId) = vec.with_capacity(3)
+  vec.push(mut cargs, fa)
+  vec.push(mut cargs, mx)
+  vec.push(mut cargs, my)
+  let mut ctys: Vec(IrType) = vec.with_capacity(3)
+  vec.push(mut ctys, IrPtr)
+  vec.push(mut ctys, IrI64)
+  vec.push(mut ctys, IrI64)
+  let res = ir_emit(mut main_f, mbb, IrI64, OpCall(str.to_string("apply2"), cargs, ctys, IrI64, None))
+  ir_set_term(mut main_f, mbb, TermRet(Some(res)))
+  vec.push(mut m.functions, main_f)
+
+  optimize_module(mut m, 2)
+  assert(result.is_ok(&verify_module(&m)))
+  let mut has_call_ind = False
+  for inst in &m.functions[2].blocks[0].insts {
+    case &inst.op {
+      OpCallIndirect(_, _, _, _, _) -> has_call_ind = True
+      _ -> {}
+    }
+  }
+  assert(!has_call_ind)
+  let mut spec_found = False
+  for fn_item in &m.functions {
+    if str.starts_with(&fn_item.name, "apply2__sp_") {
+      spec_found = True
+      for b in &fn_item.blocks {
+        for inst in &b.insts {
+          case &inst.op {
+            OpCallIndirect(_, _, _, _, _) -> assert(False, "specialized fn kept OpCallIndirect")
+            _ -> {}
+          }
+        }
+      }
+    }
+  }
+  assert(spec_found)
+
+  let mut m2 = ir_module_new("pb_idx_param")
+  let mut f2 = ir_fn_new("pb_idx_param", True, IrI64)
+  let vec_hdr = ir_add_scalar_param(mut f2, "vh", IrPtr)
+  let n2 = ir_add_scalar_param(mut f2, "n", IrI64)
+  let ent2 = ir_add_block(mut f2, "entry")
+  let hdr2 = ir_add_block(mut f2, "hdr")
+  let ex2 = ir_add_block(mut f2, "exit")
+  let z2 = ir_emit(mut f2, ent2, IrI64, OpConstInt(0u64))
+  let s56 = ir_emit(mut f2, ent2, IrI64, OpConstInt(56u64))
+  let one2 = ir_emit(mut f2, ent2, IrI64, OpConstInt(1u64))
+  let mut ia2: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut ia2, z2)
+  vec.push(mut ia2, z2)
+  ir_set_term(mut f2, ent2, TermBr(hdr2, ia2))
+  let j2 = ir_add_block_param(mut f2, hdr2, IrI64)
+  let acc2 = ir_add_block_param(mut f2, hdr2, IrI64)
+  let dp2 = ir_emit(mut f2, hdr2, IrPtr, OpLoad(vec_hdr, IrPtr))
+  let joff2 = ir_emit(mut f2, hdr2, IrI64, OpMul(j2, s56, False, False))
+  let bj2 = ir_emit(mut f2, hdr2, IrPtr, OpPtrAdd(dp2, joff2))
+  let bjf2 = ir_emit(mut f2, hdr2, IrPtr, OpPtrAddImm(bj2, 24))
+  ir_emit_void(mut f2, hdr2, OpStore(bjf2, acc2, IrI64))
+  let nacc2 = ir_emit(mut f2, hdr2, IrI64, OpAdd(acc2, one2, False, False))
+  let nj2 = ir_emit(mut f2, hdr2, IrI64, OpAdd(j2, one2, False, False))
+  let more2 = ir_emit(mut f2, hdr2, IrI8, OpICmp(CmpSlt, nj2, n2, IrI64))
+  let mut na2: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut na2, nj2)
+  vec.push(mut na2, nacc2)
+  ir_set_term(mut f2, hdr2, TermCondBr(more2, hdr2, na2, ex2, vec.new()))
+  ir_set_term(mut f2, ex2, TermRet(Some(nacc2)))
+  vec.push(mut m2.functions, f2)
+  assert(licm_fn(mut m2.functions[0]))
+  assert(result.is_ok(&verify_module(&m2)))
+
+  let mut m3 = ir_module_new("shared_fwd")
+  let mut f3 = ir_fn_new("shared_fwd", True, IrI64)
+  let c1 = ir_add_scalar_param(mut f3, "c1", IrI8)
+  let c2 = ir_add_scalar_param(mut f3, "c2", IrI8)
+  let va = ir_add_scalar_param(mut f3, "va", IrI64)
+  let vb = ir_add_scalar_param(mut f3, "vb", IrI64)
+  let b0 = ir_add_block(mut f3, "entry")
+  let b_t1 = ir_add_block(mut f3, "t1")
+  let b_fwd = ir_add_block(mut f3, "fwd")
+  let b_e2 = ir_add_block(mut f3, "e2")
+  let b_m = ir_add_block(mut f3, "merge")
+  let mv = ir_add_block_param(mut f3, b_m, IrI64)
+  ir_set_term(mut f3, b0, TermCondBr(c1, b_t1, vec.new(), b_fwd, vec.new()))
+  ir_set_term(mut f3, b_t1, TermCondBr(c2, b_e2, vec.new(), b_fwd, vec.new()))
+  let mut fa3: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut fa3, va)
+  ir_set_term(mut f3, b_fwd, TermBr(b_m, fa3))
+  let mut ea3: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut ea3, vb)
+  ir_set_term(mut f3, b_e2, TermBr(b_m, ea3))
+  ir_set_term(mut f3, b_m, TermRet(Some(mv)))
+  vec.push(mut m3.functions, f3)
+  assert(if_convert_select_fn(mut m3.functions[0]))
+  assert(result.is_ok(&verify_module(&m3)))
+}

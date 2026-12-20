@@ -407,39 +407,18 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
       case &inst.op {
         OpStore(_, val, ty) -> {
           if ty == IrPtr && val.id >= 0 && val.id < nv {
-            case &bases[val.id] {
-              PbSlot(s, _, _) -> {
-                if s >= 0 && s < ns {
-                  slot_escaped[s] = True
-                }
-              }
-              _ -> {}
-            }
+            mark_slot_escaped(&bases, mut slot_escaped, val.id)
           }
         }
         OpPtrToInt(v) -> {
           if v.id >= 0 && v.id < nv {
-            case &bases[v.id] {
-              PbSlot(s, _, _) -> {
-                if s >= 0 && s < ns {
-                  slot_escaped[s] = True
-                }
-              }
-              _ -> {}
-            }
+            mark_slot_escaped(&bases, mut slot_escaped, v.id)
           }
         }
         OpCallIndirect(_, args, _, _, _) -> {
           for a in args {
             if a.id >= 0 && a.id < nv {
-              case &bases[a.id] {
-                PbSlot(s, _, _) -> {
-                  if s >= 0 && s < ns {
-                    slot_escaped[s] = True
-                  }
-                }
-                _ -> {}
-              }
+              mark_slot_escaped(&bases, mut slot_escaped, a.id)
             }
           }
         }
@@ -450,6 +429,50 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
   AliasInfo(bases, slot_escaped)
 }
 
+fn mark_slot_escaped(bases: &Vec(PtrBase), slot_escaped: mut Vec(Bool), vid: Int) -> Nil {
+  let nv = vec.len(bases)
+  let ns = vec.len(&slot_escaped)
+  let mut cur = vid
+  let mut hops = 0
+  while cur >= 0 && cur < nv && hops < 4 {
+    hops += 1
+    case &bases[cur] {
+      PbSlot(s, _, _) -> {
+        if s >= 0 && s < ns {
+          slot_escaped[s] = True
+        }
+        return Nil
+      }
+      PbIndexed(bv, _, _) -> {
+        cur = bv
+      }
+      _ -> return Nil
+    }
+  }
+}
+
+fn unwrap_indexed_base(ai: &AliasInfo, b: &PtrBase) -> PtrBase {
+  let mut cur = clone(b)
+  let nv = vec.len(&ai.bases)
+  let mut hops = 0
+  while hops < 4 {
+    let next_bv = case &cur {
+      PbIndexed(bv, _, _) -> bv
+      _ -> return cur
+    }
+    if next_bv >= 0 && next_bv < nv {
+      cur = clone(&ai.bases[next_bv])
+      hops += 1
+    } else {
+      return PbUnknown
+    }
+  }
+  case &cur {
+    PbIndexed(_, _, _) -> PbUnknown
+    _ -> cur
+  }
+}
+
 fn alias_base_of(ai: &AliasInfo, vid: Int) -> PtrBase {
   if vid >= 0 && vid < vec.len(&ai.bases) {
     clone(&ai.bases[vid])
@@ -458,12 +481,16 @@ fn alias_base_of(ai: &AliasInfo, vid: Int) -> PtrBase {
   }
 }
 
-fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool {
-  let b1 = alias_base_of(ai, p1)
-  let b2 = alias_base_of(ai, p2)
-  case &b1 {
+fn ptrs_may_alias_resolved(
+  ai: &AliasInfo,
+  b1: &PtrBase,
+  sz1: Int,
+  b2: &PtrBase,
+  sz2: Int,
+) -> Bool {
+  case b1 {
     PbSlot(s1, o1, e1) -> {
-      case &b2 {
+      case b2 {
         PbSlot(s2, o2, e2) -> {
           if s1 != s2 {
             return False
@@ -484,7 +511,7 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
       }
     }
     PbDeref(_, _) -> {
-      case &b2 {
+      case b2 {
         PbSlot(s2, _, _) -> {
           if s2 >= 0 && s2 < vec.len(&ai.slot_escaped) {
             ai.slot_escaped[s2]
@@ -493,7 +520,7 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
           }
         }
         PbParam(v2, _, _) -> {
-          case &b1 {
+          case b1 {
             PbDeref(2, v1) -> v1 != v2
             _ -> True
           }
@@ -502,7 +529,7 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
       }
     }
     PbParam(v1, o1, e1) -> {
-      case &b2 {
+      case b2 {
         PbParam(v2, o2, e2) -> {
           if v1 == v2 && e1 && e2 && (o1 + sz1 <= o2 || o2 + sz2 <= o1) {
             return False
@@ -513,19 +540,29 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
         _ -> True
       }
     }
-    PbIndexed(b1, s1, o1) -> {
+    _ -> True
+  }
+}
+
+fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool {
+  let b1 = alias_base_of(ai, p1)
+  let b2 = alias_base_of(ai, p2)
+  case &b1 {
+    PbIndexed(bv1, s1, o1) -> {
       case &b2 {
-        PbIndexed(b2v, s2, o2) -> {
-          if b1 == b2v && s1 == s2 && s1 > 0 && o1 >= 0 && o2 >= 0 && o1 + sz1 <= s1 && o2 + sz2 <= s1 {
+        PbIndexed(bv2, s2, o2) -> {
+          if bv1 == bv2 && s1 == s2 && s1 > 0 && o1 >= 0 && o2 >= 0 && o1 + sz1 <= s1 && o2 + sz2 <= s1 {
             return !(o1 + sz1 <= o2 || o2 + sz2 <= o1)
           }
-          True
         }
-        _ -> True
+        _ -> {}
       }
     }
-    PbUnknown -> True
+    _ -> {}
   }
+  let u1 = unwrap_indexed_base(ai, &b1)
+  let u2 = unwrap_indexed_base(ai, &b2)
+  ptrs_may_alias_resolved(ai, &u1, sz1, &u2, sz2)
 }
 
 fn mem_tbl_invalidate(
@@ -1008,19 +1045,19 @@ fn is_inline_candidate(f: &IrFn) -> Bool {
     || str.eq(&f.name, "el_fn_main")
     || str.starts_with(&f.name, "__el_test_")
     || str.starts_with(&f.name, "el_spawn_")
-    || str.starts_with(&f.name, "el_clos_")
     || str.starts_with(&f.name, "el_owned_closure_") {
     return False
   }
   let nb = vec.len(&f.blocks)
-  if nb == 0 || nb > 8 || vec.len(&f.slots) > 16 {
+  let ns = vec.len(&f.slots)
+  if nb == 0 || nb > 12 || ns > 20 {
     return False
   }
   let mut inst_cnt = 0
   let mut call_cnt = 0
   for b in &f.blocks {
     inst_cnt += vec.len(&b.insts)
-    if inst_cnt > 45 {
+    if inst_cnt > 95 {
       return False
     }
     for inst in &b.insts {
@@ -1039,7 +1076,11 @@ fn is_inline_candidate(f: &IrFn) -> Bool {
       }
     }
   }
-  True
+  if call_cnt == 0 {
+    True
+  } else {
+    nb <= 8 && ns <= 16 && inst_cnt <= 45
+  }
 }
 
 fn remap_inline_slot_opt(s: mut Option(SlotId), smap: &Vec(Int)) -> Nil {
@@ -1238,6 +1279,166 @@ fn inline_call_site(
   True
 }
 
+fn find_spec_fn_param(f: &IrFn) -> Int {
+  if fn_total_insts(f) > 250 || vec.is_empty(&f.blocks) {
+    return -1
+  }
+  let np = vec.len(&f.params)
+  for pi in 0..<np {
+    if f.params[pi].ty == IrPtr {
+      case f.params[pi].val {
+        Some(pv) -> {
+          for b in &f.blocks {
+            for inst in &b.insts {
+              case &inst.op {
+                OpCallIndirect(fp, _, _, _, _) -> {
+                  if fp.id == pv.id {
+                    return pi
+                  }
+                }
+                _ -> {}
+              }
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  -1
+}
+
+pub fn specialize_fn_ptr_calls(m: mut IrModule) -> Bool {
+  let nf = vec.len(&m.functions)
+  let mut fn_map: Map(String, Int) = map.new()
+  let mut spec_param_idx: Vec(Int) = vec.with_capacity(nf)
+  for fi in 0..<nf {
+    map.set(mut fn_map, clone(&m.functions[fi].name), fi)
+    vec.push(mut spec_param_idx, find_spec_fn_param(&m.functions[fi]))
+  }
+  let mut spec_cache: Map(String, String) = map.new()
+  let mut created = 0
+  let mut any_changed = False
+
+  for ci in 0..<nf {
+    let nv = m.functions[ci].next_val
+    let mut fn_addr_of: Vec(Option(String)) = vec.with_capacity(nv)
+    for _ in 0..<nv {
+      vec.push(mut fn_addr_of, None)
+    }
+    let mut has_call = False
+    for b in &m.functions[ci].blocks {
+      for inst in &b.insts {
+        case &inst.op {
+          OpFnAddr(name) -> {
+            case inst.dst {
+              Some(dv) -> {
+                if dv.id >= 0 && dv.id < nv {
+                  fn_addr_of[dv.id] = Some(clone(name))
+                }
+              }
+              None -> {}
+            }
+          }
+          OpCall(_, _, _, _, _) -> has_call = True
+          _ -> {}
+        }
+      }
+    }
+    if !has_call {
+      continue
+    }
+
+    let nb = vec.len(&m.functions[ci].blocks)
+    for bi in 0..<nb {
+      let ni = vec.len(&m.functions[ci].blocks[bi].insts)
+      for ii in 0..<ni {
+        let match_info = case &m.functions[ci].blocks[bi].insts[ii].op {
+          OpCall(cname, args, _, _, _) -> {
+            case map.with(&fn_map, cname, fn(idx) { idx }) {
+              Some(fi) -> {
+                let pi = spec_param_idx[fi]
+                if pi >= 0 && pi < vec.len(args) {
+                  let avid = args[pi].id
+                  if avid >= 0 && avid < nv {
+                    case &fn_addr_of[avid] {
+                      Some(tfn) -> {
+                        if map.has(&fn_map, tfn) {
+                          Some((fi, pi, clone(cname), clone(tfn)))
+                        } else {
+                          None
+                        }
+                      }
+                      None -> None
+                    }
+                  } else {
+                    None
+                  }
+                } else {
+                  None
+                }
+              }
+              None -> None
+            }
+          }
+          _ -> None
+        }
+        case match_info {
+          Some((fi, pi, cname, tfn)) -> {
+            let key = "{cname}__sp_{pi}_{tfn}"
+            let spec_name_opt = case map.with(&spec_cache, &key, fn(s) { clone(s) }) {
+              Some(existing) -> Some(existing)
+              None -> {
+                if created < 64 {
+                  let mut spec_f = clone(&m.functions[fi])
+                  spec_f.name = clone(&key)
+                  spec_f.is_exported = False
+                  case spec_f.params[pi].val {
+                    Some(pv) -> {
+                      let v_fn = ir_fresh_val(mut spec_f)
+                      let mut vmap = opt_make_ident_repl(spec_f.next_val)
+                      vmap[pv.id] = v_fn.id
+                      opt_apply_repl(mut spec_f, &vmap)
+                      let old_e = mem.replace(mut spec_f.blocks[0].insts, vec.new())
+                      let mut new_e: Vec(IrInst) = vec.with_capacity(vec.len(&old_e) + 1)
+                      vec.push(mut new_e, IrInst(Some(v_fn), IrPtr, OpFnAddr(clone(&tfn))))
+                      for oinst in old_e {
+                        vec.push(mut new_e, oinst)
+                      }
+                      spec_f.blocks[0].insts = new_e
+                      let _ = sccp_simplify_fn(mut spec_f)
+                      let _ = dce_fn(mut spec_f)
+                      vec.push(mut m.functions, spec_f)
+                      map.set(mut spec_cache, clone(&key), clone(&key))
+                      created += 1
+                      Some(key)
+                    }
+                    None -> None
+                  }
+                } else {
+                  None
+                }
+              }
+            }
+            case spec_name_opt {
+              Some(sname) -> {
+                case mut m.functions[ci].blocks[bi].insts[ii].op {
+                  OpCall(cn, _, _, _, _) -> cn = sname
+                  _ -> {}
+                }
+                any_changed = True
+              }
+              None -> {}
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+  }
+  any_changed
+}
+
 pub fn inline_small_fns(m: mut IrModule) -> Bool {
   let nf = vec.len(&m.functions)
   let mut fn_map: Map(String, Int) = map.new()
@@ -1318,10 +1519,12 @@ fn optimize_fn_level1(f: mut IrFn) -> Nil {
 fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = cfg_cleanup_fn(mut f)
   let _ = copy_slot_elide_fn(mut f)
-  let _ = rodata_slot_elide_fn(mut f)
   run_sroa_fixpoint(mut f)
   let _ = mem2reg_fn(mut f)
   let _ = sccp_simplify_fn(mut f)
+  if rodata_slot_elide_fn(mut f) {
+    let _ = dce_fn(mut f)
+  }
   let _ = cfg_cleanup_fn(mut f)
   let _ = gvn_cse_fn(mut f)
   let _ = licm_fn(mut f)
@@ -1349,19 +1552,29 @@ pub fn optimize_module(m: mut IrModule, opt_level: Int) -> Nil {
   for i in 0..<nf {
     let _ = cfg_cleanup_fn(mut m.functions[i])
     let _ = copy_slot_elide_fn(mut m.functions[i])
-    let _ = rodata_slot_elide_fn(mut m.functions[i])
     run_sroa_fixpoint(mut m.functions[i])
     let _ = mem2reg_fn(mut m.functions[i])
     let _ = sccp_simplify_fn(mut m.functions[i])
+    let _ = rodata_slot_elide_fn(mut m.functions[i])
     let _ = dce_fn(mut m.functions[i])
     let _ = cfg_cleanup_fn(mut m.functions[i])
   }
-  for _ in 0..<2 {
+  let _ = specialize_fn_ptr_calls(mut m)
+  for round in 0..<2 {
     if !inline_small_fns(mut m) {
       break
     }
+    if round == 0 {
+      let nfr = vec.len(&m.functions)
+      for i in 0..<nfr {
+        let _ = sccp_simplify_fn(mut m.functions[i])
+        let _ = dce_fn(mut m.functions[i])
+        let _ = cfg_cleanup_fn(mut m.functions[i])
+      }
+    }
   }
-  for i in 0..<nf {
+  let nf_final = vec.len(&m.functions)
+  for i in 0..<nf_final {
     optimize_fn_level2(mut m.functions[i])
   }
 }

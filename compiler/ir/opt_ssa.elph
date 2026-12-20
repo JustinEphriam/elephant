@@ -1463,14 +1463,29 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
 
   let mut use_insts: Vec(Vec(InstLoc)) = vec.with_capacity(nv)
   let mut use_terms: Vec(Vec(Int)) = vec.with_capacity(nv)
+  let mut fn_addr_of: Vec(Option(String)) = vec.with_capacity(nv)
   for _ in 0..<nv {
     vec.push(mut use_insts, vec.new())
     vec.push(mut use_terms, vec.new())
+    vec.push(mut fn_addr_of, None)
   }
   let mut uses: Vec(Int) = vec.new()
   for bi in 0..<nb {
     let ni = vec.len(&f.blocks[bi].insts)
     for ii in 0..<ni {
+      case &f.blocks[bi].insts[ii].op {
+        OpFnAddr(name) -> {
+          case f.blocks[bi].insts[ii].dst {
+            Some(dv) -> {
+              if dv.id >= 0 && dv.id < nv {
+                fn_addr_of[dv.id] = Some(clone(name))
+              }
+            }
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
       vec.clear(mut uses)
       opt_collect_op_uses(&f.blocks[bi].insts[ii].op, mut uses)
       for u in &uses {
@@ -1668,6 +1683,27 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
     for inst_raw in old_insts {
       let mut inst = inst_raw
       opt_remap_op(mut inst.op, &repl, True)
+      let devirt_op = case &inst.op {
+        OpCallIndirect(fn_ptr, args, arg_tys, ret_ty, ret_slot) -> {
+          let fid = opt_resolve_val(&repl, fn_ptr.id)
+          if fid >= 0 && fid < nv {
+            case &fn_addr_of[fid] {
+              Some(cname) -> Some(OpCall(clone(cname), clone(args), clone(arg_tys), clone(ret_ty), ret_slot))
+              None -> None
+            }
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+      case devirt_op {
+        Some(dop) -> {
+          inst.op = dop
+          changed = True
+        }
+        None -> {}
+      }
       let dv_opt = inst.dst
       if option.is_none(&dv_opt) {
         vec.push(mut new_insts, inst)
