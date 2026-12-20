@@ -2537,6 +2537,159 @@ fn lower_call_expr(
   Ok(res_lv)
 }
 
+fn push_u64_le_bytes(out: mut Vec(U8), v: U64, nbytes: Int) -> Nil {
+  let mut cur = v
+  for _ in 0..<nbytes {
+    vec.push(mut out, u8(bit.and(cur, 255u64)))
+    cur = bit.shr(cur, 8)
+  }
+}
+
+fn try_serialize_const_elem(
+  env: &types.TypeEnv,
+  expr: &borrowcheck.CheckedExpr,
+  out: mut Vec(U8),
+) -> Bool {
+  case &expr.kind {
+    borrowcheck.CekInt(si) -> {
+      let sz = size_of(env, &expr.ty)
+      if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+        return False
+      }
+      push_u64_le_bytes(mut out, signed_int_to_u64(si), sz)
+      True
+    }
+    borrowcheck.CekFloat(fv) -> {
+      if expr.ty == types.TyF32 {
+        push_u64_le_bytes(mut out, float32_to_bits(fv), 4)
+        True
+      } else if expr.ty == types.TyFloat {
+        push_u64_le_bytes(mut out, float64_to_bits(fv), 8)
+        True
+      } else {
+        False
+      }
+    }
+    borrowcheck.CekBool(bv) -> {
+      vec.push(mut out, if bv { 1u8 } else { 0u8 })
+      True
+    }
+    borrowcheck.CekNil -> {
+      vec.push(mut out, 0u8)
+      True
+    }
+    borrowcheck.CekUnary(op, inner) -> {
+      if op != ast.UnNeg {
+        return False
+      }
+      case &inner.kind {
+        borrowcheck.CekInt(si) -> {
+          let sz = size_of(env, &expr.ty)
+          if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+            return False
+          }
+          let bits = signed_int_to_u64(si)
+          let neg_bits = bit.not(bits) + 1u64
+          push_u64_le_bytes(mut out, neg_bits, sz)
+          True
+        }
+        borrowcheck.CekFloat(fv) -> {
+          if expr.ty == types.TyF32 {
+            push_u64_le_bytes(mut out, float32_to_bits(-fv), 4)
+            True
+          } else if expr.ty == types.TyFloat {
+            push_u64_le_bytes(mut out, float64_to_bits(-fv), 8)
+            True
+          } else {
+            False
+          }
+        }
+        _ -> False
+      }
+    }
+    borrowcheck.CekArrayLit(elem_ty, elems) -> {
+      let esz = size_of(env, elem_ty)
+      let total = size_of(env, &expr.ty)
+      let start = vec.len(&out)
+      for e in elems {
+        let estart = vec.len(&out)
+        if !try_serialize_const_elem(env, e, mut out) {
+          return False
+        }
+        let wrote = vec.len(&out) - estart
+        if wrote < esz {
+          for _ in wrote..<esz {
+            vec.push(mut out, 0u8)
+          }
+        } else if wrote > esz {
+          return False
+        }
+      }
+      let twrote = vec.len(&out) - start
+      if twrote < total {
+        for _ in twrote..<total {
+          vec.push(mut out, 0u8)
+        }
+      }
+      twrote <= total
+    }
+    borrowcheck.CekArrayRepeat(elem_ty, val, len) -> {
+      let esz = size_of(env, elem_ty)
+      let total = size_of(env, &expr.ty)
+      let start = vec.len(&out)
+      let mut one: Vec(U8) = vec.with_capacity(esz)
+      if !try_serialize_const_elem(env, val, mut one) {
+        return False
+      }
+      if vec.len(&one) > esz {
+        return False
+      }
+      while vec.len(&one) < esz {
+        vec.push(mut one, 0u8)
+      }
+      for _ in 0..<len {
+        for b in &one {
+          vec.push(mut out, b)
+        }
+      }
+      let twrote = vec.len(&out) - start
+      if twrote < total {
+        for _ in twrote..<total {
+          vec.push(mut out, 0u8)
+        }
+      }
+      twrote <= total
+    }
+    _ -> False
+  }
+}
+
+fn try_lower_const_array_rodata(
+  ctx: mut LowerCtx,
+  env: &types.TypeEnv,
+  f: mut IrFn,
+  cur_bb: BlockId,
+  expr: &borrowcheck.CheckedExpr,
+) -> Option(LoweredVal) {
+  let total_sz = size_of(env, &expr.ty)
+  if total_sz < 16 {
+    return None
+  }
+  let mut bs: Vec(U8) = vec.with_capacity(total_sz)
+  if !try_serialize_const_elem(env, expr, mut bs) {
+    return None
+  }
+  if vec.len(&bs) != total_sz {
+    return None
+  }
+  let gid = ir_intern_bytes(mut ctx.module, bs, False)
+  let sl = alloc_slot_for_ty(env, mut f, "arr_ro", &expr.ty)
+  let base_p = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
+  let gp = ir_emit(mut f, cur_bb, IrPtr, OpGlobalAddr(gid))
+  ir_emit_void(mut f, cur_bb, OpMemcpy(base_p, gp, total_sz))
+  Some(LvAggSlot(sl, base_p, ir_type_of(env, &expr.ty)))
+}
+
 fn lower_expr(
   ctx: mut LowerCtx,
   prog: &mono.MonoProgram,
@@ -2625,6 +2778,10 @@ fn lower_expr(
       }
     }
     borrowcheck.CekArrayLit(elem_ty, elems) -> {
+      case try_lower_const_array_rodata(mut ctx, &prog.env, mut f, cur_bb, expr) {
+        Some(lv) -> return Ok(lv)
+        None -> {}
+      }
       let temp_mark = vec.len(&fl.active_temps)
       let sl = alloc_slot_for_ty(&prog.env, mut f, "arr_lit", &expr.ty)
       let base_p = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
@@ -2650,6 +2807,10 @@ fn lower_expr(
       Ok(LvAggSlot(sl, base_p, ir_type_of(&prog.env, &expr.ty)))
     }
     borrowcheck.CekArrayRepeat(elem_ty, value, len) -> {
+      case try_lower_const_array_rodata(mut ctx, &prog.env, mut f, cur_bb, expr) {
+        Some(lv) -> return Ok(lv)
+        None -> {}
+      }
       let vlv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, value)?
       case &vlv {
         LvNever -> return Ok(LvNever)

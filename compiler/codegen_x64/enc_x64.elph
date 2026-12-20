@@ -325,6 +325,55 @@ fn emit_modrm_sib(code: mut Vec(U8), reg: Int, base: Int, idx: Int) -> Nil {
   }
 }
 
+fn emit_modrm_sib_scaled(
+  code: mut Vec(U8),
+  reg: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+) -> Nil {
+  let base_lo = base % 8
+  let idx_lo = idx % 8
+  let reg_lo = reg % 8
+  let mode = if disp == 0 && base_lo != 5 {
+    0
+  } else if disp >= -128 && disp <= 127 {
+    1
+  } else {
+    2
+  }
+  buf_push_u8(mut code, mode * 64 + reg_lo * 8 + 4)
+  buf_push_u8(mut code, scale_log2 * 64 + idx_lo * 8 + base_lo)
+  if mode == 1 {
+    buf_push_u8(mut code, disp)
+  } else if mode == 2 {
+    buf_push_u32_le(mut code, disp)
+  }
+}
+
+fn fmt_mem_sib(base: Int, idx: Int, scale_log2: Int, disp: Int) -> String {
+  let bn = gp_reg_name(base, 8)
+  let iname = gp_reg_name(idx, 8)
+  let sc = if scale_log2 == 0 {
+    1
+  } else if scale_log2 == 1 {
+    2
+  } else if scale_log2 == 2 {
+    4
+  } else {
+    8
+  }
+  if disp == 0 {
+    "[{bn} + {iname}*{sc}]"
+  } else if disp > 0 {
+    "[{bn} + {iname}*{sc} + {disp}]"
+  } else {
+    let nd = -disp
+    "[{bn} + {iname}*{sc} - {nd}]"
+  }
+}
+
 fn emit_modrm_rip(code: mut Vec(U8), reg: Int) -> Int {
   buf_push_u8(mut code, (reg % 8) * 8 + 5)
   let off = vec.len(&code)
@@ -926,6 +975,200 @@ pub fn x64_movs_mx(b: mut X64Buf, is_f32: Bool, base: Int, disp: Int, src_xmm: I
   emit_modrm_mem(mut b.code, src_xmm, base, disp)
 }
 
+pub fn x64_mov_rm_sib(
+  b: mut X64Buf,
+  width: Int,
+  dst: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    mov {gp_reg_name(dst, w)}, {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, dst, idx, base, w == 1 && dst >= 4)
+  buf_push_u8(mut b.code, if w == 1 { 0x8A } else { 0x8B })
+  emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_movzx_rm_sib(
+  b: mut X64Buf,
+  src_w: Int,
+  dst_w: Int,
+  dst: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+) -> Nil {
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(src_w)
+    str.push(mut b.asm, "    movzx {gp_reg_name(dst, dst_w)}, {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+    return Nil
+  }
+  emit_rex(mut b.code, dst_w == 8, dst, idx, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, if src_w == 1 { 0xB6 } else { 0xB7 })
+  emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_mov_mr_sib(
+  b: mut X64Buf,
+  width: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+  src: Int,
+) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    mov {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}, {gp_reg_name(src, w)}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, src, idx, base, w == 1 && src >= 4)
+  buf_push_u8(mut b.code, if w == 1 { 0x88 } else { 0x89 })
+  emit_modrm_sib_scaled(mut b.code, src, base, idx, scale_log2, disp)
+}
+
+pub fn x64_mov_mi_sib(
+  b: mut X64Buf,
+  width: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+  imm: Int,
+) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    mov {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}, {imm}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, 0, idx, base, False)
+  buf_push_u8(mut b.code, if w == 1 { 0xC6 } else { 0xC7 })
+  emit_modrm_sib_scaled(mut b.code, 0, base, idx, scale_log2, disp)
+  if w == 1 {
+    buf_push_u8(mut b.code, imm)
+  } else if w == 2 {
+    buf_push_u16_le(mut b.code, imm)
+  } else {
+    buf_push_u32_le(mut b.code, imm)
+  }
+}
+
+pub fn x64_movs_xm_sib(
+  b: mut X64Buf,
+  is_f32: Bool,
+  dst_xmm: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+) -> Nil {
+  if !b.emit_bin {
+    let ins = if is_f32 { "movss" } else { "movsd" }
+    let pq = if is_f32 { "DWORD PTR" } else { "QWORD PTR" }
+    str.push(mut b.asm, "    {ins} xmm{dst_xmm}, {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+    return Nil
+  }
+  buf_push_u8(mut b.code, if is_f32 { 0xF3 } else { 0xF2 })
+  emit_rex(mut b.code, False, dst_xmm, idx, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x10)
+  emit_modrm_sib_scaled(mut b.code, dst_xmm, base, idx, scale_log2, disp)
+}
+
+pub fn x64_movs_mx_sib(
+  b: mut X64Buf,
+  is_f32: Bool,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+  src_xmm: Int,
+) -> Nil {
+  if !b.emit_bin {
+    let ins = if is_f32 { "movss" } else { "movsd" }
+    let pq = if is_f32 { "DWORD PTR" } else { "QWORD PTR" }
+    str.push(mut b.asm, "    {ins} {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}, xmm{src_xmm}\n")
+    return Nil
+  }
+  buf_push_u8(mut b.code, if is_f32 { 0xF3 } else { 0xF2 })
+  emit_rex(mut b.code, False, src_xmm, idx, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x11)
+  emit_modrm_sib_scaled(mut b.code, src_xmm, base, idx, scale_log2, disp)
+}
+
+pub fn x64_movups_xm(b: mut X64Buf, dst_xmm: Int, base: Int, disp: Int) -> Nil {
+  if !b.emit_bin {
+    str.push(mut b.asm, "    movups xmm{dst_xmm}, XMMWORD PTR {fmt_mem(base, disp)}\n")
+    return Nil
+  }
+  emit_rex(mut b.code, False, dst_xmm, 0, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x10)
+  emit_modrm_mem(mut b.code, dst_xmm, base, disp)
+}
+
+pub fn x64_movups_mx(b: mut X64Buf, base: Int, disp: Int, src_xmm: Int) -> Nil {
+  if !b.emit_bin {
+    str.push(mut b.asm, "    movups XMMWORD PTR {fmt_mem(base, disp)}, xmm{src_xmm}\n")
+    return Nil
+  }
+  emit_rex(mut b.code, False, src_xmm, 0, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x11)
+  emit_modrm_mem(mut b.code, src_xmm, base, disp)
+}
+
+pub fn x64_xorps_xx(b: mut X64Buf, dst: Int, src: Int) -> Nil {
+  if !b.emit_bin {
+    str.push(mut b.asm, "    xorps xmm{dst}, xmm{src}\n")
+    return Nil
+  }
+  emit_rex(mut b.code, False, dst, 0, src, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x57)
+  emit_modrm_rr(mut b.code, dst, src)
+}
+
+pub fn x64_sse_op_xm(
+  b: mut X64Buf,
+  sse_op: Int,
+  is_f32: Bool,
+  dst: Int,
+  base: Int,
+  disp: Int,
+) -> Nil {
+  if !b.emit_bin {
+    let pq = if is_f32 { "DWORD PTR" } else { "QWORD PTR" }
+    str.push(mut b.asm, "    {sse_mnem(sse_op, is_f32)} xmm{dst}, {pq} {fmt_mem(base, disp)}\n")
+    return Nil
+  }
+  buf_push_u8(mut b.code, if is_f32 { 0xF3 } else { 0xF2 })
+  emit_rex(mut b.code, False, dst, 0, base, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, sse_op)
+  emit_modrm_mem(mut b.code, dst, base, disp)
+}
+
 pub fn x64_movs_xrip_ro(
   b: mut X64Buf,
   is_f32: Bool,
@@ -1062,6 +1305,41 @@ pub fn x64_xorp_xrip_ro(
   buf_push_u8(mut b.code, 0x57)
   let patch_off = emit_modrm_rip(mut b.code, dst)
   vec.push(mut b.ro_relocs, ElfRodataReloc(patch_off, ro_off))
+}
+
+pub fn x64_andp_xrip_ro(
+  b: mut X64Buf,
+  is_f32: Bool,
+  dst: Int,
+  ro_off: Int,
+  ro_lbl: StrView,
+) -> Nil {
+  if !b.emit_bin {
+    let ins = if is_f32 { "andps" } else { "andpd" }
+    str.push(mut b.asm, "    {ins} xmm{dst}, XMMWORD PTR [rip + {ro_lbl}]\n")
+    return Nil
+  }
+  if !is_f32 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, False, dst, 0, 0, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x54)
+  let patch_off = emit_modrm_rip(mut b.code, dst)
+  vec.push(mut b.ro_relocs, ElfRodataReloc(patch_off, ro_off))
+}
+
+pub fn x64_sqrts_xx(b: mut X64Buf, is_f32: Bool, dst: Int, src: Int) -> Nil {
+  if !b.emit_bin {
+    let ins = if is_f32 { "sqrtss" } else { "sqrtsd" }
+    str.push(mut b.asm, "    {ins} xmm{dst}, xmm{src}\n")
+    return Nil
+  }
+  buf_push_u8(mut b.code, if is_f32 { 0xF3 } else { 0xF2 })
+  emit_rex(mut b.code, False, dst, 0, src, False)
+  buf_push_u8(mut b.code, 0x0F)
+  buf_push_u8(mut b.code, 0x51)
+  emit_modrm_rr(mut b.code, dst, src)
 }
 
 pub fn x64_cvtsi2s_xr(b: mut X64Buf, is_f32: Bool, dst_xmm: Int, src_r64: Int) -> Nil {

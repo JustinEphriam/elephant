@@ -1340,6 +1340,88 @@ fn i64_fits_imm32(v: Int) -> Bool {
   v >= -2147483648 && v <= 2147483647
 }
 
+fn invert_cmp_pred(p: IrCmpPred) -> IrCmpPred {
+  case p {
+    CmpEq -> CmpNe
+    CmpNe -> CmpEq
+    CmpSlt -> CmpSge
+    CmpSle -> CmpSgt
+    CmpSgt -> CmpSle
+    CmpSge -> CmpSlt
+    CmpUlt -> CmpUge
+    CmpUle -> CmpUgt
+    CmpUgt -> CmpUle
+    CmpUge -> CmpUlt
+  }
+}
+
+fn flip_cmp_pred(p: IrCmpPred) -> IrCmpPred {
+  case p {
+    CmpEq -> CmpEq
+    CmpNe -> CmpNe
+    CmpSlt -> CmpSgt
+    CmpSle -> CmpSge
+    CmpSgt -> CmpSlt
+    CmpSge -> CmpSle
+    CmpUlt -> CmpUgt
+    CmpUle -> CmpUge
+    CmpUgt -> CmpUlt
+    CmpUge -> CmpUle
+  }
+}
+
+fn lat_is_const_int(lats: &Vec(LatVal), vid: Int) -> Bool {
+  if vid < 0 || vid >= vec.len(lats) {
+    return False
+  }
+  case &lats[vid] {
+    LatInt(_) -> True
+    _ -> False
+  }
+}
+
+fn lat_is_const_int_or_null(lats: &Vec(LatVal), vid: Int) -> Bool {
+  if vid < 0 || vid >= vec.len(lats) {
+    return False
+  }
+  case &lats[vid] {
+    LatInt(_) | LatNull -> True
+    _ -> False
+  }
+}
+
+fn try_invert_cmp_op(cmp_defs: &Vec(Option(IrOp)), vid: Int, repl: &Vec(Int)) -> Option(IrOp) {
+  if vid < 0 || vid >= vec.len(cmp_defs) {
+    return None
+  }
+  case &cmp_defs[vid] {
+    Some(op) -> {
+      case op {
+        OpICmp(pred, l, r, op_ty) -> {
+          let mut nop = OpICmp(invert_cmp_pred(pred), l, r, clone(op_ty))
+          opt_remap_op(mut nop, repl, True)
+          Some(nop)
+        }
+        OpFCmp(pred, l, r, op_ty) -> {
+          if pred == FCmpEq {
+            let mut nop = OpFCmp(FCmpNe, l, r, clone(op_ty))
+            opt_remap_op(mut nop, repl, True)
+            Some(nop)
+          } else if pred == FCmpNe {
+            let mut nop = OpFCmp(FCmpEq, l, r, clone(op_ty))
+            opt_remap_op(mut nop, repl, True)
+            Some(nop)
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+    }
+    None -> None
+  }
+}
+
 fn inst_is_pure_const(op: &IrOp) -> Bool {
   case op {
     OpConstInt(_) | OpConstFloat(_) | OpConstNull -> True
@@ -1459,11 +1541,31 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
 
   let mut changed = False
   let mut repl = opt_make_ident_repl(nv)
+  let mut cmp_defs: Vec(Option(IrOp)) = vec.with_capacity(nv)
   let mut ptr_imm_base: Vec(Int) = vec.with_capacity(nv)
   let mut ptr_imm_off: Vec(Int) = vec.with_capacity(nv)
   for _ in 0..<nv {
+    vec.push(mut cmp_defs, None)
     vec.push(mut ptr_imm_base, -1)
     vec.push(mut ptr_imm_off, 0)
+  }
+  for bi in 0..<nb {
+    if !exec[bi] {
+      continue
+    }
+    for inst in &f.blocks[bi].insts {
+      case inst.dst {
+        Some(dv) -> {
+          case &inst.op {
+            OpICmp(_, _, _, _) | OpFCmp(_, _, _, _) -> {
+              cmp_defs[dv.id] = Some(clone(&inst.op))
+            }
+            _ -> {}
+          }
+        }
+        None -> {}
+      }
+    }
   }
 
   for bi in 0..<nb {
@@ -1629,7 +1731,7 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             }
           }
         }
-        OpAdd(l, r, _, _) -> {
+        OpAdd(l, r, signed, chk) -> {
           if r.id < nv && lat_eq(&lats[r.id], &LatInt(0u64)) {
             repl[dv.id] = l.id
             drop_inst = True
@@ -1637,6 +1739,9 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
           } else if l.id < nv && lat_eq(&lats[l.id], &LatInt(0u64)) {
             repl[dv.id] = r.id
             drop_inst = True
+            changed = True
+          } else if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+            repl_op = Some(OpAdd(r, l, signed, chk))
             changed = True
           }
         }
@@ -1650,7 +1755,7 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             changed = True
           }
         }
-        OpMul(l, r, _, chk) -> {
+        OpMul(l, r, signed, chk) -> {
           if r.id < nv && lat_eq(&lats[r.id], &LatInt(1u64)) {
             repl[dv.id] = l.id
             drop_inst = True
@@ -1702,8 +1807,16 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
                 repl_op = Some(OpShl(sc.base, kv, False))
                 changed = True
               }
-              None -> {}
+              None -> {
+                if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+                  repl_op = Some(OpMul(r, l, signed, chk))
+                  changed = True
+                }
+              }
             }
+          } else if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+            repl_op = Some(OpMul(r, l, signed, chk))
+            changed = True
           }
         }
         OpDiv(l, r, signed, _) -> {
@@ -1757,6 +1870,9 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             repl[dv.id] = l.id
             drop_inst = True
             changed = True
+          } else if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+            repl_op = Some(OpBitAnd(r, l))
+            changed = True
           }
         }
         OpBitOr(l, r) -> {
@@ -1776,6 +1892,9 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             repl[dv.id] = l.id
             drop_inst = True
             changed = True
+          } else if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+            repl_op = Some(OpBitOr(r, l))
+            changed = True
           }
         }
         OpBitXor(l, r) -> {
@@ -1789,6 +1908,30 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             changed = True
           } else if l.id == r.id {
             repl_op = Some(OpConstInt(0u64))
+            changed = True
+          } else if r.id < nv && lat_eq(&lats[r.id], &LatInt(1u64)) && bw == 8 {
+            case try_invert_cmp_op(&cmp_defs, l.id, &repl) {
+              Some(inv) -> {
+                repl_op = Some(inv)
+                changed = True
+              }
+              None -> {}
+            }
+          } else if l.id < nv && lat_eq(&lats[l.id], &LatInt(1u64)) && bw == 8 {
+            case try_invert_cmp_op(&cmp_defs, r.id, &repl) {
+              Some(inv) -> {
+                repl_op = Some(inv)
+                changed = True
+              }
+              None -> {
+                if !lat_is_const_int(&lats, r.id) {
+                  repl_op = Some(OpBitXor(r, l))
+                  changed = True
+                }
+              }
+            }
+          } else if lat_is_const_int(&lats, l.id) && !lat_is_const_int(&lats, r.id) {
+            repl_op = Some(OpBitXor(r, l))
             changed = True
           }
         }
@@ -1833,7 +1976,7 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
             changed = True
           }
         }
-        OpICmp(pred, l, r, _) -> {
+        OpICmp(pred, l, r, op_ty) -> {
           if l.id == r.id {
             case pred {
               CmpEq | CmpSle | CmpSge | CmpUle | CmpUge -> {
@@ -1845,6 +1988,9 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
                 changed = True
               }
             }
+          } else if lat_is_const_int_or_null(&lats, l.id) && !lat_is_const_int_or_null(&lats, r.id) {
+            repl_op = Some(OpICmp(flip_cmp_pred(pred), r, l, clone(op_ty)))
+            changed = True
           }
         }
         _ -> {}
@@ -1869,4 +2015,693 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
     opt_apply_repl(mut f, &repl)
   }
   changed
+}
+
+type SroaRef {
+  SroaRef(sid: Int, off: Int)
+}
+
+type SroaField {
+  SroaField(off: Int, ty: IrType, sz: Int, new_slot: Int)
+}
+
+type SroaCopySrc {
+  SroaCopySrc(sid: Int, off: Int, sz: Int)
+}
+
+type SroaCopyPair {
+  SroaCopyPair(d_sid: Int, d_off: Int, s_sid: Int, s_off: Int, sz: Int)
+}
+
+fn sroa_type_size(ty: &IrType) -> Int {
+  case ty {
+    IrI8 -> 1
+    IrI16 -> 2
+    IrI32 | IrF32 -> 4
+    IrI64 | IrF64 | IrPtr -> 8
+    IrAgg(sz, _, _) -> sz
+    IrVoid -> 0
+  }
+}
+
+fn sroa_type_align(ty: &IrType) -> Int {
+  case ty {
+    IrI8 -> 1
+    IrI16 -> 2
+    IrI32 | IrF32 -> 4
+    IrI64 | IrF64 | IrPtr -> 8
+    IrAgg(_, al, _) -> al
+    IrVoid -> 1
+  }
+}
+
+fn sroa_record_field(fields: mut Vec(SroaField), off: Int, ty: &IrType) -> Bool {
+  let sz = sroa_type_size(ty)
+  if sz <= 0 {
+    return False
+  }
+  for f in &fields {
+    if f.off == off {
+      return f.ty == ty
+    }
+    if off < f.off + f.sz && f.off < off + sz {
+      return False
+    }
+  }
+  vec.push(mut fields, SroaField(off, clone(ty), sz, -1))
+  True
+}
+
+fn sroa_find_field(fields: &Vec(SroaField), off: Int, ty: &IrType) -> Option(Int) {
+  let n = vec.len(fields)
+  for i in 0..<n {
+    if fields[i].off == off && fields[i].ty == ty {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn sroa_covers_range(fields: &Vec(SroaField), off: Int, sz: Int) -> Bool {
+  if sz <= 0 {
+    return True
+  }
+  for b in off..<(off + sz) {
+    let mut covered = False
+    for f in fields {
+      if b >= f.off && b < f.off + f.sz {
+        covered = True
+        break
+      }
+    }
+    if !covered {
+      return False
+    }
+  }
+  True
+}
+
+fn sroa_pair_layouts_match(
+  dfields: &Vec(SroaField),
+  d_off: Int,
+  sfields: &Vec(SroaField),
+  s_off: Int,
+  sz: Int,
+) -> Bool {
+  if !sroa_covers_range(dfields, d_off, sz) || !sroa_covers_range(sfields, s_off, sz) {
+    return False
+  }
+  for df in dfields {
+    if df.off >= d_off && df.off + df.sz <= d_off + sz {
+      let rel = df.off - d_off
+      if option.is_none(&sroa_find_field(sfields, s_off + rel, &df.ty)) {
+        return False
+      }
+    }
+  }
+  for sf in sfields {
+    if sf.off >= s_off && sf.off + sf.sz <= s_off + sz {
+      let rel = sf.off - s_off
+      if option.is_none(&sroa_find_field(dfields, d_off + rel, &sf.ty)) {
+        return False
+      }
+    }
+  }
+  True
+}
+
+pub fn sroa_fn(f: mut IrFn) -> Bool {
+  let n_slots = vec.len(&f.slots)
+  if n_slots == 0 || vec.is_empty(&f.blocks) {
+    return False
+  }
+  let mut eligible: Vec(Bool) = vec.with_capacity(n_slots)
+  for s in 0..<n_slots {
+    vec.push(mut eligible, f.slots[s].size <= 64 && f.slots[s].size > 0)
+  }
+  for p in &f.params {
+    case p.slot {
+      Some(s) -> eligible[s.id] = False
+      None -> {}
+    }
+  }
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(_, _, _, _, rslot) | OpCallIndirect(_, _, _, _, rslot) -> {
+          case rslot {
+            Some(s) -> eligible[s.id] = False
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+
+  let nv = f.next_val
+  let mut refs: Vec(Option(SroaRef)) = vec.with_capacity(nv)
+  for _ in 0..<nv {
+    vec.push(mut refs, None)
+  }
+
+  let mut changed_ref = True
+  while changed_ref {
+    changed_ref = False
+    for b in &f.blocks {
+      for inst in &b.insts {
+        case inst.dst {
+          Some(dv) -> {
+            if option.is_some(&refs[dv.id]) {
+              continue
+            }
+            case &inst.op {
+              OpSlotAddr(s) -> {
+                refs[dv.id] = Some(SroaRef(s.id, 0))
+                changed_ref = True
+              }
+              OpPtrAddImm(base, d) -> {
+                if base.id >= 0 && base.id < nv {
+                  case refs[base.id] {
+                    Some(br) -> {
+                      refs[dv.id] = Some(SroaRef(br.sid, br.off + d))
+                      changed_ref = True
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              _ -> {}
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+  }
+
+  let mut slot_fields: Vec(Vec(SroaField)) = vec.with_capacity(n_slots)
+  for _ in 0..<n_slots {
+    vec.push(mut slot_fields, vec.new())
+  }
+  let mut copy_srcs: Vec(SroaCopySrc) = vec.new()
+  let mut copy_pairs: Vec(SroaCopyPair) = vec.new()
+  let mut uses: Vec(Int) = vec.new()
+
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpSlotAddr(_) | OpPtrAddImm(_, _) -> {}
+        OpLoad(ptr, ty) -> {
+          if ptr.id >= 0 && ptr.id < nv {
+            case refs[ptr.id] {
+              Some(rf) -> {
+                if eligible[rf.sid] {
+                  let sz = sroa_type_size(ty)
+                  if ir_type_is_agg(ty)
+                    || ty == IrVoid
+                    || rf.off < 0
+                    || rf.off + sz > f.slots[rf.sid].size
+                    || !sroa_record_field(mut slot_fields[rf.sid], rf.off, ty) {
+                    eligible[rf.sid] = False
+                  }
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpStore(ptr, val, ty) -> {
+          if val.id >= 0 && val.id < nv {
+            case refs[val.id] {
+              Some(vrf) -> eligible[vrf.sid] = False
+              None -> {}
+            }
+          }
+          if ptr.id >= 0 && ptr.id < nv {
+            case refs[ptr.id] {
+              Some(rf) -> {
+                if eligible[rf.sid] {
+                  let sz = sroa_type_size(ty)
+                  if ir_type_is_agg(ty)
+                    || ty == IrVoid
+                    || rf.off < 0
+                    || rf.off + sz > f.slots[rf.sid].size
+                    || !sroa_record_field(mut slot_fields[rf.sid], rf.off, ty) {
+                    eligible[rf.sid] = False
+                  }
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpMemzero(dst, zsz) -> {
+          if dst.id >= 0 && dst.id < nv {
+            case refs[dst.id] {
+              Some(rf) -> {
+                if rf.off < 0 || zsz < 0 || rf.off + zsz > f.slots[rf.sid].size {
+                  eligible[rf.sid] = False
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpMemcpy(dst, src, csz) -> {
+          let d_ref = if dst.id >= 0 && dst.id < nv { refs[dst.id] } else { None }
+          let s_ref = if src.id >= 0 && src.id < nv { refs[src.id] } else { None }
+          case d_ref {
+            Some(dr) -> {
+              if dr.off < 0 || csz < 0 || dr.off + csz > f.slots[dr.sid].size {
+                eligible[dr.sid] = False
+              }
+            }
+            None -> {}
+          }
+          case s_ref {
+            Some(sr) -> {
+              if sr.off < 0 || csz < 0 || sr.off + csz > f.slots[sr.sid].size {
+                eligible[sr.sid] = False
+              }
+            }
+            None -> {}
+          }
+          case d_ref {
+            Some(dr) -> {
+              case s_ref {
+                Some(sr) -> {
+                  if !(dr.sid == sr.sid && dr.off == sr.off) {
+                    vec.push(mut copy_srcs, SroaCopySrc(sr.sid, sr.off, csz))
+                    vec.push(mut copy_pairs, SroaCopyPair(dr.sid, dr.off, sr.sid, sr.off, csz))
+                  }
+                }
+                None -> {}
+              }
+            }
+            None -> {
+              case s_ref {
+                Some(sr) -> vec.push(mut copy_srcs, SroaCopySrc(sr.sid, sr.off, csz))
+                None -> {}
+              }
+            }
+          }
+        }
+        _ -> {
+          vec.clear(mut uses)
+          opt_collect_op_uses(&inst.op, mut uses)
+          for u in &uses {
+            if u >= 0 && u < nv {
+              case refs[u] {
+                Some(rf) -> eligible[rf.sid] = False
+                None -> {}
+              }
+            }
+          }
+        }
+      }
+    }
+    vec.clear(mut uses)
+    opt_collect_term_uses(&b.term, mut uses)
+    for u in &uses {
+      if u >= 0 && u < nv {
+        case refs[u] {
+          Some(rf) -> eligible[rf.sid] = False
+          None -> {}
+        }
+      }
+    }
+  }
+
+  for s in 0..<n_slots {
+    if eligible[s] && vec.is_empty(&slot_fields[s]) {
+      eligible[s] = False
+    }
+  }
+
+  let mut check_changed = True
+  while check_changed {
+    check_changed = False
+    for cs in &copy_srcs {
+      if eligible[cs.sid] && !sroa_covers_range(&slot_fields[cs.sid], cs.off, cs.sz) {
+        eligible[cs.sid] = False
+        check_changed = True
+      }
+    }
+    for cp in &copy_pairs {
+      if eligible[cp.d_sid] && eligible[cp.s_sid] {
+        if !sroa_pair_layouts_match(&slot_fields[cp.d_sid], cp.d_off, &slot_fields[cp.s_sid], cp.s_off, cp.sz) {
+          eligible[cp.d_sid] = False
+          eligible[cp.s_sid] = False
+          check_changed = True
+        }
+      } else if eligible[cp.d_sid] {
+        if !sroa_covers_range(&slot_fields[cp.d_sid], cp.d_off, cp.sz) {
+          eligible[cp.d_sid] = False
+          check_changed = True
+        }
+      } else if eligible[cp.s_sid] {
+        if !sroa_covers_range(&slot_fields[cp.s_sid], cp.s_off, cp.sz) {
+          eligible[cp.s_sid] = False
+          check_changed = True
+        }
+      }
+    }
+  }
+
+  let mut any_sroa = False
+  for s in 0..<n_slots {
+    if eligible[s] {
+      any_sroa = True
+      let nf = vec.len(&slot_fields[s])
+      for fi in 0..<nf {
+        let fty = clone(&slot_fields[s][fi].ty)
+        let foff = slot_fields[s][fi].off
+        let ns = ir_add_slot(mut f, "sroa_{s}_{foff}", sroa_type_size(&fty), sroa_type_align(&fty))
+        slot_fields[s][fi].new_slot = ns.id
+      }
+    }
+  }
+  if !any_sroa {
+    return False
+  }
+
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let old_insts = mem.replace(mut f.blocks[bi].insts, vec.new())
+    let mut kept: Vec(IrInst) = vec.with_capacity(vec.len(&old_insts))
+    for inst in old_insts {
+      let mut handled = False
+      case &inst.op {
+        OpLoad(ptr, ty) -> {
+          if ptr.id >= 0 && ptr.id < nv {
+            case refs[ptr.id] {
+              Some(rf) -> {
+                if eligible[rf.sid] {
+                  case sroa_find_field(&slot_fields[rf.sid], rf.off, ty) {
+                    Some(fi) -> {
+                      let nsid = slot_fields[rf.sid][fi].new_slot
+                      let ap = ir_fresh_val(mut f)
+                      vec.push(mut kept, IrInst(Some(ap), IrPtr, OpSlotAddr(SlotId(nsid))))
+                      vec.push(mut kept, IrInst(inst.dst, clone(&inst.ty), OpLoad(ap, clone(ty))))
+                      handled = True
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpStore(ptr, val, ty) -> {
+          if ptr.id >= 0 && ptr.id < nv {
+            case refs[ptr.id] {
+              Some(rf) -> {
+                if eligible[rf.sid] {
+                  case sroa_find_field(&slot_fields[rf.sid], rf.off, ty) {
+                    Some(fi) -> {
+                      let nsid = slot_fields[rf.sid][fi].new_slot
+                      let ap = ir_fresh_val(mut f)
+                      vec.push(mut kept, IrInst(Some(ap), IrPtr, OpSlotAddr(SlotId(nsid))))
+                      vec.push(mut kept, IrInst(None, IrVoid, OpStore(ap, val, clone(ty))))
+                      handled = True
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpMemzero(dst, zsz) -> {
+          if dst.id >= 0 && dst.id < nv {
+            case refs[dst.id] {
+              Some(rf) -> {
+                if eligible[rf.sid] {
+                  for fld in &slot_fields[rf.sid] {
+                    if fld.off >= rf.off && fld.off + fld.sz <= rf.off + zsz {
+                      let zv = ir_fresh_val(mut f)
+                      let zop = mem2reg_zero_op(&fld.ty)
+                      vec.push(mut kept, IrInst(Some(zv), clone(&fld.ty), zop))
+                      let ap = ir_fresh_val(mut f)
+                      vec.push(mut kept, IrInst(Some(ap), IrPtr, OpSlotAddr(SlotId(fld.new_slot))))
+                      vec.push(mut kept, IrInst(None, IrVoid, OpStore(ap, zv, clone(&fld.ty))))
+                    }
+                  }
+                  handled = True
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        OpMemcpy(dst, src, csz) -> {
+          let d_ref = if dst.id >= 0 && dst.id < nv { refs[dst.id] } else { None }
+          let s_ref = if src.id >= 0 && src.id < nv { refs[src.id] } else { None }
+          let d_elig = case d_ref {
+            Some(dr) -> eligible[dr.sid]
+            None -> False
+          }
+          let s_elig = case s_ref {
+            Some(sr) -> eligible[sr.sid]
+            None -> False
+          }
+          if d_elig && s_elig {
+            let dr = option.unwrap_or(d_ref, SroaRef(0, 0))
+            let sr = option.unwrap_or(s_ref, SroaRef(0, 0))
+            if dr.sid == sr.sid && dr.off == sr.off {
+              handled = True
+            } else {
+              let mut loaded_vals: Vec(ValueId) = vec.new()
+              let mut dst_slots: Vec(Int) = vec.new()
+              let mut fld_tys: Vec(IrType) = vec.new()
+              for dfld in &slot_fields[dr.sid] {
+                if dfld.off >= dr.off && dfld.off + dfld.sz <= dr.off + csz {
+                  let rel = dfld.off - dr.off
+                  case sroa_find_field(&slot_fields[sr.sid], sr.off + rel, &dfld.ty) {
+                    Some(sfi) -> {
+                      let s_nsid = slot_fields[sr.sid][sfi].new_slot
+                      let sp = ir_fresh_val(mut f)
+                      vec.push(mut kept, IrInst(Some(sp), IrPtr, OpSlotAddr(SlotId(s_nsid))))
+                      let lv = ir_fresh_val(mut f)
+                      vec.push(mut kept, IrInst(Some(lv), clone(&dfld.ty), OpLoad(sp, clone(&dfld.ty))))
+                      vec.push(mut loaded_vals, lv)
+                      vec.push(mut dst_slots, dfld.new_slot)
+                      vec.push(mut fld_tys, clone(&dfld.ty))
+                    }
+                    None -> {}
+                  }
+                }
+              }
+              let nm = vec.len(&loaded_vals)
+              for mi in 0..<nm {
+                let dp = ir_fresh_val(mut f)
+                vec.push(mut kept, IrInst(Some(dp), IrPtr, OpSlotAddr(SlotId(dst_slots[mi]))))
+                vec.push(mut kept, IrInst(None, IrVoid, OpStore(dp, loaded_vals[mi], clone(&fld_tys[mi]))))
+              }
+              handled = True
+            }
+          } else if d_elig {
+            let dr = option.unwrap_or(d_ref, SroaRef(0, 0))
+            for dfld in &slot_fields[dr.sid] {
+              if dfld.off >= dr.off && dfld.off + dfld.sz <= dr.off + csz {
+                let rel = dfld.off - dr.off
+                let sp = if rel == 0 {
+                  src
+                } else {
+                  let p = ir_fresh_val(mut f)
+                  vec.push(mut kept, IrInst(Some(p), IrPtr, OpPtrAddImm(src, rel)))
+                  p
+                }
+                let lv = ir_fresh_val(mut f)
+                vec.push(mut kept, IrInst(Some(lv), clone(&dfld.ty), OpLoad(sp, clone(&dfld.ty))))
+                let dp = ir_fresh_val(mut f)
+                vec.push(mut kept, IrInst(Some(dp), IrPtr, OpSlotAddr(SlotId(dfld.new_slot))))
+                vec.push(mut kept, IrInst(None, IrVoid, OpStore(dp, lv, clone(&dfld.ty))))
+              }
+            }
+            handled = True
+          } else if s_elig {
+            let sr = option.unwrap_or(s_ref, SroaRef(0, 0))
+            for sfld in &slot_fields[sr.sid] {
+              if sfld.off >= sr.off && sfld.off + sfld.sz <= sr.off + csz {
+                let rel = sfld.off - sr.off
+                let sp = ir_fresh_val(mut f)
+                vec.push(mut kept, IrInst(Some(sp), IrPtr, OpSlotAddr(SlotId(sfld.new_slot))))
+                let lv = ir_fresh_val(mut f)
+                vec.push(mut kept, IrInst(Some(lv), clone(&sfld.ty), OpLoad(sp, clone(&sfld.ty))))
+                let dp = if rel == 0 {
+                  dst
+                } else {
+                  let p = ir_fresh_val(mut f)
+                  vec.push(mut kept, IrInst(Some(p), IrPtr, OpPtrAddImm(dst, rel)))
+                  p
+                }
+                vec.push(mut kept, IrInst(None, IrVoid, OpStore(dp, lv, clone(&sfld.ty))))
+              }
+            }
+            handled = True
+          }
+        }
+        _ -> {}
+      }
+      if !handled {
+        vec.push(mut kept, inst)
+      }
+    }
+    f.blocks[bi].insts = kept
+  }
+  True
+}
+
+pub fn copy_slot_elide_fn(f: mut IrFn) -> Bool {
+  let n_slots = vec.len(&f.slots)
+  if n_slots == 0 || vec.is_empty(&f.blocks) {
+    return False
+  }
+  let nv = f.next_val
+  let mut slot_disq: Vec(Bool) = vec.with_capacity(n_slots)
+  let mut slot_addr_cnt: Vec(Int) = vec.with_capacity(n_slots)
+  for _ in 0..<n_slots {
+    vec.push(mut slot_disq, False)
+    vec.push(mut slot_addr_cnt, 0)
+  }
+  for p in &f.params {
+    case p.slot {
+      Some(s) -> slot_disq[s.id] = True
+      None -> {}
+    }
+  }
+  let mut addr_of_slot: Vec(Int) = vec.with_capacity(nv)
+  let mut val_uses: Vec(Int) = vec.with_capacity(nv)
+  for _ in 0..<nv {
+    vec.push(mut addr_of_slot, -1)
+    vec.push(mut val_uses, 0)
+  }
+  let mut uses: Vec(Int) = vec.new()
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpSlotAddr(s) -> {
+          slot_addr_cnt[s.id] = slot_addr_cnt[s.id] + 1
+          case inst.dst {
+            Some(dv) -> addr_of_slot[dv.id] = s.id
+            None -> {}
+          }
+        }
+        OpCall(_, _, _, _, rslot) | OpCallIndirect(_, _, _, _, rslot) -> {
+          case rslot {
+            Some(s) -> slot_disq[s.id] = True
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+      vec.clear(mut uses)
+      opt_collect_op_uses(&inst.op, mut uses)
+      for u in &uses {
+        if u >= 0 && u < nv {
+          val_uses[u] = val_uses[u] + 1
+        }
+      }
+    }
+    vec.clear(mut uses)
+    opt_collect_term_uses(&b.term, mut uses)
+    for u in &uses {
+      if u >= 0 && u < nv {
+        val_uses[u] = val_uses[u] + 1
+      }
+    }
+  }
+
+  let mut any_changed = False
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    if ni < 2 {
+      continue
+    }
+    let mut drop_inst: Vec(Bool) = vec.with_capacity(ni)
+    for _ in 0..<ni {
+      vec.push(mut drop_inst, False)
+    }
+    let mut blk_changed = False
+    for i1 in 0..<ni {
+      if drop_inst[i1] {
+        continue
+      }
+      let mut sid = -1
+      let mut orig_v = ValueId(0)
+      let mut csz = 0
+      case &f.blocks[bi].insts[i1].op {
+        OpMemcpy(dst, src, sz) -> {
+          if dst.id >= 0 && dst.id < nv && src.id >= 0 && src.id < nv {
+            let ds = addr_of_slot[dst.id]
+            if ds >= 0 && !slot_disq[ds] && val_uses[dst.id] == 1 {
+              sid = ds
+              orig_v = src
+              csz = sz
+            }
+          }
+        }
+        _ -> {}
+      }
+      if sid < 0 || slot_addr_cnt[sid] != 2 {
+        continue
+      }
+      let mut i2 = i1 + 1
+      let mut found_i2 = -1
+      while i2 < ni {
+        let mut is_match = False
+        let mut is_barrier = False
+        case &f.blocks[bi].insts[i2].op {
+          OpMemcpy(dst2, src2, sz2) -> {
+            if src2.id >= 0 && src2.id < nv && addr_of_slot[src2.id] == sid && sz2 == csz && val_uses[src2.id] == 1 && dst2.id != orig_v.id {
+              is_match = True
+            } else {
+              is_barrier = True
+            }
+          }
+          OpStore(_, _, _)
+          | OpMemzero(_, _)
+          | OpCall(_, _, _, _, _)
+          | OpCallIndirect(_, _, _, _, _) -> {
+            is_barrier = True
+          }
+          _ -> {}
+        }
+        if is_match {
+          found_i2 = i2
+          break
+        }
+        if is_barrier {
+          break
+        }
+        i2 += 1
+      }
+      if found_i2 >= 0 {
+        case mut f.blocks[bi].insts[found_i2].op {
+          OpMemcpy(_, src2, _) -> src2 = orig_v
+          _ -> {}
+        }
+        drop_inst[i1] = True
+        slot_disq[sid] = True
+        blk_changed = True
+        any_changed = True
+      }
+    }
+    if blk_changed {
+      let old_insts = mem.replace(mut f.blocks[bi].insts, vec.with_capacity(ni))
+      let mut idx = 0
+      for inst in old_insts {
+        if !drop_inst[idx] {
+          vec.push(mut f.blocks[bi].insts, inst)
+        }
+        idx += 1
+      }
+    }
+  }
+  any_changed
 }

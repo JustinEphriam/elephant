@@ -1611,3 +1611,100 @@ test "native build and direct link work without cc" {
   assert_eq(run_res.status, 0)
   assert(str.contains(&run_res.stdout, "-0.169087605"), "unexpected nbody output: {run_res.stdout}")
 }
+
+fn emit_new_enc_ops(buf: mut X64Buf) -> Nil {
+  x64_sqrts_xx(mut buf, False, 2, 3)
+  x64_sqrts_xx(mut buf, False, 10, 11)
+  x64_sqrts_xx(mut buf, True, 0, 9)
+  x64_sse_op_xm(mut buf, SSE_ADD, False, 2, REG_RBP, -8)
+  x64_sse_op_xm(mut buf, SSE_MUL, False, 12, REG_R13, 0)
+  x64_sse_op_xm(mut buf, SSE_SUB, True, 3, REG_R12, 256)
+  x64_movups_xm(mut buf, 0, REG_RSI, 0)
+  x64_movups_xm(mut buf, 9, REG_R13, 16)
+  x64_movups_mx(mut buf, REG_RDI, 0, 0)
+  x64_movups_mx(mut buf, REG_RBP, -32, 11)
+  x64_xorps_xx(mut buf, 0, 0)
+  x64_xorps_xx(mut buf, 8, 12)
+  x64_mov_rm_sib(mut buf, 8, REG_RAX, REG_RBX, REG_RDI, 3, 0)
+  x64_mov_rm_sib(mut buf, 8, REG_R14, REG_R13, REG_R9, 2, 0)
+  x64_mov_rm_sib(mut buf, 4, REG_R8, REG_RBP, REG_RSI, 1, -16)
+  x64_mov_rm_sib(mut buf, 2, REG_RDX, REG_R12, REG_R15, 0, 300)
+  x64_mov_rm_sib(mut buf, 1, REG_RDI, REG_RSI, REG_RDX, 0, 0)
+  x64_movzx_rm_sib(mut buf, 1, 4, REG_R9, REG_R12, REG_R10, 0, 8)
+  x64_movzx_rm_sib(mut buf, 2, 8, REG_RAX, REG_R13, REG_RBX, 1, 0)
+  x64_mov_mr_sib(mut buf, 8, REG_RBX, REG_R14, 3, 0, REG_R12)
+  x64_mov_mr_sib(mut buf, 4, REG_R13, REG_RDI, 2, 16, REG_RAX)
+  x64_mov_mr_sib(mut buf, 2, REG_RBP, REG_RSI, 1, 0, REG_RDX)
+  x64_mov_mr_sib(mut buf, 1, REG_R12, REG_R8, 0, 0, REG_R9)
+  x64_mov_mi_sib(mut buf, 8, REG_RBX, REG_RDI, 3, 0, 42)
+  x64_mov_mi_sib(mut buf, 4, REG_R13, REG_R9, 2, 8, -5)
+  x64_mov_mi_sib(mut buf, 1, REG_R12, REG_RSI, 0, 0, 1)
+  x64_movs_xm_sib(mut buf, False, 2, REG_RBX, REG_RDI, 3, 0)
+  x64_movs_xm_sib(mut buf, False, 10, REG_R13, REG_R12, 3, 48)
+  x64_movs_xm_sib(mut buf, True, 3, REG_RBP, REG_R8, 2, -256)
+  x64_movs_mx_sib(mut buf, False, REG_RBX, REG_RDI, 3, 0, 2)
+  x64_movs_mx_sib(mut buf, False, REG_R13, REG_R12, 3, 48, 10)
+  x64_movs_mx_sib(mut buf, True, REG_R12, REG_R9, 2, 0, 8)
+}
+
+test "new x64 sib sse and vector encodings match gnu as bytes" {
+  let mut bin_buf = x64_buf_new(True)
+  let mut asm_buf = x64_buf_new(False)
+  emit_new_enc_ops(mut bin_buf)
+  emit_new_enc_ops(mut asm_buf)
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_new_enc_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+  let ref_s = path.join(&work_dir, "ref.s")
+  let ref_o = path.join(&work_dir, "ref.o")
+  let ref_bin = path.join(&work_dir, "ref.bin")
+  let asm_text = ".intel_syntax noprefix\n.section .text\n{asm_buf.asm}\n"
+  assert(result.is_ok(&fs.write_file(&ref_s, &asm_text)))
+
+  let mut as_args: Vec(String) = vec.new()
+  vec.push(mut as_args, "--64")
+  vec.push(mut as_args, ref_s)
+  vec.push(mut as_args, "-o")
+  vec.push(mut as_args, clone(&ref_o))
+  case os.exec("as", vec.as_slice(&as_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "as failed: {e}")
+  }
+
+  let mut oc_args: Vec(String) = vec.new()
+  vec.push(mut oc_args, "-O")
+  vec.push(mut oc_args, "binary")
+  vec.push(mut oc_args, "-j")
+  vec.push(mut oc_args, ".text")
+  vec.push(mut oc_args, ref_o)
+  vec.push(mut oc_args, clone(&ref_bin))
+  case os.exec("objcopy", vec.as_slice(&oc_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "objcopy failed: {e}")
+  }
+
+  let ref_bytes = case fs.read_bytes(&ref_bin) {
+    Ok(bs) -> bs
+    Err(e) -> {
+      assert(False, "read_bytes failed: {e}")
+      vec.new()
+    }
+  }
+  assert_eq(vec.len(&bin_buf.code), vec.len(&ref_bytes))
+  let n = vec.len(&bin_buf.code)
+  for i in 0..<n {
+    assert(int(bin_buf.code[i]) == int(ref_bytes[i]), "byte mismatch at offset {i}")
+  }
+
+  let mut and_bin = x64_buf_new(True)
+  x64_andp_xrip_ro(mut and_bin, False, 2, 0, ".Lf64_abs")
+  x64_andp_xrip_ro(mut and_bin, True, 9, 16, ".Lf32_abs")
+  assert_eq(vec.len(&and_bin.ro_relocs), 2)
+  assert_eq(int(and_bin.code[0]), 0x66)
+  assert_eq(int(and_bin.code[1]), 0x0F)
+  assert_eq(int(and_bin.code[2]), 0x54)
+}

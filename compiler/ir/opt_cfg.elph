@@ -102,6 +102,8 @@ pub fn opt_remap_op(op: mut IrOp, vmap: &Vec(Int), multi_hop: Bool) -> Nil {
     OpNeg(v, _)
     | OpBitNot(v)
     | OpFNeg(v)
+    | OpFSqrt(v)
+    | OpFAbs(v)
     | OpSext(v, _)
     | OpZext(v, _)
     | OpTrunc(v, _)
@@ -202,6 +204,8 @@ pub fn opt_collect_op_uses(op: &IrOp, out: mut Vec(Int)) -> Nil {
     OpNeg(v, _)
     | OpBitNot(v)
     | OpFNeg(v)
+    | OpFSqrt(v)
+    | OpFAbs(v)
     | OpSext(v, _)
     | OpZext(v, _)
     | OpTrunc(v, _)
@@ -625,6 +629,292 @@ type MergeTarget {
   MergeTarget(bid: Int, args: Vec(ValueId))
 }
 
+fn vals_contain_id(vs: &Vec(ValueId), vid: Int) -> Bool {
+  for v in vs {
+    if v.id == vid {
+      return True
+    }
+  }
+  False
+}
+
+type JtTarget {
+  JtTarget(
+    param_vid: Int,
+    tb: BlockId,
+    ta: Vec(ValueId),
+    eb: BlockId,
+    ea: Vec(ValueId),
+  )
+}
+
+fn jump_thread_fn(f: mut IrFn) -> Bool {
+  let n = vec.len(&f.blocks)
+  if n < 3 {
+    return False
+  }
+  let nv = f.next_val
+  let mut const_int_of: Vec(Option(U64)) = vec.with_capacity(nv)
+  let mut use_count: Vec(Int) = vec.with_capacity(nv)
+  for _ in 0..<nv {
+    vec.push(mut const_int_of, None)
+    vec.push(mut use_count, 0)
+  }
+  let mut uses: Vec(Int) = vec.new()
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpConstInt(v) -> {
+          case inst.dst {
+            Some(dv) -> const_int_of[dv.id] = Some(v)
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+      vec.clear(mut uses)
+      opt_collect_op_uses(&inst.op, mut uses)
+      for u in &uses {
+        if u >= 0 && u < nv {
+          use_count[u] = use_count[u] + 1
+        }
+      }
+    }
+    vec.clear(mut uses)
+    opt_collect_term_uses(&b.term, mut uses)
+    for u in &uses {
+      if u >= 0 && u < nv {
+        use_count[u] = use_count[u] + 1
+      }
+    }
+  }
+
+  let mut cands: Vec(Option(JtTarget)) = vec.with_capacity(n)
+  let mut any_cand = False
+  for bi in 0..<n {
+    let cand = if bi != 0
+      && vec.len(&f.blocks[bi].params) == 1
+      && vec.is_empty(&f.blocks[bi].insts) {
+      let pvid = f.blocks[bi].params[0].val.id
+      case &f.blocks[bi].term {
+        TermCondBr(cond, tb, ta, eb, ea) -> {
+          if cond.id == pvid
+            && use_count[pvid] == 1
+            && tb.id != bi
+            && eb.id != bi
+            && !vals_contain_id(ta, pvid)
+            && !vals_contain_id(ea, pvid) {
+            any_cand = True
+            Some(JtTarget(pvid, tb, clone(ta), eb, clone(ea)))
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+    } else {
+      None
+    }
+    vec.push(mut cands, cand)
+  }
+  if !any_cand {
+    return False
+  }
+
+  let mut changed = False
+  for bi in 0..<n {
+    let new_term = case &f.blocks[bi].term {
+      TermBr(t, args) -> {
+        if t.id != bi && vec.len(args) == 1 {
+          case &cands[t.id] {
+            Some(jt) -> {
+              let av = args[0]
+              case const_int_of[av.id] {
+                Some(cv) -> {
+                  if cv != 0u64 {
+                    Some(TermBr(jt.tb, clone(&jt.ta)))
+                  } else {
+                    Some(TermBr(jt.eb, clone(&jt.ea)))
+                  }
+                }
+                None -> Some(TermCondBr(av, jt.tb, clone(&jt.ta), jt.eb, clone(&jt.ea)))
+              }
+            }
+            None -> None
+          }
+        } else {
+          None
+        }
+      }
+      TermCondBr(cond, tb, ta, eb, ea) -> {
+        let mut ntb = tb
+        let mut nta = clone(ta)
+        let mut neb = eb
+        let mut nea = clone(ea)
+        let mut mod_t = False
+        if tb.id != bi && vec.len(ta) == 1 {
+          case &cands[tb.id] {
+            Some(jt) -> {
+              case const_int_of[ta[0].id] {
+                Some(cv) -> {
+                  if cv != 0u64 {
+                    ntb = jt.tb
+                    nta = clone(&jt.ta)
+                  } else {
+                    ntb = jt.eb
+                    nta = clone(&jt.ea)
+                  }
+                  mod_t = True
+                }
+                None -> {}
+              }
+            }
+            None -> {}
+          }
+        }
+        if eb.id != bi && vec.len(ea) == 1 {
+          case &cands[eb.id] {
+            Some(jt) -> {
+              case const_int_of[ea[0].id] {
+                Some(cv) -> {
+                  if cv != 0u64 {
+                    neb = jt.tb
+                    nea = clone(&jt.ta)
+                  } else {
+                    neb = jt.eb
+                    nea = clone(&jt.ea)
+                  }
+                  mod_t = True
+                }
+                None -> {}
+              }
+            }
+            None -> {}
+          }
+        }
+        if mod_t {
+          Some(TermCondBr(cond, ntb, nta, neb, nea))
+        } else {
+          None
+        }
+      }
+      _ -> None
+    }
+    case new_term {
+      Some(nt) -> {
+        f.blocks[bi].term = nt
+        changed = True
+      }
+      None -> {}
+    }
+  }
+  changed
+}
+
+pub fn place_cold_blocks_fn(f: mut IrFn) -> Nil {
+  let n = vec.len(&f.blocks)
+  if n < 3 {
+    return Nil
+  }
+  let mut is_cold: Vec(Bool) = vec.with_capacity(n)
+  let mut any_cold = False
+  for bi in 0..<n {
+    let mut cold = False
+    if bi != 0 {
+      case &f.blocks[bi].term {
+        TermUnreachable -> cold = True
+        _ -> {}
+      }
+      if !cold {
+        for inst in &f.blocks[bi].insts {
+          case &inst.op {
+            OpPanic(_) -> {
+              cold = True
+              break
+            }
+            _ -> {}
+          }
+        }
+      }
+    }
+    if cold {
+      any_cold = True
+    }
+    vec.push(mut is_cold, cold)
+  }
+  if !any_cold {
+    return Nil
+  }
+
+  let cfg = build_cfg_info(f)
+  let mut order: Vec(Int) = vec.with_capacity(n)
+  let mut placed: Vec(Bool) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut placed, False)
+  }
+  for b in &cfg.rpo {
+    if !is_cold[b] && !placed[b] {
+      placed[b] = True
+      vec.push(mut order, b)
+    }
+  }
+  for b in 0..<n {
+    if !is_cold[b] && !placed[b] {
+      placed[b] = True
+      vec.push(mut order, b)
+    }
+  }
+  for b in &cfg.rpo {
+    if is_cold[b] && !placed[b] {
+      placed[b] = True
+      vec.push(mut order, b)
+    }
+  }
+  for b in 0..<n {
+    if !placed[b] {
+      placed[b] = True
+      vec.push(mut order, b)
+    }
+  }
+
+  let mut same = True
+  for i in 0..<n {
+    if order[i] != i {
+      same = False
+      break
+    }
+  }
+  if same {
+    return Nil
+  }
+
+  let mut bmap: Vec(Int) = vec.with_capacity(n)
+  for _ in 0..<n {
+    vec.push(mut bmap, -1)
+  }
+  for new_i in 0..<n {
+    bmap[order[new_i]] = new_i
+  }
+
+  let old_blocks = mem.replace(mut f.blocks, vec.with_capacity(n))
+  let mut slots: Vec(Option(IrBlock)) = vec.with_capacity(n)
+  for blk in old_blocks {
+    vec.push(mut slots, Some(blk))
+  }
+  for new_i in 0..<n {
+    let old_i = order[new_i]
+    case option.take(mut slots[old_i]) {
+      Some(blk_raw) -> {
+        let mut nb = blk_raw
+        nb.id = BlockId(new_i)
+        remap_term_blocks(mut nb.term, &bmap)
+        vec.push(mut f.blocks, nb)
+      }
+      None -> {}
+    }
+  }
+}
+
 pub fn cfg_cleanup_fn(f: mut IrFn) -> Bool {
   let mut any_changed = False
   let mut iter = 0
@@ -720,6 +1010,11 @@ pub fn cfg_cleanup_fn(f: mut IrFn) -> Bool {
 
     if remove_unreachable_blocks(mut f) {
       pass_changed = True
+    }
+
+    if jump_thread_fn(mut f) {
+      pass_changed = True
+      let _ = remove_unreachable_blocks(mut f)
     }
 
     let n2 = vec.len(&f.blocks)
