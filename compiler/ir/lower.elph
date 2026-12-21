@@ -442,15 +442,27 @@ fn lower_place_ptr(
       kind,
       drop_temp_target,
     ) -> {
+      if kind == types.IdxStringByte || kind == types.IdxStrViewByte {
+        let lv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, expr)?
+        case &lv {
+          LvNever -> return Ok(None)
+          _ -> {}
+        }
+        let p = lv_to_ptr(&prog.env, mut f, cur_bb, &lv, &expr.ty)
+        return Ok(Some(p))
+      }
       let tptr_opt = lower_place_ptr(mut ctx, prog, mut fl, mut f, mut cur_bb, target, mut post_drops)?
       let tptr = case tptr_opt {
         Some(p) -> p
         None -> return Ok(None)
       }
+      let idx_tm = vec.len(&fl.active_temps)
       if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
-        vec.push(mut post_drops, TempDropItem(tptr, clone(&target.ty)))
+        let td = TempDropItem(tptr, clone(&target.ty))
+        vec.push(mut fl.active_temps, clone(&td))
+        vec.push(mut post_drops, td)
       }
-      lower_index_ptr(
+      let res = lower_index_ptr(
         mut ctx,
         prog,
         mut fl,
@@ -465,6 +477,8 @@ fn lower_place_ptr(
         &expr.ty,
         mut post_drops,
       )
+      truncate_active_temps(mut fl, idx_tm)
+      res
     }
     _ -> {
       let lv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, expr)?
@@ -1478,9 +1492,14 @@ fn lower_tuple_case_expr(
     let ae = &elem_exprs[ei]
     let e_is_ptr = tuple_elem_modes[ei] != ast.ModeOwned
     let ep = if e_is_ptr {
+      let pd_before = vec.len(&place_drops)
       let p_opt = lower_place_ptr(mut ctx, prog, mut fl, mut f, mut cur_bb, ae, mut place_drops)?
       case p_opt {
         Some(p) -> {
+          let pd_after = vec.len(&place_drops)
+          for pi in pd_before..<pd_after {
+            vec.push(mut fl.active_temps, clone(&place_drops[pi]))
+          }
           let mut is_var = False
           case &ae.kind {
             borrowcheck.CekVar(_, _, _, _) -> is_var = True
@@ -1516,9 +1535,21 @@ fn lower_tuple_case_expr(
         }
         _ -> {}
       }
-      lv_to_ptr(&prog.env, mut f, cur_bb, &slv, &ae.ty)
+      let p = lv_to_ptr(&prog.env, mut f, cur_bb, &slv, &ae.ty)
+      if !types.is_copy(&prog.env, &ae.ty) {
+        vec.push(mut fl.active_temps, TempDropItem(p, clone(&ae.ty)))
+      }
+      p
     }
     vec.push(mut elem_ptrs, ep)
+  }
+
+  truncate_active_temps(mut fl, temp_mark)
+  for td in &place_drops {
+    vec.push(mut fl.active_temps, clone(td))
+  }
+  for td in &temp_scruts {
+    vec.push(mut fl.active_temps, clone(td))
   }
 
   let res_slot = alloc_slot_for_ty(&prog.env, mut f, "case_res", res_ty)
@@ -1644,6 +1675,9 @@ fn lower_case_expr(
   }
 
   let temp_mark = vec.len(&fl.active_temps)
+  for td in &place_drops {
+    vec.push(mut fl.active_temps, clone(td))
+  }
   case &temp_scrut {
     Some(td) -> vec.push(mut fl.active_temps, clone(td))
     None -> {}

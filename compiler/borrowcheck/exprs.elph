@@ -137,6 +137,66 @@ pub fn check_expr_move(
   Ok(CheckedExpr(kind, clone(&expr.ty), expr.span))
 }
 
+fn is_rvalue_projection(expr: &types.TypedExpr) -> Bool {
+  case &expr.kind {
+    types.TekFieldAccess(_, _, _) -> True
+    types.TekIndex(_, _, _, ikind) -> {
+      ikind != types.IdxStringByte && ikind != types.IdxStrViewByte
+    }
+    _ -> False
+  }
+}
+
+pub fn check_ref_borrowed_expr(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  expr: &types.TypedExpr,
+) -> Result(CheckedExpr, span.Diagnostic) {
+  if option.is_some(&types.extract_typed_place(expr)) {
+    return check_place_borrowed(mut bc, env, expr, False)
+  }
+  case &expr.kind {
+    types.TekFieldAccess(target, field_idx, field_name) -> {
+      let target_c = check_ref_borrowed_expr(mut bc, env, target)?
+      let drop_temp_target = option.is_none(&types.extract_typed_place(target))
+        && !is_rvalue_projection(target)
+        && !types.is_copy(env, &target.ty)
+      Ok(CheckedExpr(
+        CekFieldAccess(box.new(target_c), field_idx, clone(field_name), drop_temp_target),
+        clone(&expr.ty),
+        expr.span,
+      ))
+    }
+    types.TekIndex(target, index, index_borrow, ikind) -> {
+      if ikind == types.IdxStringByte || ikind == types.IdxStrViewByte {
+        return check_expr_move(mut bc, env, expr)
+      }
+      let target_c = check_ref_borrowed_expr(mut bc, env, target)?
+      let idx_c = check_maybe_borrowed_operand(mut bc, env, index, index_borrow)?
+      let index_drop_temp = case index_borrow {
+        Some(types.PassTempBorrow) -> !types.is_copy(env, &idx_c.ty)
+        _ -> False
+      }
+      let drop_temp_target = option.is_none(&types.extract_typed_place(target))
+        && !is_rvalue_projection(target)
+        && !types.is_copy(env, &target.ty)
+      Ok(CheckedExpr(
+        CekIndex(
+          box.new(target_c),
+          box.new(idx_c),
+          index_borrow,
+          index_drop_temp,
+          ikind,
+          drop_temp_target,
+        ),
+        clone(&expr.ty),
+        expr.span,
+      ))
+    }
+    _ -> check_expr_move(mut bc, env, expr)
+  }
+}
+
 pub fn check_place_borrowed(
   bc: mut BorrowChecker,
   env: &types.TypeEnv,
@@ -1517,8 +1577,10 @@ fn check_case(
           for vs in evsrcs {
             vec.push(mut scrut_view_srcs, vs)
           }
-          let ce = if em != ast.ModeOwned && option.is_some(&types.extract_typed_place(ae)) {
-            check_place_borrowed(mut bc, env, ae, em == ast.ModeMut)?
+          let ce = if em == ast.ModeMut {
+            check_place_borrowed(mut bc, env, ae, True)?
+          } else if em == ast.ModeRef {
+            check_ref_borrowed_expr(mut bc, env, ae)?
           } else {
             check_expr_move(mut bc, env, ae)?
           }
@@ -1534,10 +1596,10 @@ fn check_case(
     }
   } else if is_borrowed {
     scrut_view_srcs = collect_view_sources(&bc, scrutinee)
-    if option.is_some(&types.extract_typed_place(scrutinee)) {
-      check_place_borrowed(mut bc, env, scrutinee, is_mut)?
+    if is_mut {
+      check_place_borrowed(mut bc, env, scrutinee, True)?
     } else {
-      check_expr_move(mut bc, env, scrutinee)?
+      check_ref_borrowed_expr(mut bc, env, scrutinee)?
     }
   } else {
     scrut_view_srcs = collect_view_sources(&bc, scrutinee)

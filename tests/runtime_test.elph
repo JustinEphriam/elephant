@@ -1344,6 +1344,93 @@ type RtTupleBox {
   RtTupleBox(left: Option(String), right: Option(String))
 }
 
+type RtTupleOuter {
+  RtTupleOuter(inner: RtTupleBox)
+}
+
+type RtCopyPair {
+  RtCopyPair(x: Int, y: Int)
+}
+
+fn rt_make_opt(s: StrView) -> Option(String) {
+  Some(str.to_string(s))
+}
+
+fn rt_make_pair(l: StrView, r: StrView) -> RtTupleBox {
+  RtTupleBox(Some(str.to_string(l)), Some(str.to_string(r)))
+}
+
+fn rt_make_outer(l: StrView, r: StrView) -> RtTupleOuter {
+  RtTupleOuter(rt_make_pair(l, r))
+}
+
+fn rt_make_boxed_pair(l: StrView, r: StrView) -> Box(RtTupleBox) {
+  box.new(rt_make_pair(l, r))
+}
+
+fn rt_make_opt_vec(s: StrView) -> Vec(Option(String)) {
+  vec.from([Some(str.to_string(s)), None])
+}
+
+fn rt_make_str(s: StrView) -> String {
+  str.to_string(s)
+}
+
+fn rt_borrowed_pair_no_amp(p: &RtTupleBox) -> Int {
+  case (p.left, p.right) {
+    (Some(l), Some(r)) -> str.len(l) + str.len(r)
+    _ -> -1
+  }
+}
+
+fn rt_borrowed_vec_no_amp(v: &Vec(Option(String)), w: &Vec(Option(String))) -> Int {
+  case (v[0], w[0]) {
+    (Some(a), Some(b)) -> str.len(a) + str.len(b)
+    _ -> -1
+  }
+}
+
+fn rt_early_ret_temp_tuple(flag: Bool) -> Int {
+  let res = case (&rt_make_pair("alpha", "beta").left, &rt_make_opt("gamma")) {
+    (Some(a), Some(b)) -> {
+      if flag {
+        return str.len(a) + str.len(b)
+      }
+      str.len(a)
+    }
+    _ -> 0
+  }
+  res
+}
+
+fn rt_early_ret_single_temp_proj(flag: Bool) -> Int {
+  case &rt_make_pair("hello", "world").left {
+    Some(s) -> {
+      if flag {
+        return str.len(s)
+      }
+      0
+    }
+    None -> -1
+  }
+}
+
+fn rt_fallible_opt(fail: Bool) -> Result(Option(String), String) {
+  if fail {
+    Err(str.to_string("boom"))
+  } else {
+    Ok(Some(str.to_string("ok")))
+  }
+}
+
+fn rt_tuple_diverge_after_owned(fail: Bool) -> Result(Int, String) {
+  let n = case (str.to_string("owned"), &rt_fallible_opt(fail)?) {
+    (s, Some(o)) -> str.len(&s) + str.len(o)
+    (s, None) -> str.len(&s)
+  }
+  Ok(n)
+}
+
 test "vec repeat copy move zero and one" {
   let ints = vec.repeat(-1, 5)
   assert_eq(vec.len(&ints), 5)
@@ -1469,4 +1556,109 @@ test "borrowed tuple scrutinees in case let else and while let" {
     str.len(x) + str.len(y)
   }
   assert_eq(le_out, 10)
+}
+
+test "borrowed tuple scrutinees on arbitrary expressions and views" {
+  let b: Option(String) = Some(str.to_string("world"))
+  let r1 = case (&rt_make_opt("hello"), &b) {
+    (Some(x), Some(y)) -> "{x} {y}"
+    _ -> str.to_string("none")
+  }
+  assert_eq(&r1, &"hello world")
+
+  let r2 = case (&rt_make_opt("one"), &rt_make_opt("two")) {
+    (Some(x), Some(y)) -> "{x}+{y}"
+    _ -> str.to_string("none")
+  }
+  assert_eq(&r2, &"one+two")
+
+  let r3 = case (&rt_make_pair("L", "R").left, &rt_make_opt_vec("V")[0]) {
+    (Some(x), Some(y)) -> "{x}:{y}"
+    _ -> str.to_string("none")
+  }
+  assert_eq(&r3, &"L:V")
+
+  let r4 = case (&rt_make_outer("deep", "x").inner.left, &rt_make_boxed_pair("box", "y").left) {
+    (Some(x), Some(y)) -> "{x}-{y}"
+    _ -> str.to_string("none")
+  }
+  assert_eq(&r4, &"deep-box")
+
+  let single_proj = case &rt_make_pair("solo", "end").left {
+    Some(x) -> str.len(x)
+    None -> -1
+  }
+  assert_eq(single_proj, 4)
+
+  let flag = True
+  let r5 = case (&if flag { Some(str.to_string("yes")) } else { None }, &Some(str.to_string("ok"))) {
+    (Some(x), Some(y)) -> "{x}/{y}"
+    _ -> str.to_string("no")
+  }
+  assert_eq(&r5, &"yes/ok")
+
+  let s1 = str.to_string("abc")
+  let byte_res = case (&s1[0], &b) {
+    (97, Some(y)) -> str.len(y)
+    _ -> -1
+  }
+  assert_eq(byte_res, 5)
+
+  let byte_tmp = case (&rt_make_str("xyz")[1], &b) {
+    (121, Some(y)) -> str.len(y)
+    _ -> -1
+  }
+  assert_eq(byte_tmp, 5)
+
+  let pb = rt_make_pair("aa", "bbb")
+  assert_eq(rt_borrowed_pair_no_amp(&pb), 5)
+
+  let va = rt_make_opt_vec("qq")
+  let vb = rt_make_opt_vec("rrr")
+  assert_eq(rt_borrowed_vec_no_amp(&va, &vb), 5)
+
+  let cp = RtCopyPair(11, 22)
+  let cp_sum = case (cp.x, cp.y) {
+    t -> t.0 + t.1
+  }
+  assert_eq(cp_sum, 33)
+
+  let s2 = str.to_string("bar")
+  let sv_hit = case (str.as_view(&s1), str.as_view(&s2)) {
+    ("abc", "bar") -> 1
+    _ -> 0
+  }
+  assert_eq(sv_hit, 1)
+
+  let sv_mix = case (str.as_view(&s1), &b) {
+    ("abc", Some(y)) -> str.len(y)
+    _ -> 0
+  }
+  assert_eq(sv_mix, 5)
+
+  assert_eq(rt_early_ret_temp_tuple(True), 10)
+  assert_eq(rt_early_ret_temp_tuple(False), 5)
+  assert_eq(rt_early_ret_single_temp_proj(True), 5)
+  assert_eq(rt_early_ret_single_temp_proj(False), 0)
+  assert_eq(rt_tuple_diverge_after_owned(False), Ok(7))
+  assert_eq(rt_tuple_diverge_after_owned(True), Err(str.to_string("boom")))
+
+  let le_expr = {
+    let (Some(x), Some(y)) = (&rt_make_opt("foo"), &rt_make_pair("bar", "baz").left) else {
+      return Nil
+    }
+    str.len(x) + str.len(y)
+  }
+  assert_eq(le_expr, 6)
+
+  let mut wl_left = 2
+  let mut wl_total = 0
+  while let (Some(x), Some(y)) = (
+    &if wl_left > 0 { Some(str.to_string("ab")) } else { None },
+    &rt_make_opt("c"),
+  ) {
+    wl_total += str.len(x) + str.len(y)
+    wl_left -= 1
+  }
+  assert_eq(wl_total, 6)
 }

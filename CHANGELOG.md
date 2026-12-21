@@ -70,6 +70,8 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 
 - **`vec.repeat(val, count) -> Vec(a)`** — pre-filled vector built-in requiring `a: Clone` across typecheck, mono, C11, and native IR backends (panics on negative count, drops `val` on zero count, clones all but the last element for non-`Copy` types). Dogfooded across `compiler/ir/` and `compiler/codegen_x64/`.
 - **Borrowed tuple scrutinees in `case`** — `case (&a, &b)`, `case (&a[i], &b[j])`, `case (mut a, &b)`, mixed owned/borrowed forms, `let ... else`, and `while let` with pairwise exclusivity checks, per-element pattern binding/drop semantics, and `|` or-patterns across both C11 and native IR backends. Dogfooded in `compiler/ir/opt_ssa.elph`.
+- **Borrowed tuple scrutinees on arbitrary expressions & views** — extended `check_case_scrutinee` to classify tuple elements in a single pass, enabling rvalue expressions and projections (`case (&f(), &make_pair().left)`, `case (&make_vec()[0], &if ...)`, `case (&s[0], &b)`), already-borrowed places without `&` (`case (p.left, p.right)`), and second-class views (`case (str.as_view(&s), &opt)`, `case (sv1, sv2)`) without leaking views/borrows into tuple values; added temporary-projection shared borrowing in `borrowcheck`, `codegen_c`, and `ir/lower.elph` with full divergence/early-return temp-drop tracking.
+- **Compiler `vec.repeat` sweep** — replaced remaining manual constant-value fill loops across `compiler/codegen_c/`, `compiler/codegen_x64/`, `compiler/ir/`, and `compiler/typecheck/` with `vec.repeat`.
 - Built-in `test "name" { ... }` blocks (`elephant test [--asan] [--all] [--filter]`).
 - Self-hosted compiler in `.elph` (see stages above).
 - Simplified `examples/calc.elph` using move-then-reassign.

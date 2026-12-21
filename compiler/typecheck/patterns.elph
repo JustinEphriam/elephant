@@ -87,49 +87,45 @@ pub fn check_case_scrutinee(
   case &scrutinee.kind {
     ast.EkConstructor(None, name, ctor_args) -> {
       if types.is_tuple_type_name(name) && !vec.is_empty(ctor_args) {
-        let mut is_borrowed_tup = False
+        let n = vec.len(ctor_args)
+        let mut elem_exprs: Vec(types.TypedExpr) = vec.with_capacity(n)
+        let mut elem_tys: Vec(types.Type) = vec.with_capacity(n)
+        let mut elem_modes: Vec(ast.ParamMode) = vec.with_capacity(n)
+        let mut elem_vars: Vec(Option(types.VarId)) = vec.with_capacity(n)
+        let mut use_tup_modes = False
         for a in ctor_args {
-          case &a.value.kind {
-            ast.EkBorrow(_, _) -> {
-              is_borrowed_tup = True
-              break
-            }
-            ast.EkVar(vname) -> {
-              case lookup_or_capture_binding(mut c, vname, a.value.span) {
-                Some(info) -> {
-                  let rty = unifier_resolve(mut c.unifier, &info.ty)
-                  if info.mode != ast.ModeOwned && !types.is_copy(&c.env, &rty) {
-                    is_borrowed_tup = True
-                    break
-                  }
-                }
-                None -> {}
-              }
-            }
-            _ -> {}
+          let explicit_borrow = case &a.value.kind {
+            ast.EkBorrow(_, _) -> True
+            _ -> False
+          }
+          let ScrutineeResult(et, em, ev, _, _) = check_case_scrutinee_single(mut c, &a.value, ctx)?
+          let rty = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &et.ty)
+          if explicit_borrow
+            || (em != ast.ModeOwned && !types.is_copy(&c.env, &rty))
+            || types.contains_view(&rty)
+          {
+            use_tup_modes = True
+          }
+          vec.push(mut elem_tys, clone(&et.ty))
+          vec.push(mut elem_exprs, et)
+          vec.push(mut elem_modes, em)
+          vec.push(mut elem_vars, ev)
+        }
+        let tup_ty = types.TyAdt(clone(name), clone(&elem_tys))
+        if !use_tup_modes {
+          for ety in &elem_tys {
+            vec.push(mut c.no_view_checks, TypeSpanMsgCheck(clone(ety), scrutinee.span, "type constructor"))
           }
         }
-        if is_borrowed_tup {
-          let n = vec.len(ctor_args)
-          let mut elem_exprs: Vec(types.TypedExpr) = vec.with_capacity(n)
-          let mut elem_tys: Vec(types.Type) = vec.with_capacity(n)
-          let mut elem_modes: Vec(ast.ParamMode) = vec.with_capacity(n)
-          let mut elem_vars: Vec(Option(types.VarId)) = vec.with_capacity(n)
-          for a in ctor_args {
-            let ScrutineeResult(et, em, ev, _, _) = check_case_scrutinee_single(mut c, &a.value, ctx)?
-            vec.push(mut elem_tys, clone(&et.ty))
-            vec.push(mut elem_exprs, et)
-            vec.push(mut elem_modes, em)
-            vec.push(mut elem_vars, ev)
-          }
-          let tup_ty = types.TyAdt(clone(name), clone(&elem_tys))
-          let scrut_t = types.TypedExpr(
-            types.TekConstructor(clone(name), elem_tys, 0, clone(name), elem_exprs),
-            tup_ty,
-            scrutinee.span,
-          )
+        let scrut_t = types.TypedExpr(
+          types.TekConstructor(clone(name), elem_tys, 0, clone(name), elem_exprs),
+          tup_ty,
+          scrutinee.span,
+        )
+        if use_tup_modes {
           return Ok(ScrutineeResult(scrut_t, ast.ModeRef, None, elem_modes, elem_vars))
         }
+        return Ok(ScrutineeResult(scrut_t, ast.ModeOwned, None, vec.new(), vec.new()))
       }
       check_case_scrutinee_single(mut c, scrutinee, ctx)
     }
@@ -685,10 +681,10 @@ fn specialize_adt_rows(
         }
       }
       types.TpkWildcard | types.TpkVar(_, _, _) -> {
-        let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(n_fields + rlen - 1)
-        for _ in 0..<n_fields {
-          vec.push(mut nrow, types.TypedPattern(types.TpkWildcard, clone(wild_ty), row[0].span))
-        }
+        let mut nrow = vec.repeat(
+          types.TypedPattern(types.TpkWildcard, clone(wild_ty), row[0].span),
+          n_fields,
+        )
         append_row_tail(mut nrow, row)
         vec.push(mut sub_rows, nrow)
       }

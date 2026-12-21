@@ -16,9 +16,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Borrowed tuple scrutinees on arbitrary expressions** — extend `case (&a, &b)` beyond place/var elements to support arbitrary expressions and reduce avoidable `clone(...)` calls when destructuring borrowed variants.
-- [ ] **Sweep remaining `compiler/` fill loops to `vec.repeat`** — replace remaining manual `vec.with_capacity` + push-loop boilerplate across the rest of `compiler/` with `vec.repeat`.
-- [ ] **Doc comments & `elephant doc`** — `///` comments, with inferred generic capabilities and ownership modes in signatures.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
