@@ -225,6 +225,7 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
 
 ### 5.2 `case` Expressions
 - Exhaustive pattern matching is enforced across nested constructor patterns for `Bool`, `Int` / `String` / `StrView` (require wildcard/var), and all ADTs (e.g. matching `Variant(Some(v))`, `Variant(None)`, and remaining variants without needing `Variant(_)`).
+- Unreachable or shadowed `case` arms and redundant `|` pattern alternatives are rejected at compile time (including arms after wildcards, duplicate variants/literals, ranges covered by earlier arms/ranges, and `_` after exhaustive coverage).
 - Single-variant record constructors are treated as irrefutable inside nested patterns (so `Some(DirEntry(name, is_dir))` and `Some(DirEntry(name:, ..))` cover `Some(_)` without a two-level `case`).
 - Labeled constructor patterns may match fields in any order, use `field:` variable shorthand, and end with `..` to ignore remaining fields (`User(age: 30, ..)`).
 - Assignment statements (`x = e`, `v[i] = e`, `x += e`) may be used directly as an arm body (`Some(c) -> counts[&w] = c + 1`); the arm evaluates to `Nil`.

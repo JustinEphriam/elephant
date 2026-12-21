@@ -11,23 +11,63 @@ type BlockInnerResult {
 }
 
 pub fn borrowcheck_module(module: &types.TypedModule) -> Result(CheckedModule, span.Diagnostic) {
+  case borrowcheck_module_all(module) {
+    Ok(cm) -> Ok(cm)
+    Err(ds) -> Err(clone(&ds[0]))
+  }
+}
+
+pub fn borrowcheck_module_all(
+  module: &types.TypedModule,
+) -> Result(CheckedModule, Vec(span.Diagnostic)) {
+  let mut all_errors: Vec(span.Diagnostic) = vec.new()
   let mut functions: Vec(CheckedFn) = vec.with_capacity(vec.len(&module.functions))
   for f in &module.functions {
-    vec.push(mut functions, borrowcheck_fn(&module.env, f)?)
+    case borrowcheck_fn_all(&module.env, f) {
+      Ok(cf) -> vec.push(mut functions, cf)
+      Err(ds) -> {
+        for d in ds {
+          vec.push(mut all_errors, d)
+        }
+      }
+    }
   }
   let mut tests: Vec(CheckedTest) = vec.with_capacity(vec.len(&module.tests))
   for t in &module.tests {
-    vec.push(
-      mut tests,
-      CheckedTest(clone(&t.name), t.is_root, borrowcheck_fn(&module.env, &t.func)?),
-    )
+    case borrowcheck_fn_all(&module.env, &t.func) {
+      Ok(cf) -> vec.push(mut tests, CheckedTest(clone(&t.name), t.is_root, cf))
+      Err(ds) -> {
+        for d in ds {
+          vec.push(mut all_errors, d)
+        }
+      }
+    }
+  }
+  if !vec.is_empty(&all_errors) {
+    return Err(all_errors)
   }
   Ok(CheckedModule(clone(&module.env), functions, tests, clone(&module.externs)))
 }
 
-fn borrowcheck_fn(env: &types.TypeEnv, f: &types.TypedFn) -> Result(CheckedFn, span.Diagnostic) {
+fn borrowcheck_fn_all(
+  env: &types.TypeEnv,
+  f: &types.TypedFn,
+) -> Result(CheckedFn, Vec(span.Diagnostic)) {
   let mut bc = bc_new(100000)
-  check_fn(mut bc, env, f)
+  let res = check_fn(mut bc, env, f)
+  case res {
+    Ok(cf) -> {
+      if vec.is_empty(&bc.errors) {
+        Ok(cf)
+      } else {
+        Err(mem.replace(mut bc.errors, vec.new()))
+      }
+    }
+    Err(d) -> {
+      bc_record_error(mut bc, d)
+      Err(mem.replace(mut bc.errors, vec.new()))
+    }
+  }
 }
 
 fn check_fn(
@@ -75,26 +115,54 @@ fn check_block_inner(
   for s in &block.stmts {
     case s {
       types.TsDefer(expr, _) -> {
-        check_defer(mut bc, env, expr)?
+        case check_defer(mut bc, env, expr) {
+          Ok(_) -> {}
+          Err(e) -> bc_record_error(mut bc, e)
+        }
       }
       _ -> {
-        let cs = check_stmt_in_block(mut bc, env, s, mut block_view_freezes)?
-        if stmt_diverges(&cs) {
-          diverged = True
+        case check_stmt_in_block(mut bc, env, s, mut block_view_freezes) {
+          Ok(cs) -> {
+            if stmt_diverges(&cs) {
+              diverged = True
+            }
+            vec.push(mut stmts, cs)
+          }
+          Err(e) -> {
+            bc_record_error(mut bc, e)
+            case s {
+              types.TsLet(id, name, mutable, is_ref, ty, _, sp) -> {
+                if !map.has(&bc.vars, &id.id) {
+                  let mode = if is_ref { ast.ModeRef } else { ast.ModeOwned }
+                  add_var(mut bc, env, id, clone(name), clone(ty), mutable, mode, sp)
+                }
+              }
+              _ -> {}
+            }
+          }
         }
-        vec.push(mut stmts, cs)
       }
     }
   }
   let tail: Option(Box(CheckedExpr)) = case &block.tail {
     Some(t) -> {
-      let ct = check_expr_move(mut bc, env, t)?
-      if expr_diverges(&ct) {
-        diverged = True
-      } else {
-        reject_escaping_view(bc, t, block_depth)?
+      case check_expr_move(mut bc, env, t) {
+        Ok(ct) -> {
+          if expr_diverges(&ct) {
+            diverged = True
+          } else {
+            case reject_escaping_view(bc, t, block_depth) {
+              Ok(_) -> {}
+              Err(e) -> bc_record_error(mut bc, e)
+            }
+          }
+          Some(box.new(ct))
+        }
+        Err(e) -> {
+          bc_record_error(mut bc, e)
+          None
+        }
       }
-      Some(box.new(ct))
     }
     None -> None
   }
@@ -199,7 +267,7 @@ fn check_stmt_in_block(
           types.TpsIndex(index, index_borrow, kind, container_ty, elem_ty) -> {
             let mut idx_uses: Vec(AliasUse) = vec.new()
             collect_expr_alias_uses(bc, env, index, mut idx_uses)
-            check_uses_against_seen(&base_seen, &idx_uses)?
+            check_uses_against_seen(AliasCtxExpr, &base_seen, &idx_uses)?
             let idx_c = check_maybe_borrowed_operand(mut bc, env, index, index_borrow)?
             let index_drop_temp = case index_borrow {
               Some(types.PassTempBorrow) -> !types.is_copy(env, &idx_c.ty)

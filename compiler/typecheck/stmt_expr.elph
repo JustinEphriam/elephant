@@ -80,6 +80,33 @@ fn reject_block_tail_raw_borrow(
   }
 }
 
+fn recover_failed_stmt(c: mut Checker, stmt: &ast.Stmt) -> Nil {
+  case stmt {
+    ast.StmtLet(name, mutable, ty_opt, _, _) -> {
+      let n_sc = vec.len(&c.scopes)
+      if n_sc > 0 && map.has(&c.scopes[n_sc - 1], name) {
+        return Nil
+      }
+      let rec_ty = case ty_opt {
+        Some(te) -> {
+          case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+            Ok(ann) -> ann
+            Err(_) -> types.TyNever
+          }
+        }
+        None -> types.TyNever
+      }
+      let id = fresh_var_id(mut c)
+      insert_binding(
+        mut c,
+        clone(name),
+        BindingInfo(id, rec_ty, ast.ModeOwned, mutable),
+      )
+    }
+    _ -> {}
+  }
+}
+
 pub fn check_block_slice(
   c: mut Checker,
   stmts: &Vec(ast.Stmt),
@@ -110,13 +137,12 @@ pub fn check_block_slice(
         case check_exhaustiveness(mut c, &scrut_ty, &check_arms, sp) {
           Ok(_) -> {}
           Err(err) -> {
-            pop_scope(mut c)
-            pop_scope(mut c)
             let diag = span.diag_new(
               "refutable pattern in `let` destructuring ({err.message})",
               sp,
             )
-            return Err(
+            record_error(
+              mut c,
               span.diag_with_help(
                 diag,
                 "use `let <pattern> = <expr> else {{ ... }}` or `case` for multi-variant patterns",
@@ -126,7 +152,10 @@ pub fn check_block_slice(
         }
         let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
         pop_scope(mut c)
-        reject_block_tail_raw_borrow(mut c, &rest_block)?
+        case reject_block_tail_raw_borrow(mut c, &rest_block) {
+          Ok(_) -> {}
+          Err(d) -> record_error(mut c, d)
+        }
 
         let arm0_diverges = stmts_diverge || typed_block_diverges(&rest_block)
         let arm0_ty = clone(&rest_block.ty)
@@ -147,7 +176,12 @@ pub fn check_block_slice(
           block_span,
         )
         case expected {
-          Some(exp) -> unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span)?
+          Some(exp) -> {
+            case unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span) {
+              Ok(_) -> {}
+              Err(d) -> record_error(mut c, d)
+            }
+          }
           None -> {}
         }
         let final_ty = if arm0_diverges {
@@ -166,21 +200,32 @@ pub fn check_block_slice(
         )?
         let scrut_ty = clone(&scrut_t.ty)
         let no_exp: Option(types.Type) = None
-        let else_typed = check_block(mut c, else_body, &no_exp)?
-        if !typed_block_diverges(&else_typed) {
-          pop_scope(mut c)
-          return Err(
-            span.diag_new(
-              "`else` branch of `let ... else` must diverge (using `return`, `break`, or `continue`)",
-              else_body.span,
-            ),
-          )
+        let else_typed = case check_block(mut c, else_body, &no_exp) {
+          Ok(eb) -> {
+            if !typed_block_diverges(&eb) {
+              record_error(
+                mut c,
+                span.diag_new(
+                  "`else` branch of `let ... else` must diverge (using `return`, `break`, or `continue`)",
+                  else_body.span,
+                ),
+              )
+            }
+            eb
+          }
+          Err(d) -> {
+            record_error(mut c, d)
+            types.TypedBlock(vec.new(), None, types.TyNever, else_body.span)
+          }
         }
         push_scope(mut c)
         let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_ty, scrut_mode, &tup_modes)?
         let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
         pop_scope(mut c)
-        reject_block_tail_raw_borrow(mut c, &rest_block)?
+        case reject_block_tail_raw_borrow(mut c, &rest_block) {
+          Ok(_) -> {}
+          Err(d) -> record_error(mut c, d)
+        }
 
         let arm0_diverges = stmts_diverge || typed_block_diverges(&rest_block)
         let arm0_ty = clone(&rest_block.ty)
@@ -214,7 +259,12 @@ pub fn check_block_slice(
           block_span,
         )
         case expected {
-          Some(exp) -> unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span)?
+          Some(exp) -> {
+            case unifier_unify(mut c.unifier, exp, &case_expr.ty, case_expr.span) {
+              Ok(_) -> {}
+              Err(d) -> record_error(mut c, d)
+            }
+          }
           None -> {}
         }
         let final_ty = if arm0_diverges {
@@ -226,18 +276,36 @@ pub fn check_block_slice(
         return Ok(types.TypedBlock(typed_stmts, Some(box.new(case_expr)), final_ty, block_span))
       }
       stmt -> {
-        let ts = check_stmt(mut c, stmt)?
-        if typed_stmt_diverges(&ts) {
-          stmts_diverge = True
+        case check_stmt(mut c, stmt) {
+          Ok(ts) -> {
+            if typed_stmt_diverges(&ts) {
+              stmts_diverge = True
+            }
+            vec.push(mut typed_stmts, ts)
+          }
+          Err(d) -> {
+            record_error(mut c, d)
+            recover_failed_stmt(mut c, stmt)
+          }
         }
-        vec.push(mut typed_stmts, ts)
       }
     }
   }
 
   case tail {
     Some(tail_expr) -> {
-      let te = check_expr_expected(mut c, tail_expr, expected)?
+      let te = case check_expr_expected(mut c, tail_expr, expected) {
+        Ok(e) -> e
+        Err(d) -> {
+          record_error(mut c, d)
+          let fallback_ty = case expected {
+            Some(exp) -> unifier_resolve(mut c.unifier, exp)
+            None -> types.TyNever
+          }
+          pop_scope(mut c)
+          return Ok(types.TypedBlock(typed_stmts, None, fallback_ty, block_span))
+        }
+      }
       let is_nil_exp = case expected {
         Some(exp) -> unifier_resolve(mut c.unifier, exp) == types.TyNil
         None -> False
@@ -255,7 +323,12 @@ pub fn check_block_slice(
         return Ok(types.TypedBlock(typed_stmts, Some(box.new(coerced)), final_ty, block_span))
       }
       case expected {
-        Some(exp) -> unifier_unify(mut c.unifier, exp, &te.ty, te.span)?
+        Some(exp) -> {
+          case unifier_unify(mut c.unifier, exp, &te.ty, te.span) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+        }
         None -> {}
       }
       let final_ty = if stmts_diverge || typed_expr_diverges(&te) {
@@ -269,7 +342,12 @@ pub fn check_block_slice(
     None -> {
       let block_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
       case expected {
-        Some(exp) -> unifier_unify(mut c.unifier, exp, &block_ty, block_span)?
+        Some(exp) -> {
+          case unifier_unify(mut c.unifier, exp, &block_ty, block_span) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+        }
         None -> {}
       }
       pop_scope(mut c)
@@ -1739,8 +1817,19 @@ pub fn check_if_expected(
   expected: &Option(types.Type),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let cond_t = check_expr(mut c, cond)?
-  unifier_unify(mut c.unifier, &types.TyBool, &cond_t.ty, cond_t.span)?
+  let cond_t = case check_expr(mut c, cond) {
+    Ok(ct) -> {
+      case unifier_unify(mut c.unifier, &types.TyBool, &ct.ty, ct.span) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
+      ct
+    }
+    Err(d) -> {
+      record_error(mut c, d)
+      types.TypedExpr(types.TekBool(True), types.TyBool, cond.span)
+    }
+  }
 
   case else_branch {
     Some(eb) -> {
@@ -1754,10 +1843,32 @@ pub fn check_if_expected(
         None -> None
       }
       let res_ty = unifier_fresh_var(mut c.unifier)
-      let mut then_t = check_block(mut c, then_branch, &prop_exp)?
-      reject_block_tail_raw_borrow(mut c, &then_t)?
-      let mut else_t = check_expr_expected(mut c, eb, &prop_exp)?
-      reject_raw_borrow_expr(mut c, &else_t)?
+      let mut then_t = case check_block(mut c, then_branch, &prop_exp) {
+        Ok(tb) -> {
+          case reject_block_tail_raw_borrow(mut c, &tb) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+          tb
+        }
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedBlock(vec.new(), None, types.TyNever, then_branch.span)
+        }
+      }
+      let mut else_t = case check_expr_expected(mut c, eb, &prop_exp) {
+        Ok(ee) -> {
+          case reject_raw_borrow_expr(mut c, &ee) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+          ee
+        }
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedExpr(types.TekNil, types.TyNever, eb.span)
+        }
+      }
       let then_ty = unifier_resolve(mut c.unifier, &then_t.ty)
       let else_ty = unifier_resolve(mut c.unifier, &else_t.ty)
       if then_ty == types.TyNil && is_discardable_bool_expr(mut c, &else_t) {
@@ -1765,8 +1876,14 @@ pub fn check_if_expected(
       } else if else_ty == types.TyNil && then_tail_is_discardable_bool(mut c, &then_t) {
         then_t = coerce_discardable_bool_block_to_nil(mut c, then_t)
       }
-      unifier_unify(mut c.unifier, &res_ty, &then_t.ty, then_t.span)?
-      unifier_unify(mut c.unifier, &res_ty, &else_t.ty, else_t.span)?
+      case unifier_unify(mut c.unifier, &res_ty, &then_t.ty, then_t.span) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
+      case unifier_unify(mut c.unifier, &res_ty, &else_t.ty, else_t.span) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
       let final_ty = if typed_block_diverges(&then_t) && typed_expr_diverges(&else_t) {
         types.TyNever
       } else {
@@ -1782,7 +1899,13 @@ pub fn check_if_expected(
     }
     None -> {
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let then_t = check_block(mut c, then_branch, &nil_exp)?
+      let then_t = case check_block(mut c, then_branch, &nil_exp) {
+        Ok(tb) -> tb
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedBlock(vec.new(), None, types.TyNil, then_branch.span)
+        }
+      }
       Ok(types.TypedExpr(types.TekIf(box.new(cond_t), then_t, None), types.TyNil, sp))
     }
   }

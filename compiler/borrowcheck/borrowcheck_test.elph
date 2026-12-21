@@ -268,3 +268,92 @@ test "self-hosted borrowcheck of examples and compiler packages" {
   check_pkg_bc_ok(&base, "compiler/typecheck")
   check_pkg_bc_ok(&base, "compiler/borrowcheck")
 }
+
+fn bc_source_all(src: StrView) -> Vec(span.Diagnostic) {
+  case parser.parse_source(src) {
+    Ok(m) -> {
+      case typecheck.typecheck_module_all(&m) {
+        Ok(tm) -> {
+          case borrowcheck_module_all(&tm) {
+            Ok(_) -> vec.new()
+            Err(ds) -> ds
+          }
+        }
+        Err(ds) -> {
+          assert(False, "unexpected typecheck error: {ds[0].message}")
+          vec.new()
+        }
+      }
+    }
+    Err(d) -> {
+      assert(False, "unexpected parse error: {d.message}")
+      vec.new()
+    }
+  }
+}
+
+fn bc_has_diag(ds: &Vec(span.Diagnostic), substr: StrView) -> Bool {
+  for d in ds {
+    if str.contains(&d.message, substr) {
+      return True
+    }
+  }
+  False
+}
+
+test "context accurate aliasing diagnostics" {
+  assert_bc_err(
+    "fn f(a: &String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(&s, s)\n}}\n",
+    "cannot move `s` while it or an overlapping field is also borrowed in the same call",
+  )
+  assert_bc_err(
+    "fn f(a: String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(s, &s)\n}}\n",
+    "cannot borrow `s` while it or an overlapping field is also moved in the same call",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let x: Option(String) = Some(\"hi\")\n  let _ = case (&x, x) {{\n    (Some(a), Some(b)) -> str.len(a) + str.len(&b)\n    _ -> 0\n  }}\n}}\n",
+    "cannot move `x` while it or an overlapping field is also borrowed in the same `case` scrutinee",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, &x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
+    "cannot borrow `x` as `mut` while it or an overlapping field is also used in the same `case` scrutinee",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, mut x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
+    "cannot borrow `x` as `mut` more than once in the same `case` scrutinee",
+  )
+  assert_bc_err(
+    "fn take_opt(s: String) -> Option(String) {{ Some(s) }}\nfn main() -> Nil {{\n  let x = \"hi\"\n  let _ = case (&x, &take_opt(x)) {{\n    (a, Some(b)) -> str.len(a) + str.len(b)\n    _ -> 0\n  }}\n}}\n",
+    "cannot move `x` while it or an overlapping field is borrowed earlier in the same `case` scrutinee",
+  )
+}
+
+test "borrowcheck multi error diagnostic collection" {
+  let ds_fns = bc_source_all(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn a() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n}}\nfn b() -> Nil {{\n  let t = \"y\"\n  t = \"z\"\n}}\n",
+  )
+  assert(vec.len(&ds_fns) >= 2)
+  assert(bc_has_diag(&ds_fns, "use of moved value"))
+  assert(bc_has_diag(&ds_fns, "cannot mutate immutable variable"))
+
+  let ds_stmts = bc_source_all(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n  let t = \"y\"\n  t = \"z\"\n}}\n",
+  )
+  assert(vec.len(&ds_stmts) >= 2)
+  assert(bc_has_diag(&ds_stmts, "use of moved value"))
+  assert(bc_has_diag(&ds_stmts, "cannot mutate immutable variable"))
+
+  let ds_arms = bc_source_all(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let b = True\n  case b {{\n    True -> {{\n      let s = \"x\"\n      let _ = take(s)\n      let _ = take(s)\n    }}\n    False -> {{\n      let t = \"y\"\n      t = \"z\"\n    }}\n  }}\n}}\n",
+  )
+  assert(vec.len(&ds_arms) >= 2)
+  assert(bc_has_diag(&ds_arms, "use of moved value"))
+  assert(bc_has_diag(&ds_arms, "cannot mutate immutable variable"))
+
+  let ds_if = bc_source_all(
+    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  if True {{\n    let s = \"x\"\n    let _ = take(s)\n    let _ = take(s)\n  }} else {{\n    let t = \"y\"\n    t = \"z\"\n  }}\n}}\n",
+  )
+  assert(vec.len(&ds_if) >= 2)
+  assert(bc_has_diag(&ds_if, "use of moved value"))
+  assert(bc_has_diag(&ds_if, "cannot mutate immutable variable"))
+}

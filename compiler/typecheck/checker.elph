@@ -6,40 +6,57 @@ fn check_thread_elem_list(
   c: mut Checker,
   checks: Vec(TypeSpanCheck),
   container: StrView,
-) -> Result(Nil, span.Diagnostic) {
+) -> Nil {
   let reason = "`{container}` element"
   for item in checks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if types.contains_thread(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new("`{container}` cannot hold values of type `{disp}` containing `Thread`", sp),
       )
+      continue
     }
     note_cap_reqs(mut c, &resolved, CapNoThread, sp, &reason)
   }
-  Ok(Nil)
 }
 
 pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.Diagnostic) {
+  case typecheck_module_all(module) {
+    Ok(tm) -> Ok(tm)
+    Err(ds) -> Err(clone(&ds[0]))
+  }
+}
+
+pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
   let mut env = types.type_env_new()
+  let mut top_errors: Vec(span.Diagnostic) = vec.new()
 
   for td in &module.types {
     if map.has(&env.types, &td.name)
       || map.has(&env.extern_types, &td.name)
       || is_reserved_type_name(&td.name)
     {
-      return Err(span.diag_new("type `{td.name}` is already defined", td.span))
+      vec.push(mut top_errors, span.diag_new("type `{td.name}` is already defined", td.span))
+      continue
     }
     let mut seen_params: Map(String, Nil) = map.new()
+    let mut dup_tp = False
     for p in &td.type_params {
       if map.has(&seen_params, p) {
-        return Err(
+        vec.push(
+          mut top_errors,
           span.diag_new("duplicate type parameter `{p}` in type `{td.name}`", td.span),
         )
+        dup_tp = True
+      } else {
+        map.set(mut seen_params, clone(p), Nil)
       }
-      map.set(mut seen_params, clone(p), Nil)
+    }
+    if dup_tp {
+      continue
     }
     map.set(
       mut env.types,
@@ -54,7 +71,8 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
       || map.has(&env.extern_types, &et.name)
       || is_reserved_type_name(&et.name)
     {
-      return Err(span.diag_new("type `{et.name}` is already defined", et.span))
+      vec.push(mut top_errors, span.diag_new("type `{et.name}` is already defined", et.span))
+      continue
     }
     map.set(mut env.extern_types, clone(&et.name), clone(&et.c_name))
     vec.push(
@@ -66,7 +84,8 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
   for td in &module.types {
     for v in &td.variants {
       if map.has(&env.constructors, &v.name) {
-        return Err(span.diag_new("constructor `{v.name}` is already defined", v.span))
+        vec.push(mut top_errors, span.diag_new("constructor `{v.name}` is already defined", v.span))
+        continue
       }
       map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), 0))
     }
@@ -84,12 +103,14 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
       || map.has(&fns, &module.consts[idx].name)
       || is_reserved_type_name(&module.consts[idx].name)
     {
-      return Err(
+      vec.push(
+        mut top_errors,
         span.diag_new(
           "constant `{module.consts[idx].name}` collides with an existing definition",
           module.consts[idx].span,
         ),
       )
+      continue
     }
     map.set(mut const_idx, clone(&module.consts[idx].name), idx)
   }
@@ -97,22 +118,32 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
   let mut consts: Map(String, ConstEntry) = map.new()
   let mut visiting_consts: Map(String, Nil) = map.new()
   for cdef in &module.consts {
-    let _ = eval_const_by_name(
+    if !map.has(&const_idx, &cdef.name) {
+      continue
+    }
+    case eval_const_by_name(
       &cdef.name,
       &module.consts,
       &const_idx,
       &env,
       mut visiting_consts,
       mut consts,
-    )?
+    ) {
+      Ok(_) -> {}
+      Err(d) -> vec.push(mut top_errors, d)
+    }
   }
 
   for td in &module.types {
+    if !map.has(&env.types, &td.name) {
+      continue
+    }
     let mut param_set: Map(String, Nil) = map.new()
     for p in &td.type_params {
       map.set(mut param_set, clone(p), Nil)
     }
     let mut variants: Vec(types.VariantSig) = vec.with_capacity(vec.len(&td.variants))
+    let mut td_ok = True
     for v in &td.variants {
       let mut field_names: Vec(Option(String)) = vec.with_capacity(vec.len(&v.fields))
       let mut fields: Vec(types.Type) = vec.with_capacity(vec.len(&v.fields))
@@ -121,57 +152,96 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
         case &f.name {
           Some(fnm) -> {
             if map.has(&seen_fields, fnm) {
-              return Err(
+              vec.push(
+                mut top_errors,
                 span.diag_new("duplicate field `{fnm}` in variant `{v.name}`", f.span),
               )
+              td_ok = False
+              continue
             }
             map.set(mut seen_fields, clone(fnm), Nil)
           }
           None -> {}
         }
-        vec.push(mut field_names, clone(&f.name))
-        let field_ty = resolve_type_expr(&f.ty, &env, &consts, &param_set)?
-        if types.contains_view(&field_ty) {
-          let disp = types.type_display(&field_ty)
-          return Err(
-            span.diag_new("view type `{disp}` cannot be stored in a type field", f.span),
-          )
+        case resolve_type_expr(&f.ty, &env, &consts, &param_set) {
+          Ok(field_ty) -> {
+            if types.contains_view(&field_ty) {
+              let disp = types.type_display(&field_ty)
+              vec.push(
+                mut top_errors,
+                span.diag_new("view type `{disp}` cannot be stored in a type field", f.span),
+              )
+              td_ok = False
+              continue
+            }
+            vec.push(mut field_names, clone(&f.name))
+            vec.push(mut fields, field_ty)
+          }
+          Err(d) -> {
+            vec.push(mut top_errors, d)
+            td_ok = False
+          }
         }
-        vec.push(mut fields, field_ty)
       }
-      let vidx = vec.len(&variants)
-      map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), vidx))
-      vec.push(
-        mut variants,
-        types.VariantSig(clone(&v.name), field_names, fields, v.span),
-      )
+      if td_ok {
+        let vidx = vec.len(&variants)
+        map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), vidx))
+        vec.push(
+          mut variants,
+          types.VariantSig(clone(&v.name), field_names, fields, v.span),
+        )
+      }
     }
-    let _ = map.with_mut(mut env.types, &td.name, fn(sig) {
-      sig.variants = clone(&variants)
-      Nil
-    })
+    if td_ok {
+      let _ = map.with_mut(mut env.types, &td.name, fn(sig) {
+        sig.variants = clone(&variants)
+        Nil
+      })
+    }
   }
 
-  types.check_no_direct_cycles(&env)?
+  case types.check_no_direct_cycles(&env) {
+    Ok(_) -> {}
+    Err(d) -> {
+      vec.push(mut top_errors, d)
+      return Err(top_errors)
+    }
+  }
 
   for td in &module.types {
     case map.with(&env.types, &td.name, fn(sig) {
+      let mut errs: Vec(span.Diagnostic) = vec.new()
       for v in &sig.variants {
         for f in &v.fields {
-          check_no_chan_of_thread(f, &env, v.span)?
-          check_type_map_keys(f, &env, v.span)?
+          case check_no_chan_of_thread(f, &env, v.span) {
+            Ok(_) -> {}
+            Err(d) -> vec.push(mut errs, d)
+          }
+          case check_type_map_keys(f, &env, v.span) {
+            Ok(_) -> {}
+            Err(d) -> vec.push(mut errs, d)
+          }
         }
       }
-      Ok(Nil)
+      errs
     }) {
-      Some(res) -> res?
+      Some(errs) -> {
+        for d in errs {
+          vec.push(mut top_errors, d)
+        }
+      }
       None -> {}
     }
   }
 
-  for f in &module.functions {
+  let n_fns = vec.len(&module.functions)
+  let mut fn_ok: Vec(Bool) = vec.repeat(True, n_fns)
+  for idx in 0..<n_fns {
+    let f = &module.functions[idx]
     if map.has(&fns, &f.name) {
-      return Err(span.diag_new("function `{f.name}` is already defined", f.span))
+      vec.push(mut top_errors, span.diag_new("function `{f.name}` is already defined", f.span))
+      fn_ok[idx] = False
+      continue
     }
     let mut type_params: Vec(String) = vec.new()
     let mut type_param_set: Map(String, Nil) = map.new()
@@ -187,32 +257,54 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
     let mut param_names: Vec(String) = vec.with_capacity(vec.len(&f.params))
     let mut param_defaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&f.params))
     let mut seen_default = False
+    let mut types_resolved = True
+    let mut sig_clean = True
     for p in &f.params {
-      let ty = resolve_type_expr(&p.ty, &env, &consts, &type_param_set)?
-      if p.mode != ast.ModeOwned && types.is_second_class(&ty) {
+      let ty = case resolve_type_expr(&p.ty, &env, &consts, &type_param_set) {
+        Ok(t) -> t
+        Err(d) -> {
+          vec.push(mut top_errors, d)
+          types_resolved = False
+          sig_clean = False
+          types.TyNever
+        }
+      }
+      if types_resolved && p.mode != ast.ModeOwned && types.is_second_class(&ty) {
         let disp = types.type_display(&ty)
-        return Err(
+        vec.push(
+          mut top_errors,
           span.diag_new(
             "second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
             p.span,
           ),
         )
+        sig_clean = False
       }
-      check_no_chan_of_thread(&ty, &env, p.span)?
+      case check_no_chan_of_thread(&ty, &env, p.span) {
+        Ok(_) -> {}
+        Err(d) -> {
+          vec.push(mut top_errors, d)
+          sig_clean = False
+        }
+      }
       if option.is_some(&p.default) {
         if p.mode == ast.ModeMut {
-          return Err(
+          vec.push(
+            mut top_errors,
             span.diag_new("mutable `mut` parameter `{p.name}` cannot have a default value", p.span),
           )
+          sig_clean = False
         }
         seen_default = True
       } else if seen_default {
-        return Err(
+        vec.push(
+          mut top_errors,
           span.diag_new(
             "required parameter `{p.name}` cannot follow a parameter with a default value",
             p.span,
           ),
         )
+        sig_clean = False
       }
       vec.push(mut params, types.FnParamType(p.mode, ty))
       vec.push(mut param_names, clone(&p.name))
@@ -220,33 +312,54 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
     }
     let ret_type = case &f.ret_type {
       Some(rt) -> {
-        let ty = resolve_type_expr(rt, &env, &consts, &type_param_set)?
-        if types.contains_view(&ty) {
-          let disp = types.type_display(&ty)
-          return Err(
-            span.diag_new(
-              "cannot return second-class view type `{disp}` from a function",
-              rt.span,
-            ),
-          )
+        case resolve_type_expr(rt, &env, &consts, &type_param_set) {
+          Ok(ty) -> {
+            if types.contains_view(&ty) {
+              let disp = types.type_display(&ty)
+              vec.push(
+                mut top_errors,
+                span.diag_new(
+                  "cannot return second-class view type `{disp}` from a function",
+                  rt.span,
+                ),
+              )
+              sig_clean = False
+            }
+            case check_no_chan_of_thread(&ty, &env, rt.span) {
+              Ok(_) -> {}
+              Err(d) -> {
+                vec.push(mut top_errors, d)
+                sig_clean = False
+              }
+            }
+            ty
+          }
+          Err(d) -> {
+            vec.push(mut top_errors, d)
+            types_resolved = False
+            sig_clean = False
+            types.TyNever
+          }
         }
-        check_no_chan_of_thread(&ty, &env, rt.span)?
-        ty
       }
       None -> types.TyNil
     }
-    map.set(
-      mut fns,
-      clone(&f.name),
-      FnSig(type_params, param_names, params, param_defaults, ret_type, None, None, None),
-    )
+    if types_resolved {
+      map.set(
+        mut fns,
+        clone(&f.name),
+        FnSig(type_params, param_names, params, param_defaults, ret_type, None, None, None),
+      )
+    }
+    fn_ok[idx] = sig_clean
   }
 
   let mut extern_fn_infos: Vec(types.ExternFnInfo) = vec.with_capacity(vec.len(&module.externs.fns))
   let empty_tp: Map(String, Nil) = map.new()
   for ef in &module.externs.fns {
     if map.has(&fns, &ef.name) {
-      return Err(span.diag_new("function `{ef.name}` is already defined", ef.span))
+      vec.push(mut top_errors, span.diag_new("function `{ef.name}` is already defined", ef.span))
+      continue
     }
     let mut ef_tp: Vec(String) = vec.new()
     let mut ef_tp_set: Map(String, Nil) = map.new()
@@ -258,90 +371,132 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
       None -> {}
     }
     if !vec.is_empty(&ef_tp) {
-      return Err(
+      vec.push(
+        mut top_errors,
         span.diag_new(
           "generic type parameters are not supported in `extern fn` `{ef.name}`",
           ef.span,
         ),
       )
+      continue
     }
     let mut ef_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&ef.params))
     let mut ef_typed_params: Vec(types.TypedParam) = vec.with_capacity(vec.len(&ef.params))
     let mut ef_pnames: Vec(String) = vec.with_capacity(vec.len(&ef.params))
     let mut ef_pdefaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&ef.params))
     let mut seen_pnames: Map(String, Nil) = map.new()
+    let mut ef_ok = True
     let n_ef_p = vec.len(&ef.params)
     for idx in 0..<n_ef_p {
       let p = &ef.params[idx]
       if map.has(&seen_pnames, &p.name) {
-        return Err(span.diag_new("duplicate parameter `{p.name}`", p.span))
+        vec.push(mut top_errors, span.diag_new("duplicate parameter `{p.name}`", p.span))
+        ef_ok = False
+        continue
       }
       map.set(mut seen_pnames, clone(&p.name), Nil)
-      let ty = resolve_type_expr(&p.ty, &env, &consts, &empty_tp)?
-      if !types.is_ffi_value(&ty) {
-        let disp = types.type_display(&ty)
-        return Err(
-          span.diag_new(
-            "unsupported FFI parameter type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, or an `extern type`",
-            p.span,
-          ),
-        )
+      case resolve_type_expr(&p.ty, &env, &consts, &empty_tp) {
+        Ok(ty) -> {
+          if !types.is_ffi_value(&ty) {
+            let disp = types.type_display(&ty)
+            vec.push(
+              mut top_errors,
+              span.diag_new(
+                "unsupported FFI parameter type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, or an `extern type`",
+                p.span,
+              ),
+            )
+            ef_ok = False
+            continue
+          }
+          vec.push(mut ef_params, types.FnParamType(p.mode, clone(&ty)))
+          vec.push(
+            mut ef_typed_params,
+            types.TypedParam(types.VarId(idx + 1), clone(&p.name), p.mode, ty, p.span),
+          )
+          vec.push(mut ef_pnames, clone(&p.name))
+          vec.push(mut ef_pdefaults, None)
+        }
+        Err(d) -> {
+          vec.push(mut top_errors, d)
+          ef_ok = False
+        }
       }
-      vec.push(mut ef_params, types.FnParamType(p.mode, clone(&ty)))
-      vec.push(
-        mut ef_typed_params,
-        types.TypedParam(types.VarId(idx + 1), clone(&p.name), p.mode, ty, p.span),
-      )
-      vec.push(mut ef_pnames, clone(&p.name))
-      vec.push(mut ef_pdefaults, None)
     }
     let ret_type = case &ef.ret_type {
       Some(rt) -> {
-        let ty = resolve_type_expr(rt, &env, &consts, &empty_tp)?
-        if !types.is_ffi_value(&ty) && ty != types.TyNil && ty != types.TyNever {
-          let disp = types.type_display(&ty)
-          return Err(
-            span.diag_new(
-              "unsupported FFI return type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, an `extern type`, `Nil`, or `Never`",
-              rt.span,
-            ),
-          )
+        case resolve_type_expr(rt, &env, &consts, &empty_tp) {
+          Ok(ty) -> {
+            if !types.is_ffi_value(&ty) && ty != types.TyNil && ty != types.TyNever {
+              let disp = types.type_display(&ty)
+              vec.push(
+                mut top_errors,
+                span.diag_new(
+                  "unsupported FFI return type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, an `extern type`, `Nil`, or `Never`",
+                  rt.span,
+                ),
+              )
+              ef_ok = False
+            }
+            ty
+          }
+          Err(d) -> {
+            vec.push(mut top_errors, d)
+            ef_ok = False
+            types.TyNil
+          }
         }
-        ty
       }
       None -> types.TyNil
     }
-    map.set(
-      mut fns,
-      clone(&ef.name),
-      FnSig(
-        vec.new(),
-        ef_pnames,
-        ef_params,
-        ef_pdefaults,
-        clone(&ret_type),
-        None,
-        None,
-        Some(clone(&ef.c_name)),
-      ),
-    )
-    vec.push(
-      mut extern_fn_infos,
-      types.ExternFnInfo(
+    if ef_ok {
+      map.set(
+        mut fns,
         clone(&ef.name),
-        clone(&ef.c_name),
-        ef_typed_params,
-        ret_type,
-        ef.has_include,
-        ef.span,
-      ),
-    )
+        FnSig(
+          vec.new(),
+          ef_pnames,
+          ef_params,
+          ef_pdefaults,
+          clone(&ret_type),
+          None,
+          None,
+          Some(clone(&ef.c_name)),
+        ),
+      )
+      vec.push(
+        mut extern_fn_infos,
+        types.ExternFnInfo(
+          clone(&ef.name),
+          clone(&ef.c_name),
+          ef_typed_params,
+          ret_type,
+          ef.has_include,
+          ef.span,
+        ),
+      )
+    }
   }
 
   let mut c = checker_new(env, fns, consts)
-  let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(vec.len(&module.functions))
-  for f in &module.functions {
-    vec.push(mut typed_fns, check_function(mut c, f)?)
+  for d in top_errors {
+    record_error(mut c, d)
+  }
+
+  let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(n_fns)
+  for idx in 0..<n_fns {
+    if !fn_ok[idx] {
+      continue
+    }
+    let err_before = vec.len(&c.errors)
+    case check_function(mut c, &module.functions[idx]) {
+      Ok(tf) -> {
+        if vec.len(&c.errors) == err_before {
+          vec.push(mut typed_fns, tf)
+        }
+      }
+      Err(d) -> record_error(mut c, d)
+    }
   }
 
   let n_tests = vec.len(&module.tests)
@@ -356,14 +511,21 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
       module.tests[idx].span,
     )
     let syn_sig = FnSig(vec.new(), vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None)
-    let typed = check_fn_with_sig(mut c, &syn_fn, syn_sig)?
-    vec.push(
-      mut typed_tests,
-      types.TypedTest(clone(&module.tests[idx].name), module.tests[idx].is_root, typed),
-    )
+    let err_before = vec.len(&c.errors)
+    case check_fn_with_sig(mut c, &syn_fn, syn_sig) {
+      Ok(typed) -> {
+        if vec.len(&c.errors) == err_before {
+          vec.push(
+            mut typed_tests,
+            types.TypedTest(clone(&module.tests[idx].name), module.tests[idx].is_root, typed),
+          )
+        }
+      }
+      Err(d) -> record_error(mut c, d)
+    }
   }
 
-  check_capabilities(mut c)?
+  check_capabilities_all(mut c)
 
   let Checker(
     final_env,
@@ -404,7 +566,11 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
     _,
     _,
     _,
+    final_errors,
   ) = c
+  if !vec.is_empty(&final_errors) {
+    return Err(final_errors)
+  }
   let extern_info = types.ExternInfo(
     clone(&module.externs.includes),
     clone(&module.externs.links),
@@ -428,6 +594,7 @@ pub fn check_fn_with_sig(
   f: &ast.FnDef,
   sig: FnSig,
 ) -> Result(types.TypedFn, span.Diagnostic) {
+  let fn_err_start = vec.len(&c.errors)
   c.unifier = unifier_new()
   vec.clear(mut c.scopes)
   vec.clear(mut c.copy_checks)
@@ -473,7 +640,10 @@ pub fn check_fn_with_sig(
         push_scope(mut c)
         let res = check_call_arg(mut c, def, sig.params[idx].mode, &sig.params[idx].ty)
         c.scopes = saved_scopes
-        let _ = res?
+        case res {
+          Ok(_) -> {}
+          Err(d) -> record_error(mut c, d)
+        }
       }
       None -> {}
     }
@@ -483,9 +653,11 @@ pub fn check_fn_with_sig(
   let mut param_names: Map(String, Nil) = map.new()
   for idx in 0..<n_params {
     if map.has(&param_names, &f.params[idx].name) {
-      return Err(
+      record_error(
+        mut c,
         span.diag_new("duplicate parameter `{f.params[idx].name}`", f.params[idx].span),
       )
+      continue
     }
     map.set(mut param_names, clone(&f.params[idx].name), Nil)
     let id = fresh_var_id(mut c)
@@ -503,8 +675,17 @@ pub fn check_fn_with_sig(
   }
 
   let expected_ret: Option(types.Type) = Some(clone(&sig.ret_type))
-  let body = check_block(mut c, &f.body, &expected_ret)?
+  let body_res = check_block(mut c, &f.body, &expected_ret)
   pop_scope(mut c)
+  let body_failed = case &body_res {
+    Ok(_) -> False
+    Err(_) -> True
+  }
+  case &body_res {
+    Ok(_) -> {}
+    Err(d) -> record_error(mut c, clone(d))
+  }
+  let had_body_err = body_failed || vec.len(&c.errors) > fn_err_start
 
   unifier_default_numeric_vars(mut c.unifier)
 
@@ -513,7 +694,10 @@ pub fn check_fn_with_sig(
     let IntLitCheck(ty, val, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if resolved != types.TyNever {
-      check_int_range(&resolved, val, sp)?
+      case check_int_range(&resolved, val, sp) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
     }
   }
 
@@ -523,7 +707,7 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if !types.is_int(&resolved) && resolved != types.TyNever {
       let disp = types.type_display(&resolved)
-      return Err(span.diag_new("`{op}` requires an integer type, found `{disp}`", sp))
+      record_error(mut c, span.diag_new("`{op}` requires an integer type, found `{disp}`", sp))
     }
   }
 
@@ -533,7 +717,7 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if !types.is_numeric(&resolved) && resolved != types.TyNever {
       let disp = types.type_display(&resolved)
-      return Err(span.diag_new("`{op}` requires a numeric type, found `{disp}`", sp))
+      record_error(mut c, span.diag_new("`{op}` requires a numeric type, found `{disp}`", sp))
     }
   }
 
@@ -546,7 +730,7 @@ pub fn check_fn_with_sig(
       && resolved != types.TyNever
     {
       let disp = types.type_display(&resolved)
-      return Err(span.diag_new("cannot negate value of type `{disp}`", sp))
+      record_error(mut c, span.diag_new("cannot negate value of type `{disp}`", sp))
     }
   }
 
@@ -556,7 +740,8 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if !types.is_numeric(&resolved) && resolved != types.TyNever {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new("numeric conversion requires a numeric argument, found `{disp}`", sp),
       )
     }
@@ -568,22 +753,26 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     case &resolved {
       types.TyVar(_) -> {
+        if had_body_err {
+          continue
+        }
         let disp = types.type_display_inferred(&resolved)
-        return Err(
-          cannot_infer_diag(
-            &c,
-            "cannot infer element type here (inferred `{disp}`); add a type annotation",
-            &resolved,
-            sp,
-            "give the container or binding an explicit element type, e.g. `Vec(Int)`",
-          ),
+        let diag = cannot_infer_diag(
+          &c,
+          "cannot infer element type here (inferred `{disp}`); add a type annotation",
+          &resolved,
+          sp,
+          "give the container or binding an explicit element type, e.g. `Vec(Int)`",
         )
+        record_error(mut c, diag)
+        continue
       }
       _ -> {}
     }
     if !types.is_copy(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new(
           "`{fn_name}` requires a Copy value type, but `{disp}` is an owned Move type; use `get_clone` instead",
           sp,
@@ -597,21 +786,25 @@ pub fn check_fn_with_sig(
     let TypeSpanCheck(kty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &kty)
     if contains_unresolved_var(&resolved) {
+      if had_body_err {
+        continue
+      }
       let disp = types.type_display_inferred(&resolved)
-      return Err(
-        cannot_infer_diag(
-          &c,
-          "cannot infer `Map` key type here (inferred `{disp}`); add a type annotation",
-          &resolved,
-          sp,
-          "specify the `Map` key type, e.g. `let m: Map(String, Int) = map.new()`",
-        ),
+      let diag = cannot_infer_diag(
+        &c,
+        "cannot infer `Map` key type here (inferred `{disp}`); add a type annotation",
+        &resolved,
+        sp,
+        "specify the `Map` key type, e.g. `let m: Map(String, Int) = map.new()`",
       )
+      record_error(mut c, diag)
+      continue
     }
     if !types.is_hashable_type_allowing_params(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new("`Map` key type `{disp}` is not hashable", sp)
-      return Err(span.diag_with_help(diag, &cap_help(&resolved, CapHash)))
+      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapHash)))
+      continue
     }
     note_cap_reqs(mut c, &resolved, CapHash, sp, "`Map` key")
   }
@@ -621,21 +814,25 @@ pub fn check_fn_with_sig(
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if contains_unresolved_var(&resolved) {
+      if had_body_err {
+        continue
+      }
       let disp = types.type_display_inferred(&resolved)
-      return Err(
-        cannot_infer_diag(
-          &c,
-          "cannot infer type for `==` / `!=` here (inferred `{disp}`); add a type annotation",
-          &resolved,
-          sp,
-          "annotate one of the compared values with a concrete type",
-        ),
+      let diag = cannot_infer_diag(
+        &c,
+        "cannot infer type for `==` / `!=` here (inferred `{disp}`); add a type annotation",
+        &resolved,
+        sp,
+        "annotate one of the compared values with a concrete type",
       )
+      record_error(mut c, diag)
+      continue
     }
     if !types.is_eq_type_allowing_params(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp)
-      return Err(span.diag_with_help(diag, &cap_help(&resolved, CapEq)))
+      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapEq)))
+      continue
     }
     note_cap_reqs(mut c, &resolved, CapEq, sp, "`==` / `!=`")
   }
@@ -650,7 +847,8 @@ pub fn check_fn_with_sig(
         "cannot `clone` value of type `{disp}` containing `Thread`; threads represent unique join handles",
         sp,
       )
-      return Err(span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+      continue
     }
     if types.contains_arena(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
@@ -658,33 +856,29 @@ pub fn check_fn_with_sig(
         "cannot `clone` value of type `{disp}` containing `Arena`; arenas represent unique allocation regions",
         sp,
       )
-      return Err(span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+      continue
     }
     note_cap_reqs(mut c, &resolved, CapClone, sp, "`clone`")
   }
 
   let pending = mem.replace(mut c.pending_calls, vec.new())
-  for pc in pending {
-    let PendingCall(callee, inst, sp) = pc
-    let mut rinst: Vec(types.Type) = vec.with_capacity(vec.len(&inst))
-    for t in &inst {
-      vec.push(mut rinst, unifier_resolve(mut c.unifier, t))
-    }
-    vec.push(mut c.call_edges, CallEdge(clone(&f.name), callee, rinst, sp))
-  }
 
   let chan_chks = mem.replace(mut c.chan_elem_checks, vec.new())
-  check_thread_elem_list(mut c, chan_chks, "Chan")?
+  check_thread_elem_list(mut c, chan_chks, "Chan")
   let mutex_chks = mem.replace(mut c.mutex_elem_checks, vec.new())
-  check_thread_elem_list(mut c, mutex_chks, "Mutex")?
+  check_thread_elem_list(mut c, mutex_chks, "Mutex")
   let arena_chks = mem.replace(mut c.arena_elem_checks, vec.new())
-  check_thread_elem_list(mut c, arena_chks, "Arena")?
+  check_thread_elem_list(mut c, arena_chks, "Arena")
 
   let nct_chks = mem.replace(mut c.no_chan_thread_checks, vec.new())
   for item in nct_chks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
-    check_no_chan_of_thread(&resolved, &c.env, sp)?
+    case check_no_chan_of_thread(&resolved, &c.env, sp) {
+      Ok(_) -> {}
+      Err(d) -> record_error(mut c, d)
+    }
   }
 
   let escape_chks = mem.replace(mut c.scope_escape_checks, vec.new())
@@ -693,7 +887,8 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if types.contains_thread(&c.env, &resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new(
           "{label} of type `{disp}` cannot contain `Thread` and escape `thread.scope`",
           sp,
@@ -708,7 +903,8 @@ pub fn check_fn_with_sig(
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if types.contains_view(&resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new("second-class view type `{disp}` cannot instantiate `{label}`", sp),
       )
     }
@@ -719,20 +915,24 @@ pub fn check_fn_with_sig(
     let TypeSpanMsgCheck(ty, sp, label) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if contains_unresolved_var(&resolved) {
+      if had_body_err {
+        continue
+      }
       let disp = types.type_display_inferred(&resolved)
-      return Err(
-        cannot_infer_diag(
-          &c,
-          "cannot infer pointer type for `{label}` (inferred `{disp}`); add a type annotation",
-          &resolved,
-          sp,
-          "annotate the result or variable with `RawPtr`, `CStr`, or an `extern type`",
-        ),
+      let diag = cannot_infer_diag(
+        &c,
+        "cannot infer pointer type for `{label}` (inferred `{disp}`); add a type annotation",
+        &resolved,
+        sp,
+        "annotate the result or variable with `RawPtr`, `CStr`, or an `extern type`",
       )
+      record_error(mut c, diag)
+      continue
     }
     if !types.is_c_ptr(&resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new(
           "`{label}` expects a C pointer type (`RawPtr`, `CStr`, or an `extern type`), found `{disp}`",
           sp,
@@ -746,20 +946,24 @@ pub fn check_fn_with_sig(
     let TypeSpanMsgCheck(ty, sp, label) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
     if contains_unresolved_var(&resolved) {
+      if had_body_err {
+        continue
+      }
       let disp = types.type_display_inferred(&resolved)
-      return Err(
-        cannot_infer_diag(
-          &c,
-          "cannot infer value type for `{label}` (inferred `{disp}`); add a type annotation",
-          &resolved,
-          sp,
-          "annotate the result or variable with a concrete FFI value type",
-        ),
+      let diag = cannot_infer_diag(
+        &c,
+        "cannot infer value type for `{label}` (inferred `{disp}`); add a type annotation",
+        &resolved,
+        sp,
+        "annotate the result or variable with a concrete FFI value type",
       )
+      record_error(mut c, diag)
+      continue
     }
     if !types.is_ffi_value(&resolved) {
       let disp = types.type_display(&resolved)
-      return Err(
+      record_error(
+        mut c,
         span.diag_new(
           "`{label}` requires a C FFI value type (number, `Bool`, `RawPtr`, `CStr`, or `extern type`), found `{disp}`",
           sp,
@@ -768,9 +972,33 @@ pub fn check_fn_with_sig(
     }
   }
 
+  let FnSig(sig_tp, _, _, _, sig_ret, _, _, _) = sig
+  if vec.len(&c.errors) != fn_err_start {
+    return Ok(
+      types.TypedFn(
+        f.is_pub,
+        clone(&f.name),
+        sig_tp,
+        typed_params,
+        sig_ret,
+        types.TypedBlock(vec.new(), None, types.TyNil, f.span),
+        f.span,
+      ),
+    )
+  }
+
+  for pc in pending {
+    let PendingCall(callee, inst, sp) = pc
+    let mut rinst: Vec(types.Type) = vec.with_capacity(vec.len(&inst))
+    for t in &inst {
+      vec.push(mut rinst, unifier_resolve(mut c.unifier, t))
+    }
+    vec.push(mut c.call_edges, CallEdge(clone(&f.name), callee, rinst, sp))
+  }
+
+  let body = body_res?
   let resolved_body = resolve_block(mut c, body)?
 
-  let FnSig(sig_tp, _, _, _, sig_ret, _, _, _) = sig
   Ok(
     types.TypedFn(
       f.is_pub,
