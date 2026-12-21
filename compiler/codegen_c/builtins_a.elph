@@ -272,14 +272,20 @@ fn emit_builtin_a(
       let vn = vec_c_name(&type_args[0])
       c_call_all("{vn}_sort_by", c_args)
     }
+    types.BfVecFill -> emit_vec_fill(mut g, prog, &type_args[0], c_args, mut buf, depth)
+    types.BfVecRetain -> emit_vec_retain(mut g, prog, &type_args[0], c_args, mut buf, depth)
     types.BfVecEach -> emit_vec_each(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfVecMap -> emit_vec_map(mut g, &type_args[0], &type_args[1], c_args, mut buf, depth)
     types.BfVecFilter -> emit_vec_filter(mut g, prog, &type_args[0], c_args, mut buf, depth)
+    types.BfVecFilterMap -> {
+      emit_vec_filter_map(mut g, &type_args[0], &type_args[1], c_args, mut buf, depth)
+    }
     types.BfVecFold -> emit_vec_fold(mut g, &type_args[0], &type_args[1], c_args, mut buf, depth)
     types.BfVecAny -> emit_vec_any(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfVecAll -> emit_vec_all(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfVecFind -> emit_vec_find(mut g, prog, &type_args[0], c_args, mut buf, depth)
     types.BfVecFindIndex -> emit_vec_find_index(mut g, &type_args[0], c_args, mut buf, depth)
+    types.BfVecCount -> emit_vec_count(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfVecAsSlice -> emit_vec_as_slice(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfVecSlice -> emit_vec_slice(mut g, &type_args[0], c_args, mut buf, depth)
     types.BfArrAsSlice -> emit_arr_as_slice(&type_args[0], c_args)
@@ -470,6 +476,198 @@ fn emit_vec_contains(
   indent(mut buf, depth)
   str.push(mut buf, "}}\n")
   found
+}
+
+fn emit_vec_fill(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  elem: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let vp = fresh_tmp(mut g)
+  let val = fresh_tmp(mut g)
+  let idx = fresh_tmp(mut g)
+  let vname = vec_c_name(elem)
+  let cty = mono.c_type_name(elem)
+  let is_cp = types.is_copy(&prog.env, elem)
+  indent(mut buf, depth)
+  str.push(mut buf, "{vname}* {vp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{cty} {val} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({vp}->len == 0) {{\n")
+  if !is_cp {
+    let ds = c_drop_stmt(prog, elem, "&{val}")
+    if !str.is_empty(&ds) {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "{ds};\n")
+    }
+  }
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  if is_cp {
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "for (size_t {idx} = 0; {idx} < {vp}->len; {idx}++) {{\n")
+    indent(mut buf, depth + 2)
+    str.push(mut buf, "{vp}->data[{idx}] = {val};\n")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "}}\n")
+  } else {
+    let idx2 = fresh_tmp(mut g)
+    let ds = c_drop_stmt(prog, elem, "&{vp}->data[{idx}]")
+    if !str.is_empty(&ds) {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "for (size_t {idx} = 0; {idx} < {vp}->len; {idx}++) {{\n")
+      indent(mut buf, depth + 2)
+      str.push(mut buf, "{ds};\n")
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "}}\n")
+    }
+    let cl = c_clone_expr(prog, elem, "&{val}")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "for (size_t {idx2} = 0; {idx2} + 1 < {vp}->len; {idx2}++) {{\n")
+    indent(mut buf, depth + 2)
+    str.push(mut buf, "{vp}->data[{idx2}] = {cl};\n")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "}}\n")
+    indent(mut buf, depth + 1)
+    str.push(mut buf, "{vp}->data[{vp}->len - 1] = {val};\n")
+  }
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  "el_nil()"
+}
+
+fn emit_vec_retain(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  elem: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let vp = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let wr = fresh_tmp(mut g)
+  let rd = fresh_tmp(mut g)
+  let vname = vec_c_name(elem)
+  let fname = fn1_c_name(ast.ModeRef, elem, &types.TyBool)
+  let is_cp = types.is_copy(&prog.env, elem)
+  indent(mut buf, depth)
+  str.push(mut buf, "{vname}* {vp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "size_t {wr} = 0;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "for (size_t {rd} = 0; {rd} < {vp}->len; {rd}++) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({fp}.call({fp}.env, &{vp}->data[{rd}])) {{\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "if ({wr} != {rd}) {vp}->data[{wr}] = {vp}->data[{rd}];\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{wr}++;\n")
+  if !is_cp {
+    let ds = c_drop_stmt(prog, elem, "&{vp}->data[{rd}]")
+    if !str.is_empty(&ds) {
+      indent(mut buf, depth + 1)
+      str.push(mut buf, "}} else {{\n")
+      indent(mut buf, depth + 2)
+      str.push(mut buf, "{ds};\n")
+    }
+  }
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{vp}->len = {wr};\n")
+  "el_nil()"
+}
+
+fn emit_vec_filter_map(
+  g: mut Codegen,
+  t_a: &types.Type,
+  t_b: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let sl = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let out = fresh_tmp(mut g)
+  let idx = fresh_tmp(mut g)
+  let item = fresh_tmp(mut g)
+  let sname = slice_c_name(t_a)
+  let opt_ty = adt1_ty("Option", t_b)
+  let opt_name = mono.c_type_name(&opt_ty)
+  let fname = fn1_c_name(ast.ModeRef, t_a, &opt_ty)
+  let vname = vec_c_name(t_b)
+  indent(mut buf, depth)
+  str.push(mut buf, "{sname} {sl} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{vname} {out} = {vname}_new();\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "for (int64_t {idx} = 0; {idx} < {sl}.len; {idx}++) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{opt_name} {item} = {fp}.call({fp}.env, &{sl}.data[{idx}]);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({item}.tag == 0) {{\n")
+  indent(mut buf, depth + 2)
+  str.push(mut buf, "{vname}_push(&{out}, {item}.data.v0.f0);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "}}\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  out
+}
+
+fn emit_vec_count(
+  g: mut Codegen,
+  t_a: &types.Type,
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let sl = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let cnt = fresh_tmp(mut g)
+  let idx = fresh_tmp(mut g)
+  let sname = slice_c_name(t_a)
+  let fname = fn1_c_name(ast.ModeRef, t_a, &types.TyBool)
+  indent(mut buf, depth)
+  str.push(mut buf, "{sname} {sl} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "int64_t {cnt} = 0;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "for (int64_t {idx} = 0; {idx} < {sl}.len; {idx}++) {{\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "if ({fp}.call({fp}.env, &{sl}.data[{idx}])) {cnt}++;\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  cnt
 }
 
 fn emit_vec_each(

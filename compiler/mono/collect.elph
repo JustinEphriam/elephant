@@ -39,6 +39,29 @@ fn fn2_ty(
   types.TyFn(ps, box.new(r))
 }
 
+fn fn3_ty(
+  m0: ast.ParamMode,
+  p0: types.Type,
+  m1: ast.ParamMode,
+  p1: types.Type,
+  m2: ast.ParamMode,
+  p2: types.Type,
+  r: types.Type,
+) -> types.Type {
+  let mut ps: Vec(types.FnParamType) = vec.with_capacity(3)
+  vec.push(mut ps, types.FnParamType(m0, p0))
+  vec.push(mut ps, types.FnParamType(m1, p1))
+  vec.push(mut ps, types.FnParamType(m2, p2))
+  types.TyFn(ps, box.new(r))
+}
+
+fn tuple2_ty(a: types.Type, b: types.Type) -> types.Type {
+  let mut args: Vec(types.Type) = vec.with_capacity(2)
+  vec.push(mut args, a)
+  vec.push(mut args, b)
+  types.TyAdt("__Tuple2", args)
+}
+
 pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> Nil {
   if map.has(&st.seen_types, ty) {
     return Nil
@@ -365,6 +388,7 @@ fn collect_from_builtin(
     types.BfVecNew
     | types.BfVecWithCapacity
     | types.BfVecRepeat
+    | types.BfVecFill
     | types.BfVecPush
     | types.BfVecWith
     | types.BfVecPop
@@ -424,12 +448,32 @@ fn collect_from_builtin(
         collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
       }
     }
+    types.BfVecRetain -> {
+      if talen > 0 {
+        let a_ty = clone(&type_args[0])
+        collect_type(mut st, env, &types.TyVec(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
     types.BfVecFilter -> {
       if talen > 0 {
         let a_ty = clone(&type_args[0])
         collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
         collect_type(mut st, env, &types.TyVec(box.new(clone(&a_ty))))
         collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, types.TyBool))
+      }
+    }
+    types.BfVecFilterMap -> {
+      if talen >= 2 {
+        let a_ty = clone(&type_args[0])
+        let b_ty = clone(&type_args[1])
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
+        collect_type(mut st, env, &types.TyVec(box.new(clone(&b_ty))))
+        let ob_ty = opt_ty(b_ty)
+        collect_type(mut st, env, &ob_ty)
+        collect_type(mut st, env, &fn1_ty(ast.ModeRef, a_ty, ob_ty))
+      } else if talen > 0 {
+        collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
       }
     }
     types.BfVecFold -> {
@@ -446,7 +490,7 @@ fn collect_from_builtin(
         collect_type(mut st, env, &types.TySlice(box.new(clone(&type_args[0]))))
       }
     }
-    types.BfVecAny | types.BfVecAll -> {
+    types.BfVecAny | types.BfVecAll | types.BfVecCount -> {
       if talen > 0 {
         let a_ty = clone(&type_args[0])
         collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
@@ -514,6 +558,14 @@ fn collect_from_builtin(
     | types.BfMapKeys
     | types.BfMapValues
     | types.BfMapEach
+    | types.BfMapAny
+    | types.BfMapAll
+    | types.BfMapFind
+    | types.BfMapFilter
+    | types.BfMapMapValues
+    | types.BfMapRetain
+    | types.BfMapFold
+    | types.BfMapCount
     | types.BfMapUpdate
     | types.BfMapWith
     | types.BfMapWithMut -> {
@@ -536,6 +588,45 @@ fn collect_from_builtin(
             mut st,
             env,
             &fn2_ty(ast.ModeRef, k_ty, ast.ModeRef, v_ty, types.TyNil),
+          )
+        } else if kind == types.BfMapAny
+          || kind == types.BfMapAll
+          || kind == types.BfMapFilter
+          || kind == types.BfMapRetain
+          || kind == types.BfMapCount
+        {
+          collect_type(
+            mut st,
+            env,
+            &fn2_ty(ast.ModeRef, k_ty, ast.ModeRef, v_ty, types.TyBool),
+          )
+        } else if kind == types.BfMapFind {
+          let tup = tuple2_ty(clone(&k_ty), clone(&v_ty))
+          collect_type(mut st, env, &tup)
+          collect_type(mut st, env, &opt_ty(tup))
+          collect_type(
+            mut st,
+            env,
+            &fn2_ty(ast.ModeRef, k_ty, ast.ModeRef, v_ty, types.TyBool),
+          )
+        } else if kind == types.BfMapMapValues && talen >= 3 {
+          let b_ty = clone(&type_args[2])
+          collect_type(
+            mut st,
+            env,
+            &types.TyMap(box.new(clone(&k_ty)), box.new(clone(&b_ty))),
+          )
+          collect_type(
+            mut st,
+            env,
+            &fn2_ty(ast.ModeRef, k_ty, ast.ModeRef, v_ty, b_ty),
+          )
+        } else if kind == types.BfMapFold && talen >= 3 {
+          let b_ty = clone(&type_args[2])
+          collect_type(
+            mut st,
+            env,
+            &fn3_ty(ast.ModeOwned, clone(&b_ty), ast.ModeRef, k_ty, ast.ModeRef, v_ty, b_ty),
           )
         } else if kind == types.BfMapUpdate {
           collect_type(

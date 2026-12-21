@@ -20,7 +20,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 3. Runtime & Standard Library
 
-- [ ] **Collection & iterator helpers** — add common helpers on `Vec`/`Map`/`Slice` (e.g., `fill`, `any`/`all`/`find`, mapping/filtering helpers) to cut boilerplate in compiler passes and user code.
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
 ## 4. Tooling

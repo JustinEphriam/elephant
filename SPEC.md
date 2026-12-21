@@ -309,6 +309,8 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.new() -> Vec(a)`
   - `vec.with_capacity(cap: Int) -> Vec(a)`
   - `vec.repeat(val: a, count: Int) -> Vec(a)` *(requires `a` to be `Clone`; panics if `count < 0`, drops `val` if `count == 0`, clones `val` for indices `0..count-2` and moves `val` into the last slot)*
+  - `vec.fill(v: mut Vec(a), val: a) -> Nil` *(requires `a` to be `Clone`; drops `val` if empty, otherwise drops existing elements, clones `val` into `0..len-2`, and moves `val` into the last slot while keeping length and capacity)*
+  - `vec.retain(v: mut Vec(a), pred: fn(&a) -> Bool) -> Nil` *(in-place O(N) filter dropping non-matching elements with zero cloning)*
   - `vec.push(v: mut Vec(a), item: a) -> Nil`
   - `vec.with(v: Vec(a), item: a) -> Vec(a)`
   - `vec.from([e1, e2, ...]) -> Vec(a)` / `vec.from([val; N]) -> Vec(a)` *(builds a `Vec` from a non-empty array literal or `Copy` repeat literal, pre-sized to its length; other expressions are rejected)*
@@ -335,11 +337,13 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `vec.each(xs: Slice(a), f: fn(&a) -> Nil) -> Nil` *(accepts `&Vec(a)` / `&[T; N]` coercions)*
   - `vec.map(xs: Slice(a), f: fn(&a) -> b) -> Vec(b)`
   - `vec.filter(xs: Slice(a), pred: fn(&a) -> Bool) -> Vec(a)` *(requires `a` to be `Clone`)*
+  - `vec.filter_map(xs: Slice(a), f: fn(&a) -> Option(b)) -> Vec(b)` *(single-pass map and filter; no `Clone` required)*
   - `vec.fold(xs: Slice(a), init: b, f: fn(b, &a) -> b) -> b`
   - `vec.any(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
   - `vec.all(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
   - `vec.find(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(a)` *(requires `a` to be `Clone`; short-circuits)*
   - `vec.find_index(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(Int)` *(short-circuits)*
+  - `vec.count(xs: Slice(a), pred: fn(&a) -> Bool) -> Int`
 - **Arrays (`arr`)**:
   - `arr.as_slice(a: &[T; N]) -> Slice(T)`
   - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`
@@ -354,6 +358,17 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `slice.get(s: Slice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `slice.get_clone(s: Slice(a), idx: Int) -> Option(a)` *(works for any `a`)*
   - `slice.to_vec(s: Slice(a)) -> Vec(a)` *(clones elements into a new owned `Vec(a)`)*
+  - `slice.contains(xs: Slice(a), item: &a) -> Bool` *(requires `a` to be `Eq`)*
+  - `slice.each(xs: Slice(a), f: fn(&a) -> Nil) -> Nil`
+  - `slice.map(xs: Slice(a), f: fn(&a) -> b) -> Vec(b)`
+  - `slice.filter(xs: Slice(a), pred: fn(&a) -> Bool) -> Vec(a)` *(requires `a` to be `Clone`)*
+  - `slice.filter_map(xs: Slice(a), f: fn(&a) -> Option(b)) -> Vec(b)`
+  - `slice.fold(xs: Slice(a), init: b, f: fn(b, &a) -> b) -> b`
+  - `slice.any(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
+  - `slice.all(xs: Slice(a), pred: fn(&a) -> Bool) -> Bool` *(short-circuits)*
+  - `slice.find(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(a)` *(requires `a` to be `Clone`; short-circuits)*
+  - `slice.find_index(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(Int)` *(short-circuits)*
+  - `slice.count(xs: Slice(a), pred: fn(&a) -> Bool) -> Int`
 - **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types)*
   - `map.new() -> Map(k, v)`
   - `map.with_capacity(cap: Int) -> Map(k, v)`
@@ -368,6 +383,14 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `map.keys(m: &Map(k, v)) -> Vec(k)`
   - `map.values(m: &Map(k, v)) -> Vec(v)` *(requires `v` to be `Clone`)*
   - `map.each(m: &Map(k, v), f: fn(&k, &v) -> Nil) -> Nil`
+  - `map.any(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Bool` *(short-circuits)*
+  - `map.all(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Bool` *(short-circuits; returns `True` on an empty map)*
+  - `map.find(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Option((k, v))` *(requires `k` and `v` to be `Clone`; short-circuits)*
+  - `map.filter(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Map(k, v)` *(requires `k` and `v` to be `Clone`)*
+  - `map.map_values(m: &Map(k, v), f: fn(&k, &v) -> b) -> Map(k, b)` *(requires `k` to be `Clone`; pre-sized to `m`'s length)*
+  - `map.retain(m: mut Map(k, v), pred: fn(&k, &v) -> Bool) -> Nil` *(in-place tombstone removal dropping non-matching keys and values)*
+  - `map.fold(m: &Map(k, v), init: b, f: fn(b, &k, &v) -> b) -> b`
+  - `map.count(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Int`
   - `map.update(m: mut Map(k, v), key: k, default: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `default` if absent, otherwise updates existing value via `f` without double hashing)*
   - `map.with(m: &Map(k, v), key: &k, f: fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
   - `map.with_mut(m: mut Map(k, v), key: &k, f: fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*

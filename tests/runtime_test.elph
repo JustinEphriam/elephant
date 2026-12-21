@@ -1662,3 +1662,178 @@ test "borrowed tuple scrutinees on arbitrary expressions and views" {
   }
   assert_eq(wl_total, 6)
 }
+
+test "vec slice and map collection and iterator helpers" {
+  let mut vi = vec.repeat(1, 5)
+  let cap_before = vec.capacity(&vi)
+  vec.fill(mut vi, 42)
+  assert_eq(vec.len(&vi), 5)
+  assert_eq(vec.capacity(&vi), cap_before)
+  assert(vec.all(&vi, fn(x: &Int) -> Bool { x == 42 }))
+
+  let mut vs_empty: Vec(String) = vec.new()
+  vec.fill(mut vs_empty, str.to_string("dropped_fill"))
+  assert_eq(vec.len(&vs_empty), 0)
+
+  let mut vs_one = vec.repeat(str.to_string("old"), 1)
+  vec.fill(mut vs_one, str.to_string("new"))
+  assert_eq(vec.len(&vs_one), 1)
+  assert_eq(&vs_one[0], &"new")
+
+  let mut vs = vec.from([str.to_string("a"), str.to_string("b"), str.to_string("c")])
+  vec.fill(mut vs, str.to_string("z"))
+  str.push(mut vs[0], "0")
+  assert_eq(&vs[0], &"z0")
+  assert_eq(&vs[1], &"z")
+  assert_eq(&vs[2], &"z")
+
+  let mut ret_i = vec.from([1, 2, 3, 4, 5, 6])
+  vec.retain(mut ret_i, fn(x: &Int) -> Bool { x % 2 == 0 })
+  assert_eq(ret_i, vec.from([2, 4, 6]))
+  vec.retain(mut ret_i, fn(x: &Int) -> Bool { x > 0 })
+  assert_eq(vec.len(&ret_i), 3)
+  vec.retain(mut ret_i, fn(x: &Int) -> Bool { x < 0 })
+  assert_eq(vec.len(&ret_i), 0)
+
+  let mut ret_s = vec.from([
+    str.to_string("keep1"),
+    str.to_string("drop"),
+    str.to_string("keep2"),
+    str.to_string("drop2"),
+  ])
+  vec.retain(mut ret_s, fn(s: &String) -> Bool { str.starts_with(s, "keep") })
+  assert_eq(vec.len(&ret_s), 2)
+  assert_eq(&ret_s[0], &"keep1")
+  assert_eq(&ret_s[1], &"keep2")
+
+  let nums = vec.from([1, 2, 3, 4, 5])
+  let fm_s = vec.filter_map(&nums, fn(x: &Int) -> Option(String) {
+    if x % 2 == 1 {
+      Some("n{x}")
+    } else {
+      None
+    }
+  })
+  assert_eq(fm_s, vec.from([str.to_string("n1"), str.to_string("n3"), str.to_string("n5")]))
+
+  let fm_empty = vec.filter_map(&nums, fn(x: &Int) -> Option(Int) {
+    if x > 99 { Some(x) } else { None }
+  })
+  assert_eq(vec.len(&fm_empty), 0)
+
+  let words = vec.from([str.to_string("10"), str.to_string("no"), str.to_string("25")])
+  let parsed = vec.filter_map(&words, fn(s: &String) -> Option(Int) {
+    case int.parse(s) {
+      Ok(n) -> Some(n)
+      Err(_) -> None
+    }
+  })
+  assert_eq(parsed, vec.from([10, 25]))
+
+  assert_eq(vec.count(&nums, fn(x: &Int) -> Bool { x >= 3 }), 3)
+  assert_eq(vec.count(&vs_empty, fn(s: &String) -> Bool { !str.is_empty(s) }), 0)
+
+  let sl = vec.slice(&nums, 1, 4)
+  assert(slice.contains(sl, &3))
+  assert(!slice.contains(sl, &1))
+  let mut sl_sum = 0
+  slice.each(sl, fn(x: &Int) -> Nil { sl_sum += x })
+  assert_eq(sl_sum, 9)
+  let sl_mapped = slice.map(sl, fn(x: &Int) -> Int { x * 10 })
+  assert_eq(sl_mapped, vec.from([20, 30, 40]))
+  let sl_filt = slice.filter(sl, fn(x: &Int) -> Bool { x != 3 })
+  assert_eq(sl_filt, vec.from([2, 4]))
+  let sl_fm = slice.filter_map(sl, fn(x: &Int) -> Option(String) {
+    if x == 4 { Some(str.to_string("four")) } else { None }
+  })
+  assert_eq(sl_fm, vec.from([str.to_string("four")]))
+  let sl_fold = slice.fold(sl, 100, fn(acc: Int, x: &Int) -> Int { acc + x })
+  assert_eq(sl_fold, 109)
+  assert(slice.any(sl, fn(x: &Int) -> Bool { x == 3 }))
+  assert(!slice.any(sl, fn(x: &Int) -> Bool { x == 9 }))
+  assert(slice.all(sl, fn(x: &Int) -> Bool { x >= 2 && x <= 4 }))
+  assert(!slice.all(sl, fn(x: &Int) -> Bool { x < 4 }))
+  assert_eq(slice.find(sl, fn(x: &Int) -> Bool { x > 2 }), Some(3))
+  assert_eq(slice.find_index(sl, fn(x: &Int) -> Bool { x == 4 }), Some(2))
+  assert_eq(slice.count(sl, fn(x: &Int) -> Bool { x % 2 == 0 }), 2)
+
+  let empty_m: Map(String, Int) = map.new()
+  assert(!map.any(&empty_m, fn(_k: &String, _v: &Int) -> Bool { True }))
+  assert(map.all(&empty_m, fn(_k: &String, _v: &Int) -> Bool { False }))
+  assert_eq(map.count(&empty_m, fn(_k: &String, _v: &Int) -> Bool { True }), 0)
+  assert_eq(map.find(&empty_m, fn(_k: &String, _v: &Int) -> Bool { True }), None)
+
+  let mut m: Map(String, Int) = map.new()
+  map.set(mut m, str.to_string("alpha"), 1)
+  map.set(mut m, str.to_string("beta"), 2)
+  map.set(mut m, str.to_string("gamma"), 3)
+  map.set(mut m, str.to_string("delta"), 4)
+
+  let mut any_calls = 0
+  let hit_any = map.any(&m, fn(_k: &String, v: &Int) -> Bool {
+    any_calls += 1
+    v >= 1
+  })
+  assert(hit_any)
+  assert_eq(any_calls, 1)
+  assert(!map.any(&m, fn(_k: &String, v: &Int) -> Bool { v > 100 }))
+
+  let mut all_calls = 0
+  let hit_all = map.all(&m, fn(_k: &String, v: &Int) -> Bool {
+    all_calls += 1
+    v < 0
+  })
+  assert(!hit_all)
+  assert_eq(all_calls, 1)
+  assert(map.all(&m, fn(_k: &String, v: &Int) -> Bool { v >= 1 && v <= 4 }))
+
+  assert_eq(map.count(&m, fn(_k: &String, v: &Int) -> Bool { v % 2 == 0 }), 2)
+
+  let found_pair = map.find(&m, fn(_k: &String, v: &Int) -> Bool { v == 3 })
+  assert_eq(found_pair, Some((str.to_string("gamma"), 3)))
+  let not_found = map.find(&m, fn(_k: &String, v: &Int) -> Bool { v == 99 })
+  assert_eq(not_found, None)
+
+  let filtered = map.filter(&m, fn(_k: &String, v: &Int) -> Bool { v >= 3 })
+  assert_eq(map.len(&filtered), 2)
+  assert_eq(map.get(&filtered, &"gamma"), Some(3))
+  assert_eq(map.get(&filtered, &"delta"), Some(4))
+  assert(!map.has(&filtered, &"alpha"))
+
+  let mapped = map.map_values(&m, fn(k: &String, v: &Int) -> String { "{k}={v}" })
+  assert_eq(map.len(&mapped), 4)
+  assert_eq(map.get_clone(&mapped, &"beta"), Some(str.to_string("beta=2")))
+  assert_eq(map.get_clone(&mapped, &"delta"), Some(str.to_string("delta=4")))
+
+  let mut arena_map: Map(String, Arena) = map.new()
+  map.set(mut arena_map, str.to_string("a1"), arena.new())
+  map.set(mut arena_map, str.to_string("a2"), arena.new())
+  let arena_used = map.map_values(&arena_map, fn(_k: &String, a: &Arena) -> Int {
+    arena.bytes_used(a)
+  })
+  assert_eq(map.len(&arena_used), 2)
+  assert_eq(map.get(&arena_used, &"a1"), Some(0))
+
+  let sum_vals = map.fold(&m, 0, fn(acc: Int, _k: &String, v: &Int) -> Int { acc + v })
+  assert_eq(sum_vals, 10)
+  let joined_keys = map.fold(&filtered, str.to_string("keys:"), fn(acc: String, k: &String, v: &Int) -> String {
+    let _ = v
+    "{acc}{k},"
+  })
+  assert_eq(str.len(&joined_keys), 17)
+
+  let mut sm: Map(String, String) = map.new()
+  map.set(mut sm, str.to_string("k1"), str.to_string("keep_a"))
+  map.set(mut sm, str.to_string("k2"), str.to_string("drop_b"))
+  map.set(mut sm, str.to_string("k3"), str.to_string("keep_c"))
+  map.set(mut sm, str.to_string("k4"), str.to_string("drop_d"))
+  map.retain(mut sm, fn(_k: &String, v: &String) -> Bool { str.starts_with(v, "keep") })
+  assert_eq(map.len(&sm), 2)
+  assert_eq(map.get_clone(&sm, &"k1"), Some(str.to_string("keep_a")))
+  assert_eq(map.get_clone(&sm, &"k3"), Some(str.to_string("keep_c")))
+  assert(!map.has(&sm, &"k2"))
+  assert(!map.has(&sm, &"k4"))
+  map.set(mut sm, str.to_string("k2"), str.to_string("readded"))
+  assert_eq(map.len(&sm), 3)
+  assert_eq(map.get_clone(&sm, &"k2"), Some(str.to_string("readded")))
+}
