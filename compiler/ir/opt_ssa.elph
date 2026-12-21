@@ -3010,3 +3010,314 @@ pub fn rodata_slot_elide_fn(f: mut IrFn) -> Bool {
   }
   True
 }
+
+type SltFact {
+  SltFact(lhs: Int, rhs: Int)
+}
+
+fn bce_extract_slt_fact(
+  f: &IrFn,
+  cmp_info: &Vec(Option(IrOp)),
+  pred_b: Int,
+  succ_b: Int,
+) -> Option(SltFact) {
+  case &f.blocks[pred_b].term {
+    TermCondBr(cond, tb, _, eb, _) -> {
+      if tb.id == eb.id || cond.id < 0 || cond.id >= vec.len(cmp_info) {
+        return None
+      }
+      case &cmp_info[cond.id] {
+        Some(OpICmp(pred, cl, cr, IrI64)) -> {
+          if succ_b == tb.id {
+            if pred == CmpSlt {
+              Some(SltFact(cl.id, cr.id))
+            } else if pred == CmpSgt {
+              Some(SltFact(cr.id, cl.id))
+            } else {
+              None
+            }
+          } else if succ_b == eb.id {
+            if pred == CmpSge {
+              Some(SltFact(cl.id, cr.id))
+            } else if pred == CmpSle {
+              Some(SltFact(cr.id, cl.id))
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn bce_collect_dom_facts_dfs(
+  f: &IrFn,
+  cfg: &CfgInfo,
+  cmp_info: &Vec(Option(IrOp)),
+  b: Int,
+  stack: mut Vec(SltFact),
+  dom_facts: mut Vec(Vec(SltFact)),
+) -> Nil {
+  let mut pushed = False
+  if vec.len(&cfg.preds[b]) == 1 {
+    let p = cfg.preds[b][0]
+    case bce_extract_slt_fact(f, cmp_info, p, b) {
+      Some(fact) -> {
+        vec.push(mut stack, fact)
+        pushed = True
+      }
+      None -> {}
+    }
+  }
+  dom_facts[b] = clone(&stack)
+  for child in &cfg.dom_children[b] {
+    bce_collect_dom_facts_dfs(f, cfg, cmp_info, child, mut stack, mut dom_facts)
+  }
+  if pushed {
+    let _ = vec.pop(mut stack)
+  }
+}
+
+fn bce_has_slt_lhs(facts: &Vec(SltFact), lhs: Int) -> Bool {
+  for ft in facts {
+    if ft.lhs == lhs {
+      return True
+    }
+  }
+  False
+}
+
+fn bce_has_slt_pair(facts: &Vec(SltFact), lhs: Int, rhs: Int) -> Bool {
+  for ft in facts {
+    if ft.lhs == lhs && ft.rhs == rhs {
+      return True
+    }
+  }
+  False
+}
+
+pub fn loop_bce_overflow_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb == 0 {
+    return False
+  }
+  let nv = f.next_val
+  let cfg = build_cfg_info(f)
+  let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+  let mut cmp_info: Vec(Option(IrOp)) = vec.repeat(None, nv)
+  let mut def_blk = vec.repeat(-2, nv)
+  for p in &f.params {
+    case p.val {
+      Some(v) -> def_blk[v.id] = -1
+      None -> {}
+    }
+  }
+  for bi in 0..<nb {
+    for bp in &f.blocks[bi].params {
+      def_blk[bp.val.id] = bi
+    }
+    for inst in &f.blocks[bi].insts {
+      case inst.dst {
+        Some(dv) -> {
+          def_blk[dv.id] = bi
+          case &inst.op {
+            OpConstInt(u) -> const_ints[dv.id] = Some(u)
+            OpICmp(_, _, _, _) -> cmp_info[dv.id] = Some(clone(&inst.op))
+            _ -> {}
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
+  let mut dom_facts: Vec(Vec(SltFact)) = vec.repeat(vec.new(), nb)
+  let mut stack: Vec(SltFact) = vec.new()
+  bce_collect_dom_facts_dfs(f, &cfg, &cmp_info, 0, mut stack, mut dom_facts)
+
+  let mut add1_base = vec.repeat(-1, nv)
+  let mut add1_blk = vec.repeat(-1, nv)
+  for bi in 0..<nb {
+    for inst in &f.blocks[bi].insts {
+      if inst.ty != IrI64 {
+        continue
+      }
+      case &inst.op {
+        OpAdd(a, b, True, _) -> {
+          let other = if a.id >= 0 && a.id < nv && const_ints[a.id] == Some(1u64) {
+            b.id
+          } else if b.id >= 0 && b.id < nv && const_ints[b.id] == Some(1u64) {
+            a.id
+          } else {
+            -1
+          }
+          if other >= 0 && other < nv {
+            case inst.dst {
+              Some(dv) -> {
+                add1_base[dv.id] = other
+                add1_blk[dv.id] = bi
+              }
+              None -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+
+  let mut non_neg = vec.repeat(False, nv)
+  for v in 0..<nv {
+    case const_ints[v] {
+      Some(u) -> {
+        if u < 9223372036854775808u64 {
+          non_neg[v] = True
+        }
+      }
+      None -> {}
+    }
+  }
+  for bi in 0..<nb {
+    for inst in &f.blocks[bi].insts {
+      case &inst.op {
+        OpZext(_, from_ty) -> {
+          if ir_type_bit_width(from_ty) < 64 {
+            case inst.dst {
+              Some(dv) -> non_neg[dv.id] = True
+              None -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+
+  let mut param_args: Vec(Vec(Int)) = vec.repeat(vec.new(), nv)
+  for bi in 0..<nb {
+    case &f.blocks[bi].term {
+      TermBr(t, args) -> {
+        let na = vec.len(args)
+        for k in 0..<na {
+          let pv = f.blocks[t.id].params[k].val.id
+          vec.push(mut param_args[pv], args[k].id)
+        }
+      }
+      TermCondBr(_, tb, ta, eb, ea) -> {
+        let n1 = vec.len(ta)
+        for k in 0..<n1 {
+          let pv = f.blocks[tb.id].params[k].val.id
+          vec.push(mut param_args[pv], ta[k].id)
+        }
+        let n2 = vec.len(ea)
+        for k in 0..<n2 {
+          let pv = f.blocks[eb.id].params[k].val.id
+          vec.push(mut param_args[pv], ea[k].id)
+        }
+      }
+      _ -> {}
+    }
+  }
+
+  let mut nn_changed = True
+  while nn_changed {
+    nn_changed = False
+    for bi in 0..<nb {
+      for bp in &f.blocks[bi].params {
+        let pv = bp.val.id
+        if non_neg[pv] || bp.ty != IrI64 || vec.is_empty(&param_args[pv]) {
+          continue
+        }
+        let mut all_ok = True
+        for av in &param_args[pv] {
+          if av < 0 || av >= nv {
+            all_ok = False
+            break
+          }
+          if non_neg[av] {
+            continue
+          }
+          if add1_base[av] == pv && add1_blk[av] >= 0 && bce_has_slt_lhs(&dom_facts[add1_blk[av]], pv) {
+            continue
+          }
+          all_ok = False
+          break
+        }
+        if all_ok {
+          non_neg[pv] = True
+          nn_changed = True
+        }
+      }
+    }
+    for v in 0..<nv {
+      if non_neg[v] {
+        continue
+      }
+      let base = add1_base[v]
+      let blk = add1_blk[v]
+      if base >= 0 && blk >= 0 && non_neg[base] && bce_has_slt_lhs(&dom_facts[blk], base) {
+        non_neg[v] = True
+        nn_changed = True
+      }
+    }
+  }
+
+  let mut changed = False
+  for bi in 0..<nb {
+    let facts = &dom_facts[bi]
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      let mut new_op_opt: Option(IrOp) = None
+      case &f.blocks[bi].insts[ii].op {
+        OpAdd(a, b, True, True) -> {
+          if f.blocks[bi].insts[ii].ty == IrI64 {
+            let a1 = a.id >= 0 && a.id < nv && const_ints[a.id] == Some(1u64)
+            let b1 = b.id >= 0 && b.id < nv && const_ints[b.id] == Some(1u64)
+            if (b1 && bce_has_slt_lhs(facts, a.id)) || (a1 && bce_has_slt_lhs(facts, b.id)) {
+              new_op_opt = Some(OpAdd(a, b, True, False))
+            }
+          }
+        }
+        OpICmp(pred, l, r, IrI64) -> {
+          if pred == CmpUlt {
+            if l.id >= 0 && l.id < nv && non_neg[l.id] && bce_has_slt_pair(facts, l.id, r.id) {
+              new_op_opt = Some(OpConstInt(1u64))
+            }
+          } else if pred == CmpSge {
+            if l.id >= 0
+              && l.id < nv
+              && non_neg[l.id]
+              && r.id >= 0
+              && r.id < nv
+              && const_ints[r.id] == Some(0u64) {
+              new_op_opt = Some(OpConstInt(1u64))
+            }
+          } else if pred == CmpSlt {
+            if l.id >= 0
+              && l.id < nv
+              && non_neg[l.id]
+              && r.id >= 0
+              && r.id < nv
+              && const_ints[r.id] == Some(0u64) {
+              new_op_opt = Some(OpConstInt(0u64))
+            }
+          }
+        }
+        _ -> {}
+      }
+      case new_op_opt {
+        Some(nop) -> {
+          f.blocks[bi].insts[ii].op = nop
+          changed = True
+        }
+        None -> {}
+      }
+    }
+  }
+  changed
+}

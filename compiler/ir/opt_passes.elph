@@ -584,6 +584,10 @@ fn ptrs_may_alias(ai: &AliasInfo, p1: Int, sz1: Int, p2: Int, sz2: Int) -> Bool 
   ptrs_may_alias_resolved(ai, &u1, sz1, &u2, sz2)
 }
 
+fn is_vec_reserve_call(cname: &String, args: &Vec(ValueId)) -> Bool {
+  str.starts_with(cname, "el_ir_vec_reserve__") && !vec.is_empty(args)
+}
+
 fn mem_tbl_invalidate(
   ai: &AliasInfo,
   mem_tbl: mut Vec(MemTblEntry),
@@ -670,7 +674,15 @@ fn gvn_dfs(
         let rd = opt_resolve_val(&repl, dst.id)
         mem_tbl_invalidate(ai, mut mem_tbl, rd, sz)
       }
-      OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> {
+      OpCall(cname, args, _, _, _) -> {
+        if is_vec_reserve_call(cname, args) {
+          let rp = opt_resolve_val(&repl, args[0].id)
+          mem_tbl_invalidate(ai, mut mem_tbl, rp, 24)
+        } else {
+          vec.clear(mut mem_tbl)
+        }
+      }
+      OpCallIndirect(_, _, _, _, _) -> {
         vec.clear(mut mem_tbl)
       }
       OpPanic(_) -> {}
@@ -745,7 +757,14 @@ pub fn gvn_cse_fn(f: mut IrFn) -> Bool {
   for b in &f.blocks {
     for inst in &b.insts {
       case &inst.op {
-        OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> fn_has_call = True
+        OpCall(cname, args, _, _, _) -> {
+          if is_vec_reserve_call(cname, args) {
+            vec.push(mut fn_writes, MemWriteInfo(args[0].id, 24))
+          } else {
+            fn_has_call = True
+          }
+        }
+        OpCallIndirect(_, _, _, _, _) -> fn_has_call = True
         OpStore(ptr, _, ty) -> vec.push(mut fn_writes, MemWriteInfo(ptr.id, opt_type_bytes(ty)))
         OpMemcpy(dst, _, sz) | OpMemzero(dst, sz) -> vec.push(mut fn_writes, MemWriteInfo(dst.id, sz))
         _ -> {}
@@ -1228,7 +1247,14 @@ pub fn licm_fn(f: mut IrFn) -> Bool {
         if in_loop[bi] {
           for inst in &f.blocks[bi].insts {
             case &inst.op {
-              OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> {
+              OpCall(cname, args, _, _, _) -> {
+                if is_vec_reserve_call(cname, args) {
+                  vec.push(mut mem_writes, MemWriteInfo(args[0].id, 24))
+                } else {
+                  loop_has_call = True
+                }
+              }
+              OpCallIndirect(_, _, _, _, _) -> {
                 loop_has_call = True
               }
               OpStore(ptr, _, ty) -> {
@@ -1362,6 +1388,1004 @@ pub fn licm_fn(f: mut IrFn) -> Bool {
     if !did_split {
       break
     }
+  }
+  any_changed
+}
+
+fn ivsr_fits_i32(v: Int) -> Bool {
+  v >= -2147483648 && v <= 2147483647
+}
+
+fn ivsr_mul_i32_checked(a: Int, b: Int) -> Option(Int) {
+  if a == 0 || b == 0 {
+    return Some(0)
+  }
+  if a < -1048576 || a > 1048576 || b < -1048576 || b > 1048576 {
+    let lim = 2147483647
+    let abs_a = if a < 0 { 0 - a } else { a }
+    let abs_b = if b < 0 { 0 - b } else { b }
+    if abs_a > 0 && abs_b > lim / abs_a {
+      return None
+    }
+  }
+  let prod = a * b
+  if ivsr_fits_i32(prod) {
+    Some(prod)
+  } else {
+    None
+  }
+}
+
+fn ivsr_is_trivial_stride(v: U64) -> Bool {
+  v == 0u64 || v == 1u64 || v == 2u64 || v == 4u64 || v == 8u64
+}
+
+fn ivsr_u64_to_i64_small(u: U64) -> Option(Int) {
+  if u <= 2147483647u64 {
+    Some(int(u))
+  } else if u >= 18446744071562067968u64 {
+    let mag = int(0u64 - u)
+    if mag <= 2147483647 {
+      Some(0 - mag)
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+fn ivsr_collect_sw_targets(f: &IrFn) -> Vec(Bool) {
+  let nb = vec.len(&f.blocks)
+  let mut sw_target = vec.repeat(False, nb)
+  for b in &f.blocks {
+    case &b.term {
+      TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          if c.target.id >= 0 && c.target.id < nb {
+            sw_target[c.target.id] = True
+          }
+        }
+        if def_bb.id >= 0 && def_bb.id < nb {
+          sw_target[def_bb.id] = True
+        }
+      }
+      _ -> {}
+    }
+  }
+  sw_target
+}
+
+fn ivsr_find_edge_arg(term: &IrTerm, target: Int, param_idx: Int) -> Option(Int) {
+  case term {
+    TermBr(t, args) -> {
+      if t.id == target && param_idx < vec.len(args) {
+        Some(args[param_idx].id)
+      } else {
+        None
+      }
+    }
+    TermCondBr(_, tb, ta, eb, ea) -> {
+      let mut res: Option(Int) = None
+      if tb.id == target && param_idx < vec.len(ta) {
+        res = Some(ta[param_idx].id)
+      }
+      if eb.id == target && param_idx < vec.len(ea) {
+        case res {
+          Some(prev) -> {
+            if prev != ea[param_idx].id {
+              return None
+            }
+          }
+          None -> res = Some(ea[param_idx].id)
+        }
+      }
+      res
+    }
+    _ -> None
+  }
+}
+
+fn ivsr_push_edge_arg(term: mut IrTerm, target: Int, val: ValueId) -> Nil {
+  case mut term {
+    TermBr(t, args) -> {
+      if t.id == target {
+        vec.push(mut args, val)
+      }
+    }
+    TermCondBr(_, tb, ta, eb, ea) -> {
+      if tb.id == target {
+        vec.push(mut ta, val)
+      }
+      if eb.id == target {
+        vec.push(mut ea, val)
+      }
+    }
+    _ -> {}
+  }
+}
+
+type IvsrCand {
+  IvsrCand(
+    iv_id: Int,
+    iv_init: Int,
+    iv_next_blk: Int,
+    step_v: Int,
+    mul_vid: Int,
+    stride_v: Int,
+    is_ptr: Bool,
+    ptr_base: Int,
+    ptr_delta: Int,
+  )
+}
+
+pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
+  let mut any_changed = False
+  let mut restarts = 0
+  while restarts < 16 {
+    restarts += 1
+    let nb = vec.len(&f.blocks)
+    if nb < 2 {
+      return any_changed
+    }
+    let cfg = build_cfg_info(f)
+    let sw_target = ivsr_collect_sw_targets(f)
+    let nv = f.next_val
+    let mut def_blk = vec.repeat(-2, nv)
+    let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+    for p in &f.params {
+      case p.val {
+        Some(v) -> def_blk[v.id] = -1
+        None -> {}
+      }
+    }
+    for bi in 0..<nb {
+      for bp in &f.blocks[bi].params {
+        def_blk[bp.val.id] = bi
+      }
+      for inst in &f.blocks[bi].insts {
+        case inst.dst {
+          Some(dv) -> {
+            def_blk[dv.id] = bi
+            case &inst.op {
+              OpConstInt(u) -> const_ints[dv.id] = Some(u)
+              _ -> {}
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+
+    let mut did_loop = False
+    let mut did_split = False
+    for h in 0..<nb {
+      if h == 0 || cfg.rpo_pos[h] < 0 || sw_target[h] {
+        continue
+      }
+      let mut back_srcs: Vec(Int) = vec.new()
+      for p in &cfg.preds[h] {
+        if cfg_dominates(&cfg, h, p) {
+          vec.push(mut back_srcs, p)
+        }
+      }
+      if vec.is_empty(&back_srcs) {
+        continue
+      }
+      let mut in_loop = vec.repeat(False, nb)
+      in_loop[h] = True
+      let mut q: Vec(Int) = vec.new()
+      for bs in &back_srcs {
+        if !in_loop[bs] {
+          in_loop[bs] = True
+          vec.push(mut q, bs)
+        }
+      }
+      let mut qi = 0
+      while qi < vec.len(&q) {
+        let cur = q[qi]
+        qi += 1
+        for p in &cfg.preds[cur] {
+          if !in_loop[p] {
+            in_loop[p] = True
+            vec.push(mut q, p)
+          }
+        }
+      }
+      let mut irreducible = False
+      for bi in 0..<nb {
+        if in_loop[bi] && !cfg_dominates(&cfg, h, bi) {
+          irreducible = True
+          break
+        }
+      }
+      if irreducible {
+        continue
+      }
+      let mut pre = -1
+      let mut out_cnt = 0
+      for p in &cfg.preds[h] {
+        if !in_loop[p] {
+          out_cnt += 1
+          pre = p
+        }
+      }
+      if out_cnt != 1 || pre < 0 || cfg.rpo_pos[pre] < 0 {
+        continue
+      }
+      let pre_mode = case &f.blocks[pre].term {
+        TermBr(t, _) -> if t.id == h { 1 } else { 0 }
+        TermCondBr(_, tb, _, eb, _) -> {
+          if (tb.id == h && eb.id != h) || (eb.id == h && tb.id != h) {
+            2
+          } else {
+            0
+          }
+        }
+        _ -> 0
+      }
+      if pre_mode == 0 {
+        continue
+      }
+
+      let mut cands: Vec(IvsrCand) = vec.new()
+      let n_params = vec.len(&f.blocks[h].params)
+      for pi in 0..<n_params {
+        if vec.len(&cands) >= 4 {
+          break
+        }
+        let bp_ty = clone(&f.blocks[h].params[pi].ty)
+        if bp_ty != IrI64 {
+          continue
+        }
+        let iv_id = f.blocks[h].params[pi].val.id
+        let init_opt = ivsr_find_edge_arg(&f.blocks[pre].term, h, pi)
+        let iv_init = case init_opt {
+          Some(v) -> v
+          None -> continue
+        }
+        if iv_init < 0 || iv_init >= nv {
+          continue
+        }
+        let mut back_arg = -1
+        let mut back_ok = True
+        for bs in &back_srcs {
+          case ivsr_find_edge_arg(&f.blocks[bs].term, h, pi) {
+            Some(v) -> {
+              if back_arg < 0 {
+                back_arg = v
+              } else if back_arg != v {
+                back_ok = False
+                break
+              }
+            }
+            None -> {
+              back_ok = False
+              break
+            }
+          }
+        }
+        if !back_ok || back_arg < 0 || back_arg >= nv {
+          continue
+        }
+        let nb_blk = def_blk[back_arg]
+        if nb_blk < 0 || !in_loop[nb_blk] {
+          continue
+        }
+        let mut step_v = -1
+        for inst in &f.blocks[nb_blk].insts {
+          case inst.dst {
+            Some(dv) -> {
+              if dv.id == back_arg {
+                case &inst.op {
+                  OpAdd(a, b, _, False) -> {
+                    if a.id == iv_id {
+                      step_v = b.id
+                    } else if b.id == iv_id {
+                      step_v = a.id
+                    }
+                  }
+                  _ -> {}
+                }
+              }
+            }
+            None -> {}
+          }
+        }
+        if step_v < 0 || step_v >= nv {
+          continue
+        }
+        let sb = def_blk[step_v]
+        let step_inv = sb == -1 || (sb >= 0 && !in_loop[sb] && cfg_dominates(&cfg, sb, h))
+        if !step_inv {
+          continue
+        }
+
+        for bi in 0..<nb {
+          if !in_loop[bi] || vec.len(&cands) >= 4 {
+            continue
+          }
+          for inst in &f.blocks[bi].insts {
+            if vec.len(&cands) >= 4 {
+              break
+            }
+            if inst.ty != IrI64 {
+              continue
+            }
+            case &inst.op {
+              OpMul(l, r, _, False) -> {
+                let stride_v = if l.id == iv_id {
+                  r.id
+                } else if r.id == iv_id {
+                  l.id
+                } else {
+                  -1
+                }
+                if stride_v < 0 || stride_v >= nv {
+                  continue
+                }
+                let stb = def_blk[stride_v]
+                let stride_inv = stb == -1 || (stb >= 0 && !in_loop[stb] && cfg_dominates(&cfg, stb, h))
+                if !stride_inv {
+                  continue
+                }
+                case const_ints[stride_v] {
+                  Some(sc) -> {
+                    if ivsr_is_trivial_stride(sc) {
+                      continue
+                    }
+                  }
+                  None -> {}
+                }
+                let mul_vid = case inst.dst {
+                  Some(dv) -> dv.id
+                  None -> continue
+                }
+                let mut dup = False
+                for ex in &cands {
+                  if ex.mul_vid == mul_vid {
+                    dup = True
+                    break
+                  }
+                }
+                if dup {
+                  continue
+                }
+
+                let mut is_ptr = False
+                let mut ptr_base = -1
+                let mut ptr_delta = 0
+                let mut ptr_use_cnt = 0
+                let mut ptr_ok = True
+                let mut uses: Vec(Int) = vec.new()
+                for ubi in 0..<nb {
+                  if !ptr_ok {
+                    break
+                  }
+                  for uinst in &f.blocks[ubi].insts {
+                    vec.clear(mut uses)
+                    opt_collect_op_uses(&uinst.op, mut uses)
+                    let mut hit = False
+                    for u in &uses {
+                      if u == mul_vid {
+                        hit = True
+                        break
+                      }
+                    }
+                    if hit {
+                      case &uinst.op {
+                        OpPtrAdd(bp, off) -> {
+                          if off.id == mul_vid && in_loop[ubi] && option.is_some(&uinst.dst) {
+                            if ptr_base < 0 {
+                              ptr_base = bp.id
+                            } else if ptr_base != bp.id {
+                              ptr_ok = False
+                            }
+                            ptr_use_cnt += 1
+                          } else {
+                            ptr_ok = False
+                          }
+                        }
+                        _ -> ptr_ok = False
+                      }
+                    }
+                  }
+                  vec.clear(mut uses)
+                  opt_collect_term_uses(&f.blocks[ubi].term, mut uses)
+                  for u in &uses {
+                    if u == mul_vid {
+                      ptr_ok = False
+                      break
+                    }
+                  }
+                }
+                if ptr_ok && ptr_use_cnt > 0 && ptr_base >= 0 && ptr_base < nv {
+                  let bb = def_blk[ptr_base]
+                  let base_inv = bb == -1 || (bb >= 0 && !in_loop[bb] && cfg_dominates(&cfg, bb, h))
+                  if base_inv {
+                    case const_ints[step_v] {
+                      Some(stc) -> {
+                        case const_ints[stride_v] {
+                          Some(strc) -> {
+                            case ivsr_u64_to_i64_small(stc) {
+                              Some(step_i) -> {
+                                case ivsr_u64_to_i64_small(strc) {
+                                  Some(stride_i) -> {
+                                    case ivsr_mul_i32_checked(step_i, stride_i) {
+                                      Some(d) -> {
+                                        is_ptr = True
+                                        ptr_delta = d
+                                      }
+                                      None -> {}
+                                    }
+                                  }
+                                  None -> {}
+                                }
+                              }
+                              None -> {}
+                            }
+                          }
+                          None -> {}
+                        }
+                      }
+                      None -> {}
+                    }
+                  }
+                }
+                vec.push(
+                  mut cands,
+                  IvsrCand(iv_id, iv_init, nb_blk, step_v, mul_vid, stride_v, is_ptr, ptr_base, ptr_delta),
+                )
+              }
+              _ -> {}
+            }
+          }
+        }
+      }
+
+      if vec.is_empty(&cands) {
+        continue
+      }
+      if pre_mode == 2 {
+        case licm_split_cond_preheader(mut f, pre, h) {
+          Some(ph_id) -> {
+            pre = ph_id
+            did_split = True
+          }
+          None -> continue
+        }
+      }
+
+      let mut ptr_repl_src: Vec(Int) = vec.new()
+      let mut ptr_repl_dst: Vec(Int) = vec.new()
+      let mut scl_repl_src: Vec(Int) = vec.new()
+      let mut scl_repl_dst: Vec(Int) = vec.new()
+
+      for c in &cands {
+        if c.is_ptr {
+          let init_off = ir_emit(
+            mut f,
+            BlockId(pre),
+            IrI64,
+            OpMul(ValueId(c.iv_init), ValueId(c.stride_v), True, False),
+          )
+          let p_init = ir_emit(
+            mut f,
+            BlockId(pre),
+            IrPtr,
+            OpPtrAdd(ValueId(c.ptr_base), init_off),
+          )
+          let p_iv = ir_add_block_param(mut f, BlockId(h), IrPtr)
+          let p_next = ir_emit(
+            mut f,
+            BlockId(c.iv_next_blk),
+            IrPtr,
+            OpPtrAddImm(p_iv, c.ptr_delta),
+          )
+          ivsr_push_edge_arg(mut f.blocks[pre].term, h, p_init)
+          for bs in &back_srcs {
+            ivsr_push_edge_arg(mut f.blocks[bs].term, h, p_next)
+          }
+          for ubi in 0..<nb {
+            if in_loop[ubi] {
+              for uinst in &f.blocks[ubi].insts {
+                case &uinst.op {
+                  OpPtrAdd(bp, off) -> {
+                    if bp.id == c.ptr_base && off.id == c.mul_vid {
+                      case uinst.dst {
+                        Some(dv) -> {
+                          vec.push(mut ptr_repl_src, dv.id)
+                          vec.push(mut ptr_repl_dst, p_iv.id)
+                        }
+                        None -> {}
+                      }
+                    }
+                  }
+                  _ -> {}
+                }
+              }
+            }
+          }
+        } else {
+          let acc_init = ir_emit(
+            mut f,
+            BlockId(pre),
+            IrI64,
+            OpMul(ValueId(c.iv_init), ValueId(c.stride_v), True, False),
+          )
+          let delta_v = ir_emit(
+            mut f,
+            BlockId(pre),
+            IrI64,
+            OpMul(ValueId(c.step_v), ValueId(c.stride_v), True, False),
+          )
+          let acc = ir_add_block_param(mut f, BlockId(h), IrI64)
+          let acc_next = ir_emit(
+            mut f,
+            BlockId(c.iv_next_blk),
+            IrI64,
+            OpAdd(acc, delta_v, True, False),
+          )
+          ivsr_push_edge_arg(mut f.blocks[pre].term, h, acc_init)
+          for bs in &back_srcs {
+            ivsr_push_edge_arg(mut f.blocks[bs].term, h, acc_next)
+          }
+          vec.push(mut scl_repl_src, c.mul_vid)
+          vec.push(mut scl_repl_dst, acc.id)
+        }
+      }
+
+      let mut repl = opt_make_ident_repl(f.next_val)
+      for i in 0..<vec.len(&ptr_repl_src) {
+        repl[ptr_repl_src[i]] = ptr_repl_dst[i]
+      }
+      for i in 0..<vec.len(&scl_repl_src) {
+        repl[scl_repl_src[i]] = scl_repl_dst[i]
+      }
+      opt_apply_repl(mut f, &repl)
+      did_loop = True
+      any_changed = True
+      break
+    }
+    if !did_loop && !did_split {
+      break
+    }
+  }
+  any_changed
+}
+
+fn slr_is_remat(op: &IrOp) -> Bool {
+  case op {
+    OpConstInt(_)
+    | OpConstNull
+    | OpSlotAddr(_)
+    | OpFnAddr(_)
+    | OpGlobalAddr(_) -> True
+    _ -> False
+  }
+}
+
+fn slr_is_splittable_ty(ty: &IrType) -> Bool {
+  case ty {
+    IrF64 | IrF32 | IrI64 | IrI32 | IrPtr -> True
+    _ -> False
+  }
+}
+
+fn slr_has_call(blk: &IrBlock) -> Bool {
+  for inst in &blk.insts {
+    case &inst.op {
+      OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> return True
+      _ -> {}
+    }
+  }
+  False
+}
+
+fn slr_bitset_set(bs: mut Vec(U64), base_w: Int, vid: Int) -> Nil {
+  let w = base_w + vid / 64
+  let b = vid % 64
+  bs[w] = bit.or(bs[w], bit.shl(1u64, b))
+}
+
+fn slr_bitset_clear(bs: mut Vec(U64), base_w: Int, vid: Int) -> Nil {
+  let w = base_w + vid / 64
+  let b = vid % 64
+  bs[w] = bit.and(bs[w], bit.not(bit.shl(1u64, b)))
+}
+
+fn slr_bitset_test(bs: &Vec(U64), base_w: Int, vid: Int) -> Bool {
+  let w = base_w + vid / 64
+  let b = vid % 64
+  bit.and(bs[w], bit.shl(1u64, b)) != 0u64
+}
+
+pub fn split_loop_live_ranges_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb < 2 {
+    return False
+  }
+  let mut has_call = vec.repeat(False, nb)
+  let mut any_call = False
+  for bi in 0..<nb {
+    if slr_has_call(&f.blocks[bi]) {
+      has_call[bi] = True
+      any_call = True
+    }
+  }
+  if !any_call {
+    return False
+  }
+
+  let cfg = build_cfg_info(f)
+  let sw_target = ivsr_collect_sw_targets(f)
+  let nv = f.next_val
+  let mut def_blk = vec.repeat(-2, nv)
+  let mut val_ty: Vec(IrType) = vec.repeat(IrVoid, nv)
+  let mut val_remat = vec.repeat(False, nv)
+  for p in &f.params {
+    case p.val {
+      Some(v) -> {
+        def_blk[v.id] = -1
+        val_ty[v.id] = clone(&p.ty)
+      }
+      None -> {}
+    }
+  }
+  for bi in 0..<nb {
+    for bp in &f.blocks[bi].params {
+      def_blk[bp.val.id] = bi
+      val_ty[bp.val.id] = clone(&bp.ty)
+    }
+    for inst in &f.blocks[bi].insts {
+      case inst.dst {
+        Some(dv) -> {
+          def_blk[dv.id] = bi
+          val_ty[dv.id] = clone(&inst.ty)
+          if slr_is_remat(&inst.op) {
+            val_remat[dv.id] = True
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
+  let words = (nv + 63) / 64
+  let total_w = nb * words
+  let mut use_b = vec.repeat(0u64, total_w)
+  let mut def_b = vec.repeat(0u64, total_w)
+  let mut live_in = vec.repeat(0u64, total_w)
+  let mut live_out = vec.repeat(0u64, total_w)
+  let mut succs: Vec(Vec(Int)) = vec.with_capacity(nb)
+  let mut tmp_uses: Vec(Int) = vec.new()
+
+  for bi in 0..<nb {
+    let base = bi * words
+    let blk = &f.blocks[bi]
+    for bp in &blk.params {
+      slr_bitset_set(mut def_b, base, bp.val.id)
+    }
+    for inst in &blk.insts {
+      vec.clear(mut tmp_uses)
+      opt_collect_op_uses(&inst.op, mut tmp_uses)
+      for u in &tmp_uses {
+        if u >= 0 && u < nv && !slr_bitset_test(&def_b, base, u) {
+          slr_bitset_set(mut use_b, base, u)
+        }
+      }
+      case inst.dst {
+        Some(dv) -> slr_bitset_set(mut def_b, base, dv.id)
+        None -> {}
+      }
+    }
+    vec.clear(mut tmp_uses)
+    opt_collect_term_uses(&blk.term, mut tmp_uses)
+    for u in &tmp_uses {
+      if u >= 0 && u < nv && !slr_bitset_test(&def_b, base, u) {
+        slr_bitset_set(mut use_b, base, u)
+      }
+    }
+    let mut sc: Vec(Int) = vec.new()
+    case &blk.term {
+      TermBr(t, _) -> vec.push(mut sc, t.id)
+      TermCondBr(_, tb, _, eb, _) -> {
+        vec.push(mut sc, tb.id)
+        if eb.id != tb.id {
+          vec.push(mut sc, eb.id)
+        }
+      }
+      TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          vec.push(mut sc, c.target.id)
+        }
+        vec.push(mut sc, def_bb.id)
+      }
+      TermRet(_) | TermUnreachable -> {}
+    }
+    vec.push(mut succs, sc)
+  }
+
+  for i in 0..<total_w {
+    live_in[i] = use_b[i]
+  }
+  let mut lv_changed = True
+  while lv_changed {
+    lv_changed = False
+    let mut bi = nb
+    while bi > 0 {
+      bi -= 1
+      let bbase = bi * words
+      for w in 0..<words {
+        let mut out_w = 0u64
+        for s in &succs[bi] {
+          out_w = bit.or(out_w, live_in[s * words + w])
+        }
+        live_out[bbase + w] = out_w
+        let in_w = bit.or(use_b[bbase + w], bit.and(out_w, bit.not(def_b[bbase + w])))
+        if in_w != live_in[bbase + w] {
+          live_in[bbase + w] = in_w
+          lv_changed = True
+        }
+      }
+    }
+  }
+
+  let mut crosses_call = vec.repeat(False, nv)
+  let mut live_cur = vec.repeat(0u64, words)
+  for bi in 0..<nb {
+    if !has_call[bi] {
+      continue
+    }
+    let bbase = bi * words
+    for w in 0..<words {
+      live_cur[w] = live_out[bbase + w]
+    }
+    let blk = &f.blocks[bi]
+    vec.clear(mut tmp_uses)
+    opt_collect_term_uses(&blk.term, mut tmp_uses)
+    for u in &tmp_uses {
+      if u >= 0 && u < nv {
+        slr_bitset_set(mut live_cur, 0, u)
+      }
+    }
+    let mut ii = vec.len(&blk.insts)
+    while ii > 0 {
+      ii -= 1
+      let inst = &blk.insts[ii]
+      case inst.dst {
+        Some(dv) -> slr_bitset_clear(mut live_cur, 0, dv.id)
+        None -> {}
+      }
+      let is_c = case &inst.op {
+        OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> True
+        _ -> False
+      }
+      if is_c {
+        for w in 0..<words {
+          let lw = live_cur[w]
+          if lw == 0u64 {
+            continue
+          }
+          for bit_i in 0..<64 {
+            let v = w * 64 + bit_i
+            if v >= nv {
+              break
+            }
+            if bit.and(lw, bit.shl(1u64, bit_i)) != 0u64 {
+              crosses_call[v] = True
+            }
+          }
+        }
+      }
+      vec.clear(mut tmp_uses)
+      opt_collect_op_uses(&inst.op, mut tmp_uses)
+      for u in &tmp_uses {
+        if u >= 0 && u < nv {
+          slr_bitset_set(mut live_cur, 0, u)
+        }
+      }
+    }
+  }
+
+  let mut any_changed = False
+  for h in 0..<nb {
+    if h == 0 || cfg.rpo_pos[h] < 0 || sw_target[h] {
+      continue
+    }
+    let mut back_srcs: Vec(Int) = vec.new()
+    for p in &cfg.preds[h] {
+      if cfg_dominates(&cfg, h, p) {
+        vec.push(mut back_srcs, p)
+      }
+    }
+    if vec.is_empty(&back_srcs) {
+      continue
+    }
+    let mut in_loop = vec.repeat(False, nb)
+    in_loop[h] = True
+    let mut q: Vec(Int) = vec.new()
+    for bs in &back_srcs {
+      if !in_loop[bs] {
+        in_loop[bs] = True
+        vec.push(mut q, bs)
+      }
+    }
+    let mut qi = 0
+    while qi < vec.len(&q) {
+      let cur = q[qi]
+      qi += 1
+      for p in &cfg.preds[cur] {
+        if !in_loop[p] {
+          in_loop[p] = True
+          vec.push(mut q, p)
+        }
+      }
+    }
+    let mut irreducible = False
+    let mut loop_has_call = False
+    for bi in 0..<nb {
+      if in_loop[bi] {
+        if !cfg_dominates(&cfg, h, bi) {
+          irreducible = True
+          break
+        }
+        if has_call[bi] {
+          loop_has_call = True
+          break
+        }
+      }
+    }
+    if irreducible || loop_has_call {
+      continue
+    }
+    let mut out_preds: Vec(Int) = vec.new()
+    for p in &cfg.preds[h] {
+      if !in_loop[p] {
+        vec.push(mut out_preds, p)
+      }
+    }
+    if vec.is_empty(&out_preds) {
+      continue
+    }
+
+    let mut used_in_loop = vec.repeat(False, nv)
+    for bi in 0..<nb {
+      if !in_loop[bi] {
+        continue
+      }
+      let blk = &f.blocks[bi]
+      for inst in &blk.insts {
+        vec.clear(mut tmp_uses)
+        opt_collect_op_uses(&inst.op, mut tmp_uses)
+        for u in &tmp_uses {
+          if u >= 0 && u < nv {
+            used_in_loop[u] = True
+          }
+        }
+      }
+      case &blk.term {
+        TermBr(t, args) -> {
+          if in_loop[t.id] {
+            for a in args {
+              if a.id >= 0 && a.id < nv {
+                used_in_loop[a.id] = True
+              }
+            }
+          }
+        }
+        TermCondBr(cond, tb, ta, eb, ea) -> {
+          if cond.id >= 0 && cond.id < nv {
+            used_in_loop[cond.id] = True
+          }
+          if in_loop[tb.id] {
+            for a in ta {
+              if a.id >= 0 && a.id < nv {
+                used_in_loop[a.id] = True
+              }
+            }
+          }
+          if in_loop[eb.id] {
+            for a in ea {
+              if a.id >= 0 && a.id < nv {
+                used_in_loop[a.id] = True
+              }
+            }
+          }
+        }
+        TermSwitch(val, _, _, _) -> {
+          if val.id >= 0 && val.id < nv {
+            used_in_loop[val.id] = True
+          }
+        }
+        _ -> {}
+      }
+    }
+
+    let mut hdr_params = vec.repeat(False, nv)
+    for bp in &f.blocks[h].params {
+      hdr_params[bp.val.id] = True
+    }
+    let mut split_vids: Vec(Int) = vec.new()
+    let mut n_flt = 0
+    let mut n_gp = 0
+    for v in 0..<nv {
+      if !used_in_loop[v] || !crosses_call[v] || val_remat[v] || hdr_params[v] {
+        continue
+      }
+      let db = def_blk[v]
+      if db == -2 || (db >= 0 && (in_loop[db] || !cfg_dominates(&cfg, db, h))) {
+        continue
+      }
+      if !slr_is_splittable_ty(&val_ty[v]) {
+        continue
+      }
+      if ir_type_is_float(&val_ty[v]) {
+        if n_flt >= 6 {
+          continue
+        }
+        n_flt += 1
+      } else {
+        if n_gp >= 2 {
+          continue
+        }
+        n_gp += 1
+      }
+      vec.push(mut split_vids, v)
+    }
+    if vec.is_empty(&split_vids) {
+      continue
+    }
+
+    let mut repl = opt_make_ident_repl(f.next_val)
+    for v in &split_vids {
+      let v_split = ir_add_block_param(mut f, BlockId(h), clone(&val_ty[v]))
+      vec.push(mut repl, v_split.id)
+      repl[v] = v_split.id
+      for p in &out_preds {
+        ivsr_push_edge_arg(mut f.blocks[p].term, h, ValueId(v))
+      }
+      for bs in &back_srcs {
+        ivsr_push_edge_arg(mut f.blocks[bs].term, h, v_split)
+      }
+    }
+
+    for bi in 0..<nb {
+      if !in_loop[bi] {
+        continue
+      }
+      let ni = vec.len(&f.blocks[bi].insts)
+      for ii in 0..<ni {
+        opt_remap_op(mut f.blocks[bi].insts[ii].op, &repl, False)
+      }
+      case mut f.blocks[bi].term {
+        TermBr(t, args) -> {
+          if in_loop[t.id] {
+            for ai in 0..<vec.len(&args) {
+              args[ai] = ValueId(repl[args[ai].id])
+            }
+          }
+        }
+        TermCondBr(cond, tb, ta, eb, ea) -> {
+          cond = ValueId(repl[cond.id])
+          if in_loop[tb.id] {
+            for ai in 0..<vec.len(&ta) {
+              ta[ai] = ValueId(repl[ta[ai].id])
+            }
+          }
+          if in_loop[eb.id] {
+            for ai in 0..<vec.len(&ea) {
+              ea[ai] = ValueId(repl[ea[ai].id])
+            }
+          }
+        }
+        TermSwitch(val, _, _, _) -> {
+          val = ValueId(repl[val.id])
+        }
+        _ -> {}
+      }
+    }
+    any_changed = True
   }
   any_changed
 }
@@ -1858,6 +2882,10 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
   if rotate_loops_fn(mut f) {
     let _ = cfg_cleanup_fn(mut f)
   }
+  if loop_bce_overflow_fn(mut f) {
+    let _ = sccp_simplify_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
+  }
   let _ = sccp_simplify_fn(mut f)
   let _ = gvn_cse_fn(mut f)
   if if_convert_select_fn(mut f) {
@@ -1867,8 +2895,12 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
       let _ = if_convert_select_fn(mut f)
     }
   }
+  if iv_strength_reduce_fn(mut f) {
+    let _ = dce_fn(mut f)
+  }
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
+  let _ = split_loop_live_ranges_fn(mut f)
   layout_blocks_fn(mut f)
   compact_fn(mut f)
 }

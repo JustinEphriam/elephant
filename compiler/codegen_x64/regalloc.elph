@@ -23,6 +23,7 @@ pub type RegAllocResult {
     fused_fcmp_blk: Vec(Bool),
     imm_only: Vec(Bool),
     folded_val: Vec(Bool),
+    folded_fload_ptr: Vec(Int),
     addr_modes: Vec(AddrMode),
     const_ints: Vec(Option(U64)),
   )
@@ -149,6 +150,12 @@ fn bitset_set(bs: mut Vec(U64), base_word: Int, vid: Int) -> Nil {
   let w = base_word + vid / 64
   let b = vid % 64
   bs[w] = bit.or(bs[w], bit.shl(1u64, b))
+}
+
+fn bitset_clear(bs: mut Vec(U64), base_word: Int, vid: Int) -> Nil {
+  let w = base_word + vid / 64
+  let b = vid % 64
+  bs[w] = bit.and(bs[w], bit.not(bit.shl(1u64, b)))
 }
 
 fn bitset_test(bs: &Vec(U64), base_word: Int, vid: Int) -> Bool {
@@ -488,11 +495,24 @@ fn addr_mode_is_none(am: &AddrMode) -> Bool {
   }
 }
 
+fn op_modifies_mem(op: &ir.IrOp) -> Bool {
+  case op {
+    ir.OpStore(_, _, _)
+    | ir.OpMemcpy(_, _, _)
+    | ir.OpMemzero(_, _)
+    | ir.OpCall(_, _, _, _, _)
+    | ir.OpCallIndirect(_, _, _, _, _)
+    | ir.OpPanic(_) -> True
+    _ -> False
+  }
+}
+
 fn collect_effective_use_inner(
   u: Int,
   nv: Int,
   addr_modes: &Vec(AddrMode),
   folded_val: &Vec(Bool),
+  folded_fload_ptr: &Vec(Int),
   out: mut Vec(Int),
   depth: Int,
 ) -> Nil {
@@ -500,15 +520,27 @@ fn collect_effective_use_inner(
     return Nil
   }
   if depth < 8 && folded_val[u] {
+    if folded_fload_ptr[u] >= 0 {
+      collect_effective_use_inner(
+        folded_fload_ptr[u],
+        nv,
+        addr_modes,
+        folded_val,
+        folded_fload_ptr,
+        mut out,
+        depth + 1,
+      )
+      return Nil
+    }
     case &addr_modes[u] {
       AmSlot(_, _) -> return Nil
       AmBaseDisp(base, _) -> {
-        collect_effective_use_inner(base, nv, addr_modes, folded_val, mut out, depth + 1)
+        collect_effective_use_inner(base, nv, addr_modes, folded_val, folded_fload_ptr, mut out, depth + 1)
         return Nil
       }
       AmSib(base, idx, _, _) -> {
-        collect_effective_use_inner(base, nv, addr_modes, folded_val, mut out, depth + 1)
-        collect_effective_use_inner(idx, nv, addr_modes, folded_val, mut out, depth + 1)
+        collect_effective_use_inner(base, nv, addr_modes, folded_val, folded_fload_ptr, mut out, depth + 1)
+        collect_effective_use_inner(idx, nv, addr_modes, folded_val, folded_fload_ptr, mut out, depth + 1)
         return Nil
       }
       AmNone -> {}
@@ -522,9 +554,70 @@ fn collect_effective_use(
   nv: Int,
   addr_modes: &Vec(AddrMode),
   folded_val: &Vec(Bool),
+  folded_fload_ptr: &Vec(Int),
   out: mut Vec(Int),
 ) -> Nil {
-  collect_effective_use_inner(u, nv, addr_modes, folded_val, mut out, 0)
+  collect_effective_use_inner(u, nv, addr_modes, folded_val, folded_fload_ptr, mut out, 0)
+}
+
+fn collect_inst_effective_uses(
+  blk: &ir.IrBlock,
+  ii: Int,
+  nv: Int,
+  addr_modes: &Vec(AddrMode),
+  folded_val: &Vec(Bool),
+  folded_fload_ptr: &Vec(Int),
+  raw_uses: mut Vec(Int),
+  out: mut Vec(Int),
+) -> Nil {
+  let inst = &blk.insts[ii]
+  vec.clear(mut raw_uses)
+  ir.opt_collect_op_uses(&inst.op, mut raw_uses)
+  case &inst.op {
+    ir.OpPtrAdd(_, off) -> {
+      case inst.dst {
+        Some(dv) -> {
+          if !folded_val[dv.id] && off.id >= 0 && off.id < nv && folded_val[off.id] {
+            case &addr_modes[dv.id] {
+              AmSib(b0, i0, _, _) -> {
+                vec.clear(mut raw_uses)
+                vec.push(mut raw_uses, b0)
+                vec.push(mut raw_uses, i0)
+              }
+              _ -> {}
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    ir.OpSelect(cond, tv, fv) -> {
+      if ii > 0 && cond.id >= 0 && cond.id < nv && folded_val[cond.id] {
+        case &blk.insts[ii - 1].op {
+          ir.OpICmp(_, l, r, _) -> {
+            case blk.insts[ii - 1].dst {
+              Some(cv) -> {
+                if cv.id == cond.id {
+                  vec.clear(mut raw_uses)
+                  vec.push(mut raw_uses, l.id)
+                  vec.push(mut raw_uses, r.id)
+                  vec.push(mut raw_uses, tv.id)
+                  vec.push(mut raw_uses, fv.id)
+                }
+              }
+              None -> {}
+            }
+          }
+          _ -> {}
+        }
+      }
+    }
+    _ -> {}
+  }
+  vec.clear(mut out)
+  for ru in &raw_uses {
+    collect_effective_use(ru, nv, addr_modes, folded_val, folded_fload_ptr, mut out)
+  }
 }
 
 fn block_param_is_float(f: &ir.IrFn, target: ir.BlockId, k: Int) -> Bool {
@@ -547,6 +640,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   let mut use_count = vec.repeat(0, nv)
   let mut imm_only = vec.repeat(False, nv)
   let mut folded_val = vec.repeat(False, nv)
+  let mut folded_fload_ptr = vec.repeat(-1, nv)
   let mut addr_modes: Vec(AddrMode) = vec.repeat(AmNone, nv)
   let mut scaled_info: Vec(Option(ScaledIdxInfo)) = vec.repeat(None, nv)
   let mut defined = vec.repeat(False, nv)
@@ -1240,6 +1334,92 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
   }
 
+  for b in &f.blocks {
+    let ni = vec.len(&b.insts)
+    for ii in 0..<ni {
+      let inst = &b.insts[ii]
+      if !ir.ir_type_is_float(&inst.ty) {
+        continue
+      }
+      case &inst.op {
+        ir.OpLoad(ptr, _) -> {
+          case inst.dst {
+            Some(dv) -> {
+              if dv.id < 0
+                || dv.id >= nv
+                || folded_val[dv.id]
+                || imm_only[dv.id]
+                || use_count[dv.id] != 1
+                || ptr.id < 0
+                || ptr.id >= nv
+                || imm_only[ptr.id] {
+                continue
+              }
+              let mut jj = ii + 1
+              while jj < ni {
+                let c_op = &b.insts[jj].op
+                if op_modifies_mem(c_op) {
+                  break
+                }
+                let mut stop = False
+                case c_op {
+                  ir.OpFSub(l, r) | ir.OpFDiv(l, r) -> {
+                    if r.id == dv.id && l.id != dv.id {
+                      folded_fload_ptr[dv.id] = ptr.id
+                      folded_val[dv.id] = True
+                      stop = True
+                    } else if l.id == dv.id {
+                      stop = True
+                    }
+                  }
+                  ir.OpFAdd(l, r) | ir.OpFMul(l, r) -> {
+                    if r.id == dv.id && l.id != dv.id {
+                      if l.id < 0 || l.id >= nv || folded_fload_ptr[l.id] < 0 {
+                        folded_fload_ptr[dv.id] = ptr.id
+                        folded_val[dv.id] = True
+                      }
+                      stop = True
+                    } else if l.id == dv.id && r.id != dv.id {
+                      if r.id < 0 || r.id >= nv || folded_fload_ptr[r.id] < 0 {
+                        folded_fload_ptr[dv.id] = ptr.id
+                        folded_val[dv.id] = True
+                      }
+                      stop = True
+                    } else if l.id == dv.id || r.id == dv.id {
+                      stop = True
+                    }
+                  }
+                  ir.OpFSqrt(v) -> {
+                    if v.id == dv.id {
+                      folded_fload_ptr[dv.id] = ptr.id
+                      folded_val[dv.id] = True
+                      stop = True
+                    }
+                  }
+                  _ -> {
+                    vec.clear(mut tmp_uses)
+                    ir.opt_collect_op_uses(c_op, mut tmp_uses)
+                    for u in &tmp_uses {
+                      if u == dv.id {
+                        stop = True
+                      }
+                    }
+                  }
+                }
+                if stop {
+                  break
+                }
+                jj += 1
+              }
+            }
+            None -> {}
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+
   let has_sret = case &f.ret_ty {
     ir.IrAgg(_, _, ir.AbiMemory) -> True
     _ -> False
@@ -1306,8 +1486,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   let blk_weights = compute_block_weights(f)
   let mut blk_start: Vec(Int) = vec.with_capacity(nb)
   let mut blk_end: Vec(Int) = vec.with_capacity(nb)
-  let mut call_positions: Vec(Int) = vec.new()
-  let mut rdx_clobber_positions: Vec(Int) = vec.new()
+  let mut blk_has_call = vec.repeat(False, nb)
+  let mut blk_has_rdx = vec.repeat(False, nb)
   let mut pos = 1
   for bi in 0..<nb {
     let blk = &f.blocks[bi]
@@ -1334,8 +1514,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
       let ipos = pos
       case &inst.op {
         ir.OpCall(_, args, arg_tys, _, _) -> {
-          vec.push(mut call_positions, ipos)
-          vec.push(mut rdx_clobber_positions, ipos)
+          blk_has_call[bi] = True
+          blk_has_rdx[bi] = True
           let na = vec.len(args)
           let mut has_agg_reg = False
           for ai in 0..<na {
@@ -1363,8 +1543,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
           }
         }
         ir.OpCallIndirect(fn_ptr, args, arg_tys, _, _) -> {
-          vec.push(mut call_positions, ipos)
-          vec.push(mut rdx_clobber_positions, ipos)
+          blk_has_call[bi] = True
+          blk_has_rdx[bi] = True
           if fn_ptr.id >= 0 && fn_ptr.id < nv {
             used_at_call_val[fn_ptr.id] = True
           }
@@ -1395,16 +1575,16 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
           }
         }
         ir.OpDiv(_, _, _, _) | ir.OpRem(_, _, _, _) -> {
-          vec.push(mut rdx_clobber_positions, ipos)
+          blk_has_rdx[bi] = True
         }
         ir.OpMul(_, _, signed, checked) -> {
           if (!signed && checked) || regalloc_type_bytes(&inst.ty) < 2 {
-            vec.push(mut rdx_clobber_positions, ipos)
+            blk_has_rdx[bi] = True
           }
         }
         ir.OpFCmp(pred, _, _, _) -> {
           if pred == ir.FCmpEq || pred == ir.FCmpNe {
-            vec.push(mut rdx_clobber_positions, ipos)
+            blk_has_rdx[bi] = True
           }
         }
         _ -> {}
@@ -1522,53 +1702,16 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
           None -> {}
         }
       }
-      vec.clear(mut raw_uses)
-      ir.opt_collect_op_uses(&inst.op, mut raw_uses)
-      case &inst.op {
-        ir.OpPtrAdd(_, off) -> {
-          case inst.dst {
-            Some(dv) -> {
-              if !folded_val[dv.id] && off.id >= 0 && off.id < nv && folded_val[off.id] {
-                case &addr_modes[dv.id] {
-                  AmSib(b0, i0, _, _) -> {
-                    vec.clear(mut raw_uses)
-                    vec.push(mut raw_uses, b0)
-                    vec.push(mut raw_uses, i0)
-                  }
-                  _ -> {}
-                }
-              }
-            }
-            None -> {}
-          }
-        }
-        ir.OpSelect(cond, tv, fv) -> {
-          if ii > 0 && cond.id >= 0 && cond.id < nv && folded_val[cond.id] {
-            case &blk.insts[ii - 1].op {
-              ir.OpICmp(_, l, r, _) -> {
-                case blk.insts[ii - 1].dst {
-                  Some(cv) -> {
-                    if cv.id == cond.id {
-                      vec.clear(mut raw_uses)
-                      vec.push(mut raw_uses, l.id)
-                      vec.push(mut raw_uses, r.id)
-                      vec.push(mut raw_uses, tv.id)
-                      vec.push(mut raw_uses, fv.id)
-                    }
-                  }
-                  None -> {}
-                }
-              }
-              _ -> {}
-            }
-          }
-        }
-        _ -> {}
-      }
-      vec.clear(mut tmp_uses)
-      for ru in &raw_uses {
-        collect_effective_use(ru, nv, &addr_modes, &folded_val, mut tmp_uses)
-      }
+      collect_inst_effective_uses(
+        blk,
+        ii,
+        nv,
+        &addr_modes,
+        &folded_val,
+        &folded_fload_ptr,
+        mut raw_uses,
+        mut tmp_uses,
+      )
       for u in &tmp_uses {
         if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
           spill_weight[u] = spill_weight[u] + bw
@@ -1611,7 +1754,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
     vec.clear(mut tmp_uses)
     for ru in &raw_uses {
-      collect_effective_use(ru, nv, &addr_modes, &folded_val, mut tmp_uses)
+      collect_effective_use(ru, nv, &addr_modes, &folded_val, &folded_fload_ptr, mut tmp_uses)
     }
     for u in &tmp_uses {
       if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
@@ -1746,6 +1889,122 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
   }
 
+  let mut true_crosses_call = vec.repeat(False, nv)
+  let mut true_crosses_rdx = vec.repeat(False, nv)
+  let mut live_cur = vec.repeat(0u64, words)
+  for bi in 0..<nb {
+    if !blk_has_call[bi] && !blk_has_rdx[bi] {
+      continue
+    }
+    let bbase = bi * words
+    for w in 0..<words {
+      live_cur[w] = live_out[bbase + w]
+    }
+    let blk = &f.blocks[bi]
+    vec.clear(mut raw_uses)
+    if fused_icmp_blk[bi] || fused_fcmp_blk[bi] {
+      case &blk.term {
+        ir.TermCondBr(_, _, ta, _, ea) -> {
+          for a in ta {
+            vec.push(mut raw_uses, a.id)
+          }
+          for a in ea {
+            vec.push(mut raw_uses, a.id)
+          }
+        }
+        _ -> ir.opt_collect_term_uses(&blk.term, mut raw_uses)
+      }
+    } else {
+      ir.opt_collect_term_uses(&blk.term, mut raw_uses)
+    }
+    vec.clear(mut tmp_uses)
+    for ru in &raw_uses {
+      collect_effective_use(ru, nv, &addr_modes, &folded_val, &folded_fload_ptr, mut tmp_uses)
+    }
+    for u in &tmp_uses {
+      if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
+        bitset_set(mut live_cur, 0, u)
+      }
+    }
+    let mut ii = vec.len(&blk.insts)
+    let ni = ii
+    while ii > 0 {
+      ii -= 1
+      let inst = &blk.insts[ii]
+      let is_fused_last = (fused_icmp_blk[bi] || fused_fcmp_blk[bi]) && ii == ni - 1
+      if !is_fused_last {
+        case inst.dst {
+          Some(dv) -> {
+            if folded_val[dv.id] {
+              continue
+            }
+            if !imm_only[dv.id] {
+              bitset_clear(mut live_cur, 0, dv.id)
+            }
+          }
+          None -> {}
+        }
+      }
+      let mut is_call = False
+      let mut is_rdx = False
+      case &inst.op {
+        ir.OpCall(_, _, _, _, _) | ir.OpCallIndirect(_, _, _, _, _) -> {
+          is_call = True
+          is_rdx = True
+        }
+        ir.OpDiv(_, _, _, _) | ir.OpRem(_, _, _, _) -> {
+          is_rdx = True
+        }
+        ir.OpMul(_, _, signed, checked) -> {
+          if (!signed && checked) || regalloc_type_bytes(&inst.ty) < 2 {
+            is_rdx = True
+          }
+        }
+        ir.OpFCmp(pred, _, _, _) -> {
+          if pred == ir.FCmpEq || pred == ir.FCmpNe {
+            is_rdx = True
+          }
+        }
+        _ -> {}
+      }
+      if is_call || is_rdx {
+        for w in 0..<words {
+          let lw = live_cur[w]
+          if lw == 0u64 {
+            continue
+          }
+          for bit_i in 0..<64 {
+            let v = w * 64 + bit_i
+            if v >= nv {
+              break
+            }
+            if bit.and(lw, bit.shl(1u64, bit_i)) != 0u64 {
+              if is_call {
+                true_crosses_call[v] = True
+              }
+              true_crosses_rdx[v] = True
+            }
+          }
+        }
+      }
+      collect_inst_effective_uses(
+        blk,
+        ii,
+        nv,
+        &addr_modes,
+        &folded_val,
+        &folded_fload_ptr,
+        mut raw_uses,
+        mut tmp_uses,
+      )
+      for u in &tmp_uses {
+        if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
+          bitset_set(mut live_cur, 0, u)
+        }
+      }
+    }
+  }
+
   let mut gp_ivs: Vec(LiveInterval) = vec.new()
   let mut xmm_ivs: Vec(LiveInterval) = vec.new()
   for v in 0..<nv {
@@ -1754,8 +2013,8 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
     let st = iv_start[v]
     let en = iv_end[v]
-    let crosses = has_call_between(&call_positions, st, en)
-    let crosses_rdx = has_call_between(&rdx_clobber_positions, st, en)
+    let crosses = true_crosses_call[v]
+    let crosses_rdx = true_crosses_rdx[v]
     let at_call = used_at_call_val[v]
     let w = if spill_weight[v] < 1 { 1 } else { spill_weight[v] }
     let is_ci = option.is_some(&const_ints[v])
@@ -1794,6 +2053,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     fused_fcmp_blk,
     imm_only,
     folded_val,
+    folded_fload_ptr,
     addr_modes,
     const_ints,
   )
