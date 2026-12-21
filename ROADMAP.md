@@ -16,6 +16,7 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
+- [ ] **Unreachable / shadowed `case` arm detection** — extend the Maranget pattern-matrix checker to reject unreachable or redundant `case` arms (e.g. a constructor already matched in an earlier arm) at compile time.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
