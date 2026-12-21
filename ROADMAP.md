@@ -17,6 +17,8 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 ## 2. Language Ergonomics
 
 - [ ] **Unreachable / shadowed `case` arm detection** — extend the Maranget pattern-matrix checker to reject unreachable or redundant `case` arms (e.g. a constructor already matched in an earlier arm) at compile time.
+- [ ] **Context-accurate borrow/move aliasing diagnostics** — distinguish borrow+move vs `mut` conflicts and `case` scrutinee vs call-site phrasing (instead of reusing the `cannot borrow ... as mut ... in the same call` template for `case (&x, x)`).
+- [ ] **Multi-error diagnostic collection** — report multiple independent typecheck/borrowcheck errors per run instead of stopping on the first error per pass.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
