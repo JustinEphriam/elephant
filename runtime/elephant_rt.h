@@ -43,6 +43,21 @@ EL_RT_FN void el_init_args(int argc, char** argv) {
     el_argv = argv;
 }
 
+extern char** environ;
+
+EL_RT_FN int64_t el_argc_get(void) {
+    return (int64_t)el_argc;
+}
+
+EL_RT_FN const char* el_argv_get(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)el_argc || !el_argv) return NULL;
+    return el_argv[idx];
+}
+
+EL_RT_FN void* el_environ_ptr(void) {
+    return (void*)environ;
+}
+
 typedef struct {
     uint8_t _unused;
 } ElNil;

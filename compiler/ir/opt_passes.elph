@@ -7,6 +7,7 @@ fn ir_type_key(ty: &IrType) -> String {
     IrI64 -> str.to_string("i64")
     IrF32 -> str.to_string("f32")
     IrF64 -> str.to_string("f64")
+    IrV2F64 -> str.to_string("v2f64")
     IrPtr -> str.to_string("p")
     IrAgg(sz, al, _) -> "a{sz}_{al}"
   }
@@ -131,6 +132,13 @@ fn gvn_expr_key(ty: &IrType, op: &IrOp, repl: &Vec(Int)) -> Option(String) {
     OpFNeg(v) -> Some("fneg:{tk}:{opt_resolve_val(repl, v.id)}")
     OpFSqrt(v) -> Some("fsqrt:{tk}:{opt_resolve_val(repl, v.id)}")
     OpFAbs(v) -> Some("fabs:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpVecSplat(v) -> Some("vsplat:{tk}:{opt_resolve_val(repl, v.id)}")
+    OpVecPack(lo, hi) -> {
+      let a = opt_resolve_val(repl, lo.id)
+      let b = opt_resolve_val(repl, hi.id)
+      Some("vpack:{tk}:{a}:{b}")
+    }
+    OpVecExtract(v, lane) -> Some("vext:{tk}:{opt_resolve_val(repl, v.id)}:{lane}")
     OpICmp(pred, l, r, op_ty) -> {
       let ot = ir_type_key(op_ty)
       let pk = cmp_pred_key(pred)
@@ -194,6 +202,7 @@ fn opt_type_bytes(ty: &IrType) -> Int {
     IrI16 -> 2
     IrI32 | IrF32 -> 4
     IrI64 | IrF64 | IrPtr -> 8
+    IrV2F64 -> 16
     IrAgg(sz, _, _) -> sz
     IrVoid -> 0
   }
@@ -1505,6 +1514,23 @@ fn ivsr_push_edge_arg(term: mut IrTerm, target: Int, val: ValueId) -> Nil {
   }
 }
 
+fn ivsr_emit_before_trailing_cmp(f: mut IrFn, blk: BlockId, ty: IrType, op: IrOp) -> ValueId {
+  let v = ir_emit(mut f, blk, ty, op)
+  let ni = vec.len(&f.blocks[blk.id].insts)
+  if ni >= 2 {
+    let prev_is_cmp = case &f.blocks[blk.id].insts[ni - 2].op {
+      OpICmp(_, _, _, _) | OpFCmp(_, _, _, _) -> True
+      _ -> False
+    }
+    if prev_is_cmp {
+      let tmp = clone(&f.blocks[blk.id].insts[ni - 2])
+      f.blocks[blk.id].insts[ni - 2] = clone(&f.blocks[blk.id].insts[ni - 1])
+      f.blocks[blk.id].insts[ni - 1] = tmp
+    }
+  }
+  v
+}
+
 type IvsrCand {
   IvsrCand(
     iv_id: Int,
@@ -1522,7 +1548,7 @@ type IvsrCand {
 pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
   let mut any_changed = False
   let mut restarts = 0
-  while restarts < 16 {
+  while restarts < 32 {
     restarts += 1
     let nb = vec.len(&f.blocks)
     if nb < 2 {
@@ -1533,6 +1559,8 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
     let nv = f.next_val
     let mut def_blk = vec.repeat(-2, nv)
     let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+    let mut use_count = vec.repeat(0, nv)
+    let mut tmp_uses: Vec(Int) = vec.new()
     for p in &f.params {
       case p.val {
         Some(v) -> def_blk[v.id] = -1
@@ -1553,6 +1581,20 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
             }
           }
           None -> {}
+        }
+        vec.clear(mut tmp_uses)
+        opt_collect_op_uses(&inst.op, mut tmp_uses)
+        for u in &tmp_uses {
+          if u >= 0 && u < nv {
+            use_count[u] = use_count[u] + 1
+          }
+        }
+      }
+      vec.clear(mut tmp_uses)
+      opt_collect_term_uses(&f.blocks[bi].term, mut tmp_uses)
+      for u in &tmp_uses {
+        if u >= 0 && u < nv {
+          use_count[u] = use_count[u] + 1
         }
       }
     }
@@ -1741,6 +1783,9 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
                   Some(dv) -> dv.id
                   None -> continue
                 }
+                if mul_vid < 0 || mul_vid >= nv || use_count[mul_vid] == 0 {
+                  continue
+                }
                 let mut dup = False
                 for ex in &cands {
                   if ex.mul_vid == mul_vid {
@@ -1876,7 +1921,7 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
             OpPtrAdd(ValueId(c.ptr_base), init_off),
           )
           let p_iv = ir_add_block_param(mut f, BlockId(h), IrPtr)
-          let p_next = ir_emit(
+          let p_next = ivsr_emit_before_trailing_cmp(
             mut f,
             BlockId(c.iv_next_blk),
             IrPtr,
@@ -1920,7 +1965,7 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
             OpMul(ValueId(c.step_v), ValueId(c.stride_v), True, False),
           )
           let acc = ir_add_block_param(mut f, BlockId(h), IrI64)
-          let acc_next = ir_emit(
+          let acc_next = ivsr_emit_before_trailing_cmp(
             mut f,
             BlockId(c.iv_next_blk),
             IrI64,
@@ -1943,6 +1988,7 @@ pub fn iv_strength_reduce_fn(f: mut IrFn) -> Bool {
         repl[scl_repl_src[i]] = scl_repl_dst[i]
       }
       opt_apply_repl(mut f, &repl)
+      let _ = dce_fn(mut f)
       did_loop = True
       any_changed = True
       break
@@ -1967,7 +2013,7 @@ fn slr_is_remat(op: &IrOp) -> Bool {
 
 fn slr_is_splittable_ty(ty: &IrType) -> Bool {
   case ty {
-    IrF64 | IrF32 | IrI64 | IrI32 | IrPtr -> True
+    IrF64 | IrF32 | IrV2F64 | IrI64 | IrI32 | IrPtr -> True
     _ -> False
   }
 }
@@ -2320,7 +2366,7 @@ pub fn split_loop_live_ranges_fn(f: mut IrFn) -> Bool {
       if !slr_is_splittable_ty(&val_ty[v]) {
         continue
       }
-      if ir_type_is_float(&val_ty[v]) {
+      if ir_type_is_xmm(&val_ty[v]) {
         if n_flt >= 6 {
           continue
         }
@@ -2846,6 +2892,642 @@ pub fn inline_small_fns(m: mut IrModule) -> Bool {
   any_inlined
 }
 
+type SlpPtr {
+  SlpPtr(root_kind: Int, root_id: Int, off: Int)
+}
+
+type SlpCost {
+  SlpCost(vec_ops: Int, saved: Int, packs: Int)
+}
+
+type SlpPairCache {
+  SlpPairCache(a: Int, b: Int, vec_vid: Int, vec_blk: Int, after_idx: Int)
+}
+
+type SlpBridge {
+  SlpBridge(scalar_vid: Int, ext_vid: Int, vec_blk: Int, after_idx: Int)
+}
+
+type SlpState {
+  SlpState(
+    def_blk: Vec(Int),
+    def_idx: Vec(Int),
+    ptrs: Vec(SlpPtr),
+    pair_cache: Vec(SlpPairCache),
+    bridges: Vec(SlpBridge),
+    ins_buf: Vec(Vec(Vec(IrInst))),
+  )
+}
+
+fn slp_ptrs_disjoint(a: &SlpPtr, sz_a: Int, b: &SlpPtr, sz_b: Int) -> Bool {
+  a.root_kind != 0
+    && a.root_kind == b.root_kind
+    && a.root_id == b.root_id
+    && (a.off + sz_a <= b.off || b.off + sz_b <= a.off)
+}
+
+fn slp_op_has_mem_barrier(op: &IrOp) -> Bool {
+  case op {
+    OpCall(_, _, _, _, _)
+    | OpCallIndirect(_, _, _, _, _)
+    | OpPanic(_)
+    | OpMemcpy(_, _, _)
+    | OpMemzero(_, _) -> True
+    _ -> False
+  }
+}
+
+fn slp_fp_bin_kind(op: &IrOp) -> Int {
+  case op {
+    OpFAdd(_, _) -> 1
+    OpFSub(_, _) -> 2
+    OpFMul(_, _) -> 3
+    OpFDiv(_, _) -> 4
+    _ -> 0
+  }
+}
+
+fn slp_fp_bin_lhs(op: &IrOp) -> Int {
+  case op {
+    OpFAdd(l, _) | OpFSub(l, _) | OpFMul(l, _) | OpFDiv(l, _) -> l.id
+    _ -> -1
+  }
+}
+
+fn slp_fp_bin_rhs(op: &IrOp) -> Int {
+  case op {
+    OpFAdd(_, r) | OpFSub(_, r) | OpFMul(_, r) | OpFDiv(_, r) -> r.id
+    _ -> -1
+  }
+}
+
+fn slp_make_fp_bin(kind: Int, l: ValueId, r: ValueId) -> IrOp {
+  case kind {
+    1 -> OpFAdd(l, r)
+    2 -> OpFSub(l, r)
+    3 -> OpFMul(l, r)
+    _ -> OpFDiv(l, r)
+  }
+}
+
+fn slp_decomp_ptrs(f: &IrFn, def_blk: &Vec(Int), def_idx: &Vec(Int)) -> Vec(SlpPtr) {
+  let nv = f.next_val
+  let mut ptrs: Vec(SlpPtr) = vec.repeat(SlpPtr(0, -1, 0), nv)
+  for v in 0..<nv {
+    let mut cur = v
+    let mut off = 0
+    let mut steps = 0
+    let mut found_slot = -1
+    while cur >= 0 && cur < nv && steps < 16 {
+      let db = def_blk[cur]
+      let di = def_idx[cur]
+      if db < 0 || di < 0 {
+        break
+      }
+      case &f.blocks[db].insts[di].op {
+        OpPtrAddImm(base, delta) -> {
+          off += delta
+          cur = base.id
+          steps += 1
+        }
+        OpSlotAddr(s) -> {
+          found_slot = s.id
+          break
+        }
+        _ -> break
+      }
+    }
+    if found_slot >= 0 {
+      ptrs[v] = SlpPtr(1, found_slot, off)
+    } else if cur >= 0 && cur < nv {
+      ptrs[v] = SlpPtr(2, cur, off)
+    }
+  }
+  ptrs
+}
+
+fn slp_pair_lookup(cache: &Vec(SlpPairCache), a: Int, b: Int) -> Option(SlpPairCache) {
+  for e in cache {
+    if e.a == a && e.b == b {
+      return Some(clone(e))
+    }
+  }
+  None
+}
+
+fn slp_range_no_alias_store(
+  f: &IrFn,
+  ptrs: &Vec(SlpPtr),
+  blk: Int,
+  lo_idx: Int,
+  hi_idx: Int,
+  target: &SlpPtr,
+  sz: Int,
+) -> Bool {
+  let mut k = lo_idx + 1
+  while k < hi_idx {
+    let op = &f.blocks[blk].insts[k].op
+    if slp_op_has_mem_barrier(op) {
+      return False
+    }
+    case op {
+      OpStore(sp, _, sty) -> {
+        let ssz = opt_type_bytes(sty)
+        if sp.id < 0 || sp.id >= vec.len(ptrs) || !slp_ptrs_disjoint(&ptrs[sp.id], ssz, target, sz) {
+          return False
+        }
+      }
+      _ -> {}
+    }
+    k += 1
+  }
+  True
+}
+
+fn slp_range_no_alias_load_or_store(
+  f: &IrFn,
+  ptrs: &Vec(SlpPtr),
+  blk: Int,
+  lo_idx: Int,
+  hi_idx: Int,
+  target: &SlpPtr,
+  sz: Int,
+) -> Bool {
+  let mut k = lo_idx + 1
+  while k < hi_idx {
+    let op = &f.blocks[blk].insts[k].op
+    if slp_op_has_mem_barrier(op) {
+      return False
+    }
+    case op {
+      OpLoad(lp, lty) -> {
+        let lsz = opt_type_bytes(lty)
+        if lp.id < 0 || lp.id >= vec.len(ptrs) || !slp_ptrs_disjoint(&ptrs[lp.id], lsz, target, sz) {
+          return False
+        }
+      }
+      OpStore(sp, _, sty) -> {
+        let ssz = opt_type_bytes(sty)
+        if sp.id < 0 || sp.id >= vec.len(ptrs) || !slp_ptrs_disjoint(&ptrs[sp.id], ssz, target, sz) {
+          return False
+        }
+      }
+      _ -> {}
+    }
+    k += 1
+  }
+  True
+}
+
+fn slp_check_load_pair(
+  f: &IrFn,
+  cfg: &CfgInfo,
+  def_blk: &Vec(Int),
+  def_idx: &Vec(Int),
+  ptrs: &Vec(SlpPtr),
+  cur_bi: Int,
+  a: Int,
+  b: Int,
+) -> Option(IntPair) {
+  let nv = vec.len(def_blk)
+  if a < 0 || a >= nv || b < 0 || b >= nv {
+    return None
+  }
+  let ba = def_blk[a]
+  let bb = def_blk[b]
+  let ia = def_idx[a]
+  let ib = def_idx[b]
+  if ba < 0 || ba != bb || ia < 0 || ib < 0 {
+    return None
+  }
+  if ba != cur_bi && !cfg_dominates(cfg, ba, cur_bi) {
+    return None
+  }
+  let pa = case &f.blocks[ba].insts[ia].op {
+    OpLoad(p, IrF64) -> p.id
+    _ -> return None
+  }
+  let pb = case &f.blocks[bb].insts[ib].op {
+    OpLoad(p, IrF64) -> p.id
+    _ -> return None
+  }
+  if pa < 0 || pa >= nv || pb < 0 || pb >= nv {
+    return None
+  }
+  let pda = &ptrs[pa]
+  let pdb = &ptrs[pb]
+  if pda.root_kind == 0 || pda.root_kind != pdb.root_kind || pda.root_id != pdb.root_id || pdb.off != pda.off + 8 {
+    return None
+  }
+  let place_idx = if ia <= ib {
+    if def_blk[pa] == ba && def_idx[pa] >= ia {
+      if def_idx[pa] <= ib { def_idx[pa] } else { return None }
+    } else {
+      ia
+    }
+  } else {
+    if def_blk[pa] == ba && def_idx[pa] >= ib {
+      if def_idx[pa] <= ia { def_idx[pa] } else { return None }
+    } else {
+      ib
+    }
+  }
+  if place_idx < ib {
+    if !slp_range_no_alias_store(f, ptrs, ba, place_idx, ib, pdb, 8) {
+      return None
+    }
+  }
+  if place_idx < ia {
+    if !slp_range_no_alias_store(f, ptrs, ba, place_idx, ia, pda, 8) {
+      return None
+    }
+  }
+  if place_idx > ia {
+    if !slp_range_no_alias_store(f, ptrs, ba, ia, place_idx, pda, 8) {
+      return None
+    }
+  }
+  if place_idx > ib {
+    if !slp_range_no_alias_store(f, ptrs, ba, ib, place_idx, pdb, 8) {
+      return None
+    }
+  }
+  Some(IntPair(ba, place_idx))
+}
+
+fn slp_estimate(
+  f: &IrFn,
+  cfg: &CfgInfo,
+  def_blk: &Vec(Int),
+  def_idx: &Vec(Int),
+  ptrs: &Vec(SlpPtr),
+  cache: &Vec(SlpPairCache),
+  cur_bi: Int,
+  a: Int,
+  b: Int,
+  depth: Int,
+) -> SlpCost {
+  if option.is_some(&slp_pair_lookup(cache, a, b)) {
+    return SlpCost(0, 1, 0)
+  }
+  if a == b {
+    return SlpCost(1, 0, 0)
+  }
+  if depth > 8 {
+    return SlpCost(1, 0, 1)
+  }
+  if option.is_some(&slp_check_load_pair(f, cfg, def_blk, def_idx, ptrs, cur_bi, a, b)) {
+    return SlpCost(1, 2, 0)
+  }
+  let nv = vec.len(def_blk)
+  if a >= 0 && a < nv && b >= 0 && b < nv && def_blk[a] == cur_bi && def_blk[b] == cur_bi && def_idx[a] >= 0 && def_idx[b] >= 0 {
+    let oa = &f.blocks[cur_bi].insts[def_idx[a]].op
+    let ob = &f.blocks[cur_bi].insts[def_idx[b]].op
+    let ka = slp_fp_bin_kind(oa)
+    let kb = slp_fp_bin_kind(ob)
+    if ka != 0 && ka == kb && f.blocks[cur_bi].insts[def_idx[a]].ty == IrF64 && f.blocks[cur_bi].insts[def_idx[b]].ty == IrF64 {
+      let la = slp_fp_bin_lhs(oa)
+      let ra = slp_fp_bin_rhs(oa)
+      let mut lb = slp_fp_bin_lhs(ob)
+      let mut rb = slp_fp_bin_rhs(ob)
+      if (ka == 1 || ka == 3) && la != lb && ra != rb && (la == rb || ra == lb) {
+        let tmp = lb
+        lb = rb
+        rb = tmp
+      }
+      let c1 = slp_estimate(f, cfg, def_blk, def_idx, ptrs, cache, cur_bi, la, lb, depth + 1)
+      let c2 = slp_estimate(f, cfg, def_blk, def_idx, ptrs, cache, cur_bi, ra, rb, depth + 1)
+      return SlpCost(1 + c1.vec_ops + c2.vec_ops, 2 + c1.saved + c2.saved, c1.packs + c2.packs)
+    }
+  }
+  SlpCost(1, 0, 1)
+}
+
+fn slp_pos_in_blk(st: &SlpState, cur_bi: Int, vid: Int) -> Int {
+  let nv = vec.len(&st.def_blk)
+  if vid >= 0 && vid < nv && st.def_blk[vid] == cur_bi {
+    st.def_idx[vid]
+  } else {
+    -1
+  }
+}
+
+fn slp_push_inst(st: mut SlpState, blk: Int, after_idx: Int, inst: IrInst) -> Nil {
+  vec.push(mut st.ins_buf[blk][after_idx + 1], inst)
+}
+
+fn slp_emit_vec(
+  f: mut IrFn,
+  cfg: &CfgInfo,
+  st: mut SlpState,
+  cur_bi: Int,
+  a: Int,
+  b: Int,
+  depth: Int,
+) -> IntPair {
+  case slp_pair_lookup(&st.pair_cache, a, b) {
+    Some(hit) -> {
+      let aidx = if hit.vec_blk == cur_bi { hit.after_idx } else { -1 }
+      return IntPair(hit.vec_vid, aidx)
+    }
+    None -> {}
+  }
+  if a == b {
+    let vid = ir_fresh_val(mut f).id
+    let aidx = slp_pos_in_blk(st, cur_bi, a)
+    slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(vid)), IrV2F64, OpVecSplat(ValueId(a))))
+    vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, cur_bi, aidx))
+    return IntPair(vid, aidx)
+  }
+  if depth <= 8 {
+    case slp_check_load_pair(f, cfg, &st.def_blk, &st.def_idx, &st.ptrs, cur_bi, a, b) {
+      Some(loc) -> {
+        let lb = loc.a
+        let place_idx = loc.b
+        let pa = case &f.blocks[lb].insts[st.def_idx[a]].op {
+          OpLoad(p, IrF64) -> p.id
+          _ -> -1
+        }
+        let vid = ir_fresh_val(mut f).id
+        slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(vid)), IrV2F64, OpLoad(ValueId(pa), IrV2F64)))
+        let e0 = ir_fresh_val(mut f).id
+        let e1 = ir_fresh_val(mut f).id
+        slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
+        slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(e1)), IrF64, OpVecExtract(ValueId(vid), 1)))
+        vec.push(mut st.bridges, SlpBridge(a, e0, lb, place_idx))
+        vec.push(mut st.bridges, SlpBridge(b, e1, lb, place_idx))
+        vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, lb, place_idx))
+        let ret_idx = if lb == cur_bi { place_idx } else { -1 }
+        return IntPair(vid, ret_idx)
+      }
+      None -> {}
+    }
+    let nv = vec.len(&st.def_blk)
+    if a >= 0 && a < nv && b >= 0 && b < nv && st.def_blk[a] == cur_bi && st.def_blk[b] == cur_bi && st.def_idx[a] >= 0 && st.def_idx[b] >= 0 {
+      let ia = st.def_idx[a]
+      let ib = st.def_idx[b]
+      let ka = slp_fp_bin_kind(&f.blocks[cur_bi].insts[ia].op)
+      let kb = slp_fp_bin_kind(&f.blocks[cur_bi].insts[ib].op)
+      if ka != 0 && ka == kb && f.blocks[cur_bi].insts[ia].ty == IrF64 && f.blocks[cur_bi].insts[ib].ty == IrF64 {
+        let la = slp_fp_bin_lhs(&f.blocks[cur_bi].insts[ia].op)
+        let ra = slp_fp_bin_rhs(&f.blocks[cur_bi].insts[ia].op)
+        let mut lb = slp_fp_bin_lhs(&f.blocks[cur_bi].insts[ib].op)
+        let mut rb = slp_fp_bin_rhs(&f.blocks[cur_bi].insts[ib].op)
+        if (ka == 1 || ka == 3) && la != lb && ra != rb && (la == rb || ra == lb) {
+          let tmp = lb
+          lb = rb
+          rb = tmp
+        }
+        let vl = slp_emit_vec(mut f, cfg, mut st, cur_bi, la, lb, depth + 1)
+        let vr = slp_emit_vec(mut f, cfg, mut st, cur_bi, ra, rb, depth + 1)
+        let aidx = if vl.b >= vr.b { vl.b } else { vr.b }
+        let vid = ir_fresh_val(mut f).id
+        let vop = slp_make_fp_bin(ka, ValueId(vl.a), ValueId(vr.a))
+        slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(vid)), IrV2F64, vop))
+        let max_orig = if ia >= ib { ia } else { ib }
+        let bridge_idx = if max_orig >= aidx { max_orig } else { aidx }
+        let e0 = ir_fresh_val(mut f).id
+        let e1 = ir_fresh_val(mut f).id
+        slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
+        slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(e1)), IrF64, OpVecExtract(ValueId(vid), 1)))
+        vec.push(mut st.bridges, SlpBridge(a, e0, cur_bi, bridge_idx))
+        vec.push(mut st.bridges, SlpBridge(b, e1, cur_bi, bridge_idx))
+        vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, cur_bi, aidx))
+        return IntPair(vid, aidx)
+      }
+    }
+  }
+  let pa_idx = slp_pos_in_blk(st, cur_bi, a)
+  let pb_idx = slp_pos_in_blk(st, cur_bi, b)
+  let aidx = if pa_idx >= pb_idx { pa_idx } else { pb_idx }
+  let vid = ir_fresh_val(mut f).id
+  slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(vid)), IrV2F64, OpVecPack(ValueId(a), ValueId(b))))
+  vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, cur_bi, aidx))
+  IntPair(vid, aidx)
+}
+
+pub fn slp_vectorize_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb == 0 {
+    return False
+  }
+  let nv = f.next_val
+  let cfg = build_cfg_info(f)
+  let mut def_blk = vec.repeat(-2, nv)
+  let mut def_idx = vec.repeat(-1, nv)
+  for p in &f.params {
+    case p.val {
+      Some(v) -> def_blk[v.id] = -1
+      None -> {}
+    }
+  }
+  for bi in 0..<nb {
+    for bp in &f.blocks[bi].params {
+      def_blk[bp.val.id] = bi
+    }
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      case f.blocks[bi].insts[ii].dst {
+        Some(dv) -> {
+          def_blk[dv.id] = bi
+          def_idx[dv.id] = ii
+        }
+        None -> {}
+      }
+    }
+  }
+  let ptrs = slp_decomp_ptrs(f, &def_blk, &def_idx)
+  let mut ins_buf: Vec(Vec(Vec(IrInst))) = vec.with_capacity(nb)
+  let mut drop_inst: Vec(Vec(Bool)) = vec.with_capacity(nb)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    vec.push(mut ins_buf, vec.repeat(vec.new(), ni + 1))
+    vec.push(mut drop_inst, vec.repeat(False, ni))
+  }
+  let mut st = SlpState(def_blk, def_idx, ptrs, vec.new(), vec.new(), ins_buf)
+  let mut changed = False
+
+  for bi in 0..<nb {
+    if cfg.rpo_pos[bi] < 0 {
+      continue
+    }
+    vec.clear(mut st.pair_cache)
+    let ni = vec.len(&f.blocks[bi].insts)
+    let mut used = vec.repeat(False, ni)
+    for i0 in 0..<ni {
+      if used[i0] {
+        continue
+      }
+      let p0_id = case &f.blocks[bi].insts[i0].op {
+        OpStore(p, _, IrF64) -> p.id
+        _ -> continue
+      }
+      let v0_id = case &f.blocks[bi].insts[i0].op {
+        OpStore(_, v, IrF64) -> v.id
+        _ -> continue
+      }
+      if p0_id < 0 || p0_id >= nv || st.ptrs[p0_id].root_kind == 0 {
+        continue
+      }
+      let mut i1 = i0 + 1
+      while i1 < ni {
+        if used[i1] {
+          i1 += 1
+          continue
+        }
+        let matched_dir = case &f.blocks[bi].insts[i1].op {
+          OpStore(p1, _, IrF64) -> {
+            if p1.id >= 0 && p1.id < nv && st.ptrs[p1.id].root_kind == st.ptrs[p0_id].root_kind && st.ptrs[p1.id].root_id == st.ptrs[p0_id].root_id {
+              if st.ptrs[p1.id].off == st.ptrs[p0_id].off + 8 {
+                1
+              } else if st.ptrs[p0_id].off == st.ptrs[p1.id].off + 8 {
+                2
+              } else {
+                0
+              }
+            } else {
+              0
+            }
+          }
+          _ -> 0
+        }
+        if matched_dir != 0 {
+          let p1_id = case &f.blocks[bi].insts[i1].op {
+            OpStore(p, _, IrF64) -> p.id
+            _ -> -1
+          }
+          let v1_id = case &f.blocks[bi].insts[i1].op {
+            OpStore(_, v, IrF64) -> v.id
+            _ -> -1
+          }
+          if slp_range_no_alias_load_or_store(f, &st.ptrs, bi, i0, i1, &st.ptrs[p0_id], 8) {
+            let lo_p = if matched_dir == 1 { p0_id } else { p1_id }
+            let lo_v = if matched_dir == 1 { v0_id } else { v1_id }
+            let hi_v = if matched_dir == 1 { v1_id } else { v0_id }
+            let cost = slp_estimate(f, &cfg, &st.def_blk, &st.def_idx, &st.ptrs, &st.pair_cache, bi, lo_v, hi_v, 0)
+            let profitable = cost.saved >= cost.vec_ops + 1 || (cost.packs == 0 && cost.saved >= 2)
+            if profitable {
+              let vres = slp_emit_vec(mut f, &cfg, mut st, bi, lo_v, hi_v, 0)
+              slp_push_inst(
+                mut st,
+                bi,
+                i1,
+                IrInst(None, IrVoid, OpStore(ValueId(lo_p), ValueId(vres.a), IrV2F64)),
+              )
+              drop_inst[bi][i0] = True
+              drop_inst[bi][i1] = True
+              used[i0] = True
+              used[i1] = True
+              changed = True
+              break
+            }
+          }
+        }
+        if slp_op_has_mem_barrier(&f.blocks[bi].insts[i1].op) {
+          break
+        }
+        case &f.blocks[bi].insts[i1].op {
+          OpStore(sp, _, sty) -> {
+            let ssz = opt_type_bytes(sty)
+            if sp.id < 0 || sp.id >= nv || !slp_ptrs_disjoint(&st.ptrs[sp.id], ssz, &st.ptrs[p0_id], 8) {
+              break
+            }
+          }
+          OpLoad(lp, lty) -> {
+            let lsz = opt_type_bytes(lty)
+            if lp.id < 0 || lp.id >= nv || !slp_ptrs_disjoint(&st.ptrs[lp.id], lsz, &st.ptrs[p0_id], 8) {
+              break
+            }
+          }
+          _ -> {}
+        }
+        i1 += 1
+      }
+    }
+  }
+
+  if !changed {
+    return False
+  }
+
+  let mut repl_tmp = opt_make_ident_repl(f.next_val)
+  let mut tmp_uses: Vec(Int) = vec.new()
+  for br in &st.bridges {
+    if br.scalar_vid < 0 || br.scalar_vid >= nv {
+      continue
+    }
+    for ubi in 0..<nb {
+      if cfg.rpo_pos[ubi] < 0 {
+        continue
+      }
+      let uni = vec.len(&f.blocks[ubi].insts)
+      for uii in 0..<uni {
+        if drop_inst[ubi][uii] {
+          continue
+        }
+        let dom_ok = (ubi != br.vec_blk && cfg_dominates(&cfg, br.vec_blk, ubi))
+          || (ubi == br.vec_blk && uii > br.after_idx)
+        if !dom_ok {
+          continue
+        }
+        vec.clear(mut tmp_uses)
+        opt_collect_op_uses(&f.blocks[ubi].insts[uii].op, mut tmp_uses)
+        let mut hit = False
+        for u in &tmp_uses {
+          if u == br.scalar_vid {
+            hit = True
+            break
+          }
+        }
+        if hit {
+          repl_tmp[br.scalar_vid] = br.ext_vid
+          opt_remap_op(mut f.blocks[ubi].insts[uii].op, &repl_tmp, False)
+          repl_tmp[br.scalar_vid] = br.scalar_vid
+        }
+      }
+      let dom_term = (ubi != br.vec_blk && cfg_dominates(&cfg, br.vec_blk, ubi))
+        || ubi == br.vec_blk
+      if dom_term {
+        vec.clear(mut tmp_uses)
+        opt_collect_term_uses(&f.blocks[ubi].term, mut tmp_uses)
+        let mut hit = False
+        for u in &tmp_uses {
+          if u == br.scalar_vid {
+            hit = True
+            break
+          }
+        }
+        if hit {
+          repl_tmp[br.scalar_vid] = br.ext_vid
+          opt_remap_term(mut f.blocks[ubi].term, &repl_tmp, False)
+          repl_tmp[br.scalar_vid] = br.scalar_vid
+        }
+      }
+    }
+  }
+
+  for bi in 0..<nb {
+    let old_insts = mem.replace(mut f.blocks[bi].insts, vec.new())
+    let ni = vec.len(&old_insts)
+    let mut new_insts: Vec(IrInst) = vec.with_capacity(ni + 8)
+    let pre_buf = mem.replace(mut st.ins_buf[bi][0], vec.new())
+    for ins in pre_buf {
+      vec.push(mut new_insts, ins)
+    }
+    for ii in 0..<ni {
+      if !drop_inst[bi][ii] {
+        vec.push(mut new_insts, clone(&old_insts[ii]))
+      }
+      let post_buf = mem.replace(mut st.ins_buf[bi][ii + 1], vec.new())
+      for ins in post_buf {
+        vec.push(mut new_insts, ins)
+      }
+    }
+    f.blocks[bi].insts = new_insts
+  }
+  True
+}
+
 fn run_sroa_fixpoint(f: mut IrFn) -> Nil {
   for _ in 0..<3 {
     if !sroa_fn(mut f) {
@@ -2896,7 +3578,14 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     }
   }
   if iv_strength_reduce_fn(mut f) {
+    let _ = sccp_simplify_fn(mut f)
     let _ = dce_fn(mut f)
+  }
+  if slp_vectorize_fn(mut f) {
+    let _ = licm_fn(mut f)
+    let _ = gvn_cse_fn(mut f)
+    let _ = dce_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
   }
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)

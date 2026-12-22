@@ -1934,3 +1934,136 @@ test "wave 5 sse mem folding and exact call crossing liveness" {
     _ -> assert(False, "expected gp reg for wv")
   }
 }
+
+fn emit_w6_vec_enc_ops(b: mut X64Buf) -> Nil {
+  x64_movupd_xm(mut b, 2, REG_RDI, 0)
+  x64_movupd_xm(mut b, 10, REG_R13, 24)
+  x64_movupd_mx(mut b, REG_RSI, 16, 3)
+  x64_movupd_mx(mut b, REG_R12, 48, 11)
+  x64_movupd_xm_sib(mut b, 4, REG_R13, REG_R9, 0, 24)
+  x64_movupd_mx_sib(mut b, REG_R8, REG_R10, 3, 16, 12)
+  x64_sse_pd_xx(mut b, 0x58, 2, 3)
+  x64_sse_pd_xx(mut b, 0x5C, 9, 10)
+  x64_sse_pd_xx(mut b, 0x59, 4, 11)
+  x64_sse_pd_xx(mut b, 0x5E, 12, 5)
+  x64_sse_pd_xx(mut b, 0x51, 6, 13)
+  x64_unpcklpd_xx(mut b, 7, 7)
+  x64_unpcklpd_xx(mut b, 14, 3)
+  x64_unpckhpd_xx(mut b, 8, 8)
+  x64_unpckhpd_xx(mut b, 15, 4)
+}
+
+test "wave 6 sse2 packed encodings match gnu as and v2f64 executes with spills" {
+  let mut bin_buf = x64_buf_new(True)
+  let mut asm_buf = x64_buf_new(False)
+  emit_w6_vec_enc_ops(mut bin_buf)
+  emit_w6_vec_enc_ops(mut asm_buf)
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_w6_vec_{pid}")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+  let ref_s = path.join(&work_dir, "ref.s")
+  let ref_o = path.join(&work_dir, "ref.o")
+  let ref_bin = path.join(&work_dir, "ref.bin")
+  let asm_text = ".intel_syntax noprefix\n.section .text\n{asm_buf.asm}\n"
+  assert(result.is_ok(&fs.write_file(&ref_s, &asm_text)))
+
+  let mut as_args: Vec(String) = vec.new()
+  vec.push(mut as_args, "--64")
+  vec.push(mut as_args, ref_s)
+  vec.push(mut as_args, "-o")
+  vec.push(mut as_args, clone(&ref_o))
+  case os.exec("as", vec.as_slice(&as_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "as failed: {e}")
+  }
+
+  let mut oc_args: Vec(String) = vec.new()
+  vec.push(mut oc_args, "-O")
+  vec.push(mut oc_args, "binary")
+  vec.push(mut oc_args, "-j")
+  vec.push(mut oc_args, ".text")
+  vec.push(mut oc_args, ref_o)
+  vec.push(mut oc_args, clone(&ref_bin))
+  case os.exec("objcopy", vec.as_slice(&oc_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "objcopy failed: {e}")
+  }
+
+  let ref_bytes = case fs.read_bytes(&ref_bin) {
+    Ok(bs) -> bs
+    Err(e) -> {
+      assert(False, "read ref.bin failed: {e}")
+      vec.new()
+    }
+  }
+  assert_eq(vec.len(&bin_buf.code), vec.len(&ref_bytes))
+  for i in 0..<vec.len(&ref_bytes) {
+    assert_eq(bin_buf.code[i], ref_bytes[i])
+  }
+
+  let mut m = ir.ir_module_new("vec_exec")
+  let mut f = ir.ir_fn_new("vec_spill_test", True, ir.IrF64)
+  let ptr_p = ir.ir_add_scalar_param(mut f, "p", ir.IrPtr)
+  let s_p = ir.ir_add_scalar_param(mut f, "s", ir.IrF64)
+  let bb = ir.ir_add_block(mut f, "entry")
+  let mut vs: Vec(ir.ValueId) = vec.new()
+  for i in 0..<16 {
+    let pi = ir.ir_emit(mut f, bb, ir.IrPtr, ir.OpPtrAddImm(ptr_p, i * 16))
+    let lv = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpLoad(pi, ir.IrV2F64))
+    vec.push(mut vs, lv)
+  }
+  let sv = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpVecSplat(s_p))
+  let mut acc = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpVecPack(s_p, s_p))
+  for i in 0..<16 {
+    let scaled = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpFMul(vs[i], sv))
+    acc = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpFAdd(acc, scaled))
+  }
+  let sq = ir.ir_emit(mut f, bb, ir.IrV2F64, ir.OpFSqrt(acc))
+  let e0 = ir.ir_emit(mut f, bb, ir.IrF64, ir.OpVecExtract(sq, 0))
+  let e1 = ir.ir_emit(mut f, bb, ir.IrF64, ir.OpVecExtract(sq, 1))
+  let res = ir.ir_emit(mut f, bb, ir.IrF64, ir.OpFAdd(e0, e1))
+  ir.ir_set_term(mut f, bb, ir.TermRet(Some(res)))
+  vec.push(mut m.functions, f)
+  assert(result.is_ok(&ir.verify_module(&m)), "vec_spill_test verify failed")
+  let ra = allocate_regs(&m.functions[0])
+  let mut saw_16 = False
+  for b16 in &ra.spill_is_16 {
+    if b16 {
+      saw_16 = True
+    }
+  }
+  assert(saw_16, "expected 16-byte vector spill slot under XMM pressure")
+
+  let elf_o = path.join(&work_dir, "vec.o")
+  let obj_bytes = emit_module_elf(&m)
+  assert(result.is_ok(&fs.write_bytes(&elf_o, vec.as_slice(&obj_bytes))))
+  let drv_c = path.join(&work_dir, "drv.c")
+  let drv_bin = path.join(&work_dir, "drv")
+  let c_src = "#include <stdio.h>\n#include <math.h>\nextern double vec_spill_test(const double* p, double s);\nint main(void) {{\n  double arr[32];\n  for (int i = 0; i < 32; i++) arr[i] = (double)(i + 1);\n  double got = vec_spill_test(arr, 2.0);\n  double l0 = 2.0, l1 = 2.0;\n  for (int i = 0; i < 16; i++) {{ l0 += arr[2*i] * 2.0; l1 += arr[2*i+1] * 2.0; }}\n  double exp = sqrt(l0) + sqrt(l1);\n  printf(\"%d\\n\", got == exp ? 1 : 0);\n  return got == exp ? 0 : 1;\n}}\n"
+  assert(result.is_ok(&fs.write_file(&drv_c, c_src)))
+  let mut cc_args: Vec(String) = vec.new()
+  vec.push(mut cc_args, "-std=c11")
+  vec.push(mut cc_args, drv_c)
+  vec.push(mut cc_args, elf_o)
+  vec.push(mut cc_args, "-lm")
+  vec.push(mut cc_args, "-o")
+  vec.push(mut cc_args, clone(&drv_bin))
+  case os.exec("cc", vec.as_slice(&cc_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "cc link vec_spill_test failed: {e}")
+  }
+  let empty_args: Vec(String) = vec.new()
+  let run_out = case os.exec_capture(&drv_bin, vec.as_slice(&empty_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "run vec_spill_test failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(run_out.status, 0)
+  assert_eq(&run_out.stdout, &"1\n")
+}

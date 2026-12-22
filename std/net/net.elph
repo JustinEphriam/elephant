@@ -1,17 +1,55 @@
-extern include "net_rt.h"
+extern include "<sys/socket.h>"
+extern include "<netdb.h>"
+extern include "<sys/time.h>"
+extern include "<unistd.h>"
 
-extern fn c_free(p: RawPtr) -> Nil = "el_std_net_free"
-extern fn c_tcp_listen(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_listen"
-extern fn c_local_port(fd: Int, meta: RawPtr) -> Bool = "el_std_net_local_port"
-extern fn c_tcp_accept(fd: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_accept"
-extern fn c_tcp_connect(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_connect"
-extern fn c_tcp_read(fd: Int, buf: RawPtr, cap: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_read"
-extern fn c_tcp_write(fd: Int, buf: RawPtr, len: Int, meta: RawPtr) -> Bool = "el_std_net_tcp_write"
-extern fn c_set_timeout_ms(fd: Int, ms: Int, meta: RawPtr) -> Bool = "el_std_net_set_timeout_ms"
-extern fn c_close(fd: Int) -> Nil = "el_std_net_close"
-extern fn c_udp_bind(host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_udp_bind"
-extern fn c_udp_send_to(fd: Int, data: RawPtr, len: Int, host: RawPtr, hlen: Int, port: Int, meta: RawPtr) -> Bool = "el_std_net_udp_send_to"
-extern fn c_udp_recv_from(fd: Int, buf: RawPtr, cap: Int, meta: RawPtr) -> Bool = "el_std_net_udp_recv_from"
+extern fn c_socket(domain: I32, socktype: I32, protocol: I32) -> I32 = "socket"
+extern fn c_bind(fd: I32, addr: RawPtr, addrlen: U32) -> I32 = "bind"
+extern fn c_listen(fd: I32, backlog: I32) -> I32 = "listen"
+extern fn c_accept(fd: I32, addr: RawPtr, addrlen: RawPtr) -> I32 = "accept"
+extern fn c_connect(fd: I32, addr: RawPtr, addrlen: U32) -> I32 = "connect"
+extern fn c_setsockopt(fd: I32, level: I32, optname: I32, optval: RawPtr, optlen: U32) -> I32 = "setsockopt"
+extern fn c_getsockname(fd: I32, addr: RawPtr, addrlen: RawPtr) -> I32 = "getsockname"
+extern fn c_recv(fd: I32, buf: RawPtr, len: Int, flags: I32) -> Int = "recv"
+extern fn c_send(fd: I32, buf: RawPtr, len: Int, flags: I32) -> Int = "send"
+extern fn c_sendto(fd: I32, buf: RawPtr, len: Int, flags: I32, addr: RawPtr, addrlen: U32) -> Int = "sendto"
+extern fn c_recvfrom(fd: I32, buf: RawPtr, len: Int, flags: I32, addr: RawPtr, addrlen: RawPtr) -> Int = "recvfrom"
+extern fn c_getaddrinfo(node: CStr, service: CStr, hints: RawPtr, res: RawPtr) -> I32 = "getaddrinfo"
+extern fn c_freeaddrinfo(res: RawPtr) -> Nil = "freeaddrinfo"
+extern fn c_gai_strerror(errcode: I32) -> CStr = "gai_strerror"
+extern fn c_getnameinfo(addr: RawPtr, addrlen: U32, host: RawPtr, hostlen: U32, serv: RawPtr, servlen: U32, flags: I32) -> I32 = "getnameinfo"
+extern fn c_close(fd: I32) -> I32 = "close"
+extern fn c_errno_location() -> RawPtr = "__errno_location"
+extern fn c_strerror(err: I32) -> CStr = "strerror"
+
+const ERR_EINTR = 4i32
+const ERR_EINVAL = 22i32
+const ERR_ECONNREFUSED = 111i32
+
+const AF_UNSPEC = 0i32
+const AF_INET = 2u16
+const AF_INET6 = 10u16
+const SOCK_STREAM = 1i32
+const SOCK_DGRAM = 2i32
+const AI_PASSIVE = 1i32
+const SOL_SOCKET = 1i32
+const SO_REUSEADDR = 2i32
+const SO_RCVTIMEO = 20i32
+const SO_SNDTIMEO = 21i32
+const MSG_NOSIGNAL = 16384i32
+const NI_NUMERICHOST_NUMERICSERV = 3i32
+const NI_MAXHOST = 1025
+const NI_MAXSERV = 32
+
+const AI_FLAGS_OFF = 0
+const AI_FAMILY_OFF = 4
+const AI_SOCKTYPE_OFF = 8
+const AI_PROTOCOL_OFF = 12
+const AI_ADDRLEN_OFF = 16
+const AI_ADDR_OFF = 24
+const AI_NEXT_OFF = 40
+const AI_SIZE = 48
+const SS_SIZE = 128
 
 pub type TcpListener {
   TcpListener(fd: Int)
@@ -29,69 +67,172 @@ pub type UdpPacket {
   UdpPacket(data: Vec(U8), addr: String, port: Int)
 }
 
-fn meta_new(n: Int) -> Vec(U64) {
-  let mut m: Vec(U64) = vec.with_capacity(n)
-  for _ in 0..<n {
-    vec.push(mut m, 0u64)
-  }
-  m
+fn get_errno() -> I32 {
+  let p = c_errno_location()
+  let e: I32 = ffi.read(p)
+  e
 }
 
-fn meta_take_string(meta: &Vec(U64), ptr_idx: Int, len_idx: Int) -> String {
-  let ptr = ffi.u64_to_ptr(meta[ptr_idx])
-  let s = ffi.bytes_to_string(ptr, int(meta[len_idx]))
-  c_free(ptr)
-  s
+fn errno_string(err: I32) -> String {
+  let cs = c_strerror(err)
+  if ffi.is_null(cs) {
+    str.to_string("unknown error")
+  } else {
+    ffi.cstr_to_string(cs)
+  }
+}
+
+fn has_nul(s: StrView) -> Bool {
+  let n = str.len(s)
+  for i in 0..<n {
+    if s[i] == 0 {
+      return True
+    }
+  }
+  False
+}
+
+fn resolve_addrinfo(
+  host: StrView,
+  port: Int,
+  socktype: I32,
+  flags: I32,
+) -> Result(RawPtr, String) {
+  if port < 0 || port > 65535 {
+    return Err(str.to_string("port out of range (0..65535)"))
+  }
+  if has_nul(host) {
+    return Err(str.to_string("host contains null byte"))
+  }
+  let host_s = str.to_string(host)
+  let port_s = int.to_string(port)
+  let node: CStr = if str.len(host) == 0 {
+    ffi.from_raw(ffi.null())
+  } else {
+    ffi.as_cstr(&host_s)
+  }
+  let mut hints: Vec(U8) = vec.repeat(0u8, AI_SIZE)
+  let hp = ffi.vec_mut_ptr(mut hints)
+  ffi.write(ffi.ptr_add(hp, AI_FLAGS_OFF), flags)
+  ffi.write(ffi.ptr_add(hp, AI_FAMILY_OFF), AF_UNSPEC)
+  ffi.write(ffi.ptr_add(hp, AI_SOCKTYPE_OFF), socktype)
+  let mut res_slot: Vec(U64) = vec.repeat(0u64, 1)
+  let rc = c_getaddrinfo(node, ffi.as_cstr(&port_s), hp, ffi.vec_mut_ptr(mut res_slot))
+  if rc != 0i32 {
+    let msg_cs = c_gai_strerror(rc)
+    return Err(ffi.cstr_to_string(msg_cs))
+  }
+  Ok(ffi.u64_to_ptr(res_slot[0]))
 }
 
 pub fn tcp_listen(host: StrView, port: Int) -> Result(TcpListener, String) {
-  let mut meta = meta_new(2)
-  if c_tcp_listen(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
-    Ok(TcpListener(int(meta[0])))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let res = resolve_addrinfo(host, port, SOCK_STREAM, AI_PASSIVE)?
+  defer c_freeaddrinfo(res)
+  let mut p = res
+  let mut last_err = ERR_EINVAL
+  let mut yes: Vec(I32) = vec.repeat(1i32, 1)
+  while !ffi.is_null(p) {
+    let fam: I32 = ffi.read(ffi.ptr_add(p, AI_FAMILY_OFF))
+    let stype: I32 = ffi.read(ffi.ptr_add(p, AI_SOCKTYPE_OFF))
+    let proto: I32 = ffi.read(ffi.ptr_add(p, AI_PROTOCOL_OFF))
+    let alen: U32 = ffi.read(ffi.ptr_add(p, AI_ADDRLEN_OFF))
+    let addr: RawPtr = ffi.read(ffi.ptr_add(p, AI_ADDR_OFF))
+    let s = c_socket(fam, stype, proto)
+    if s < 0i32 {
+      last_err = get_errno()
+    } else {
+      let _ = c_setsockopt(s, SOL_SOCKET, SO_REUSEADDR, ffi.vec_mut_ptr(mut yes), 4u32)
+      if c_bind(s, addr, alen) == 0i32 && c_listen(s, 128i32) == 0i32 {
+        return Ok(TcpListener(int(s)))
+      }
+      last_err = get_errno()
+      let _ = c_close(s)
+    }
+    p = ffi.read(ffi.ptr_add(p, AI_NEXT_OFF))
   }
+  Err(errno_string(last_err))
+}
+
+fn local_port_fd(fd: Int) -> Result(Int, String) {
+  let mut ss: Vec(U8) = vec.repeat(0u8, SS_SIZE)
+  let mut slen: Vec(U32) = vec.repeat(u32(SS_SIZE), 1)
+  if c_getsockname(i32(fd), ffi.vec_mut_ptr(mut ss), ffi.vec_mut_ptr(mut slen)) != 0i32 {
+    return Err(errno_string(get_errno()))
+  }
+  let fam: U16 = ffi.read(ffi.vec_ptr(&ss))
+  if fam != AF_INET && fam != AF_INET6 {
+    return Err(str.to_string("unsupported address family"))
+  }
+  Ok(int(ss[2]) * 256 + int(ss[3]))
 }
 
 pub fn tcp_local_port(listener: &TcpListener) -> Result(Int, String) {
-  let mut meta = meta_new(2)
-  if c_local_port(listener.fd, ffi.vec_mut_ptr(mut meta)) {
-    Ok(int(meta[0]))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
-  }
+  local_port_fd(listener.fd)
 }
 
 pub fn tcp_accept(listener: &TcpListener) -> Result(TcpStream, String) {
-  let mut meta = meta_new(2)
-  if c_tcp_accept(listener.fd, ffi.vec_mut_ptr(mut meta)) {
-    Ok(TcpStream(int(meta[0])))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  while True {
+    let client = c_accept(i32(listener.fd), ffi.null(), ffi.null())
+    if client >= 0i32 {
+      return Ok(TcpStream(int(client)))
+    }
+    let err = get_errno()
+    if err == ERR_EINTR {
+      continue
+    }
+    return Err(errno_string(err))
   }
+  Err(errno_string(ERR_EINVAL))
 }
 
 pub fn tcp_connect(host: StrView, port: Int) -> Result(TcpStream, String) {
-  let mut meta = meta_new(2)
-  if c_tcp_connect(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
-    Ok(TcpStream(int(meta[0])))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let res = resolve_addrinfo(host, port, SOCK_STREAM, 0i32)?
+  defer c_freeaddrinfo(res)
+  let mut p = res
+  let mut last_err = ERR_ECONNREFUSED
+  while !ffi.is_null(p) {
+    let fam: I32 = ffi.read(ffi.ptr_add(p, AI_FAMILY_OFF))
+    let stype: I32 = ffi.read(ffi.ptr_add(p, AI_SOCKTYPE_OFF))
+    let proto: I32 = ffi.read(ffi.ptr_add(p, AI_PROTOCOL_OFF))
+    let alen: U32 = ffi.read(ffi.ptr_add(p, AI_ADDRLEN_OFF))
+    let addr: RawPtr = ffi.read(ffi.ptr_add(p, AI_ADDR_OFF))
+    let s = c_socket(fam, stype, proto)
+    if s < 0i32 {
+      last_err = get_errno()
+    } else {
+      let mut rc = c_connect(s, addr, alen)
+      while rc != 0i32 && get_errno() == ERR_EINTR {
+        rc = c_connect(s, addr, alen)
+      }
+      if rc == 0i32 {
+        return Ok(TcpStream(int(s)))
+      }
+      last_err = get_errno()
+      let _ = c_close(s)
+    }
+    p = ffi.read(ffi.ptr_add(p, AI_NEXT_OFF))
   }
+  Err(errno_string(last_err))
 }
 
 pub fn tcp_read(stream: &TcpStream, max_bytes: Int) -> Result(Vec(U8), String) {
   if max_bytes <= 0 {
     return Ok(vec.new())
   }
-  let mut meta = meta_new(2)
   let mut buf: Vec(U8) = vec.with_capacity(max_bytes)
-  if c_tcp_read(stream.fd, ffi.vec_mut_ptr(mut buf), max_bytes, ffi.vec_mut_ptr(mut meta)) {
-    ffi.vec_set_len(mut buf, int(meta[0]))
-    Ok(buf)
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  while True {
+    let n = c_recv(i32(stream.fd), ffi.vec_mut_ptr(mut buf), max_bytes, 0i32)
+    if n >= 0 {
+      ffi.vec_set_len(mut buf, n)
+      return Ok(buf)
+    }
+    let err = get_errno()
+    if err == ERR_EINTR {
+      continue
+    }
+    return Err(errno_string(err))
   }
+  Ok(buf)
 }
 
 pub fn tcp_read_exact(stream: &TcpStream, n: Int) -> Result(Vec(U8), String) {
@@ -108,12 +249,22 @@ pub fn tcp_read_exact(stream: &TcpStream, n: Int) -> Result(Vec(U8), String) {
 }
 
 pub fn tcp_write(stream: &TcpStream, data: Slice(U8)) -> Result(Int, String) {
-  let mut meta = meta_new(2)
-  if c_tcp_write(stream.fd, ffi.slice_ptr(data), slice.len(data), ffi.vec_mut_ptr(mut meta)) {
-    Ok(int(meta[0]))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let len = slice.len(data)
+  if len <= 0 {
+    return Ok(0)
   }
+  while True {
+    let n = c_send(i32(stream.fd), ffi.slice_ptr(data), len, MSG_NOSIGNAL)
+    if n >= 0 {
+      return Ok(n)
+    }
+    let err = get_errno()
+    if err == ERR_EINTR {
+      continue
+    }
+    return Err(errno_string(err))
+  }
+  Ok(0)
 }
 
 pub fn tcp_write_all(stream: &TcpStream, data: Slice(U8)) -> Result(Nil, String) {
@@ -130,73 +281,146 @@ pub fn tcp_write_all(stream: &TcpStream, data: Slice(U8)) -> Result(Nil, String)
   Ok(Nil)
 }
 
-pub fn tcp_set_timeout_ms(stream: &TcpStream, ms: Int) -> Result(Nil, String) {
-  let mut meta = meta_new(2)
-  if c_set_timeout_ms(stream.fd, ms, ffi.vec_mut_ptr(mut meta)) {
-    Ok(Nil)
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+fn set_timeout_fd(fd: Int, ms: Int) -> Result(Nil, String) {
+  let mut tv: Vec(Int) = vec.repeat(0, 2)
+  if ms > 0 {
+    tv[0] = ms / 1000
+    tv[1] = (ms % 1000) * 1000
   }
+  let p = ffi.vec_mut_ptr(mut tv)
+  if c_setsockopt(i32(fd), SOL_SOCKET, SO_RCVTIMEO, p, 16u32) != 0i32 {
+    return Err(errno_string(get_errno()))
+  }
+  if c_setsockopt(i32(fd), SOL_SOCKET, SO_SNDTIMEO, p, 16u32) != 0i32 {
+    return Err(errno_string(get_errno()))
+  }
+  Ok(Nil)
+}
+
+pub fn tcp_set_timeout_ms(stream: &TcpStream, ms: Int) -> Result(Nil, String) {
+  set_timeout_fd(stream.fd, ms)
 }
 
 pub fn tcp_close(stream: TcpStream) -> Nil {
-  c_close(stream.fd)
+  if stream.fd >= 0 {
+    let _ = c_close(i32(stream.fd))
+  }
 }
 
 pub fn tcp_listener_close(listener: TcpListener) -> Nil {
-  c_close(listener.fd)
+  if listener.fd >= 0 {
+    let _ = c_close(i32(listener.fd))
+  }
 }
 
 pub fn udp_bind(host: StrView, port: Int) -> Result(UdpSocket, String) {
-  let mut meta = meta_new(2)
-  if c_udp_bind(ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
-    Ok(UdpSocket(int(meta[0])))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let res = resolve_addrinfo(host, port, SOCK_DGRAM, AI_PASSIVE)?
+  defer c_freeaddrinfo(res)
+  let mut p = res
+  let mut last_err = ERR_EINVAL
+  let mut yes: Vec(I32) = vec.repeat(1i32, 1)
+  while !ffi.is_null(p) {
+    let fam: I32 = ffi.read(ffi.ptr_add(p, AI_FAMILY_OFF))
+    let stype: I32 = ffi.read(ffi.ptr_add(p, AI_SOCKTYPE_OFF))
+    let proto: I32 = ffi.read(ffi.ptr_add(p, AI_PROTOCOL_OFF))
+    let alen: U32 = ffi.read(ffi.ptr_add(p, AI_ADDRLEN_OFF))
+    let addr: RawPtr = ffi.read(ffi.ptr_add(p, AI_ADDR_OFF))
+    let s = c_socket(fam, stype, proto)
+    if s < 0i32 {
+      last_err = get_errno()
+    } else {
+      let _ = c_setsockopt(s, SOL_SOCKET, SO_REUSEADDR, ffi.vec_mut_ptr(mut yes), 4u32)
+      if c_bind(s, addr, alen) == 0i32 {
+        return Ok(UdpSocket(int(s)))
+      }
+      last_err = get_errno()
+      let _ = c_close(s)
+    }
+    p = ffi.read(ffi.ptr_add(p, AI_NEXT_OFF))
   }
+  Err(errno_string(last_err))
 }
 
 pub fn udp_local_port(sock: &UdpSocket) -> Result(Int, String) {
-  let mut meta = meta_new(2)
-  if c_local_port(sock.fd, ffi.vec_mut_ptr(mut meta)) {
-    Ok(int(meta[0]))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
-  }
+  local_port_fd(sock.fd)
 }
 
 pub fn udp_send_to(sock: &UdpSocket, data: Slice(U8), host: StrView, port: Int) -> Result(Int, String) {
-  let mut meta = meta_new(2)
-  if c_udp_send_to(sock.fd, ffi.slice_ptr(data), slice.len(data), ffi.str_ptr(host), str.len(host), port, ffi.vec_mut_ptr(mut meta)) {
-    Ok(int(meta[0]))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let res = resolve_addrinfo(host, port, SOCK_DGRAM, 0i32)?
+  defer c_freeaddrinfo(res)
+  let alen: U32 = ffi.read(ffi.ptr_add(res, AI_ADDRLEN_OFF))
+  let addr: RawPtr = ffi.read(ffi.ptr_add(res, AI_ADDR_OFF))
+  let dlen = slice.len(data)
+  let payload = if dlen > 0 { ffi.slice_ptr(data) } else { ffi.str_ptr("") }
+  let ulen = if dlen > 0 { dlen } else { 0 }
+  while True {
+    let n = c_sendto(i32(sock.fd), payload, ulen, 0i32, addr, alen)
+    if n >= 0 {
+      return Ok(n)
+    }
+    let err = get_errno()
+    if err == ERR_EINTR {
+      continue
+    }
+    return Err(errno_string(err))
   }
+  Ok(0)
 }
 
 pub fn udp_recv_from(sock: &UdpSocket, max_bytes: Int) -> Result(UdpPacket, String) {
   let cap = if max_bytes <= 0 { 1 } else { max_bytes }
-  let mut meta = meta_new(4)
   let mut buf: Vec(U8) = vec.with_capacity(cap)
-  if c_udp_recv_from(sock.fd, ffi.vec_mut_ptr(mut buf), cap, ffi.vec_mut_ptr(mut meta)) {
-    ffi.vec_set_len(mut buf, int(meta[0]))
-    let addr = meta_take_string(&meta, 1, 2)
-    let port = int(meta[3])
-    Ok(UdpPacket(buf, addr, port))
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
+  let mut ss: Vec(U8) = vec.repeat(0u8, SS_SIZE)
+  let mut slen: Vec(U32) = vec.repeat(u32(SS_SIZE), 1)
+  let mut n = -1
+  while True {
+    slen[0] = u32(SS_SIZE)
+    n = c_recvfrom(
+      i32(sock.fd),
+      ffi.vec_mut_ptr(mut buf),
+      cap,
+      0i32,
+      ffi.vec_mut_ptr(mut ss),
+      ffi.vec_mut_ptr(mut slen),
+    )
+    if n >= 0 {
+      break
+    }
+    let err = get_errno()
+    if err == ERR_EINTR {
+      continue
+    }
+    return Err(errno_string(err))
   }
+  ffi.vec_set_len(mut buf, n)
+  let mut host_buf: Vec(U8) = vec.repeat(0u8, NI_MAXHOST)
+  let mut serv_buf: Vec(U8) = vec.repeat(0u8, NI_MAXSERV)
+  if c_getnameinfo(
+    ffi.vec_mut_ptr(mut ss),
+    slen[0],
+    ffi.vec_mut_ptr(mut host_buf),
+    u32(NI_MAXHOST),
+    ffi.vec_mut_ptr(mut serv_buf),
+    u32(NI_MAXSERV),
+    NI_NUMERICHOST_NUMERICSERV,
+  ) != 0i32 {
+    return Err(str.to_string("failed to format peer address"))
+  }
+  let addr_str = ffi.cstr_to_string(ffi.from_raw(ffi.vec_mut_ptr(mut host_buf)))
+  let serv_str = ffi.cstr_to_string(ffi.from_raw(ffi.vec_mut_ptr(mut serv_buf)))
+  let port = case int.parse(&serv_str) {
+    Ok(v) -> v
+    Err(_) -> 0
+  }
+  Ok(UdpPacket(buf, addr_str, port))
 }
 
 pub fn udp_set_timeout_ms(sock: &UdpSocket, ms: Int) -> Result(Nil, String) {
-  let mut meta = meta_new(2)
-  if c_set_timeout_ms(sock.fd, ms, ffi.vec_mut_ptr(mut meta)) {
-    Ok(Nil)
-  } else {
-    Err(meta_take_string(&meta, 0, 1))
-  }
+  set_timeout_fd(sock.fd, ms)
 }
 
 pub fn udp_close(sock: UdpSocket) -> Nil {
-  c_close(sock.fd)
+  if sock.fd >= 0 {
+    let _ = c_close(i32(sock.fd))
+  }
 }

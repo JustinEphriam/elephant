@@ -1,53 +1,105 @@
-extern include "time_rt.h"
+extern include "<time.h>"
 
-extern fn c_now_secs() -> Float = "el_std_time_now_secs"
-extern fn c_now_ms() -> Int = "el_std_time_now_ms"
-extern fn c_now_ns() -> Int = "el_std_time_now_ns"
-extern fn c_monotonic_ns() -> Int = "el_std_time_monotonic_ns"
-extern fn c_sleep_ms(ms: Int) -> Nil = "el_std_time_sleep_ms"
-extern fn c_sleep_ns(ns: Int) -> Nil = "el_std_time_sleep_ns"
+extern fn c_clock_gettime(clk_id: I32, tp: RawPtr) -> I32 = "clock_gettime"
+extern fn c_nanosleep(req: RawPtr, rem: RawPtr) -> I32 = "nanosleep"
+extern fn c_errno_location() -> RawPtr = "__errno_location"
+
+const CLOCK_REALTIME = 0i32
+const CLOCK_MONOTONIC = 1i32
+const ERR_EINTR = 4i32
+
+fn get_errno() -> I32 {
+  let p = c_errno_location()
+  let e: I32 = ffi.read(p)
+  e
+}
+
+fn read_clock(clk_id: I32) -> Option(Vec(Int)) {
+  let mut ts: Vec(Int) = vec.repeat(0, 2)
+  if c_clock_gettime(clk_id, ffi.vec_mut_ptr(mut ts)) != 0i32 {
+    None
+  } else {
+    Some(ts)
+  }
+}
+
+fn sleep_ts(secs: Int, nsecs: Int) -> Nil {
+  let mut req: Vec(Int) = vec.repeat(0, 2)
+  let mut rem: Vec(Int) = vec.repeat(0, 2)
+  req[0] = secs
+  req[1] = nsecs
+  while c_nanosleep(ffi.vec_mut_ptr(mut req), ffi.vec_mut_ptr(mut rem)) == -1i32 {
+    if get_errno() != ERR_EINTR {
+      break
+    }
+    req[0] = rem[0]
+    req[1] = rem[1]
+  }
+}
 
 pub type Instant {
   Instant(ns: Int)
 }
 
 pub fn now_secs() -> Float {
-  c_now_secs()
+  case read_clock(CLOCK_REALTIME) {
+    Some(ts) -> float(ts[0]) + float(ts[1]) * 1e-9
+    None -> 0.0
+  }
 }
 
 pub fn now_ms() -> Int {
-  c_now_ms()
+  case read_clock(CLOCK_REALTIME) {
+    Some(ts) -> ts[0] * 1000 + ts[1] / 1000000
+    None -> 0
+  }
 }
 
 pub fn now_ns() -> Int {
-  c_now_ns()
+  case read_clock(CLOCK_REALTIME) {
+    Some(ts) -> ts[0] * 1000000000 + ts[1]
+    None -> 0
+  }
 }
 
 pub fn monotonic_ns() -> Int {
-  c_monotonic_ns()
+  case read_clock(CLOCK_MONOTONIC) {
+    Some(ts) -> ts[0] * 1000000000 + ts[1]
+    None -> 0
+  }
 }
 
 pub fn monotonic_secs() -> Float {
-  float(c_monotonic_ns()) * 1e-9
+  float(monotonic_ns()) * 1e-9
 }
 
 pub fn sleep_ms(ms: Int) -> Nil {
-  c_sleep_ms(ms)
+  if ms <= 0 {
+    return Nil
+  }
+  sleep_ts(ms / 1000, (ms % 1000) * 1000000)
+}
+
+pub fn sleep_ns(ns: Int) -> Nil {
+  if ns <= 0 {
+    return Nil
+  }
+  sleep_ts(ns / 1000000000, ns % 1000000000)
 }
 
 pub fn sleep_secs(secs: Float) -> Nil {
   if secs <= 0.0 {
     return Nil
   }
-  c_sleep_ns(int(secs * 1e9))
+  sleep_ns(int(secs * 1e9))
 }
 
 pub fn instant_now() -> Instant {
-  Instant(c_monotonic_ns())
+  Instant(monotonic_ns())
 }
 
 pub fn elapsed_ns(inst: &Instant) -> Int {
-  c_monotonic_ns() - inst.ns
+  monotonic_ns() - inst.ns
 }
 
 pub fn elapsed_ms(inst: &Instant) -> Float {
@@ -110,7 +162,7 @@ pub fn to_unix_secs(dt: &DateTime) -> Int {
 }
 
 pub fn utc_now() -> DateTime {
-  from_unix_ns(c_now_ns())
+  from_unix_ns(now_ns())
 }
 
 fn push_digits(out: mut String, val: Int, width: Int) -> Nil {

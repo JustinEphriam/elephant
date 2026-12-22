@@ -18,6 +18,7 @@ pub type RegAllocResult {
   RegAllocResult(
     locs: Vec(ValLoc),
     n_spills: Int,
+    spill_is_16: Vec(Bool),
     used_callee_saved: Vec(Bool),
     fused_icmp_blk: Vec(Bool),
     fused_fcmp_blk: Vec(Bool),
@@ -36,6 +37,7 @@ type LiveInterval {
     end: Int,
     weight: Int,
     is_float: Bool,
+    is_vec: Bool,
     crosses_call: Bool,
     crosses_rdx_clobber: Bool,
     used_at_call: Bool,
@@ -137,6 +139,7 @@ fn regalloc_type_bytes(ty: &ir.IrType) -> Int {
     ir.IrI16 -> 2
     ir.IrI32 | ir.IrF32 -> 4
     ir.IrI64 | ir.IrF64 | ir.IrPtr -> 8
+    ir.IrV2F64 -> 16
     ir.IrAgg(sz, _, _) -> sz
     ir.IrVoid -> 0
   }
@@ -322,6 +325,15 @@ fn assign_spill_slot(spill_end: mut Vec(Int), slot_base: Int, start: Int, end: I
   slot_base + ns
 }
 
+fn mark_spill_width(spill_is_16: mut Vec(Bool), sl: Int, is_vec: Bool) -> Nil {
+  while vec.len(&spill_is_16) <= sl {
+    vec.push(mut spill_is_16, False)
+  }
+  if is_vec {
+    spill_is_16[sl] = True
+  }
+}
+
 fn run_linear_scan(
   ivs: &Vec(LiveInterval),
   is_gp: Bool,
@@ -331,6 +343,7 @@ fn run_linear_scan(
   avoid_val: &Vec(Int),
   locs: mut Vec(ValLoc),
   n_spills: mut Int,
+  spill_is_16: mut Vec(Bool),
 ) -> Nil {
   let mut active: Vec(LiveInterval) = vec.new()
   let mut active_reg: Vec(Int) = vec.new()
@@ -356,6 +369,7 @@ fn run_linear_scan(
 
     if !is_gp && iv.crosses_call {
       let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
+      mark_spill_width(mut spill_is_16, sl, iv.is_vec)
       locs[iv.vid] = LocSpill(sl)
       continue
     }
@@ -405,6 +419,7 @@ fn run_linear_scan(
             locs[evicted.vid] = LocNone
           } else {
             let sl = assign_spill_slot(mut spill_end, slot_base, evicted.start, evicted.end)
+            mark_spill_width(mut spill_is_16, sl, evicted.is_vec)
             locs[evicted.vid] = LocSpill(sl)
           }
           active[best_idx] = iv
@@ -414,6 +429,7 @@ fn run_linear_scan(
             locs[iv.vid] = LocNone
           } else {
             let sl = assign_spill_slot(mut spill_end, slot_base, iv.start, iv.end)
+            mark_spill_width(mut spill_is_16, sl, iv.is_vec)
             locs[iv.vid] = LocSpill(sl)
           }
         }
@@ -627,7 +643,7 @@ fn block_param_is_float(f: &ir.IrFn, target: ir.BlockId, k: Int) -> Bool {
   if k < 0 || k >= vec.len(&f.blocks[target.id].params) {
     return False
   }
-  ir.ir_type_is_float(&f.blocks[target.id].params[k].ty)
+  ir.ir_type_is_xmm(&f.blocks[target.id].params[k].ty)
 }
 
 pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
@@ -645,6 +661,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   let mut scaled_info: Vec(Option(ScaledIdxInfo)) = vec.repeat(None, nv)
   let mut defined = vec.repeat(False, nv)
   let mut is_float = vec.repeat(False, nv)
+  let mut is_vec = vec.repeat(False, nv)
   let mut iv_start = vec.repeat(1000000000, nv)
   let mut iv_end = vec.repeat(-1, nv)
   let mut spill_weight = vec.repeat(0, nv)
@@ -832,7 +849,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             imm_only[ptr.id] = False
           }
           if val.id >= 0 && val.id < nv && imm_only[val.id] {
-            let ok = if ir.ir_type_is_float(ty) || ir.ir_type_is_agg(ty) {
+            let ok = if ir.ir_type_is_xmm(ty) || ir.ir_type_is_agg(ty) {
               False
             } else {
               case &const_info[val.id] {
@@ -850,7 +867,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
           for ai in 0..<na {
             let u = args[ai].id
             if u >= 0 && u < nv && imm_only[u] {
-              if ir.ir_type_is_float(&arg_tys[ai]) || ir.ir_type_is_agg(&arg_tys[ai]) {
+              if ir.ir_type_is_xmm(&arg_tys[ai]) || ir.ir_type_is_agg(&arg_tys[ai]) {
                 imm_only[u] = False
               }
             }
@@ -864,7 +881,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
           for ai in 0..<na {
             let u = args[ai].id
             if u >= 0 && u < nv && imm_only[u] {
-              if ir.ir_type_is_float(&arg_tys[ai]) || ir.ir_type_is_agg(&arg_tys[ai]) {
+              if ir.ir_type_is_xmm(&arg_tys[ai]) || ir.ir_type_is_agg(&arg_tys[ai]) {
                 imm_only[u] = False
               }
             }
@@ -918,7 +935,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
         case val_opt {
           Some(v) -> {
             if v.id >= 0 && v.id < nv && imm_only[v.id] {
-              if ir.ir_type_is_float(&f.ret_ty) || ir.ir_type_is_agg(&f.ret_ty) {
+              if ir.ir_type_is_xmm(&f.ret_ty) || ir.ir_type_is_agg(&f.ret_ty) {
                 imm_only[v.id] = False
               }
             }
@@ -1496,8 +1513,11 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     for bp in &blk.params {
       defined[bp.val.id] = True
       spill_weight[bp.val.id] = spill_weight[bp.val.id] + bw
-      if ir.ir_type_is_float(&bp.ty) {
+      if ir.ir_type_is_xmm(&bp.ty) {
         is_float[bp.val.id] = True
+      }
+      if ir.ir_type_is_vec(&bp.ty) {
+        is_vec[bp.val.id] = True
       }
       if pos < iv_start[bp.val.id] {
         iv_start[bp.val.id] = pos
@@ -1595,8 +1615,11 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             if !imm_only[dv.id] && !folded_val[dv.id] {
               defined[dv.id] = True
               spill_weight[dv.id] = spill_weight[dv.id] + bw
-              if ir.ir_type_is_float(&inst.ty) {
+              if ir.ir_type_is_xmm(&inst.ty) {
                 is_float[dv.id] = True
+              }
+              if ir.ir_type_is_vec(&inst.ty) {
+                is_vec[dv.id] = True
               }
               if ipos < iv_start[dv.id] {
                 iv_start[dv.id] = ipos
@@ -1849,6 +1872,11 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
                 avoid_val[dv.id] = r.id
               }
             }
+            ir.OpVecPack(lo, hi) -> {
+              if hi.id >= 0 && hi.id < nv && hi.id != lo.id {
+                avoid_val[dv.id] = hi.id
+              }
+            }
             _ -> {}
           }
           let lhs_opt = case &inst.op {
@@ -1863,7 +1891,10 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             | ir.OpFAdd(l, _)
             | ir.OpFSub(l, _)
             | ir.OpFMul(l, _)
-            | ir.OpFDiv(l, _) -> Some(l.id)
+            | ir.OpFDiv(l, _)
+            | ir.OpVecSplat(l)
+            | ir.OpVecPack(l, _) -> Some(l.id)
+            ir.OpVecExtract(v, lane) -> if lane == 0 { Some(v.id) } else { None }
             ir.OpSelect(_, tv, fv) -> {
               if fv.id >= 0 && fv.id < nv && fv.id != dv.id && iv_end[fv.id] <= ipos {
                 Some(fv.id)
@@ -2018,7 +2049,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     let at_call = used_at_call_val[v]
     let w = if spill_weight[v] < 1 { 1 } else { spill_weight[v] }
     let is_ci = option.is_some(&const_ints[v])
-    let iv = LiveInterval(v, st, en, w, is_float[v], crosses, crosses_rdx, at_call, is_ci)
+    let iv = LiveInterval(v, st, en, w, is_float[v], is_vec[v], crosses, crosses_rdx, at_call, is_ci)
     if is_float[v] {
       vec.push(mut xmm_ivs, iv)
     } else {
@@ -2030,8 +2061,12 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   sort_intervals(mut xmm_ivs)
 
   let mut n_spills = 0
-  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills)
-  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills)
+  let mut spill_is_16: Vec(Bool) = vec.new()
+  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16)
+  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16)
+  while vec.len(&spill_is_16) < n_spills {
+    vec.push(mut spill_is_16, False)
+  }
 
   let mut used_cs = vec.repeat(False, 5)
   for loc in &locs {
@@ -2048,6 +2083,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   RegAllocResult(
     locs,
     n_spills,
+    spill_is_16,
     used_cs,
     fused_icmp_blk,
     fused_fcmp_blk,

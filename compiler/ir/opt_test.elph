@@ -1077,3 +1077,124 @@ test "wave 5 ivsr vec_reserve alias loop bce overflow and live range splitting" 
   assert(result.is_ok(&verify_module(&m_slr)), "split_loop_live_ranges verify failed")
   assert_eq(vec.len(&m_slr.functions[0].blocks[1].params), 4)
 }
+
+test "wave 6 multi-loop ivsr and slp vectorize" {
+  let mut m_iv = ir_module_new("multi_ivsr")
+  let mut f_iv = ir_fn_new("multi_ivsr", True, IrI64)
+  let base = ir_add_scalar_param(mut f_iv, "base", IrPtr)
+  let n_v = ir_add_scalar_param(mut f_iv, "n", IrI64)
+  let b0 = ir_add_block(mut f_iv, "entry")
+  let b1 = ir_add_block(mut f_iv, "l1_hdr")
+  let b2 = ir_add_block(mut f_iv, "l1_body")
+  let b3 = ir_add_block(mut f_iv, "mid")
+  let b4 = ir_add_block(mut f_iv, "l2_hdr")
+  let b5 = ir_add_block(mut f_iv, "l2_body")
+  let b6 = ir_add_block(mut f_iv, "exit")
+  let c0 = ir_emit(mut f_iv, b0, IrI64, OpConstInt(0u64))
+  let c1 = ir_emit(mut f_iv, b0, IrI64, OpConstInt(1u64))
+  let c56 = ir_emit(mut f_iv, b0, IrI64, OpConstInt(56u64))
+  let mut a1: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut a1, c0)
+  vec.push(mut a1, c0)
+  ir_set_term(mut f_iv, b0, TermBr(b1, a1))
+  let i1 = ir_add_block_param(mut f_iv, b1, IrI64)
+  let s1 = ir_add_block_param(mut f_iv, b1, IrI64)
+  let cond1 = ir_emit(mut f_iv, b1, IrI8, OpICmp(CmpSlt, i1, n_v, IrI64))
+  let mut e1: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut e1, s1)
+  ir_set_term(mut f_iv, b1, TermCondBr(cond1, b2, vec.new(), b3, e1))
+  let off1 = ir_emit(mut f_iv, b2, IrI64, OpMul(i1, c56, True, False))
+  let p1 = ir_emit(mut f_iv, b2, IrPtr, OpPtrAdd(base, off1))
+  let x1 = ir_emit(mut f_iv, b2, IrI64, OpLoad(p1, IrI64))
+  let s1n = ir_emit(mut f_iv, b2, IrI64, OpAdd(s1, x1, True, False))
+  let i1n = ir_emit(mut f_iv, b2, IrI64, OpAdd(i1, c1, True, False))
+  let mut l1: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut l1, i1n)
+  vec.push(mut l1, s1n)
+  ir_set_term(mut f_iv, b2, TermBr(b1, l1))
+  let s_mid = ir_add_block_param(mut f_iv, b3, IrI64)
+  let mut a2: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut a2, c0)
+  vec.push(mut a2, s_mid)
+  ir_set_term(mut f_iv, b3, TermBr(b4, a2))
+  let i2 = ir_add_block_param(mut f_iv, b4, IrI64)
+  let s2 = ir_add_block_param(mut f_iv, b4, IrI64)
+  let cond2 = ir_emit(mut f_iv, b4, IrI8, OpICmp(CmpSlt, i2, n_v, IrI64))
+  let mut e2: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut e2, s2)
+  ir_set_term(mut f_iv, b4, TermCondBr(cond2, b5, vec.new(), b6, e2))
+  let off2 = ir_emit(mut f_iv, b5, IrI64, OpMul(i2, c56, True, False))
+  let p2 = ir_emit(mut f_iv, b5, IrPtr, OpPtrAdd(base, off2))
+  let x2 = ir_emit(mut f_iv, b5, IrI64, OpLoad(p2, IrI64))
+  let s2n = ir_emit(mut f_iv, b5, IrI64, OpAdd(s2, x2, True, False))
+  let i2n = ir_emit(mut f_iv, b5, IrI64, OpAdd(i2, c1, True, False))
+  let mut l2: Vec(ValueId) = vec.with_capacity(2)
+  vec.push(mut l2, i2n)
+  vec.push(mut l2, s2n)
+  ir_set_term(mut f_iv, b5, TermBr(b4, l2))
+  let r_out = ir_add_block_param(mut f_iv, b6, IrI64)
+  ir_set_term(mut f_iv, b6, TermRet(Some(r_out)))
+  vec.push(mut m_iv.functions, f_iv)
+  assert(iv_strength_reduce_fn(mut m_iv.functions[0]), "multi-loop ivsr failed")
+  let _ = sccp_simplify_fn(mut m_iv.functions[0])
+  let _ = dce_fn(mut m_iv.functions[0])
+  assert(result.is_ok(&verify_module(&m_iv)), "multi-loop ivsr verify failed")
+  let mut muls_left = 0
+  for blk in &m_iv.functions[0].blocks {
+    for inst in &blk.insts {
+      case &inst.op {
+        OpMul(_, _, _, _) -> muls_left += 1
+        _ -> {}
+      }
+    }
+  }
+  assert_eq(muls_left, 0)
+
+  let mut m_slp = ir_module_new("slp_vec")
+  let mut f_slp = ir_fn_new("slp_vec", True, IrVoid)
+  let sp = ir_add_scalar_param(mut f_slp, "p", IrPtr)
+  let dt = ir_add_scalar_param(mut f_slp, "dt", IrF64)
+  let sb = ir_add_block(mut f_slp, "entry")
+  let sp_y = ir_emit(mut f_slp, sb, IrPtr, OpPtrAddImm(sp, 8))
+  let sp_vx = ir_emit(mut f_slp, sb, IrPtr, OpPtrAddImm(sp, 24))
+  let sp_vy = ir_emit(mut f_slp, sb, IrPtr, OpPtrAddImm(sp, 32))
+  let lx = ir_emit(mut f_slp, sb, IrF64, OpLoad(sp, IrF64))
+  let lvx = ir_emit(mut f_slp, sb, IrF64, OpLoad(sp_vx, IrF64))
+  let mx = ir_emit(mut f_slp, sb, IrF64, OpFMul(dt, lvx))
+  let nx = ir_emit(mut f_slp, sb, IrF64, OpFAdd(lx, mx))
+  ir_emit_void(mut f_slp, sb, OpStore(sp, nx, IrF64))
+  let ly = ir_emit(mut f_slp, sb, IrF64, OpLoad(sp_y, IrF64))
+  let lvy = ir_emit(mut f_slp, sb, IrF64, OpLoad(sp_vy, IrF64))
+  let my = ir_emit(mut f_slp, sb, IrF64, OpFMul(dt, lvy))
+  let ny = ir_emit(mut f_slp, sb, IrF64, OpFAdd(ly, my))
+  ir_emit_void(mut f_slp, sb, OpStore(sp_y, ny, IrF64))
+  ir_set_term(mut f_slp, sb, TermRet(None))
+  vec.push(mut m_slp.functions, f_slp)
+  assert(slp_vectorize_fn(mut m_slp.functions[0]), "slp_vectorize failed")
+  let _ = dce_fn(mut m_slp.functions[0])
+  assert(result.is_ok(&verify_module(&m_slp)), "slp_vectorize verify failed")
+  let mut v_loads = 0
+  let mut v_stores = 0
+  let mut v_splats = 0
+  let mut v_muls = 0
+  let mut v_adds = 0
+  for inst in &m_slp.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpLoad(_, IrV2F64) -> v_loads += 1
+      OpStore(_, _, IrV2F64) -> v_stores += 1
+      OpVecSplat(_) -> v_splats += 1
+      OpFMul(_, _) -> {
+        if inst.ty == IrV2F64 { v_muls += 1 }
+      }
+      OpFAdd(_, _) -> {
+        if inst.ty == IrV2F64 { v_adds += 1 }
+      }
+      _ -> {}
+    }
+  }
+  assert_eq(v_loads, 2)
+  assert_eq(v_stores, 1)
+  assert_eq(v_splats, 1)
+  assert_eq(v_muls, 1)
+  assert_eq(v_adds, 1)
+}
