@@ -30,9 +30,61 @@ pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.D
   }
 }
 
+fn push_extern_forbidden_diag(
+  top_errors: mut Vec(span.Diagnostic),
+  kind: StrView,
+  sp: span.Span,
+) -> Nil {
+  let diag = span.diag_new("`extern {kind}` is not allowed without `--allow-ffi`", sp)
+  vec.push(
+    mut top_errors,
+    span.diag_with_help(
+      diag,
+      "re-run with `--allow-ffi` to enable C FFI declarations in user packages",
+    ),
+  )
+}
+
 pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
+  let empty_trusted: Vec(span.Span) = vec.new()
+  typecheck_module_all_with_ffi(module, True, &empty_trusted)
+}
+
+pub fn typecheck_module_all_with_ffi(
+  module: &ast.Module,
+  allow_ffi: Bool,
+  trusted_ffi_ranges: &Vec(span.Span),
+) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
   let mut env = types.type_env_new()
   let mut top_errors: Vec(span.Diagnostic) = vec.new()
+
+  if !allow_ffi {
+    for inc in &module.externs.includes {
+      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, inc.span) {
+        push_extern_forbidden_diag(mut top_errors, "include", inc.span)
+      }
+    }
+    for lnk in &module.externs.links {
+      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, lnk.span) {
+        push_extern_forbidden_diag(mut top_errors, "link", lnk.span)
+      }
+    }
+    for es in &module.externs.sources {
+      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, es.span) {
+        push_extern_forbidden_diag(mut top_errors, "source", es.span)
+      }
+    }
+    for et in &module.externs.types {
+      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, et.span) {
+        push_extern_forbidden_diag(mut top_errors, "type", et.span)
+      }
+    }
+    for ef in &module.externs.fns {
+      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, ef.span) {
+        push_extern_forbidden_diag(mut top_errors, "fn", ef.span)
+      }
+    }
+  }
 
   for td in &module.types {
     if map.has(&env.types, &td.name)
@@ -478,7 +530,7 @@ pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Ve
     }
   }
 
-  let mut c = checker_new(env, fns, consts)
+  let mut c = checker_new(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
   for d in top_errors {
     record_error(mut c, d)
   }
@@ -529,6 +581,8 @@ pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Ve
 
   let Checker(
     final_env,
+    _,
+    _,
     _,
     _,
     _,

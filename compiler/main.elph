@@ -138,12 +138,13 @@ fn resolve_backend(explicit: Option(Backend), mode: codegen_c.BuildMode) -> Back
   }
 }
 
-fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
+fn check_loaded_path(input_path: StrView, allow_ffi: Bool) -> Result(CheckedLoaded, String) {
   let loaded = case pkg.load_package_from_path(input_path) {
     Ok(l) -> l
     Err(e) -> return Err(e)
   }
-  let typed = case typecheck.typecheck_module_all(&loaded.module) {
+  let trusted = pkg.trusted_ffi_ranges(&loaded.units)
+  let typed = case typecheck.typecheck_module_all_with_ffi(&loaded.module, allow_ffi, &trusted) {
     Ok(t) -> t
     Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
   }
@@ -155,13 +156,13 @@ fn check_loaded_path(input_path: StrView) -> Result(CheckedLoaded, String) {
   Ok(CheckedLoaded(checked, units))
 }
 
-fn check_path(input_path: StrView) -> Result(Nil, String) {
-  let _ = check_loaded_path(input_path)?
+fn check_path(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String) {
+  let _ = check_loaded_path(input_path, allow_ffi)?
   Ok(Nil)
 }
 
-fn monomorphize_path(input_path: StrView) -> Result(MonomorphizedLoaded, String) {
-  let cl = check_loaded_path(input_path)?
+fn monomorphize_path(input_path: StrView, allow_ffi: Bool) -> Result(MonomorphizedLoaded, String) {
+  let cl = check_loaded_path(input_path, allow_ffi)?
   let CheckedLoaded(module, units) = cl
   let mp = case mono.monomorphize(&module) {
     Ok(m) -> m
@@ -173,8 +174,9 @@ fn monomorphize_path(input_path: StrView) -> Result(MonomorphizedLoaded, String)
 fn monomorphize_path_tests(
   input_path: StrView,
   include_imports: Bool,
+  allow_ffi: Bool,
 ) -> Result(MonomorphizedLoaded, String) {
-  let cl = check_loaded_path(input_path)?
+  let cl = check_loaded_path(input_path, allow_ffi)?
   let CheckedLoaded(module, units) = cl
   let mp = case mono.monomorphize_tests(&module, include_imports) {
     Ok(m) -> m
@@ -187,10 +189,10 @@ fn print_usage() -> Nil {
   io.eprintln("Elephant (.elph) v0.1 compiler")
   io.eprintln("")
   io.eprintln("Usage:")
-  io.eprintln("  elephant check <file.elph | dir>")
-  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--backend <c|native>] [--emit-c] [--emit-ir] [--emit-asm] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>]")
-  io.eprintln("  elephant run <file.elph | dir> [--backend <c|native>] [--checked | --release] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
-  io.eprintln("  elephant test [file.elph | dir] [--backend <c|native>] [--asan] [--all] [--checked | --release] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
+  io.eprintln("  elephant check <file.elph | dir> [--allow-ffi]")
+  io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--backend <c|native>] [--emit-c] [--emit-ir] [--emit-asm] [--checked | --release] [--allow-ffi] [-I <dir>] [-L <dir>] [-l <lib>]")
+  io.eprintln("  elephant run <file.elph | dir> [--backend <c|native>] [--checked | --release] [--allow-ffi] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
+  io.eprintln("  elephant test [file.elph | dir] [--backend <c|native>] [--asan] [--all] [--checked | --release] [--allow-ffi] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
 }
 
 fn rotl64(x: U64, k: Int) -> U64 {
@@ -1090,6 +1092,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   let mut input_path: Option(String) = None
   let mut asan = False
   let mut include_imports = False
+  let mut allow_ffi = False
   let mut mode = codegen_c.BmChecked
   let mut backend_opt: Option(Backend) = None
   let mut filter: Option(String) = None
@@ -1121,6 +1124,8 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
       mode = codegen_c.BmChecked
     } else if str.eq(&args[i], "--release") {
       mode = codegen_c.BmRelease
+    } else if str.eq(&args[i], "--allow-ffi") {
+      allow_ffi = True
     } else if str.eq(&args[i], "--no-capture") {
       let _ = 0
     } else if str.eq(&args[i], "--filter") {
@@ -1154,7 +1159,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
 
   let backend = resolve_backend(backend_opt, mode)
   let target = option.unwrap_or(input_path, ".")
-  let ml = case monomorphize_path_tests(&target, include_imports) {
+  let ml = case monomorphize_path_tests(&target, include_imports, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
@@ -1211,6 +1216,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut emit_ir = False
   let mut emit_asm = False
   let mut asan = False
+  let mut allow_ffi = False
   let mut mode = codegen_c.BmChecked
   let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
@@ -1252,6 +1258,8 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
       mode = codegen_c.BmChecked
     } else if str.eq(&args[i], "--release") {
       mode = codegen_c.BmRelease
+    } else if str.eq(&args[i], "--allow-ffi") {
+      allow_ffi = True
     } else {
       let mut msg = "error: unknown flag `"
       str.push(mut msg, &args[i])
@@ -1263,7 +1271,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 
   let backend = resolve_backend(backend_opt, mode)
-  let ml = case monomorphize_path(input_path) {
+  let ml = case monomorphize_path(input_path, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
@@ -1374,6 +1382,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
 fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut mode = codegen_c.BmChecked
   let mut asan = False
+  let mut allow_ffi = False
   let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
@@ -1404,6 +1413,9 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     } else if str.eq(&args[idx], "--asan") {
       asan = True
       idx += 1
+    } else if str.eq(&args[idx], "--allow-ffi") {
+      allow_ffi = True
+      idx += 1
     } else if str.eq(&args[idx], "--") {
       idx += 1
       break
@@ -1418,7 +1430,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     idx += 1
   }
 
-  let ml = case monomorphize_path(input_path) {
+  let ml = case monomorphize_path(input_path, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
@@ -1461,6 +1473,52 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 }
 
+fn run_check_cmd(args: &Vec(String)) -> Nil {
+  let mut input_path: Option(String) = None
+  let mut allow_ffi = False
+  let nargs = vec.len(args)
+  let mut i = 2
+  while i < nargs {
+    if str.eq(&args[i], "--allow-ffi") {
+      allow_ffi = True
+    } else if str.eq(&args[i], "-h") || str.eq(&args[i], "--help") {
+      print_usage()
+      return Nil
+    } else if str.starts_with(&args[i], "-") {
+      let mut msg = "error: unknown flag `"
+      str.push(mut msg, &args[i])
+      str.push(mut msg, "`")
+      io.eprintln(&msg)
+      os.exit(1)
+    } else {
+      if option.is_some(&input_path) {
+        let mut msg = "error: unexpected extra path argument `"
+        str.push(mut msg, &args[i])
+        str.push(mut msg, "`")
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+      input_path = Some(clone(&args[i]))
+    }
+    i += 1
+  }
+  let target = case input_path {
+    Some(p) -> p
+    None -> {
+      print_usage()
+      os.exit(1)
+      return Nil
+    }
+  }
+  case check_path(&target, allow_ffi) {
+    Ok(_) -> io.println("OK: {target}")
+    Err(err) -> {
+      io.eprint(&err)
+      os.exit(1)
+    }
+  }
+}
+
 pub fn main() -> Nil {
   let args = os.args()
   let nargs = vec.len(&args)
@@ -1473,21 +1531,17 @@ pub fn main() -> Nil {
     run_test_cmd(&args)
     return Nil
   }
+  if str.eq(&args[1], "check") {
+    run_check_cmd(&args)
+    return Nil
+  }
   if nargs < 3 {
     print_usage()
     os.exit(1)
   }
 
   let input_path = clone(&args[2])
-  if str.eq(&args[1], "check") {
-    case check_path(&input_path) {
-      Ok(_) -> io.println("OK: {input_path}")
-      Err(err) -> {
-        io.eprint(&err)
-        os.exit(1)
-      }
-    }
-  } else if str.eq(&args[1], "build") {
+  if str.eq(&args[1], "build") {
     run_build_cmd(&input_path, &args)
   } else if str.eq(&args[1], "run") {
     run_run_cmd(&input_path, &args)

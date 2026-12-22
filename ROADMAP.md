@@ -18,13 +18,10 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Bidirectional `StrView` coercion & irrefutable `for` patterns** *(immediate)* — propagate expected `StrView` types into `if`/`case` branch arms (so `let s: StrView = if cond { str.as_view(&a) } else { "fallback" }` works without extra annotations), and support irrefutable destructuring patterns in `for` loops (e.g. `for fs.DirEntry(name:, is_dir:) in entries`) matching `let` and function parameters.
-- [ ] **Default-safe FFI gating (`--allow-ffi`)** *(immediate)* — reject `ffi.*` builtins and `extern` declarations (`extern fn`/`type`/`include`/`link`/`source`) in non-`std:*` user packages by default; require an explicit `--allow-ffi` CLI flag on `check`/`build`/`run`/`test` to opt in. Closes the raw-pointer safety bypass (`ffi.read`/`write`/`vec_mut_ptr`/`u64_to_ptr`) for user and LLM-authored code while keeping `std:*` trusted.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
 
-- [ ] **True zero-copy reusable-buffer file I/O (`std:fs` / `std:bytes`)** *(immediate)* — make `fs.read_file_into(p, mut buf)` read directly into `buf` without intermediate `Vec(U8)`/`String` copies (via `ffi.str_mut_ptr` + `ffi.str_set_len`), and/or add `fs.read_bytes_into(p, mut buf: Vec(U8))` paired with provenance-preserving `bytes.as_str_view` and `memchr`-backed `bytes.count_byte`/`find_byte`/`find_sub`.
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
 ## 4. Tooling

@@ -139,6 +139,17 @@ pub fn check_case(
   arms: &Vec(ast.CaseArm),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
+  let no_exp: Option(types.Type) = None
+  check_case_expected(mut c, scrutinee, arms, &no_exp, sp)
+}
+
+pub fn check_case_expected(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+  arms: &Vec(ast.CaseArm),
+  expected: &Option(types.Type),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
   if vec.is_empty(arms) {
     return Err(span.diag_new("`case` expression must have at least one arm", sp))
   }
@@ -147,6 +158,15 @@ pub fn check_case(
     scrutinee,
     "`case`",
   )?
+  let prop_exp: Option(types.Type) = case expected {
+    Some(e) -> {
+      case unifier_resolve(mut c.unifier, e) {
+        types.TyOwnedFn(_, _) | types.TyCStr | types.TyStrView -> Some(clone(e))
+        _ -> None
+      }
+    }
+    None -> None
+  }
   let result_ty = unifier_fresh_var(mut c.unifier)
   let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(arms))
   let mut had_pat_err = False
@@ -167,7 +187,7 @@ pub fn check_case(
         continue
       }
     }
-    let body_t = case check_expr(mut c, &arm.body) {
+    let body_t = case check_expr_expected(mut c, &arm.body, &prop_exp) {
       Ok(bt) -> {
         case reject_raw_borrow_expr(mut c, &bt) {
           Ok(_) -> {}
@@ -182,6 +202,32 @@ pub fn check_case(
     }
     pop_scope(mut c)
     vec.push(mut typed_arms, types.TypedCaseArm(typed_pat, body_t, arm.span))
+  }
+
+  let mut any_str_view = False
+  for arm in &typed_arms {
+    if !typed_expr_diverges(&arm.body)
+      && unifier_resolve(mut c.unifier, &arm.body.ty) == types.TyStrView
+    {
+      any_str_view = True
+      break
+    }
+  }
+  if any_str_view {
+    let mut coerced_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&typed_arms))
+    for arm in typed_arms {
+      let types.TypedCaseArm(apat, abody, asp) = arm
+      let next_body = if !typed_expr_diverges(&abody)
+        && unifier_resolve(mut c.unifier, &abody.ty) == types.TyString
+        && is_coercible_str_lit_expr(&abody)
+      {
+        coerce_str_lit_to_view_expr(abody)
+      } else {
+        abody
+      }
+      vec.push(mut coerced_arms, types.TypedCaseArm(apat, next_body, asp))
+    }
+    typed_arms = coerced_arms
   }
 
   let mut any_nil = False

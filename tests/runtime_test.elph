@@ -1249,97 +1249,6 @@ test "borrowcheck loop reinit conditional reinit and wildcard branch reassign" {
   assert_eq(rt_wild_if_reassign(False), Ok(20))
 }
 
-const RT_CSTR_HELLO = "ffi-const"
-
-extern fn rt_c_abs(x: I32) -> I32 = "abs"
-extern fn rt_c_strlen(s: CStr) -> U64 = "strlen"
-extern fn rt_c_sin(x: Float) -> Float = "sin"
-extern fn rt_c_malloc(sz: U64) -> RawPtr = "malloc"
-extern fn rt_c_free(p: RawPtr) -> Nil = "free"
-extern fn rt_c_memset(dst: RawPtr, ch: I32, n: U64) -> RawPtr = "memset"
-
-fn rt_ret_cstr(flag: Bool) -> CStr {
-  if flag {
-    "yes-cstr"
-  } else {
-    "no-cstr"
-  }
-}
-
-test "c ffi libc calls cstr rawptr vec buffers and read write" {
-  assert_eq(rt_c_abs(-42i32), 42i32)
-  assert_eq(rt_c_strlen("elephant"), 8u64)
-  assert_eq(rt_c_strlen(RT_CSTR_HELLO), 9u64)
-  let cs_ann: CStr = "annotated"
-  assert_eq(ffi.cstr_len(cs_ann), 9)
-  let cs_ret = rt_ret_cstr(True)
-  assert_eq(ffi.cstr_to_string(cs_ret), str.to_string("yes-cstr"))
-  assert(rt_c_sin(0.0) == 0.0)
-
-  let owned_s = str.to_string("hello-c")
-  let borrowed_cs = ffi.as_cstr(&owned_s)
-  assert_eq(ffi.cstr_len(borrowed_cs), 7)
-  assert_eq(ffi.cstr_to_string(borrowed_cs), str.to_string("hello-c"))
-
-  let p_null: RawPtr = ffi.null()
-  assert(ffi.is_null(p_null))
-  let cs_null: CStr = ffi.null()
-  assert(ffi.is_null(cs_null))
-  assert(ffi.is_null(ffi.to_raw(cs_null)))
-  let cs_back: CStr = ffi.from_raw(ffi.to_raw(cs_ann))
-  assert(cs_back == cs_ann)
-  assert(&cs_back == cs_ann)
-
-  let buf = rt_c_malloc(32u64)
-  assert(!ffi.is_null(buf))
-  let _ = rt_c_memset(buf, 65i32, 4u64)
-  assert_eq(ffi.bytes_to_string(buf, 4), str.to_string("AAAA"))
-  assert_eq(ffi.bytes_to_string(buf, 0), str.to_string(""))
-
-  let addr = ffi.ptr_to_u64(buf)
-  let p_round = ffi.u64_to_ptr(addr)
-  assert(p_round == buf)
-  let p_off = ffi.ptr_add(buf, 8)
-  assert(p_off != buf)
-  assert_eq(ffi.ptr_to_u64(p_off), addr + 8u64)
-
-  ffi.write(buf, 123456i32)
-  let v_i32: I32 = ffi.read(buf)
-  assert_eq(v_i32, 123456i32)
-  ffi.write(p_off, 3.5)
-  let v_f64: Float = ffi.read(p_off)
-  assert_eq(v_f64, 3.5)
-  let p_slot = ffi.ptr_add(buf, 16)
-  ffi.write(p_slot, buf)
-  let v_ptr: RawPtr = ffi.read(p_slot)
-  assert(v_ptr == buf)
-
-  let mut ptr_map: Map(RawPtr, Int) = map.new()
-  map.set(mut ptr_map, buf, 11)
-  map.set(mut ptr_map, p_off, 22)
-  assert_eq(map.get(&ptr_map, &buf), Some(11))
-  assert_eq(map.get(&ptr_map, &p_off), Some(22))
-  assert(str.contains(&debug(&p_null), "<RawPtr:null>"))
-  assert(str.contains(&debug(&cs_null), "<CStr:null>"))
-  let interp = "{buf}"
-  assert(str.starts_with(&interp, "<RawPtr:"))
-
-  rt_c_free(buf)
-
-  let mut bytes_vec: Vec(U8) = vec.with_capacity(8)
-  let vm_ptr = ffi.vec_mut_ptr(mut bytes_vec)
-  let _ = rt_c_memset(vm_ptr, 90i32, 5u64)
-  ffi.vec_set_len(mut bytes_vec, 5)
-  assert_eq(vec.len(&bytes_vec), 5)
-  assert_eq(bytes_vec[0], 90u8)
-  assert_eq(bytes_vec[4], 90u8)
-  assert_eq(ffi.bytes_to_string(ffi.vec_ptr(&bytes_vec), 5), str.to_string("ZZZZZ"))
-  let sl_ptr = ffi.slice_ptr(vec.as_slice(&bytes_vec))
-  assert(sl_ptr == ffi.vec_ptr(&bytes_vec))
-  let sv_ptr = ffi.str_ptr(str.as_view(&owned_s))
-  assert(sv_ptr == ffi.to_raw(borrowed_cs))
-}
-
 type RtTupleBox {
   RtTupleBox(left: Option(String), right: Option(String))
 }
@@ -1836,4 +1745,151 @@ test "vec slice and map collection and iterator helpers" {
   map.set(mut sm, str.to_string("k2"), str.to_string("readded"))
   assert_eq(map.len(&sm), 3)
   assert_eq(map.get_clone(&sm, &"k2"), Some(str.to_string("readded")))
+}
+
+const RT_VIEW_FALLBACK = "const-fallback"
+
+type RtForEntry {
+  RtForEntry(name: String, count: Int, flag: Bool)
+}
+
+type RtForWrap {
+  RtForWrap(inner: (String, Int))
+}
+
+fn take_sv(s: StrView) -> Int {
+  str.len(s)
+}
+
+test "bidirectional strview coercion in if case blocks and call args" {
+  let a = str.to_string("alpha")
+  let flag_t = True
+  let flag_f = False
+
+  let v1: StrView = if flag_t { str.as_view(&a) } else { "fallback" }
+  assert_eq(v1, "alpha")
+  let v2: StrView = if flag_f { str.as_view(&a) } else { "fallback" }
+  assert_eq(v2, "fallback")
+
+  let v3 = if flag_t { str.as_view(&a) } else { "fallback" }
+  assert_eq(v3, "alpha")
+  let v4 = if flag_f { "lead" } else { str.as_view(&a) }
+  assert_eq(v4, "alpha")
+
+  let v5: StrView = if flag_t { "lit-a" } else { "lit-b" }
+  assert_eq(v5, "lit-a")
+  let v6: StrView = if flag_f { RT_VIEW_FALLBACK } else { "other" }
+  assert_eq(v6, "other")
+  let v7: StrView = if flag_t { RT_VIEW_FALLBACK } else { "other" }
+  assert_eq(v7, "const-fallback")
+
+  let c0 = 0
+  let c1 = 1
+  let cv1: StrView = case c0 {
+    0 -> "zero"
+    1 -> str.as_view(&a)
+    _ -> RT_VIEW_FALLBACK
+  }
+  assert_eq(cv1, "zero")
+  let cv2 = case c1 {
+    0 -> "zero"
+    1 -> str.as_view(&a)
+    _ -> {
+      let _ = 1
+      "nested"
+    }
+  }
+  assert_eq(cv2, "alpha")
+  let cv3 = case 2 {
+    0 -> str.as_view(&a)
+    _ -> {
+      let _ = 2
+      "nested-lit"
+    }
+  }
+  assert_eq(cv3, "nested-lit")
+
+  assert_eq(take_sv(if flag_t { "abcd" } else { "xy" }), 4)
+  assert_eq(take_sv(case c0 { 0 -> "hello", _ -> "hi" }), 5)
+  assert_eq(take_sv(if flag_t { str.as_view(&a) } else { "xy" }), 5)
+
+  let raw_v = vec.from([u8('e'), u8('l'), u8('p'), u8('h')])
+  assert_eq(slice.as_str_view(vec.as_slice(&raw_v)), "elph")
+  assert_eq(slice.as_str_view(vec.slice(&raw_v, 1, 3)), "lp")
+  let raw_a = [u8('h'), u8('i')]
+  assert_eq(slice.as_str_view(arr.as_slice(&raw_a)), "hi")
+}
+
+test "irrefutable destructuring patterns in for loops" {
+  let mut pairs: Vec((String, Int)) = vec.new()
+  vec.push(mut pairs, (str.to_string("a"), 1))
+  vec.push(mut pairs, (str.to_string("bb"), 2))
+  vec.push(mut pairs, (str.to_string("ccc"), 3))
+
+  let mut sum_len = 0
+  let mut sum_n = 0
+  for (s, n) in &pairs {
+    sum_len += str.len(s)
+    sum_n += n
+  }
+  assert_eq(sum_len, 6)
+  assert_eq(sum_n, 6)
+
+  let mut sl_sum = 0
+  for (s, n) in vec.as_slice(&pairs) {
+    sl_sum += str.len(s) + n
+  }
+  assert_eq(sl_sum, 12)
+
+  let mut owned_sum = 0
+  for (s, n) in pairs {
+    if n == 2 {
+      continue
+    }
+    owned_sum += str.len(&s) * n
+  }
+  assert_eq(owned_sum, 10)
+
+  let mut entries: Vec(RtForEntry) = vec.new()
+  vec.push(mut entries, RtForEntry(str.to_string("x"), 10, True))
+  vec.push(mut entries, RtForEntry(str.to_string("yy"), 20, False))
+  vec.push(mut entries, RtForEntry(str.to_string("zzz"), 30, True))
+
+  let mut total_c = 0
+  let mut true_names = str.to_string("")
+  for RtForEntry(name:, count:, flag:) in &entries {
+    total_c += count
+    if flag {
+      str.push(mut true_names, name)
+    }
+  }
+  assert_eq(total_c, 60)
+  assert_eq(&true_names, &"xzzz")
+
+  let mut flagged = 0
+  for RtForEntry(count:, flag:, ..) in entries {
+    if flag {
+      flagged += count
+      if count == 30 {
+        break
+      }
+    }
+  }
+  assert_eq(flagged, 40)
+
+  let mut wraps: Vec(RtForWrap) = vec.new()
+  vec.push(mut wraps, RtForWrap((str.to_string("k"), 5)))
+  vec.push(mut wraps, RtForWrap((str.to_string("mm"), 7)))
+  let mut wsum = 0
+  for RtForWrap((label, v)) in wraps {
+    wsum += str.len(&label) + v
+  }
+  assert_eq(wsum, 15)
+
+  let arr_pairs = [(1, 2), (3, 4), (5, 6)]
+  let mut asum = 0
+  for (x, y) in &arr_pairs {
+    asum += x * y
+  }
+  assert_eq(asum, 44)
 }

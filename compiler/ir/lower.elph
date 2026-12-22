@@ -2575,13 +2575,40 @@ fn lower_builtin_call(
       let rp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
       Ok(LvAggSlot(sl, rp, ir_s))
     }
-    types.BfFfiVecPtr | types.BfFfiVecMutPtr -> {
+    types.BfFfiVecPtr | types.BfFfiVecMutPtr | types.BfFfiStrMutPtr -> {
       let vp = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
       Ok(LvScalar(ir_emit(mut f, cur_bb, IrPtr, OpLoad(vp, IrPtr)), IrPtr))
     }
     types.BfFfiSlicePtr | types.BfFfiStrPtr -> {
       let sp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
       Ok(LvScalar(ir_emit(mut f, cur_bb, IrPtr, OpLoad(sp, IrPtr)), IrPtr))
+    }
+    types.BfFfiStrSetLen -> {
+      let sp = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
+      let nl = lv_to_scalar(mut f, cur_bb, &arg_lvs[1])
+      let cp = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 16))
+      let cap_v = ir_emit(mut f, cur_bb, IrI64, OpLoad(cp, IrI64))
+      let z64 = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+      let one8 = ir_emit(mut f, cur_bb, IrI8, OpConstInt(1u64))
+      let is_z = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpEq, nl, z64, IrI64))
+      let not_z = ir_emit(mut f, cur_bb, IrI8, OpBitXor(is_z, one8))
+      let oob = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpUge, nl, cap_v, IrI64))
+      let bad = ir_emit(mut f, cur_bb, IrI8, OpBitAnd(not_z, oob))
+      emit_cond_panic(mut ctx, mut f, mut cur_bb, bad, "ffi.str_set_len out of bounds")
+      let lp = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 8))
+      ir_emit_void(mut f, cur_bb, OpStore(lp, nl, IrI64))
+      let data_p = ir_emit(mut f, cur_bb, IrPtr, OpLoad(sp, IrPtr))
+      let np = ir_emit(mut f, cur_bb, IrPtr, OpConstNull)
+      let has_d = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpNe, data_p, np, IrPtr))
+      let nul_bb = ir_add_block(mut f, "str_set_nul")
+      let done_bb = ir_add_block(mut f, "str_set_done")
+      ir_set_term(mut f, cur_bb, TermCondBr(has_d, nul_bb, vec.new(), done_bb, vec.new()))
+      let tp = ir_emit(mut f, nul_bb, IrPtr, OpPtrAdd(data_p, nl))
+      let z8 = ir_emit(mut f, nul_bb, IrI8, OpConstInt(0u64))
+      ir_emit_void(mut f, nul_bb, OpStore(tp, z8, IrI8))
+      ir_set_term(mut f, nul_bb, TermBr(done_bb, vec.new()))
+      cur_bb = done_bb
+      Ok(LvScalar(ir_emit(mut f, cur_bb, IrI8, OpConstInt(0u64)), IrI8))
     }
     types.BfFfiVecSetLen -> {
       let vp = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)

@@ -1,3 +1,8 @@
+extern include "<string.h>"
+
+extern fn c_memchr(s: RawPtr, c: I32, n: U64) -> RawPtr = "memchr"
+extern fn c_memcmp(a: RawPtr, b: RawPtr, n: U64) -> I32 = "memcmp"
+
 pub fn from_str(s: StrView) -> Vec(U8) {
   let n = str.len(s)
   let mut out: Vec(U8) = vec.with_capacity(n)
@@ -17,12 +22,15 @@ pub fn eq(a: Slice(U8), b: Slice(U8)) -> Bool {
   if n != slice.len(b) {
     return False
   }
-  for i in 0..<n {
-    if a[i] != b[i] {
-      return False
-    }
+  if n == 0 {
+    return True
   }
-  True
+  let pa = ffi.slice_ptr(a)
+  let pb = ffi.slice_ptr(b)
+  if ffi.is_null(pa) || ffi.is_null(pb) {
+    return False
+  }
+  c_memcmp(pa, pb, u64(n)) == 0i32
 }
 
 pub fn starts_with(bs: Slice(U8), prefix: Slice(U8)) -> Bool {
@@ -54,29 +62,83 @@ pub fn ends_with(bs: Slice(U8), suffix: Slice(U8)) -> Bool {
   True
 }
 
-pub fn index_of(bs: Slice(U8), needle: Slice(U8)) -> Option(Int) {
+pub fn count_byte(bs: Slice(U8), b: U8) -> Int {
   let n = slice.len(bs)
-  let m = slice.len(needle)
-  if m == 0 {
-    return Some(0)
+  if n <= 0 {
+    return 0
   }
-  if m > n {
+  let base = ffi.slice_ptr(bs)
+  if ffi.is_null(base) {
+    return 0
+  }
+  let base_addr = ffi.ptr_to_u64(base)
+  let target = i32(b)
+  let mut count = 0
+  let mut pos = 0
+  while pos < n {
+    let hit = c_memchr(ffi.ptr_add(base, pos), target, u64(n - pos))
+    if ffi.is_null(hit) {
+      break
+    }
+    count += 1
+    pos = int(ffi.ptr_to_u64(hit) - base_addr) + 1
+  }
+  count
+}
+
+pub fn find_byte(bs: Slice(U8), b: U8, from: Int = 0) -> Option(Int) {
+  let n = slice.len(bs)
+  if from < 0 || from >= n {
     return None
   }
-  let limit = n - m + 1
-  for i in 0..<limit {
-    let mut matched = True
-    for j in 0..<m {
-      if bs[i + j] != needle[j] {
-        matched = False
-        break
-      }
+  let base = ffi.slice_ptr(bs)
+  if ffi.is_null(base) {
+    return None
+  }
+  let hit = c_memchr(ffi.ptr_add(base, from), i32(b), u64(n - from))
+  if ffi.is_null(hit) {
+    return None
+  }
+  Some(int(ffi.ptr_to_u64(hit) - ffi.ptr_to_u64(base)))
+}
+
+pub fn find_sub(bs: Slice(U8), needle: Slice(U8), from: Int = 0) -> Option(Int) {
+  let n = slice.len(bs)
+  let m = slice.len(needle)
+  if from < 0 {
+    return None
+  }
+  if m == 0 {
+    return if from <= n { Some(from) } else { None }
+  }
+  if m > n || from > n - m {
+    return None
+  }
+  let base = ffi.slice_ptr(bs)
+  let np = ffi.slice_ptr(needle)
+  if ffi.is_null(base) || ffi.is_null(np) {
+    return None
+  }
+  let base_addr = ffi.ptr_to_u64(base)
+  let first = i32(needle[0])
+  let limit = n - m
+  let mut pos = from
+  while pos <= limit {
+    let hit = c_memchr(ffi.ptr_add(base, pos), first, u64(limit - pos + 1))
+    if ffi.is_null(hit) {
+      return None
     }
-    if matched {
-      return Some(i)
+    let idx = int(ffi.ptr_to_u64(hit) - base_addr)
+    if m == 1 || c_memcmp(ffi.ptr_add(hit, 1), ffi.ptr_add(np, 1), u64(m - 1)) == 0i32 {
+      return Some(idx)
     }
+    pos = idx + 1
   }
   None
+}
+
+pub fn index_of(bs: Slice(U8), needle: Slice(U8)) -> Option(Int) {
+  find_sub(bs, needle, 0)
 }
 
 pub fn read_u16_le(bs: Slice(U8), offset: Int) -> Option(U16) {

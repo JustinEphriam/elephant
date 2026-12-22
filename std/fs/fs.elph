@@ -176,7 +176,7 @@ pub fn file_size(p: StrView) -> Result(Int, String) {
   Ok(stat_size_of(&st))
 }
 
-pub fn read_bytes(p: StrView) -> Result(Vec(U8), String) {
+pub fn read_bytes_into(p: StrView, buf: mut Vec(U8)) -> Result(Nil, String) {
   let cs = to_cstr_checked(p)?
   let fd = c_open(ffi.as_cstr(&cs), O_RDONLY, 0u32)
   if fd < 0i32 {
@@ -185,60 +185,107 @@ pub fn read_bytes(p: StrView) -> Result(Vec(U8), String) {
   defer {
     let _ = c_close(fd)
   }
+  vec.clear(mut buf)
   let mut st: Vec(U8) = vec.repeat(0u8, STAT_BUF_SIZE)
-  let mut cap = 4096
+  let mut want = 4096
   if c_fstat(fd, ffi.vec_mut_ptr(mut st)) == 0i32 {
     let fsz = stat_size_of(&st)
     if fsz > 0 {
-      cap = fsz
+      want = fsz + 1
     }
   }
-  let mut out: Vec(U8) = vec.with_capacity(cap)
+  if vec.capacity(&buf) < want {
+    vec.reserve(mut buf, want)
+  }
   let mut total = 0
   while True {
+    let cap = vec.capacity(&buf)
     let avail = cap - total
     if avail <= 0 {
-      cap = if cap < 4096 { 4096 } else { cap * 2 }
-      vec.reserve(mut out, cap)
+      ffi.vec_set_len(mut buf, total)
+      let add = if cap < 4096 { 4096 } else { cap }
+      vec.reserve(mut buf, add)
       continue
     }
-    let dst = ffi.ptr_add(ffi.vec_mut_ptr(mut out), total)
+    let dst = ffi.ptr_add(ffi.vec_mut_ptr(mut buf), total)
     let n = c_read(fd, dst, avail)
     if n < 0 {
       let err = get_errno()
       if err == ERR_EINTR {
         continue
       }
+      ffi.vec_set_len(mut buf, 0)
       return Err(errno_string(err))
     }
     if n == 0 {
       break
     }
     total += n
-    if total == cap {
-      cap = if cap < 4096 { 4096 } else { cap * 2 }
-      vec.reserve(mut out, cap)
-    }
   }
-  ffi.vec_set_len(mut out, total)
+  ffi.vec_set_len(mut buf, total)
+  Ok(Nil)
+}
+
+pub fn read_bytes(p: StrView) -> Result(Vec(U8), String) {
+  let mut out: Vec(U8) = vec.new()
+  read_bytes_into(p, mut out)?
   Ok(out)
 }
 
-pub fn read_file(p: StrView) -> Result(String, String) {
-  let bs = read_bytes(p)?
-  let n = vec.len(&bs)
-  if n == 0 {
-    Ok(str.to_string(""))
-  } else {
-    Ok(ffi.bytes_to_string(ffi.vec_ptr(&bs), n))
+pub fn read_file_into(p: StrView, buf: mut String) -> Result(Nil, String) {
+  let cs = to_cstr_checked(p)?
+  let fd = c_open(ffi.as_cstr(&cs), O_RDONLY, 0u32)
+  if fd < 0i32 {
+    return Err(errno_string(get_errno()))
   }
+  defer {
+    let _ = c_close(fd)
+  }
+  str.clear(mut buf)
+  let mut st: Vec(U8) = vec.repeat(0u8, STAT_BUF_SIZE)
+  let mut want = 4096
+  if c_fstat(fd, ffi.vec_mut_ptr(mut st)) == 0i32 {
+    let fsz = stat_size_of(&st)
+    if fsz > 0 {
+      want = fsz + 1
+    }
+  }
+  if str.capacity(&buf) < want {
+    str.reserve(mut buf, want)
+  }
+  let mut total = 0
+  while True {
+    let cap = str.capacity(&buf)
+    let avail = cap - total
+    if avail <= 0 {
+      ffi.str_set_len(mut buf, total)
+      let add = if cap < 4096 { 4096 } else { cap }
+      str.reserve(mut buf, add)
+      continue
+    }
+    let dst = ffi.ptr_add(ffi.str_mut_ptr(mut buf), total)
+    let n = c_read(fd, dst, avail)
+    if n < 0 {
+      let err = get_errno()
+      if err == ERR_EINTR {
+        continue
+      }
+      ffi.str_set_len(mut buf, 0)
+      return Err(errno_string(err))
+    }
+    if n == 0 {
+      break
+    }
+    total += n
+  }
+  ffi.str_set_len(mut buf, total)
+  Ok(Nil)
 }
 
-pub fn read_file_into(p: StrView, buf: mut String) -> Result(Nil, String) {
-  let s = read_file(p)?
-  str.clear(mut buf)
-  str.push(mut buf, &s)
-  Ok(Nil)
+pub fn read_file(p: StrView) -> Result(String, String) {
+  let mut out = str.to_string("")
+  read_file_into(p, mut out)?
+  Ok(out)
 }
 
 fn write_file_raw(p: StrView, ptr: RawPtr, len: Int, flags: I32) -> Result(Nil, String) {

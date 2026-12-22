@@ -15,7 +15,19 @@ pub type SourceUnit {
     base_offset: Int,
     pkg_id: Int,
     pkg_name: String,
+    is_std: Bool,
   )
+}
+
+pub fn trusted_ffi_ranges(units: &Vec(SourceUnit)) -> Vec(span.Span) {
+  let mut out: Vec(span.Span) = vec.new()
+  for u in units {
+    if u.is_std {
+      let end_off = u.base_offset + str.len(&u.source) + 1
+      vec.push(mut out, span.Span(u.base_offset, end_off))
+    }
+  }
+  out
 }
 
 pub type LoadedPackageProgram {
@@ -52,6 +64,7 @@ type Loader {
     dir_to_pkg: Map(String, Int),
     visiting: Map(String, Nil),
     packages: Vec(RawPackage),
+    std_canons: Vec(String),
   )
 }
 
@@ -496,7 +509,7 @@ fn expand_embeds_in_stmt(
       let nb = expand_embeds_in_block(body, base_dir)?
       Ok(ast.StmtWhileLet(pat, ns, nb, sp))
     }
-    ast.StmtFor(var, var_sp, iter, body, sp) -> {
+    ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
         ast.IterRange(s, e, inc) -> {
           let ns = expand_embeds_in_expr(s, base_dir)?
@@ -506,7 +519,7 @@ fn expand_embeds_in_stmt(
         ast.IterCollection(e) -> ast.IterCollection(expand_embeds_in_expr(e, base_dir)?)
       }
       let nb = expand_embeds_in_block(body, base_dir)?
-      Ok(ast.StmtFor(var, var_sp, niter, nb, sp))
+      Ok(ast.StmtFor(pat, niter, nb, sp))
     }
     ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir)?, sp))
     ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir)?))
@@ -834,7 +847,7 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
         shift_span(sp, off),
       )
     }
-    ast.StmtFor(var, var_sp, iter, body, sp) -> {
+    ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
         ast.IterRange(st, en, inc) -> {
           ast.IterRange(shift_expr(st, off), shift_expr(en, off), inc)
@@ -842,8 +855,7 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
         ast.IterCollection(e) -> ast.IterCollection(shift_expr(e, off))
       }
       ast.StmtFor(
-        var,
-        shift_span(var_sp, off),
+        shift_pattern(pat, off),
         niter,
         shift_block(body, off),
         shift_span(sp, off),
@@ -1089,8 +1101,54 @@ fn shift_module_spans(m: ast.Module, off: Int) -> ast.Module {
   ast.Module(out_imports, out_consts, out_types, out_fns, out_tests, shift_extern_decls(externs, off))
 }
 
+fn is_std_dir(std_canons: &Vec(String), canon_dir: StrView) -> Bool {
+  for sd in std_canons {
+    if str.eq(canon_dir, sd) || str.starts_with(canon_dir, "{sd}/") {
+      return True
+    }
+  }
+  False
+}
+
+fn collect_std_canons() -> Vec(String) {
+  let mut out: Vec(String) = vec.new()
+  case os.env_get("ELEPHANT_ROOT") {
+    Some(root) -> {
+      if !str.is_empty(&root) {
+        let cand = path.join(&root, "std")
+        if fs.is_real_dir(&cand) {
+          case fs.canonicalize(&cand) {
+            Ok(c) -> vec.push(mut out, c)
+            Err(_) -> {}
+          }
+        }
+      }
+    }
+    None -> {}
+  }
+  case compiler_exe_dir() {
+    Some(exe_dir) -> {
+      let cand = path.join(&exe_dir, "std")
+      if fs.is_real_dir(&cand) {
+        case fs.canonicalize(&cand) {
+          Ok(c) -> vec.push(mut out, c)
+          Err(_) -> {}
+        }
+      }
+    }
+    None -> {}
+  }
+  if vec.is_empty(&out) && fs.is_real_dir("std") {
+    case fs.canonicalize("std") {
+      Ok(c) -> vec.push(mut out, c)
+      Err(_) -> {}
+    }
+  }
+  out
+}
+
 fn new_loader() -> Loader {
-  Loader(vec.new(), 0, map.new(), map.new(), vec.new())
+  Loader(vec.new(), 0, map.new(), map.new(), vec.new(), collect_std_canons())
 }
 
 fn collect_elph_files(dir: StrView) -> Result(Vec(String), String) {
@@ -1143,7 +1201,7 @@ fn parse_file(loader: mut Loader, file_path: StrView) -> Result(ParsedFile, Stri
   }
   let shifted = shift_module_spans(expanded, base_offset)
 
-  vec.push(mut loader.units, SourceUnit(filename, source, base_offset, 0, ""))
+  vec.push(mut loader.units, SourceUnit(filename, source, base_offset, 0, "", False))
   Ok(ParsedFile(shifted))
 }
 
@@ -1284,9 +1342,11 @@ fn load_package_dir(
     let bn = path.basename(&canon)
     if str.eq(&bn, "/") { str.to_string("") } else { bn }
   }
+  let is_std = is_std_dir(&loader.std_canons, &canon)
   for ui in start_unit..<end_unit {
     loader.units[ui].pkg_id = pkg_idx
     loader.units[ui].pkg_name = clone(&pkg_name)
+    loader.units[ui].is_std = is_std
   }
   resolve_package_imports(mut loader, pkg_idx)?
   let _ = map.remove(mut loader.visiting, &canon)
@@ -1303,7 +1363,13 @@ fn load_single_file_root(loader: mut Loader, file_path: StrView) -> Result(Int, 
     }
   }
   map.set(mut loader.visiting, clone(&canon_dir), Nil)
+  let start_unit = vec.len(&loader.units)
   let parsed = parse_file(mut loader, file_path)?
+  let end_unit = vec.len(&loader.units)
+  let is_std = is_std_dir(&loader.std_canons, &canon_dir)
+  for ui in start_unit..<end_unit {
+    loader.units[ui].is_std = is_std
+  }
   let mut files: Vec(ParsedFile) = vec.new()
   vec.push(mut files, parsed)
   let pkg_idx = alloc_package(mut loader, clone(&canon_dir), files, True)?
@@ -1887,7 +1953,7 @@ fn rewrite_stmt(
       pop_scope(mut ctx)
       Ok(ast.StmtWhileLet(rp, rs, rb, sp))
     }
-    ast.StmtFor(var, var_sp, iter, body, sp) -> {
+    ast.StmtFor(pat, iter, body, sp) -> {
       let riter = case iter {
         ast.IterRange(s, e, inc) -> {
           let rs = rewrite_expr(loader, imports, mut ctx, s)?
@@ -1899,12 +1965,10 @@ fn rewrite_stmt(
         }
       }
       push_scope(mut ctx)
-      if !str.eq(var, "_") {
-        add_local(mut ctx, var)
-      }
+      let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
       let rb = rewrite_block(loader, imports, mut ctx, body)?
       pop_scope(mut ctx)
-      Ok(ast.StmtFor(clone(var), var_sp, riter, rb, sp))
+      Ok(ast.StmtFor(rp, riter, rb, sp))
     }
     ast.StmtDefer(e, sp) -> {
       Ok(ast.StmtDefer(rewrite_expr(loader, imports, mut ctx, e)?, sp))
@@ -2270,17 +2334,18 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
   let mut all_functions: Vec(ast.FnDef) = vec.new()
   let mut all_tests: Vec(ast.TestDef) = vec.new()
   let mut all_includes: Vec(ast.ExternInclude) = vec.new()
-  let mut seen_includes: Map(String, Nil) = map.new()
+  let mut seen_includes: Map(String, Int) = map.new()
   let mut all_links: Vec(ast.ExternLink) = vec.new()
-  let mut seen_links: Map(String, Nil) = map.new()
+  let mut seen_links: Map(String, Int) = map.new()
   let mut all_sources: Vec(ast.ExternSource) = vec.new()
-  let mut seen_sources: Map(String, Nil) = map.new()
+  let mut seen_sources: Map(String, Int) = map.new()
   let mut all_extern_types: Vec(ast.ExternTypeDef) = vec.new()
   let mut all_extern_fns: Vec(ast.ExternFnDef) = vec.new()
 
   let num_pkgs = vec.len(&loader.packages)
   for pkg_idx in 0..<num_pkgs {
     let pkg_dir = clone(&loader.packages[pkg_idx].dir)
+    let is_std_pkg = is_std_dir(&loader.std_canons, &pkg_dir)
     let is_root = pkg_idx == 0
     let pkg_prefix = if is_root {
       ""
@@ -2358,22 +2423,43 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
       }
       for inc in &module.externs.includes {
         let ikey = if inc.is_system { "S:{inc.path}" } else { "L:{inc.path}" }
-        if !map.has(&seen_includes, &ikey) {
-          map.set(mut seen_includes, ikey, Nil)
-          vec.push(mut all_includes, clone(inc))
+        case map.get(&seen_includes, &ikey) {
+          Some(idx) -> {
+            if !is_std_pkg {
+              all_includes[idx].span = inc.span
+            }
+          }
+          None -> {
+            map.set(mut seen_includes, ikey, vec.len(&all_includes))
+            vec.push(mut all_includes, clone(inc))
+          }
         }
       }
       for lnk in &module.externs.links {
         let lkey = if lnk.is_path { "P:{lnk.lib}" } else { "N:{lnk.lib}" }
-        if !map.has(&seen_links, &lkey) {
-          map.set(mut seen_links, lkey, Nil)
-          vec.push(mut all_links, clone(lnk))
+        case map.get(&seen_links, &lkey) {
+          Some(idx) -> {
+            if !is_std_pkg {
+              all_links[idx].span = lnk.span
+            }
+          }
+          None -> {
+            map.set(mut seen_links, lkey, vec.len(&all_links))
+            vec.push(mut all_links, clone(lnk))
+          }
         }
       }
       for es in &module.externs.sources {
-        if !map.has(&seen_sources, &es.path) {
-          map.set(mut seen_sources, clone(&es.path), Nil)
-          vec.push(mut all_sources, clone(es))
+        case map.get(&seen_sources, &es.path) {
+          Some(idx) -> {
+            if !is_std_pkg {
+              all_sources[idx].span = es.span
+            }
+          }
+          None -> {
+            map.set(mut seen_sources, clone(&es.path), vec.len(&all_sources))
+            vec.push(mut all_sources, clone(es))
+          }
         }
       }
       for et in &module.externs.types {
@@ -2388,7 +2474,7 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
     }
   }
 
-  let Loader(units, _, _, _, _) = loader
+  let Loader(units, _, _, _, _, _) = loader
   let all_externs = ast.ExternDecls(
     all_includes,
     all_links,

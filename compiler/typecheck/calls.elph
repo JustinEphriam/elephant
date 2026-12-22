@@ -298,6 +298,32 @@ fn is_special_mod_fn(qname: StrView) -> Bool {
     || str.eq(qname, "vec.from")
 }
 
+fn is_ffi_builtin(kind: types.BuiltinFn) -> Bool {
+  case kind {
+    types.BfFfiNull
+    | types.BfFfiIsNull
+    | types.BfFfiToRaw
+    | types.BfFfiFromRaw
+    | types.BfFfiPtrAdd
+    | types.BfFfiPtrToU64
+    | types.BfFfiU64ToPtr
+    | types.BfFfiAsCStr
+    | types.BfFfiCStrLen
+    | types.BfFfiCStrToString
+    | types.BfFfiBytesToString
+    | types.BfFfiVecPtr
+    | types.BfFfiVecMutPtr
+    | types.BfFfiSlicePtr
+    | types.BfFfiStrPtr
+    | types.BfFfiStrMutPtr
+    | types.BfFfiStrSetLen
+    | types.BfFfiVecSetLen
+    | types.BfFfiRead
+    | types.BfFfiWrite -> True
+    _ -> False
+  }
+}
+
 fn is_once_closure_builtin(b: &Option(types.BuiltinFn)) -> Bool {
   case b {
     Some(kind) -> {
@@ -412,7 +438,7 @@ fn check_vec_from_call(
           sp,
         ),
       )
-      vec.push(mut stmts, ast.StmtFor(str.to_string("_"), sp, iter, loop_body, sp))
+      vec.push(mut stmts, ast.StmtFor(ast.Pattern(ast.PkWildcard, sp), iter, loop_body, sp))
       let block_expr = ast.Expr(
         ast.EkBlock(
           ast.Block(stmts, Some(box.new(ast.Expr(ast.EkVar(str.to_string("__vec_from_out")), sp))), sp),
@@ -529,6 +555,25 @@ pub fn check_call(
       }
       return Err(diag)
     }
+  }
+
+  case sig.builtin {
+    Some(kind) -> {
+      if is_ffi_builtin(kind) && !is_ffi_allowed_at(c.allow_ffi, &c.trusted_ffi_ranges, sp) {
+        let diag = span.diag_new(
+          "FFI built-in `{fn_name}` is not allowed without `--allow-ffi`",
+          sp,
+        )
+        record_error(
+          mut c,
+          span.diag_with_help(
+            diag,
+            "re-run with `--allow-ffi` to enable FFI in user packages, or use safe `std:*` APIs",
+          ),
+        )
+      }
+    }
+    None -> {}
   }
 
   let ordered_args = resolve_user_call_args(&fn_name, &sig, args, sp)?
@@ -1338,28 +1383,18 @@ pub fn check_str_view_call_arg(
         &types.TyString,
       )
       if unifier_resolve(mut c.unifier, &effective_ty) == types.TyString {
-        let lit_opt = if deref_box {
-          None
-        } else {
-          case &expr_t.kind {
-            types.TekString(s) -> Some(clone(s))
-            _ -> None
-          }
-        }
-        case lit_opt {
-          Some(s) -> {
-            return Ok(
-              types.TypedCallArg(
-                types.TypedExpr(types.TekStrViewLit(s), types.TyStrView, arg.span),
-                types.PassMove,
-                False,
-                types.VcNone,
-                ast.ModeOwned,
-                arg.span,
-              ),
-            )
-          }
-          None -> {}
+        if !deref_box && is_coercible_str_lit_expr(&expr_t) {
+          let coerced = coerce_str_lit_to_view_expr(expr_t)
+          return Ok(
+            types.TypedCallArg(
+              coerced,
+              types.PassMove,
+              False,
+              types.VcNone,
+              ast.ModeOwned,
+              arg.span,
+            ),
+          )
         }
         case types.extract_typed_place(&expr_t) {
           Some(types.TypedPlace(id, name, mode, path)) -> {

@@ -46,7 +46,13 @@ fn cli_run_example(base: StrView, rel_path: StrView, extra_flags: &Vec(String), 
   )
 }
 
-fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
+fn cli_assert_check_err_flags(
+  base: StrView,
+  tag: StrView,
+  src: StrView,
+  extra_flags: &Vec(String),
+  expected_substr: StrView,
+) -> Nil {
   let td = os.temp_dir()
   let pid = os.pid()
   let tmp_file = path.join(&td, "elph_neg_{tag}_{pid}.elph")
@@ -60,6 +66,9 @@ fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_subs
   let mut args: Vec(String) = vec.new()
   vec.push(mut args, str.to_string("check"))
   vec.push(mut args, clone(&tmp_file))
+  for fl in extra_flags {
+    vec.push(mut args, clone(fl))
+  }
   let res = cli_exec_elephant(base, &args)
   assert(
     res.status != 0,
@@ -72,6 +81,17 @@ fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_subs
     str.contains(&low_comb, &low_needle),
     "check error for `{tag}` missing `{expected_substr}`, got:\n{combined}",
   )
+}
+
+fn cli_assert_check_err(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
+  let empty: Vec(String) = vec.new()
+  cli_assert_check_err_flags(base, tag, src, &empty, expected_substr)
+}
+
+fn cli_assert_check_err_with_ffi(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
+  let mut flags: Vec(String) = vec.new()
+  vec.push(mut flags, str.to_string("--allow-ffi"))
+  cli_assert_check_err_flags(base, tag, src, &flags, expected_substr)
 }
 
 fn cli_assert_build_err(base: StrView, tag: StrView, src: StrView, expected_substr: StrView) -> Nil {
@@ -1019,6 +1039,7 @@ test "cli c ffi multi package extern source static archive and cache invalidatio
   vec.push(mut asan_args, str.to_string("run"))
   vec.push(mut asan_args, clone(&app_dir))
   vec.push(mut asan_args, str.to_string("--asan"))
+  vec.push(mut asan_args, str.to_string("--allow-ffi"))
   let res_asan = cli_exec_elephant(&base, &asan_args)
   assert(res_asan.status == 0, "ffi asan run failed:\n{res_asan.stderr}")
   assert(
@@ -1035,6 +1056,7 @@ test "cli c ffi multi package extern source static archive and cache invalidatio
   vec.push(mut rel_cmd, str.to_string("build"))
   vec.push(mut rel_cmd, clone(&app_dir))
   vec.push(mut rel_cmd, str.to_string("--release"))
+  vec.push(mut rel_cmd, str.to_string("--allow-ffi"))
   vec.push(mut rel_cmd, str.to_string("-o"))
   vec.push(mut rel_cmd, clone(&bin_out))
   let rel1 = case os.exec_capture("env", vec.slice(&rel_cmd, 1, vec.len(&rel_cmd))) {
@@ -1103,6 +1125,7 @@ test "cli c ffi multi package extern source static archive and cache invalidatio
   let mut flag_run_args: Vec(String) = vec.new()
   vec.push(mut flag_run_args, str.to_string("run"))
   vec.push(mut flag_run_args, clone(&cli_link_elph))
+  vec.push(mut flag_run_args, str.to_string("--allow-ffi"))
   vec.push(mut flag_run_args, "-I{lib_dir}")
   vec.push(mut flag_run_args, "-L")
   vec.push(mut flag_run_args, clone(&lib_dir))
@@ -1123,6 +1146,7 @@ test "cli c ffi multi package extern source static archive and cache invalidatio
   let mut ext_run_args: Vec(String) = vec.new()
   vec.push(mut ext_run_args, str.to_string("run"))
   vec.push(mut ext_run_args, clone(&ext_link_elph))
+  vec.push(mut ext_run_args, str.to_string("--allow-ffi"))
   let ext_res = cli_exec_elephant(&base, &ext_run_args)
   assert(ext_res.status == 0, "extern link archive failed:\n{ext_res.stderr}")
   assert(str.contains(&ext_res.stdout, "72"))
@@ -1131,67 +1155,200 @@ test "cli c ffi multi package extern source static archive and cache invalidatio
 test "cli c ffi negative diagnostics" {
   let base = cli_repo_base()
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_bad_param",
     "extern fn f(s: String) -> Nil\nfn main() -> Nil {{ Nil }}\n",
     "unsupported FFI parameter type",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_bad_ret",
     "extern fn f() -> String\nfn main() -> Nil {{ Nil }}\n",
     "unsupported FFI return type",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_generic_fn",
     "extern fn f(x: a) -> Nil\nfn main() -> Nil {{ Nil }}\n",
     "generic type parameters",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_default_param",
     "extern fn f(x: I32 = 1i32) -> Nil\nfn main() -> Nil {{ Nil }}\n",
     "default values",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_pub_include",
     "pub extern include \"<stdio.h>\"\nfn main() -> Nil {{ Nil }}\n",
     "cannot be `pub`",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_missing_source",
     "extern source \"./definitely_missing_shim.c\"\nfn main() -> Nil {{ Nil }}\n",
     "cannot find C source file",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_mut_alias",
     "extern fn pair(a: mut I32, b: mut I32) -> Nil\nfn main() -> Nil {{\n  let mut x = 1i32\n  pair(mut x, mut x)\n}}\n",
     "cannot borrow `x` as `mut`",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_vec_set_len_move",
     "fn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  ffi.vec_set_len(mut v, 0)\n}}\n",
     "Copy value type",
   )
 
-  cli_assert_check_err(
+  cli_assert_check_err_with_ffi(
     &base,
     "ffi_null_int",
     "fn main() -> Nil {{ let _x: Int = ffi.null() }}\n",
     "pointer type",
+  )
+}
+
+test "cli default-safe ffi gating" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "gate_ext_fn",
+    "extern fn c_abs(x: I32) -> I32 = \"abs\"\nfn main() -> Nil {{ let _ = c_abs(1i32) }}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ext_type",
+    "extern type Opaque\nfn main() -> Nil {{ Nil }}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ext_inc_dup_std",
+    "import \"std:os\"\nextern include \"<unistd.h>\"\nfn main() -> Nil {{ let _ = os.pid() }}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ext_link",
+    "extern link \"m\"\nfn main() -> Nil {{ Nil }}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ffi_vec_mut_ptr",
+    "fn main() -> Nil {{\n  let mut v: Vec(U8) = vec.new()\n  let _p = ffi.vec_mut_ptr(mut v)\n}}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ffi_u64_to_ptr",
+    "fn main() -> Nil {{ let _p = ffi.u64_to_ptr(0u64) }}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ffi_read",
+    "fn main() -> Nil {{\n  let p: RawPtr = ffi.u64_to_ptr(0u64)\n  let _v: I32 = ffi.read(p)\n}}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ffi_str_mut_ptr",
+    "fn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  let _p = ffi.str_mut_ptr(mut s)\n}}\n",
+    "--allow-ffi",
+  )
+  cli_assert_check_err(
+    &base,
+    "gate_ffi_str_set_len",
+    "fn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  ffi.str_set_len(mut s, 0)\n}}\n",
+    "--allow-ffi",
+  )
+
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let safe_f = path.join(&td, "elph_safe_std_{pid}.elph")
+  defer {
+    let _ = fs.remove(&safe_f)
+  }
+  assert(
+    result.is_ok(
+      &fs.write_file(
+        &safe_f,
+        "import \"std:bytes\"\nimport \"std:fs\"\nimport \"std:io\"\nimport \"std:math\"\nimport \"std:net\"\nimport \"std:os\"\nimport \"std:rand\"\nimport \"std:time\"\npub fn main() -> Nil {{\n  let _ = math.f64_to_bits(1.0)\n  let empty_b: Vec(U8) = vec.new()\n  let _ = bytes.count_byte(&empty_b, 0u8)\n  let _ = os.pid()\n  let _ = time.monotonic_ns()\n  let _ = fs.exists(\"/\")\n  let mut r = rand.from_seed(1u64)\n  let _ = rand.next_u64(mut r)\n  let _ = net.tcp_connect(\"127.0.0.1\", 0)\n  io.flush()\n}}\n",
+      ),
+    ),
+  )
+  let mut safe_args: Vec(String) = vec.new()
+  vec.push(mut safe_args, str.to_string("check"))
+  vec.push(mut safe_args, clone(&safe_f))
+  let safe_res = cli_exec_elephant(&base, &safe_args)
+  assert(safe_res.status == 0, "safe std imports failed without --allow-ffi:\n{safe_res.stderr}")
+
+  let ffi_dir = path.join(&base, "tests/ffi")
+  let mut deny_t: Vec(String) = vec.new()
+  vec.push(mut deny_t, str.to_string("test"))
+  vec.push(mut deny_t, clone(&ffi_dir))
+  let deny_res = cli_exec_elephant(&base, &deny_t)
+  assert(deny_res.status != 0, "expected tests/ffi to fail without --allow-ffi")
+  assert(str.contains(&deny_res.stderr, "--allow-ffi"))
+
+  let mut allow_t: Vec(String) = vec.new()
+  vec.push(mut allow_t, str.to_string("test"))
+  vec.push(mut allow_t, ffi_dir)
+  vec.push(mut allow_t, str.to_string("--allow-ffi"))
+  let allow_res = cli_exec_elephant(&base, &allow_t)
+  assert(allow_res.status == 0, "expected tests/ffi to pass with --allow-ffi:\n{allow_res.stderr}")
+}
+
+test "cli ergonomics and view safety negative diagnostics" {
+  let base = cli_repo_base()
+
+  cli_assert_check_err(
+    &base,
+    "for_refutable_opt",
+    "fn main() -> Nil {{\n  let xs: Vec(Option(Int)) = vec.new()\n  for Some(x) in xs {{\n    let _ = x\n  }}\n}}\n",
+    "refutable pattern in `for` loop",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "for_refutable_int",
+    "fn main() -> Nil {{\n  for 0 in 0..<5 {{\n    Nil\n  }}\n}}\n",
+    "refutable pattern in `for` loop",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "if_view_escape",
+    "fn main() -> Nil {{\n  let c = True\n  let s = if c {{\n    let t = str.to_string(\"a\")\n    str.as_view(&t)\n  }} else {{\n    \"b\"\n  }}\n  let _ = str.len(s)\n}}\n",
+    "cannot return a view borrowing local variable",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "slice_str_view_mut_conflict",
+    "fn main() -> Nil {{\n  let mut buf: Vec(U8) = vec.new()\n  vec.push(mut buf, 65u8)\n  let v = slice.as_str_view(vec.as_slice(&buf))\n  vec.push(mut buf, 66u8)\n  let _ = str.len(v)\n}}\n",
+    "buf",
+  )
+
+  cli_assert_check_err(
+    &base,
+    "slice_str_view_escape",
+    "fn main() -> Nil {{\n  let v = {{\n    let mut buf: Vec(U8) = vec.new()\n    vec.push(mut buf, 65u8)\n    slice.as_str_view(vec.as_slice(&buf))\n  }}\n  let _ = str.len(v)\n}}\n",
+    "cannot return a view borrowing local variable",
   )
 }
 
