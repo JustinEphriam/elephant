@@ -14,6 +14,10 @@ pub type AddrMode {
   AmSib(base: Int, idx: Int, scale_log2: Int, disp: Int)
 }
 
+pub type LatchFold {
+  LatchFold(latch_bb: Int, back_bb: Int, alloc_reg: Int, disp: Int)
+}
+
 pub type RegAllocResult {
   RegAllocResult(
     locs: Vec(ValLoc),
@@ -27,6 +31,7 @@ pub type RegAllocResult {
     folded_fload_ptr: Vec(Int),
     addr_modes: Vec(AddrMode),
     const_ints: Vec(Option(U64)),
+    latch_fold: Vec(Option(LatchFold)),
   )
 }
 
@@ -1327,27 +1332,42 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
 
   for b in &f.blocks {
     let ni = vec.len(&b.insts)
-    for ii in 1..<ni {
-      case &b.insts[ii].op {
-        ir.OpSelect(cond, _, _) -> {
-          if cond.id >= 0 && cond.id < nv && use_count[cond.id] == 1 {
-            case &b.insts[ii - 1].op {
-              ir.OpICmp(_, _, _, _) -> {
-                case b.insts[ii - 1].dst {
-                  Some(cv) -> {
-                    if cv.id == cond.id && !folded_val[cv.id] && !imm_only[cv.id] {
-                      folded_val[cv.id] = True
+    let mut ci = 0
+    while ci + 1 < ni {
+      let mut folded_k = 0
+      case &b.insts[ci].op {
+        ir.OpICmp(_, _, _, _) -> {
+          case b.insts[ci].dst {
+            Some(cv) -> {
+              if cv.id >= 0 && cv.id < nv && !folded_val[cv.id] && !imm_only[cv.id] && use_count[cv.id] >= 1 {
+                let mut k = 0
+                while ci + 1 + k < ni {
+                  let mut is_match = False
+                  case &b.insts[ci + 1 + k].op {
+                    ir.OpSelect(cond, tv, fv) -> {
+                      if cond.id == cv.id && tv.id != cv.id && fv.id != cv.id {
+                        is_match = True
+                      }
                     }
+                    _ -> {}
                   }
-                  None -> {}
+                  if !is_match {
+                    break
+                  }
+                  k += 1
+                }
+                if k >= 1 && k == use_count[cv.id] {
+                  folded_val[cv.id] = True
+                  folded_k = k
                 }
               }
-              _ -> {}
             }
+            None -> {}
           }
         }
         _ -> {}
       }
+      ci += 1 + folded_k
     }
   }
 
@@ -2080,6 +2100,205 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
   }
 
+  let mut pred_count = vec.repeat(0, nb)
+  for bi in 0..<nb {
+    case &f.blocks[bi].term {
+      ir.TermBr(t, _) -> {
+        if t.id >= 0 && t.id < nb {
+          pred_count[t.id] = pred_count[t.id] + 1
+        }
+      }
+      ir.TermCondBr(_, tb, _, eb, _) -> {
+        if tb.id >= 0 && tb.id < nb {
+          pred_count[tb.id] = pred_count[tb.id] + 1
+        }
+        if eb.id >= 0 && eb.id < nb {
+          pred_count[eb.id] = pred_count[eb.id] + 1
+        }
+      }
+      ir.TermSwitch(_, _, cases, def_bb) -> {
+        for c in cases {
+          if c.target.id >= 0 && c.target.id < nb {
+            pred_count[c.target.id] = pred_count[c.target.id] + 1
+          }
+        }
+        if def_bb.id >= 0 && def_bb.id < nb {
+          pred_count[def_bb.id] = pred_count[def_bb.id] + 1
+        }
+      }
+      ir.TermRet(_) | ir.TermUnreachable -> {}
+    }
+  }
+
+  let mut latch_fold: Vec(Option(LatchFold)) = vec.with_capacity(nb)
+  for bi in 0..<nb {
+    let mut found: Option(LatchFold) = None
+    if fused_icmp_blk[bi] {
+      case &f.blocks[bi].term {
+        ir.TermCondBr(_, then_bb, then_args, else_bb, else_args) -> {
+          let latch_id = then_bb.id
+          if latch_id > 0
+            && latch_id < nb
+            && latch_id != bi
+            && latch_id != else_bb.id
+            && else_bb.id != bi
+            && else_bb.id >= 0
+            && else_bb.id < nb
+            && pred_count[latch_id] == 1
+            && vec.is_empty(then_args)
+            && vec.is_empty(&f.blocks[latch_id].params)
+            && vec.len(&f.blocks[latch_id].insts) == 1 {
+            case &f.blocks[latch_id].term {
+              ir.TermBr(back_bb, back_args) -> {
+                if back_bb.id >= 0 && back_bb.id <= bi && back_bb.id < nb {
+                  let li = &f.blocks[latch_id].insts[0]
+                  if li.ty == ir.IrI64 {
+                    case li.dst {
+                      Some(dv) -> {
+                        if dv.id >= 0 && dv.id < nv && !folded_val[dv.id] && !imm_only[dv.id] {
+                          case &li.op {
+                            ir.OpAdd(l_val, r_val, _, checked) -> {
+                              if !checked && l_val.id >= 0 && l_val.id < nv && r_val.id >= 0 && r_val.id < nv {
+                                let mut iv_id = -1
+                                let mut disp = 0
+                                let mut ok_add = False
+                                case const_ints[r_val.id] {
+                                  Some(uv) -> {
+                                    case imm_for_width(uv, 8) {
+                                      Some(imm) -> {
+                                        if imm != 0 {
+                                          iv_id = l_val.id
+                                          disp = imm
+                                          ok_add = True
+                                        }
+                                      }
+                                      None -> {}
+                                    }
+                                  }
+                                  None -> {
+                                    case const_ints[l_val.id] {
+                                      Some(uv) -> {
+                                        case imm_for_width(uv, 8) {
+                                          Some(imm) -> {
+                                            if imm != 0 {
+                                              iv_id = r_val.id
+                                              disp = imm
+                                              ok_add = True
+                                            }
+                                          }
+                                          None -> {}
+                                        }
+                                      }
+                                      None -> {}
+                                    }
+                                  }
+                                }
+                                if ok_add && !imm_only[iv_id] && !folded_val[iv_id] {
+                                  let mut r_alloc = -1
+                                  case &locs[iv_id] {
+                                    LocGp(r0) -> {
+                                      case &locs[dv.id] {
+                                        LocGp(r1) -> {
+                                          if r0 == r1 {
+                                            r_alloc = r0
+                                          }
+                                        }
+                                        _ -> {}
+                                      }
+                                    }
+                                    _ -> {}
+                                  }
+                                  if r_alloc >= 0 {
+                                    let mut back_ok = vec.len(back_args) == vec.len(&f.blocks[back_bb.id].params)
+                                    let nba = vec.len(back_args)
+                                    let mut k = 0
+                                    while back_ok && k < nba {
+                                      let av = back_args[k].id
+                                      let pv = f.blocks[back_bb.id].params[k].val.id
+                                      if av < 0 || av >= nv || pv < 0 || pv >= nv {
+                                        back_ok = False
+                                      } else if av != pv {
+                                        case &locs[pv] {
+                                          LocNone -> {}
+                                          _ -> {
+                                            if imm_only[av] || folded_val[av] || locs[av] != locs[pv] {
+                                              back_ok = False
+                                            }
+                                          }
+                                        }
+                                      }
+                                      k += 1
+                                    }
+                                    if back_ok {
+                                      let mut dead_on_else = True
+                                      for ea in else_args {
+                                        vec.clear(mut tmp_uses)
+                                        collect_effective_use(
+                                          ea.id,
+                                          nv,
+                                          &addr_modes,
+                                          &folded_val,
+                                          &folded_fload_ptr,
+                                          mut tmp_uses,
+                                        )
+                                        for u in &tmp_uses {
+                                          if u >= 0 && u < nv {
+                                            case &locs[u] {
+                                              LocGp(ru) -> {
+                                                if ru == r_alloc {
+                                                  dead_on_else = False
+                                                }
+                                              }
+                                              _ -> {}
+                                            }
+                                          }
+                                        }
+                                      }
+                                      if dead_on_else {
+                                        let ebase = else_bb.id * words
+                                        for v in 0..<nv {
+                                          if bitset_test(&live_in, ebase, v) {
+                                            case &locs[v] {
+                                              LocGp(rv) -> {
+                                                if rv == r_alloc {
+                                                  dead_on_else = False
+                                                }
+                                              }
+                                              _ -> {}
+                                            }
+                                          }
+                                          if !dead_on_else {
+                                            break
+                                          }
+                                        }
+                                      }
+                                      if dead_on_else {
+                                        found = Some(LatchFold(latch_id, back_bb.id, r_alloc, disp))
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                            _ -> {}
+                          }
+                        }
+                      }
+                      None -> {}
+                    }
+                  }
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+    vec.push(mut latch_fold, found)
+  }
+
   RegAllocResult(
     locs,
     n_spills,
@@ -2092,5 +2311,6 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     folded_fload_ptr,
     addr_modes,
     const_ints,
+    latch_fold,
   )
 }

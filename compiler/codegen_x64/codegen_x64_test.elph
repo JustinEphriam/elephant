@@ -2069,3 +2069,172 @@ test "wave 6 sse2 packed encodings match gnu as and v2f64 executes with spills" 
   assert_eq(run_out.status, 0)
   assert_eq(&run_out.stdout, &"1\n")
 }
+
+fn count_substr(hay: StrView, needle: StrView) -> Int {
+  let hn = str.len(hay)
+  let nn = str.len(needle)
+  if nn == 0 || nn > hn {
+    return 0
+  }
+  let mut cnt = 0
+  let mut i = 0
+  while i <= hn - nn {
+    let mut eq = True
+    let mut k = 0
+    while k < nn {
+      if hay[i + k] != needle[k] {
+        eq = False
+        break
+      }
+      k += 1
+    }
+    if eq {
+      cnt += 1
+      i += nn
+    } else {
+      i += 1
+    }
+  }
+  cnt
+}
+
+fn count_range_max_edge(a: Int, b: Int) -> Int {
+  let mut c = 0
+  for _ in a..=b {
+    c += 1
+  }
+  c
+}
+
+fn last_seen_live_on_exit(a: Int, b: Int) -> Int {
+  let mut last = 0
+  for i in a..=b {
+    last = i
+  }
+  last
+}
+
+test "wave 8 multi-select flag fusion, 3-addr lea add, and inclusive latch fold" {
+  let mut m_ms = ir.ir_module_new("multi_sel")
+  let mut f_ms = ir.ir_fn_new("multi_sel", True, ir.IrI64)
+  let a = ir.ir_add_scalar_param(mut f_ms, "a", ir.IrI64)
+  let b = ir.ir_add_scalar_param(mut f_ms, "b", ir.IrI64)
+  let c = ir.ir_add_scalar_param(mut f_ms, "c", ir.IrI64)
+  let bb = ir.ir_add_block(mut f_ms, "entry")
+  let z = ir.ir_emit(mut f_ms, bb, ir.IrI64, ir.OpConstInt(0u64))
+  let one = ir.ir_emit(mut f_ms, bb, ir.IrI64, ir.OpConstInt(1u64))
+  let cond = ir.ir_emit(mut f_ms, bb, ir.IrI8, ir.OpICmp(ir.CmpEq, a, one, ir.IrI64))
+  let s1 = ir.ir_emit(mut f_ms, bb, ir.IrI64, ir.OpSelect(cond, b, z))
+  let s2 = ir.ir_emit(mut f_ms, bb, ir.IrI64, ir.OpSelect(cond, c, z))
+  let sum = ir.ir_emit(mut f_ms, bb, ir.IrI64, ir.OpAdd(s1, s2, False, False))
+  ir.ir_set_term(mut f_ms, bb, ir.TermRet(Some(sum)))
+  vec.push(mut m_ms.functions, f_ms)
+  let asm_ms = emit_module(&m_ms)
+  let cmp_cnt = count_substr(&asm_ms, "cmp ")
+  let sete_cnt = count_substr(&asm_ms, "sete ")
+  let test_cnt = count_substr(&asm_ms, "test ")
+  let cmov_cnt = count_substr(&asm_ms, "cmov")
+  assert(cmp_cnt == 1, "expected 1 cmp, got {cmp_cnt}:\n{asm_ms}")
+  assert(sete_cnt == 0, "expected 0 sete, got {sete_cnt}:\n{asm_ms}")
+  assert(test_cnt == 0, "expected 0 test, got {test_cnt}:\n{asm_ms}")
+  assert(cmov_cnt == 2, "expected 2 cmov, got {cmov_cnt}:\n{asm_ms}")
+
+  let mut m_la = ir.ir_module_new("lea_add3")
+  let mut f_la = ir.ir_fn_new("lea_add3", True, ir.IrI64)
+  let x = ir.ir_add_scalar_param(mut f_la, "x", ir.IrI64)
+  let y = ir.ir_add_scalar_param(mut f_la, "y", ir.IrI64)
+  let lbb = ir.ir_add_block(mut f_la, "entry")
+  let s_xy = ir.ir_emit(mut f_la, lbb, ir.IrI64, ir.OpAdd(x, y, False, False))
+  let r_la = ir.ir_emit(mut f_la, lbb, ir.IrI64, ir.OpAdd(s_xy, x, False, False))
+  let r_la2 = ir.ir_emit(mut f_la, lbb, ir.IrI64, ir.OpAdd(r_la, y, False, False))
+  ir.ir_set_term(mut f_la, lbb, ir.TermRet(Some(r_la2)))
+  vec.push(mut m_la.functions, f_la)
+  let asm_la = emit_module(&m_la)
+  assert(str.contains(&asm_la, "lea ") && str.contains(&asm_la, " + "), "expected 3-addr lea [base + idx]")
+
+  let mut m_lf = ir.ir_module_new("latch_fold")
+  let mut f_lf = ir.ir_fn_new("latch_fold", True, ir.IrI64)
+  let lim = ir.ir_add_scalar_param(mut f_lf, "lim", ir.IrI64)
+  let b0 = ir.ir_add_block(mut f_lf, "entry")
+  let b_hdr = ir.ir_add_block(mut f_lf, "hdr")
+  let b_inc = ir.ir_add_block(mut f_lf, "inc")
+  let b_exit = ir.ir_add_block(mut f_lf, "exit")
+  let c0 = ir.ir_emit(mut f_lf, b0, ir.IrI64, ir.OpConstInt(0u64))
+  let c1 = ir.ir_emit(mut f_lf, b0, ir.IrI64, ir.OpConstInt(1u64))
+  ir.ir_set_term(mut f_lf, b0, ir.TermBr(b_hdr, vec.from([c0, c0])))
+  let p_i = ir.ir_add_block_param(mut f_lf, b_hdr, ir.IrI64)
+  let p_acc = ir.ir_add_block_param(mut f_lf, b_hdr, ir.IrI64)
+  let n_acc = ir.ir_emit(mut f_lf, b_hdr, ir.IrI64, ir.OpAdd(p_acc, p_i, False, False))
+  let lt = ir.ir_emit(mut f_lf, b_hdr, ir.IrI8, ir.OpICmp(ir.CmpSlt, p_i, lim, ir.IrI64))
+  ir.ir_set_term(mut f_lf, b_hdr, ir.TermCondBr(lt, b_inc, vec.new(), b_exit, vec.from([n_acc])))
+  let n_i = ir.ir_emit(mut f_lf, b_inc, ir.IrI64, ir.OpAdd(p_i, c1, True, False))
+  ir.ir_set_term(mut f_lf, b_inc, ir.TermBr(b_hdr, vec.from([n_i, n_acc])))
+  let p_out = ir.ir_add_block_param(mut f_lf, b_exit, ir.IrI64)
+  ir.ir_set_term(mut f_lf, b_exit, ir.TermRet(Some(p_out)))
+  vec.push(mut m_lf.functions, f_lf)
+  let ra_lf = allocate_regs(&m_lf.functions[0])
+  assert(option.is_some(&ra_lf.latch_fold[b_hdr.id]), "expected LatchFold on inclusive loop")
+  let asm_lf = emit_module(&m_lf)
+  assert(str.contains(&asm_lf, "cmp "), "expected cmp in folded latch")
+  assert(str.contains(&asm_lf, "lea "), "expected lea in folded latch")
+  assert(str.contains(&asm_lf, "jl "), "expected jl backedge in folded latch")
+  assert_eq(count_substr(&asm_lf, "\n    jmp "), 0)
+
+  let mut m_live = ir.ir_module_new("latch_live_exit")
+  let mut f_live = ir.ir_fn_new("latch_live_exit", True, ir.IrI64)
+  let llim = ir.ir_add_scalar_param(mut f_live, "lim", ir.IrI64)
+  let lb0 = ir.ir_add_block(mut f_live, "entry")
+  let lb_hdr = ir.ir_add_block(mut f_live, "hdr")
+  let lb_inc = ir.ir_add_block(mut f_live, "inc")
+  let lb_exit = ir.ir_add_block(mut f_live, "exit")
+  let lc0 = ir.ir_emit(mut f_live, lb0, ir.IrI64, ir.OpConstInt(0u64))
+  let lc1 = ir.ir_emit(mut f_live, lb0, ir.IrI64, ir.OpConstInt(1u64))
+  ir.ir_set_term(mut f_live, lb0, ir.TermBr(lb_hdr, vec.from([lc0])))
+  let lp_i = ir.ir_add_block_param(mut f_live, lb_hdr, ir.IrI64)
+  let llt = ir.ir_emit(mut f_live, lb_hdr, ir.IrI8, ir.OpICmp(ir.CmpSlt, lp_i, llim, ir.IrI64))
+  ir.ir_set_term(mut f_live, lb_hdr, ir.TermCondBr(llt, lb_inc, vec.new(), lb_exit, vec.from([lp_i])))
+  let ln_i = ir.ir_emit(mut f_live, lb_inc, ir.IrI64, ir.OpAdd(lp_i, lc1, True, False))
+  ir.ir_set_term(mut f_live, lb_inc, ir.TermBr(lb_hdr, vec.from([ln_i])))
+  let lp_out = ir.ir_add_block_param(mut f_live, lb_exit, ir.IrI64)
+  ir.ir_set_term(mut f_live, lb_exit, ir.TermRet(Some(lp_out)))
+  vec.push(mut m_live.functions, f_live)
+  let ra_live = allocate_regs(&m_live.functions[0])
+  assert(option.is_none(&ra_live.latch_fold[lb_hdr.id]), "expected LatchFold declined when iv live on exit")
+
+  assert_eq(count_range_max_edge(9223372036854775805, 9223372036854775807), 3)
+  assert_eq(last_seen_live_on_exit(9223372036854775805, 9223372036854775807), 9223372036854775807)
+
+  let work_dir = "/tmp/elph_w8_sel_exec"
+  let _ = fs.remove_all(work_dir)
+  assert(result.is_ok(&fs.mkdir_all(work_dir)))
+  defer {
+    let _ = fs.remove_all(work_dir)
+  }
+  let elf_o = path.join(work_dir, "ms.o")
+  let obj_bytes = emit_module_elf(&m_ms)
+  assert(result.is_ok(&fs.write_bytes(&elf_o, vec.as_slice(&obj_bytes))))
+  let drv_c = path.join(work_dir, "drv.c")
+  let drv_bin = path.join(work_dir, "drv")
+  let c_src = "#include <stdio.h>\n#include <stdint.h>\nextern int64_t multi_sel(int64_t a, int64_t b, int64_t c);\nint main(void) {{\n  int64_t r1 = multi_sel(1, 10, 20);\n  int64_t r2 = multi_sel(0, 10, 20);\n  printf(\"%ld %ld\\n\", (long)r1, (long)r2);\n  return (r1 == 30 && r2 == 0) ? 0 : 1;\n}}\n"
+  assert(result.is_ok(&fs.write_file(&drv_c, c_src)))
+  let mut cc_args: Vec(String) = vec.new()
+  vec.push(mut cc_args, "-std=c11")
+  vec.push(mut cc_args, drv_c)
+  vec.push(mut cc_args, elf_o)
+  vec.push(mut cc_args, "-o")
+  vec.push(mut cc_args, clone(&drv_bin))
+  case os.exec("cc", vec.as_slice(&cc_args)) {
+    Ok(st) -> assert_eq(st, 0)
+    Err(e) -> assert(False, "cc link multi_sel failed: {e}")
+  }
+  let empty_args: Vec(String) = vec.new()
+  let run_out = case os.exec_capture(&drv_bin, vec.as_slice(&empty_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "run multi_sel failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert_eq(run_out.status, 0)
+  assert_eq(&run_out.stdout, &"30 0\n")
+}
