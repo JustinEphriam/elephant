@@ -1423,6 +1423,21 @@ pub fn emit_expr(
         depth,
       )
     }
+    borrowcheck.CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
+      emit_if_chain(
+        mut g,
+        prog,
+        conds,
+        then_branch,
+        then_end_drops,
+        else_branch,
+        &expr.ty,
+        drop_flags,
+        ret_sink,
+        mut buf,
+        depth,
+      )
+    }
     borrowcheck.CekIf(cond, then_branch, else_branch) -> {
       let cval = emit_expr(mut g, prog, cond, drop_flags, ret_sink, mut buf, depth)
       if borrowcheck.expr_diverges(cond) {
@@ -2942,6 +2957,14 @@ pub fn expr_mutates_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> 
         return True
       }
       for a in arms {
+        case &a.guard {
+          Some(g) -> {
+            if expr_mutates_var(g, var_id) {
+              return True
+            }
+          }
+          None -> {}
+        }
         if expr_mutates_var(&a.body, var_id) {
           return True
         }
@@ -2950,6 +2973,58 @@ pub fn expr_mutates_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> 
     }
     borrowcheck.CekIf(cond, then_branch, else_branch) -> {
       if expr_mutates_var(cond, var_id) || block_mutates_var(then_branch, var_id) {
+        return True
+      }
+      case else_branch {
+        Some(eb) -> expr_mutates_var(eb, var_id)
+        None -> False
+      }
+    }
+    borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
+      for cl in conds {
+        case cl {
+          borrowcheck.CicExpr(e, _) -> {
+            if expr_mutates_var(e, var_id) {
+              return True
+            }
+          }
+          borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
+            if !vec.is_empty(tmodes) {
+              case &scrut.kind {
+                borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+                  let ne = vec.len(elems)
+                  for ei in 0..<ne {
+                    if tmodes[ei] == ast.ModeMut {
+                      case checked_expr_root_var(&elems[ei]) {
+                        Some(rid) -> {
+                          if rid.id == var_id.id {
+                            return True
+                          }
+                        }
+                        None -> {}
+                      }
+                    }
+                  }
+                }
+                _ -> {}
+              }
+            } else if smode == ast.ModeMut {
+              case checked_expr_root_var(scrut) {
+                Some(rid) -> {
+                  if rid.id == var_id.id {
+                    return True
+                  }
+                }
+                None -> {}
+              }
+            }
+            if expr_mutates_var(scrut, var_id) {
+              return True
+            }
+          }
+        }
+      }
+      if block_mutates_var(then_branch, var_id) {
         return True
       }
       case else_branch {
@@ -3123,6 +3198,14 @@ pub fn expr_may_resize_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) 
         return True
       }
       for a in arms {
+        case &a.guard {
+          Some(g) -> {
+            if expr_may_resize_var(g, var_id) {
+              return True
+            }
+          }
+          None -> {}
+        }
         if expr_may_resize_var(&a.body, var_id) {
           return True
         }
@@ -3131,6 +3214,58 @@ pub fn expr_may_resize_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) 
     }
     borrowcheck.CekIf(cond, then_branch, else_branch) -> {
       if expr_may_resize_var(cond, var_id) || block_may_resize_var(then_branch, var_id) {
+        return True
+      }
+      case else_branch {
+        Some(eb) -> expr_may_resize_var(eb, var_id)
+        None -> False
+      }
+    }
+    borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
+      for cl in conds {
+        case cl {
+          borrowcheck.CicExpr(e, _) -> {
+            if expr_may_resize_var(e, var_id) {
+              return True
+            }
+          }
+          borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
+            if !vec.is_empty(tmodes) {
+              case &scrut.kind {
+                borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+                  let ne = vec.len(elems)
+                  for ei in 0..<ne {
+                    if tmodes[ei] == ast.ModeMut && !expr_is_indexed_place(&elems[ei]) {
+                      case checked_expr_root_var(&elems[ei]) {
+                        Some(rid) -> {
+                          if rid.id == var_id.id {
+                            return True
+                          }
+                        }
+                        None -> {}
+                      }
+                    }
+                  }
+                }
+                _ -> {}
+              }
+            } else if smode == ast.ModeMut && !expr_is_indexed_place(scrut) {
+              case checked_expr_root_var(scrut) {
+                Some(rid) -> {
+                  if rid.id == var_id.id {
+                    return True
+                  }
+                }
+                None -> {}
+              }
+            }
+            if expr_may_resize_var(scrut, var_id) {
+              return True
+            }
+          }
+        }
+      }
+      if block_may_resize_var(then_branch, var_id) {
         return True
       }
       case else_branch {

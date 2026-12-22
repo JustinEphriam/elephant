@@ -1893,3 +1893,303 @@ test "irrefutable destructuring patterns in for loops" {
   }
   assert_eq(asum, 44)
 }
+
+fn rt_guard_check_res(s: StrView, fail: Bool) -> Result(Bool, String) {
+  if fail {
+    Err(str.to_string("guard-err"))
+  } else {
+    Ok(str.len(s) > 3)
+  }
+}
+
+fn rt_guard_diverge_some(opt: Option(String), fail: Bool) -> Result(String, String) {
+  case opt {
+    Some(s) if rt_guard_check_res(&s, fail)? -> Ok(s)
+    Some(s) -> Ok("short:{s}")
+    None -> Ok(str.to_string("none"))
+  }
+}
+
+fn rt_guard_diverge_wild(s: String, fail: Bool) -> Result(String, String) {
+  case s {
+    "" -> Ok(str.to_string("empty"))
+    _ if rt_guard_check_res(&s, fail)? -> Ok(s)
+    _ -> Ok(str.to_string("fallback"))
+  }
+}
+
+fn rt_guard_outer_move(x: Int, outer: String) -> String {
+  let mut flag = outer
+  let _ = case x {
+    1 if str.len(&flag) > 0 -> {
+      let consumed = flag
+      return "moved:{consumed}"
+    }
+    2 if {
+      let _dropped = flag
+      False
+    } -> "never"
+    _ -> "other"
+  }
+  str.to_string("fell-through")
+}
+
+fn rt_guard_outer_move_consume(take_flag: Bool) -> String {
+  let s = str.to_string("outer-owned")
+  case take_flag {
+    True if {
+      let tmp = s
+      str.len(&tmp) > 100
+    } -> str.to_string("yes")
+    _ -> str.to_string("no")
+  }
+}
+
+fn rt_if_chain_early_return(a: Option(String), b: Option(String)) -> String {
+  if let Some(x) = a && str.len(&x) > 0 && let Some(y) = b {
+    if str.eq(&y, "stop") {
+      return "stopped:{x}"
+    }
+    return "{x}+{y}"
+  } else {
+    return str.to_string("miss")
+  }
+}
+
+fn rt_slice_sum(xs: Slice(Int)) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x
+  }
+  sum
+}
+
+fn rt_guard_classify(opt: Option(String)) -> String {
+  case opt {
+    Some(s) if str.len(&s) > 3 -> "long:{s}"
+    Some(s) if str.eq(&s, "ok") -> str.to_string("exact-ok")
+    Some(s) -> "short:{s}"
+    None -> str.to_string("none")
+  }
+}
+
+fn rt_guard_tag_score(v: Int) -> Int {
+  case v {
+    1 | 2 | 3 if v % 2 == 1 -> 10 + v
+    1 | 2 | 3 -> 20 + v
+    _ -> 0
+  }
+}
+
+test "pattern guards owned borrowed mut tuples or and diverging" {
+  assert_eq(rt_guard_classify(Some(str.to_string("hello"))), "long:hello")
+  assert_eq(rt_guard_classify(Some(str.to_string("ok"))), "exact-ok")
+  assert_eq(rt_guard_classify(Some(str.to_string("hi"))), "short:hi")
+  assert_eq(rt_guard_classify(None), "none")
+
+  let ref_opt: Option(String) = Some(str.to_string("elephant"))
+  let rlen = case &ref_opt {
+    Some(s) if str.starts_with(s, "ele") -> str.len(s)
+    Some(_) -> -1
+    None -> -2
+  }
+  assert_eq(rlen, 8)
+  assert_eq(option.is_some(&ref_opt), True)
+
+  let mut mut_opt: Option(Int) = Some(5)
+  case mut mut_opt {
+    Some(n) if n > 10 -> n += 100
+    Some(n) if n > 0 -> n += 1
+    _ -> {}
+  }
+  assert_eq(mut_opt, Some(6))
+
+  let s1 = str.to_string("alpha")
+  let mut n1 = 10
+  let tup_res = case (&s1, mut n1) {
+    (a, b) if str.len(a) == 5 && b > 5 -> {
+      b += 7
+      str.len(a) + b
+    }
+    _ -> 0
+  }
+  assert_eq(tup_res, 22)
+  assert_eq(n1, 17)
+  assert_eq(&s1, &"alpha")
+
+  let own_a: Option(String) = Some(str.to_string("abc"))
+  let own_b: Option(String) = Some(str.to_string("defgh"))
+  let tup_own = case (own_a, own_b) {
+    (Some(x), Some(y)) if str.len(&x) > str.len(&y) -> "{x}>{y}"
+    (Some(x), Some(y)) -> "{x}<={y}"
+    _ -> str.to_string("missing")
+  }
+  assert_eq(&tup_own, &"abc<=defgh")
+
+  assert_eq(rt_guard_tag_score(1), 11)
+  assert_eq(rt_guard_tag_score(2), 22)
+  assert_eq(rt_guard_tag_score(3), 13)
+  assert_eq(rt_guard_tag_score(4), 0)
+
+  let w1 = str.to_string("longer")
+  let wr1 = case w1 {
+    "" -> str.to_string("empty")
+    _ if str.len(&w1) > 4 -> w1
+    _ -> str.to_string("short")
+  }
+  assert_eq(&wr1, &"longer")
+
+  let w2 = str.to_string("hi")
+  let wr2 = case w2 {
+    "" -> str.to_string("empty")
+    _ if str.len(&w2) > 4 -> w2
+    _ -> str.to_string("short")
+  }
+  assert_eq(&wr2, &"short")
+
+  assert_eq(rt_guard_diverge_some(Some(str.to_string("abcdef")), True), Err(str.to_string("guard-err")))
+  assert_eq(rt_guard_diverge_some(Some(str.to_string("abcdef")), False), Ok(str.to_string("abcdef")))
+  assert_eq(rt_guard_diverge_some(Some(str.to_string("ab")), False), Ok(str.to_string("short:ab")))
+  assert_eq(rt_guard_diverge_some(None, True), Ok(str.to_string("none")))
+
+  assert_eq(rt_guard_diverge_wild(str.to_string("abcdef"), True), Err(str.to_string("guard-err")))
+  assert_eq(rt_guard_diverge_wild(str.to_string("abcdef"), False), Ok(str.to_string("abcdef")))
+  assert_eq(rt_guard_diverge_wild(str.to_string("ab"), False), Ok(str.to_string("fallback")))
+  assert_eq(rt_guard_diverge_wild(str.to_string(""), True), Ok(str.to_string("empty")))
+
+  assert_eq(rt_guard_outer_move(1, str.to_string("hi")), "moved:hi")
+  assert_eq(rt_guard_outer_move(2, str.to_string("hi")), "fell-through")
+  assert_eq(rt_guard_outer_move(3, str.to_string("hi")), "fell-through")
+  assert_eq(rt_guard_outer_move_consume(True), "no")
+  assert_eq(rt_guard_outer_move_consume(False), "no")
+}
+
+test "if let and while let chains with short circuit drop flags" {
+  let o1: Option(Int) = Some(10)
+  let o2: Option(Int) = Some(32)
+  let sum = if let Some(a) = o1 && a > 5 && let Some(b) = o2 {
+    a + b
+  } else if let Some(a) = o1 && a <= 5 {
+    a
+  } else {
+    -1
+  }
+  assert_eq(sum, 42)
+
+  let flag = True
+  let o3: Option(String) = Some(str.to_string("world"))
+  let lead_res = if flag && let Some(s) = &o3 && str.len(s) == 5 {
+    "hi {s}"
+  } else {
+    str.to_string("nope")
+  }
+  assert_eq(&lead_res, &"hi world")
+  assert_eq(option.is_some(&o3), True)
+
+  let mut mopt: Option(String) = Some(str.to_string("abc"))
+  let mres = if let Some(s) = mut mopt && str.len(s) > 10 {
+    str.push(mut s, "!")
+    1
+  } else {
+    mopt = Some(str.to_string("replaced"))
+    2
+  }
+  assert_eq(mres, 2)
+  assert_eq(mopt, Some(str.to_string("replaced")))
+
+  let mut mopt2: Option(String) = Some(str.to_string("abcdef"))
+  let mres2 = if let Some(s) = mut mopt2 && str.len(s) > 3 {
+    str.push(mut s, "!")
+    1
+  } else {
+    0
+  }
+  assert_eq(mres2, 1)
+  assert_eq(mopt2, Some(str.to_string("abcdef!")))
+
+  assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), Some(str.to_string("b"))), "a+b")
+  assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), Some(str.to_string("stop"))), "stopped:a")
+  assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), None), "miss")
+  assert_eq(rt_if_chain_early_return(Some(str.to_string("")), Some(str.to_string("b"))), "miss")
+  assert_eq(rt_if_chain_early_return(None, Some(str.to_string("b"))), "miss")
+
+  let p_a: Option(String) = Some(str.to_string("one"))
+  let p_b: Option(String) = Some(str.to_string("two"))
+  let p_c: Option(String) = None
+  let moved_ok = if let Some(x) = p_a && str.len(&x) == 3 && let Some(y) = p_b {
+    "{x}-{y}"
+  } else {
+    str.to_string("bad")
+  }
+  assert_eq(&moved_ok, &"one-two")
+
+  let p_d: Option(String) = Some(str.to_string("drop-on-fail-1"))
+  let moved_fail1 = if let Some(x) = p_d && str.len(&x) == 99 && let Some(y) = p_c {
+    "{x}-{y}"
+  } else {
+    str.to_string("fail1")
+  }
+  assert_eq(&moved_fail1, &"fail1")
+
+  let p_e: Option(String) = Some(str.to_string("drop-on-fail-2"))
+  let p_f: Option(String) = None
+  let moved_fail2 = if let Some(x) = p_e && str.len(&x) > 0 && let Some(y) = p_f {
+    "{x}-{y}"
+  } else {
+    str.to_string("fail2")
+  }
+  assert_eq(&moved_fail2, &"fail2")
+
+  let sv_a: Option(Int) = Some(1)
+  let sv_b: Option(Int) = Some(2)
+  let sv_picked: StrView = if let Some(x) = sv_a && x == 1 && let Some(y) = sv_b {
+    if y == 2 { "matched" } else { "other" }
+  } else {
+    "fallback"
+  }
+  assert_eq(sv_picked, "matched")
+
+  let mut w_items: Vec(Option(String)) = vec.new()
+  vec.push(mut w_items, Some(str.to_string("c")))
+  vec.push(mut w_items, Some(str.to_string("bb")))
+  vec.push(mut w_items, Some(str.to_string("aaa")))
+  let mut w_acc = str.to_string("")
+  let mut w_keep = True
+  while w_keep && let Some(item) = vec.pop(mut w_items) && let Some(text) = item {
+    if str.len(&text) == 2 {
+      w_keep = False
+    }
+    str.push(mut w_acc, &text)
+  }
+  assert_eq(&w_acc, &"aaabb")
+  assert_eq(vec.len(&w_items), 1)
+}
+
+test "str slice str count empty slices and vec from empty" {
+  let base = str.to_string("hello elephant world")
+  let sub = str.slice(&base, 6, 14)
+  assert_eq(sub, "elephant")
+  assert_eq(str.slice(sub, 3, 8), "phant")
+  assert_eq(str.slice(&base, 0, 0), "")
+
+  assert_eq(str.count("hello", ""), 0)
+  assert_eq(str.count("", "a"), 0)
+  assert_eq(str.count("banana", "a"), 3)
+  assert_eq(str.count("banana", "na"), 2)
+  assert_eq(str.count("aaaa", "aa"), 2)
+  assert_eq(str.count("abc", "xyz"), 0)
+  assert_eq(str.count(&base, "el"), 2)
+
+  let es: Slice(Int) = slice.empty()
+  assert_eq(slice.len(es), 0)
+  assert(slice.is_empty(es))
+  assert_eq(rt_slice_sum(&[]), 0)
+  assert_eq(rt_slice_sum([]), 0)
+  assert_eq(rt_slice_sum(&[1, 2, 3]), 6)
+
+  let ev: Vec(Int) = vec.from([])
+  assert_eq(vec.len(&ev), 0)
+  assert(vec.is_empty(&ev))
+  let ev_s: Vec(String) = vec.from([])
+  assert_eq(vec.len(&ev_s), 0)
+}

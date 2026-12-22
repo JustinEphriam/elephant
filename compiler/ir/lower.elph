@@ -1561,7 +1561,8 @@ fn lower_tuple_case_expr(
   let n_arms = vec.len(arms)
   let last_idx = n_arms - 1
   for idx in 0..<n_arms {
-    let arm_bb = if idx == last_idx {
+    let has_guard = option.is_some(&arms[idx].guard)
+    let mut arm_bb = if idx == last_idx && !has_guard {
       cur_bb
     } else {
       let c = lower_tuple_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &arms[idx].pattern, &elem_ptrs)?
@@ -1570,6 +1571,32 @@ fn lower_tuple_case_expr(
       ir_set_term(mut f, cur_bb, TermCondBr(c, hit_bb, vec.new(), miss_bb, vec.new()))
       cur_bb = miss_bb
       hit_bb
+    }
+
+    case (&arms[idx].guard, &arms[idx].guard_pattern) {
+      (Some(g_expr), Some(g_pat)) -> {
+        let mut gbb = arm_bb
+        let guard_modes: Vec(ast.ParamMode) = vec.repeat(ast.ModeRef, ne)
+        let g_tmark = vec.len(&fl.active_temps)
+        for ei in 0..<ne {
+          if tuple_elem_modes[ei] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[ei].ty) {
+            vec.push(mut fl.active_temps, TempDropItem(elem_ptrs[ei], clone(&elem_exprs[ei].ty)))
+          }
+        }
+        lower_tuple_pattern_binds(mut ctx, prog, mut fl, mut f, mut gbb, g_pat, &elem_ptrs, &elem_exprs, &guard_modes, False)?
+        let g_lv = lower_expr(mut ctx, prog, mut fl, mut f, mut gbb, g_expr)?
+        truncate_active_temps(mut fl, g_tmark)
+        case &g_lv {
+          LvNever -> continue
+          _ -> {}
+        }
+        emit_drops(mut ctx, prog, mut fl, mut f, mut gbb, &arms[idx].guard_end_drops)?
+        let g_val = lv_to_scalar(mut f, gbb, &g_lv)
+        let g_hit = ir_add_block(mut f, "arm_g_{idx}")
+        ir_set_term(mut f, gbb, TermCondBr(g_val, g_hit, vec.new(), cur_bb, vec.new()))
+        arm_bb = g_hit
+      }
+      _ -> {}
     }
 
     let mut abb = arm_bb
@@ -1610,6 +1637,389 @@ fn lower_tuple_case_expr(
   }
   emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, &place_drops)
   Ok(copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, res_ptr, res_ty))
+}
+
+fn emit_rev_temp_drops(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  items: &Vec(TempDropItem),
+) -> Nil {
+  let mut i = vec.len(items)
+  while i > 0 {
+    i -= 1
+    emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, items[i].ptr, &items[i].ty)
+  }
+}
+
+fn lower_if_chain_step(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  fl: mut FnLower,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  conds: &Vec(borrowcheck.CheckedIfCond),
+  idx: Int,
+  then_branch: &borrowcheck.CheckedBlock,
+  then_end_drops: &Vec(borrowcheck.DropTarget),
+  has_else: Bool,
+  res_ptr: ValueId,
+  res_ty: &types.Type,
+  else_bb: BlockId,
+  done_bb: BlockId,
+  clause_temps: mut Vec(TempDropItem),
+  any_else: mut Bool,
+  any_done: mut Bool,
+) -> Result(Nil, String) {
+  if idx >= vec.len(conds) {
+    let lv = lower_block(mut ctx, prog, mut fl, mut f, mut cur_bb, then_branch)?
+    case &lv {
+      LvNever -> {}
+      _ -> {
+        if has_else {
+          store_lv_to_ptr(&prog.env, mut f, cur_bb, res_ptr, &lv, res_ty)
+        }
+        emit_drops(mut ctx, prog, mut fl, mut f, mut cur_bb, then_end_drops)?
+        emit_rev_temp_drops(mut ctx, prog, mut f, mut cur_bb, &clause_temps)
+        any_done = True
+        ir_set_term(mut f, cur_bb, TermBr(done_bb, vec.new()))
+      }
+    }
+    return Ok(Nil)
+  }
+
+  case &conds[idx] {
+    borrowcheck.CicExpr(e, fail_drops) -> {
+      let elv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, e)?
+      case &elv {
+        LvNever -> return Ok(Nil)
+        _ -> {}
+      }
+      let cv = lv_to_scalar(mut f, cur_bb, &elv)
+      let next_bb = ir_add_block(mut f, "ifc_next_{idx}")
+      let fail_bb = ir_add_block(mut f, "ifc_fail_{idx}")
+      ir_set_term(mut f, cur_bb, TermCondBr(cv, next_bb, vec.new(), fail_bb, vec.new()))
+
+      let mut fbb = fail_bb
+      emit_drops(mut ctx, prog, mut fl, mut f, mut fbb, fail_drops)?
+      emit_rev_temp_drops(mut ctx, prog, mut f, mut fbb, &clause_temps)
+      any_else = True
+      ir_set_term(mut f, fbb, TermBr(else_bb, vec.new()))
+
+      let mut nbb = next_bb
+      lower_if_chain_step(
+        mut ctx,
+        prog,
+        mut fl,
+        mut f,
+        mut nbb,
+        conds,
+        idx + 1,
+        then_branch,
+        then_end_drops,
+        has_else,
+        res_ptr,
+        res_ty,
+        else_bb,
+        done_bb,
+        mut clause_temps,
+        mut any_else,
+        mut any_done,
+      )
+    }
+    borrowcheck.CicLet(pat, scrutinee, scrutinee_mode, tuple_elem_modes, fail_drops, _) -> {
+      let ct_mark = vec.len(&clause_temps)
+      let ft_mark = vec.len(&fl.active_temps)
+      if !vec.is_empty(tuple_elem_modes) {
+        let elem_exprs = case &scrutinee.kind {
+          borrowcheck.CekConstructor(_, _, _, _, elems) -> clone(elems)
+          _ -> return Err("IR lowering error: expected tuple constructor for borrowed tuple if-let")
+        }
+        let ne = vec.len(&elem_exprs)
+        let mut place_drops: Vec(TempDropItem) = vec.new()
+        let mut temp_scruts: Vec(TempDropItem) = vec.new()
+        let mut elem_ptrs: Vec(ValueId) = vec.with_capacity(ne)
+        for ei in 0..<ne {
+          let ae = &elem_exprs[ei]
+          let e_is_ptr = tuple_elem_modes[ei] != ast.ModeOwned
+          let ep = if e_is_ptr {
+            let pd_before = vec.len(&place_drops)
+            let p_opt = lower_place_ptr(mut ctx, prog, mut fl, mut f, mut cur_bb, ae, mut place_drops)?
+            case p_opt {
+              Some(p) -> {
+                let pd_after = vec.len(&place_drops)
+                for pi in pd_before..<pd_after {
+                  vec.push(mut fl.active_temps, clone(&place_drops[pi]))
+                }
+                let mut is_var = False
+                case &ae.kind {
+                  borrowcheck.CekVar(_, _, _, _) -> is_var = True
+                  _ -> {}
+                }
+                if !is_var && !types.is_copy(&prog.env, &ae.ty) {
+                  let mut already_tracked = False
+                  case &ae.kind {
+                    borrowcheck.CekFieldAccess(_, _, _, _) | borrowcheck.CekIndex(_, _, _, _, _, _) -> {
+                      already_tracked = True
+                    }
+                    _ -> {}
+                  }
+                  if !already_tracked {
+                    let td = TempDropItem(p, clone(&ae.ty))
+                    vec.push(mut fl.active_temps, clone(&td))
+                    vec.push(mut temp_scruts, td)
+                  }
+                }
+                p
+              }
+              None -> {
+                truncate_active_temps(mut fl, ft_mark)
+                return Ok(Nil)
+              }
+            }
+          } else {
+            let slv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, ae)?
+            case &slv {
+              LvNever -> {
+                truncate_active_temps(mut fl, ft_mark)
+                return Ok(Nil)
+              }
+              _ -> {}
+            }
+            let p = lv_to_ptr(&prog.env, mut f, cur_bb, &slv, &ae.ty)
+            if !types.is_copy(&prog.env, &ae.ty) {
+              vec.push(mut fl.active_temps, TempDropItem(p, clone(&ae.ty)))
+            }
+            p
+          }
+          vec.push(mut elem_ptrs, ep)
+        }
+        truncate_active_temps(mut fl, ft_mark)
+        for td in &place_drops {
+          vec.push(mut fl.active_temps, clone(td))
+          vec.push(mut clause_temps, clone(td))
+        }
+        for td in &temp_scruts {
+          vec.push(mut fl.active_temps, clone(td))
+          vec.push(mut clause_temps, clone(td))
+        }
+        let cond_v = lower_tuple_pattern_cond(mut ctx, prog, mut f, mut cur_bb, pat, &elem_ptrs)?
+        let hit_bb = ir_add_block(mut f, "ifc_hit_{idx}")
+        let fail_bb = ir_add_block(mut f, "ifc_fail_{idx}")
+        ir_set_term(mut f, cur_bb, TermCondBr(cond_v, hit_bb, vec.new(), fail_bb, vec.new()))
+
+        let mut fbb = fail_bb
+        for ei in 0..<ne {
+          if tuple_elem_modes[ei] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[ei].ty) {
+            emit_drop_at_ptr(mut ctx, prog, mut f, mut fbb, elem_ptrs[ei], &elem_exprs[ei].ty)
+          }
+        }
+        emit_drops(mut ctx, prog, mut fl, mut f, mut fbb, fail_drops)?
+        emit_rev_temp_drops(mut ctx, prog, mut f, mut fbb, &clause_temps)
+        any_else = True
+        ir_set_term(mut f, fbb, TermBr(else_bb, vec.new()))
+
+        let mut hbb = hit_bb
+        lower_tuple_pattern_binds(mut ctx, prog, mut fl, mut f, mut hbb, pat, &elem_ptrs, &elem_exprs, tuple_elem_modes, False)?
+        lower_if_chain_step(
+          mut ctx,
+          prog,
+          mut fl,
+          mut f,
+          mut hbb,
+          conds,
+          idx + 1,
+          then_branch,
+          then_end_drops,
+          has_else,
+          res_ptr,
+          res_ty,
+          else_bb,
+          done_bb,
+          mut clause_temps,
+          mut any_else,
+          mut any_done,
+        )?
+        truncate_active_temps(mut fl, ft_mark)
+        while vec.len(&clause_temps) > ct_mark {
+          let _ = vec.pop(mut clause_temps)
+        }
+        Ok(Nil)
+      } else {
+        let is_ptr = scrutinee_mode != ast.ModeOwned
+        let mut place_drops: Vec(TempDropItem) = vec.new()
+        let mut temp_scrut: Option(TempDropItem) = None
+        let scrut_ptr = if is_ptr {
+          let p_opt = lower_place_ptr(mut ctx, prog, mut fl, mut f, mut cur_bb, scrutinee, mut place_drops)?
+          case p_opt {
+            Some(p) -> {
+              let mut is_var = False
+              case &scrutinee.kind {
+                borrowcheck.CekVar(_, _, _, _) -> is_var = True
+                _ -> {}
+              }
+              if !is_var && !types.is_copy(&prog.env, &scrutinee.ty) {
+                let mut already_tracked = False
+                case &scrutinee.kind {
+                  borrowcheck.CekFieldAccess(_, _, _, _) | borrowcheck.CekIndex(_, _, _, _, _, _) -> {
+                    already_tracked = True
+                  }
+                  _ -> {}
+                }
+                if !already_tracked {
+                  temp_scrut = Some(TempDropItem(p, clone(&scrutinee.ty)))
+                }
+              }
+              p
+            }
+            None -> {
+              truncate_active_temps(mut fl, ft_mark)
+              return Ok(Nil)
+            }
+          }
+        } else {
+          let slv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, scrutinee)?
+          case &slv {
+            LvNever -> {
+              truncate_active_temps(mut fl, ft_mark)
+              return Ok(Nil)
+            }
+            _ -> {}
+          }
+          lv_to_ptr(&prog.env, mut f, cur_bb, &slv, &scrutinee.ty)
+        }
+        for td in &place_drops {
+          vec.push(mut fl.active_temps, clone(td))
+          vec.push(mut clause_temps, clone(td))
+        }
+        case &temp_scrut {
+          Some(td) -> {
+            vec.push(mut fl.active_temps, clone(td))
+            vec.push(mut clause_temps, clone(td))
+          }
+          None -> {}
+        }
+        let cond_v = lower_pattern_cond(mut ctx, prog, mut f, mut cur_bb, pat, scrut_ptr)?
+        let hit_bb = ir_add_block(mut f, "ifc_hit_{idx}")
+        let fail_bb = ir_add_block(mut f, "ifc_fail_{idx}")
+        ir_set_term(mut f, cur_bb, TermCondBr(cond_v, hit_bb, vec.new(), fail_bb, vec.new()))
+
+        let mut fbb = fail_bb
+        if !is_ptr && !types.is_copy(&prog.env, &scrutinee.ty) {
+          emit_drop_at_ptr(mut ctx, prog, mut f, mut fbb, scrut_ptr, &scrutinee.ty)
+        }
+        emit_drops(mut ctx, prog, mut fl, mut f, mut fbb, fail_drops)?
+        emit_rev_temp_drops(mut ctx, prog, mut f, mut fbb, &clause_temps)
+        any_else = True
+        ir_set_term(mut f, fbb, TermBr(else_bb, vec.new()))
+
+        let mut hbb = hit_bb
+        lower_pattern_binds(mut ctx, prog, mut fl, mut f, mut hbb, pat, scrut_ptr, is_ptr, False)?
+        lower_if_chain_step(
+          mut ctx,
+          prog,
+          mut fl,
+          mut f,
+          mut hbb,
+          conds,
+          idx + 1,
+          then_branch,
+          then_end_drops,
+          has_else,
+          res_ptr,
+          res_ty,
+          else_bb,
+          done_bb,
+          mut clause_temps,
+          mut any_else,
+          mut any_done,
+        )?
+        truncate_active_temps(mut fl, ft_mark)
+        while vec.len(&clause_temps) > ct_mark {
+          let _ = vec.pop(mut clause_temps)
+        }
+        Ok(Nil)
+      }
+    }
+  }
+}
+
+fn lower_if_chain_expr(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  fl: mut FnLower,
+  f: mut IrFn,
+  cur_bb: mut BlockId,
+  conds: &Vec(borrowcheck.CheckedIfCond),
+  then_branch: &borrowcheck.CheckedBlock,
+  then_end_drops: &Vec(borrowcheck.DropTarget),
+  else_branch: &Option(Box(borrowcheck.CheckedExpr)),
+  res_ty: &types.Type,
+) -> Result(LoweredVal, String) {
+  let has_else = option.is_some(else_branch)
+  let res_slot = alloc_slot_for_ty(&prog.env, mut f, "ifc_res", res_ty)
+  let res_ptr = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(res_slot))
+  let else_bb = ir_add_block(mut f, "ifc_else")
+  let done_bb = ir_add_block(mut f, "ifc_done")
+  let mut clause_temps: Vec(TempDropItem) = vec.new()
+  let mut any_else = False
+  let mut any_done = False
+
+  lower_if_chain_step(
+    mut ctx,
+    prog,
+    mut fl,
+    mut f,
+    mut cur_bb,
+    conds,
+    0,
+    then_branch,
+    then_end_drops,
+    has_else,
+    res_ptr,
+    res_ty,
+    else_bb,
+    done_bb,
+    mut clause_temps,
+    mut any_else,
+    mut any_done,
+  )?
+
+  if any_else {
+    let mut ebb = else_bb
+    case else_branch {
+      Some(eb) -> {
+        let elv = lower_expr(mut ctx, prog, mut fl, mut f, mut ebb, eb)?
+        case &elv {
+          LvNever -> {}
+          _ -> {
+            store_lv_to_ptr(&prog.env, mut f, ebb, res_ptr, &elv, res_ty)
+            any_done = True
+            ir_set_term(mut f, ebb, TermBr(done_bb, vec.new()))
+          }
+        }
+      }
+      None -> {
+        any_done = True
+        ir_set_term(mut f, ebb, TermBr(done_bb, vec.new()))
+      }
+    }
+  } else {
+    ir_set_term(mut f, else_bb, TermUnreachable)
+  }
+
+  if !any_done {
+    ir_set_term(mut f, done_bb, TermUnreachable)
+    cur_bb = done_bb
+    return Ok(LvNever)
+  }
+  cur_bb = done_bb
+  if has_else {
+    Ok(copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, res_ptr, res_ty))
+  } else {
+    Ok(LvScalar(ir_emit(mut f, cur_bb, IrI8, OpConstInt(0u64)), IrI8))
+  }
 }
 
 fn lower_case_expr(
@@ -1693,7 +2103,8 @@ fn lower_case_expr(
   let n_arms = vec.len(arms)
   let last_idx = n_arms - 1
   for idx in 0..<n_arms {
-    let arm_bb = if idx == last_idx {
+    let has_guard = option.is_some(&arms[idx].guard)
+    let mut arm_bb = if idx == last_idx && !has_guard {
       cur_bb
     } else {
       let c = lower_pattern_cond(mut ctx, prog, mut f, mut cur_bb, &arms[idx].pattern, scrut_ptr)?
@@ -1702,6 +2113,29 @@ fn lower_case_expr(
       ir_set_term(mut f, cur_bb, TermCondBr(c, hit_bb, vec.new(), miss_bb, vec.new()))
       cur_bb = miss_bb
       hit_bb
+    }
+
+    case (&arms[idx].guard, &arms[idx].guard_pattern) {
+      (Some(g_expr), Some(g_pat)) -> {
+        let mut gbb = arm_bb
+        let g_tmark = vec.len(&fl.active_temps)
+        if !is_ptr && !types.is_copy(&prog.env, &scrutinee.ty) && !arms[idx].restore_scrutinee {
+          vec.push(mut fl.active_temps, TempDropItem(scrut_ptr, clone(&scrutinee.ty)))
+        }
+        lower_pattern_binds(mut ctx, prog, mut fl, mut f, mut gbb, g_pat, scrut_ptr, True, False)?
+        let g_lv = lower_expr(mut ctx, prog, mut fl, mut f, mut gbb, g_expr)?
+        truncate_active_temps(mut fl, g_tmark)
+        case &g_lv {
+          LvNever -> continue
+          _ -> {}
+        }
+        emit_drops(mut ctx, prog, mut fl, mut f, mut gbb, &arms[idx].guard_end_drops)?
+        let g_val = lv_to_scalar(mut f, gbb, &g_lv)
+        let g_hit = ir_add_block(mut f, "arm_g_{idx}")
+        ir_set_term(mut f, gbb, TermCondBr(g_val, g_hit, vec.new(), cur_bb, vec.new()))
+        arm_bb = g_hit
+      }
+      _ -> {}
     }
 
     let mut abb = arm_bb
@@ -1951,6 +2385,12 @@ fn lower_builtin_call(
       let sp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
       let lp = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 8))
       Ok(LvScalar(ir_emit(mut f, cur_bb, IrI64, OpLoad(lp, IrI64)), IrI64))
+    }
+    types.BfSliceEmpty -> {
+      let sl = alloc_slot_for_ty(&prog.env, mut f, "empty_sl", ret_ty)
+      let p = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
+      ir_emit_void(mut f, cur_bb, OpMemzero(p, 16))
+      Ok(LvAggSlot(sl, p, ir_type_of(&prog.env, ret_ty)))
     }
     types.BfSliceIsEmpty -> {
       let sp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
@@ -3534,6 +3974,20 @@ fn lower_expr(
         scrutinee_moves_var,
         tuple_elem_modes,
         arms,
+        &expr.ty,
+      )
+    }
+    borrowcheck.CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
+      lower_if_chain_expr(
+        mut ctx,
+        prog,
+        mut fl,
+        mut f,
+        mut cur_bb,
+        conds,
+        then_branch,
+        then_end_drops,
+        else_branch,
         &expr.ty,
       )
     }

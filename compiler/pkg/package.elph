@@ -509,6 +509,20 @@ fn expand_embeds_in_stmt(
       let nb = expand_embeds_in_block(body, base_dir)?
       Ok(ast.StmtWhileLet(pat, ns, nb, sp))
     }
+    ast.StmtWhileChain(conds, body, sp) -> {
+      let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir)?))
+          ast.IfCondLet(pat, s, csp) -> {
+            let ns = expand_embeds_in_expr(s, base_dir)?
+            vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
+          }
+        }
+      }
+      let nb = expand_embeds_in_block(body, base_dir)?
+      Ok(ast.StmtWhileChain(out_conds, nb, sp))
+    }
     ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
         ast.IterRange(s, e, inc) -> {
@@ -648,9 +662,13 @@ fn expand_embeds_in_expr(
       let ns = expand_embeds_in_expr(box.unbox(scrut), base_dir)?
       let mut out_arms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let ast.CaseArm(pat, body, asp) = arm
+        let ast.CaseArm(pat, guard, body, asp) = arm
+        let ng = case guard {
+          Some(g) -> Some(expand_embeds_in_expr(g, base_dir)?)
+          None -> None
+        }
         let nb = expand_embeds_in_expr(body, base_dir)?
-        vec.push(mut out_arms, ast.CaseArm(pat, nb, asp))
+        vec.push(mut out_arms, ast.CaseArm(pat, ng, nb, asp))
       }
       Ok(ast.Expr(ast.EkCase(box.new(ns), out_arms), sp))
     }
@@ -662,6 +680,24 @@ fn expand_embeds_in_expr(
         None -> None
       }
       Ok(ast.Expr(ast.EkIf(box.new(nc), nt, ne), sp))
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir)?))
+          ast.IfCondLet(pat, s, csp) -> {
+            let ns = expand_embeds_in_expr(s, base_dir)?
+            vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
+          }
+        }
+      }
+      let nt = expand_embeds_in_block(then_b, base_dir)?
+      let ne = case else_b {
+        Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir)?))
+        None -> None
+      }
+      Ok(ast.Expr(ast.EkIfChain(out_conds, nt, ne), sp))
     }
     ast.EkBlock(b) -> Ok(ast.Expr(ast.EkBlock(expand_embeds_in_block(b, base_dir)?), sp))
     ast.EkSpawn(b) -> Ok(ast.Expr(ast.EkSpawn(expand_embeds_in_block(b, base_dir)?), sp))
@@ -847,6 +883,21 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
         shift_span(sp, off),
       )
     }
+    ast.StmtWhileChain(conds, body, sp) -> {
+      let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(shift_expr(e, off)))
+          ast.IfCondLet(pat, s, csp) -> {
+            vec.push(
+              mut out_conds,
+              ast.IfCondLet(shift_pattern(pat, off), shift_expr(s, off), shift_span(csp, off)),
+            )
+          }
+        }
+      }
+      ast.StmtWhileChain(out_conds, shift_block(body, off), shift_span(sp, off))
+    }
     ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
         ast.IterRange(st, en, inc) -> {
@@ -938,11 +989,16 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
     ast.EkCase(scrut, arms) -> {
       let mut out_arms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let ast.CaseArm(pat, body, asp) = arm
+        let ast.CaseArm(pat, guard, body, asp) = arm
+        let ng = case guard {
+          Some(g) -> Some(shift_expr(g, off))
+          None -> None
+        }
         vec.push(
           mut out_arms,
           ast.CaseArm(
             shift_pattern(pat, off),
+            ng,
             shift_expr(body, off),
             shift_span(asp, off),
           ),
@@ -956,6 +1012,25 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
         None -> None
       }
       ast.EkIf(box.new(shift_expr(box.unbox(cond), off)), shift_block(then_b, off), ne)
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(shift_expr(e, off)))
+          ast.IfCondLet(pat, s, csp) -> {
+            vec.push(
+              mut out_conds,
+              ast.IfCondLet(shift_pattern(pat, off), shift_expr(s, off), shift_span(csp, off)),
+            )
+          }
+        }
+      }
+      let ne = case else_b {
+        Some(eb) -> Some(box.new(shift_expr(box.unbox(eb), off)))
+        None -> None
+      }
+      ast.EkIfChain(out_conds, shift_block(then_b, off), ne)
     }
     ast.EkBlock(b) -> ast.EkBlock(shift_block(b, off))
     ast.EkSpawn(b) -> ast.EkSpawn(shift_block(b, off))
@@ -1953,6 +2028,23 @@ fn rewrite_stmt(
       pop_scope(mut ctx)
       Ok(ast.StmtWhileLet(rp, rs, rb, sp))
     }
+    ast.StmtWhileChain(conds, body, sp) -> {
+      push_scope(mut ctx)
+      let mut rconds: Vec(ast.IfCond) = vec.with_capacity(vec.len(conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut rconds, ast.IfCondExpr(rewrite_expr(loader, imports, mut ctx, e)?))
+          ast.IfCondLet(pat, s, csp) -> {
+            let rs = rewrite_expr(loader, imports, mut ctx, s)?
+            let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
+            vec.push(mut rconds, ast.IfCondLet(rp, rs, csp))
+          }
+        }
+      }
+      let rb = rewrite_block(loader, imports, mut ctx, body)?
+      pop_scope(mut ctx)
+      Ok(ast.StmtWhileChain(rconds, rb, sp))
+    }
     ast.StmtFor(pat, iter, body, sp) -> {
       let riter = case iter {
         ast.IterRange(s, e, inc) -> {
@@ -2197,9 +2289,13 @@ fn rewrite_expr(
       for arm in arms {
         push_scope(mut ctx)
         let rpat = rewrite_pattern(loader, imports, mut ctx, &arm.pattern)?
+        let rguard = case &arm.guard {
+          Some(g) -> Some(rewrite_expr(loader, imports, mut ctx, g)?)
+          None -> None
+        }
         let rbody = rewrite_expr(loader, imports, mut ctx, &arm.body)?
         pop_scope(mut ctx)
-        vec.push(mut rarms, ast.CaseArm(rpat, rbody, arm.span))
+        vec.push(mut rarms, ast.CaseArm(rpat, rguard, rbody, arm.span))
       }
       ast.EkCase(box.new(rscrut), rarms)
     }
@@ -2211,6 +2307,27 @@ fn rewrite_expr(
         None -> None
       }
       ast.EkIf(box.new(rc), rt, re)
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      push_scope(mut ctx)
+      let mut rconds: Vec(ast.IfCond) = vec.with_capacity(vec.len(conds))
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> vec.push(mut rconds, ast.IfCondExpr(rewrite_expr(loader, imports, mut ctx, e)?))
+          ast.IfCondLet(pat, s, csp) -> {
+            let rs = rewrite_expr(loader, imports, mut ctx, s)?
+            let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
+            vec.push(mut rconds, ast.IfCondLet(rp, rs, csp))
+          }
+        }
+      }
+      let rt = rewrite_block(loader, imports, mut ctx, then_b)?
+      pop_scope(mut ctx)
+      let re = case else_b {
+        Some(eb) -> Some(box.new(rewrite_expr(loader, imports, mut ctx, eb)?))
+        None -> None
+      }
+      ast.EkIfChain(rconds, rt, re)
     }
     ast.EkBlock(b) -> ast.EkBlock(rewrite_block(loader, imports, mut ctx, b)?)
     ast.EkSpawn(b) -> ast.EkSpawn(rewrite_block(loader, imports, mut ctx, b)?)

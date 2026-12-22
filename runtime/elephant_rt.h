@@ -861,6 +861,22 @@ EL_RT_FN int64_t el_str_view_find_sub_raw(ElStrView v, ElStrView needle, int64_t
     return -1;
 }
 
+EL_RT_FN int64_t el_str_view_count(ElStrView s, ElStrView needle) {
+    if (needle.len <= 0 || !s.data || !needle.data || s.len < needle.len) return 0;
+    if (needle.len == 1) {
+        return el_str_view_count_byte(s, (int64_t)(unsigned char)needle.data[0]);
+    }
+    int64_t count = 0;
+    int64_t pos = 0;
+    while (pos <= s.len - needle.len) {
+        int64_t hit = el_str_view_find_sub_raw(s, needle, pos);
+        if (hit < 0) break;
+        count++;
+        pos = hit + needle.len;
+    }
+    return count;
+}
+
 EL_RT_FN int64_t el_str_view_rfind_byte_raw(ElStrView v, int64_t byte) {
     if (!v.data || v.len <= 0) return -1;
     unsigned char target = (unsigned char)(byte & 0xFF);

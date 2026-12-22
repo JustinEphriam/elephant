@@ -1167,20 +1167,93 @@ fn parse_let_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
   }
 }
 
+type CondParseResult {
+  CondPlain(expr: ast.Expr)
+  CondChain(conds: Vec(ast.IfCond))
+}
+
+fn parse_cond_clauses(p: mut Parser) -> Result(CondParseResult, span.Diagnostic) {
+  let mut clauses: Vec(ast.IfCond) = vec.new()
+  let mut has_let = False
+  if check(&p, &lexer.TkLet) {
+    has_let = True
+    let lstart = advance(mut p)
+    let pat = parse_pattern(mut p)?
+    let _ = expect(mut p, &lexer.TkEq, "`=`")?
+    let scrut = parse_expr(mut p, 7)?
+    let csp = span.span_merge(lstart, scrut.span)
+    vec.push(mut clauses, ast.IfCondLet(pat, scrut, csp))
+  } else {
+    let e = parse_expr(mut p, 6)?
+    vec.push(mut clauses, ast.IfCondExpr(e))
+  }
+  while eat(mut p, &lexer.TkAndAnd) {
+    if check(&p, &lexer.TkLet) {
+      has_let = True
+      let lstart = advance(mut p)
+      let pat = parse_pattern(mut p)?
+      let _ = expect(mut p, &lexer.TkEq, "`=`")?
+      let scrut = parse_expr(mut p, 7)?
+      let csp = span.span_merge(lstart, scrut.span)
+      vec.push(mut clauses, ast.IfCondLet(pat, scrut, csp))
+    } else {
+      let e = parse_expr(mut p, 6)?
+      vec.push(mut clauses, ast.IfCondExpr(e))
+    }
+  }
+  if has_let {
+    if check(&p, &lexer.TkOrOr) {
+      return Err(
+        span.diag_new(
+          "cannot combine `||` with `let` in an `if` / `while` chain; parenthesize boolean `||` expressions or use `&&`",
+          peek_span(&p),
+        ),
+      )
+    }
+    return Ok(CondChain(clauses))
+  }
+  let mut folded = case vec.remove(mut clauses, 0) {
+    ast.IfCondExpr(e) -> e
+    ast.IfCondLet(_, s, _) -> s
+  }
+  for cl in clauses {
+    case cl {
+      ast.IfCondExpr(rhs) -> {
+        let fsp = span.span_merge(folded.span, rhs.span)
+        folded = ast.Expr(ast.EkBinary(ast.BinAnd, box.new(folded), box.new(rhs)), fsp)
+      }
+      ast.IfCondLet(_, _, _) -> {}
+    }
+  }
+  if check(&p, &lexer.TkOrOr) || check(&p, &lexer.TkPipe) {
+    let full = parse_expr_from_lhs(mut p, folded, 0)?
+    return Ok(CondPlain(full))
+  }
+  Ok(CondPlain(folded))
+}
+
 fn parse_while_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
   let start = expect(mut p, &lexer.TkWhile, "`while`")?
-  if eat(mut p, &lexer.TkLet) {
-    let pattern = parse_pattern(mut p)?
-    let _ = expect(mut p, &lexer.TkEq, "`=`")?
-    let scrutinee = parse_expr(mut p, 0)?
-    let body = parse_block(mut p)?
-    let full_span = span.span_merge(start, body.span)
-    Ok(ast.StmtWhileLet(pattern, scrutinee, body, full_span))
-  } else {
-    let cond = parse_expr(mut p, 0)?
-    let body = parse_block(mut p)?
-    let full_span = span.span_merge(start, body.span)
-    Ok(ast.StmtWhile(cond, body, full_span))
+  let parsed = parse_cond_clauses(mut p)?
+  let body = parse_block(mut p)?
+  let full_span = span.span_merge(start, body.span)
+  case parsed {
+    CondPlain(cond) -> Ok(ast.StmtWhile(cond, body, full_span))
+    CondChain(conds) -> {
+      if vec.len(&conds) == 1 {
+        let mut mconds = conds
+        let single = case vec.remove(mut mconds, 0) {
+          ast.IfCondLet(pat, scrut, _) -> Some((pat, scrut))
+          ast.IfCondExpr(_) -> None
+        }
+        case single {
+          Some((pat, scrut)) -> Ok(ast.StmtWhileLet(pat, scrut, body, full_span))
+          None -> Err(span.diag_new("internal parser error in `while` condition", start))
+        }
+      } else {
+        Ok(ast.StmtWhileChain(conds, body, full_span))
+      }
+    }
   }
 }
 
@@ -1239,7 +1312,16 @@ fn infix_bp(tok: &lexer.Token) -> Option(BpPair) {
 }
 
 fn parse_expr(p: mut Parser, min_bp: Int) -> Result(ast.Expr, span.Diagnostic) {
-  let mut lhs = parse_prefix_and_postfix(mut p)?
+  let lhs = parse_prefix_and_postfix(mut p)?
+  parse_expr_from_lhs(mut p, lhs, min_bp)
+}
+
+fn parse_expr_from_lhs(
+  p: mut Parser,
+  init_lhs: ast.Expr,
+  min_bp: Int,
+) -> Result(ast.Expr, span.Diagnostic) {
+  let mut lhs = init_lhs
 
   while True {
     let idx = peek_idx(&p)
@@ -1728,12 +1810,8 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
     PdLBracket -> {
       let _ = advance(mut p)
       if check(&p, &lexer.TkRBracket) {
-        return Err(
-          span.diag_new(
-            "fixed-size array literal cannot be empty",
-            span.span_merge(sp, peek_span(&p)),
-          ),
-        )
+        let end = advance(mut p)
+        return Ok(ast.Expr(ast.EkArrayLit(vec.new()), span.span_merge(sp, end)))
       }
       let first = parse_expr(mut p, 0)?
       if eat(mut p, &lexer.TkSemicolon) {
@@ -1876,6 +1954,14 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
       )
     }
     PdOther -> {
+      if p.tokens[idx].kind == lexer.TkLet {
+        return Err(
+          span.diag_with_help(
+            span.diag_new("`let` binding condition is only allowed at the top level of `if` / `while` chains with `&&`", sp),
+            "write `if let Pat = expr && cond {{ ... }}` instead of combining `let` with `||` or parentheses",
+          ),
+        )
+      }
       let got = lexer.token_kind_display(&p.tokens[idx].kind)
       Err(span.diag_new("unexpected token {got} in expression", sp))
     }
@@ -1983,7 +2069,7 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 
 fn parse_if_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
   let start = expect(mut p, &lexer.TkIf, "`if`")?
-  let cond = parse_expr(mut p, 0)?
+  let cond_res = parse_cond_clauses(mut p)?
   let then_branch = parse_block(mut p)?
   let mut end = then_branch.span
   let else_branch = if eat(mut p, &lexer.TkElse) {
@@ -2000,12 +2086,11 @@ fn parse_if_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
   } else {
     None
   }
-  Ok(
-    ast.Expr(
-      ast.EkIf(box.new(cond), then_branch, else_branch),
-      span.span_merge(start, end),
-    ),
-  )
+  let kind = case cond_res {
+    CondPlain(cond) -> ast.EkIf(box.new(cond), then_branch, else_branch)
+    CondChain(conds) -> ast.EkIfChain(conds, then_branch, else_branch)
+  }
+  Ok(ast.Expr(kind, span.span_merge(start, end)))
 }
 
 fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
@@ -2017,6 +2102,11 @@ fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
   while !check(&p, &lexer.TkRBrace) {
     let pattern = parse_pattern(mut p)?
     let astart = pattern.span
+    let guard = if eat(mut p, &lexer.TkIf) {
+      Some(parse_expr(mut p, 0)?)
+    } else {
+      None
+    }
     let _ = expect(mut p, &lexer.TkArrow, "`->`")?
     let raw_body = parse_expr(mut p, 0)?
     let body = case try_finish_assign(mut p, raw_body)? {
@@ -2032,7 +2122,7 @@ fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
       NotAssigned(e) -> e
     }
     let aspan = span.span_merge(astart, body.span)
-    vec.push(mut arms, ast.CaseArm(pattern, body, aspan))
+    vec.push(mut arms, ast.CaseArm(pattern, guard, body, aspan))
     let _ = eat(mut p, &lexer.TkComma)
   }
   let end = expect(mut p, &lexer.TkRBrace, "`}}`")?
@@ -2387,7 +2477,7 @@ test "parser constructs and error diagnostics" {
   assert_eq(vec.len(&m.functions), 1)
   assert_eq(vec.len(&m.tests), 1)
 
-  assert(result.is_err(&parse_source("fn f() -> Nil {{ let _ = [] }}")))
+  assert(result.is_ok(&parse_source("fn f() -> Nil {{ let _ = [] }}")))
   assert(result.is_err(&parse_source("pub test \"bad\" {{ Nil }}")))
   assert(result.is_err(&parse_source("fn f() -> Nil {{ for i in 0..10 {{ Nil }} }}")))
   assert(result.is_err(&parse_source("fn f() -> Int {{ case 1 {{ -1u8 -> 0, _ -> 1 }} }}")))

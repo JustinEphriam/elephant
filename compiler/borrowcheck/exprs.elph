@@ -71,6 +71,9 @@ pub fn check_expr_move(
     types.TekIf(cond, then_branch, else_branch) -> {
       check_if(mut bc, env, cond, then_branch, else_branch)?
     }
+    types.TekIfChain(conds, then_branch, else_branch) -> {
+      check_if_chain(mut bc, env, conds, then_branch, else_branch)?
+    }
     types.TekBlock(b) -> {
       CekBlock(check_block(mut bc, env, b)?)
     }
@@ -1074,11 +1077,73 @@ pub fn collect_expr_alias_uses(
         collect_expr_alias_uses(bc, env, scrutinee, mut out)
       }
       for arm in arms {
+        case &arm.guard {
+          Some(g) -> collect_expr_alias_uses(bc, env, g, mut out)
+          None -> {}
+        }
         collect_expr_alias_uses(bc, env, &arm.body, mut out)
       }
     }
     types.TekIf(cond, then_b, else_opt) -> {
       collect_expr_alias_uses(bc, env, cond, mut out)
+      collect_block_alias_uses(bc, env, then_b, mut out)
+      case else_opt {
+        Some(eb) -> collect_expr_alias_uses(bc, env, eb, mut out)
+        None -> {}
+      }
+    }
+    types.TekIfChain(conds, then_b, else_opt) -> {
+      for cl in conds {
+        case cl {
+          types.TicExpr(e) -> collect_expr_alias_uses(bc, env, e, mut out)
+          types.TicLet(_, scrut, smode, svar, tmodes, tvars, _) -> {
+            if !vec.is_empty(tmodes) {
+              case &scrut.kind {
+                types.TekConstructor(_, _, _, _, elems) -> {
+                  let ne = vec.len(elems)
+                  for ei in 0..<ne {
+                    let em = tmodes[ei]
+                    if em == ast.ModeMut || em == ast.ModeRef {
+                      let uk = if em == ast.ModeMut { UkMut } else { UkRef }
+                      case tvars[ei] {
+                        Some(vid) -> {
+                          if map.has(&bc.vars, &vid.id) {
+                            vec.push(mut out, AliasUse(vid, vec.new(), uk, elems[ei].span, clone(&bc.vars[vid.id].name)))
+                          }
+                        }
+                        None -> collect_expr_alias_uses(bc, env, &elems[ei], mut out)
+                      }
+                    } else {
+                      collect_expr_alias_uses(bc, env, &elems[ei], mut out)
+                    }
+                  }
+                }
+                _ -> collect_expr_alias_uses(bc, env, scrut, mut out)
+              }
+            } else if smode == ast.ModeMut {
+              case svar {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    vec.push(mut out, AliasUse(vid, vec.new(), UkMut, scrut.span, clone(&bc.vars[vid.id].name)))
+                  }
+                }
+                None -> collect_expr_alias_uses(bc, env, scrut, mut out)
+              }
+            } else if smode == ast.ModeRef {
+              case svar {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    vec.push(mut out, AliasUse(vid, vec.new(), UkRef, scrut.span, clone(&bc.vars[vid.id].name)))
+                  }
+                }
+                None -> collect_expr_alias_uses(bc, env, scrut, mut out)
+              }
+            } else {
+              collect_expr_alias_uses(bc, env, scrut, mut out)
+            }
+          }
+        }
+      }
       collect_block_alias_uses(bc, env, then_b, mut out)
       case else_opt {
         Some(eb) -> collect_expr_alias_uses(bc, env, eb, mut out)
@@ -1769,14 +1834,13 @@ fn check_case(
   }
 
   let base_vars = clone(&bc.vars)
+  let mut fallthrough_vars = clone(&base_vars)
   let mut arm_results: Vec(CheckedCaseArm) = vec.with_capacity(vec.len(arms))
   let mut post_states: Vec(BranchPostState) = vec.with_capacity(vec.len(arms))
 
   for arm in arms {
-    bc.vars = clone(&base_vars)
-    push_scope(mut bc)
-    bc.current_depth += 1
-    let arm_depth = bc.current_depth
+    let arm_entry_vars = clone(&fallthrough_vars)
+    bc.vars = clone(&arm_entry_vars)
     let is_wild_move_arm = if !is_borrowed && option.is_some(&scrutinee_moves_var) {
       case &arm.pattern.kind {
         types.TpkWildcard -> True
@@ -1785,6 +1849,112 @@ fn check_case(
     } else {
       False
     }
+
+    let mut guard_pat_c: Option(CheckedPattern) = None
+    let mut guard_c: Option(CheckedExpr) = None
+    let mut guard_end_drops: Vec(DropTarget) = vec.new()
+    let mut guard_diverged = False
+    let mut guard_err = False
+    case (&arm.guard, &arm.guard_pattern) {
+      (Some(g_expr), Some(g_pat)) -> {
+        push_scope(mut bc)
+        bc.current_depth += 1
+        let guard_depth = bc.current_depth
+        if is_wild_move_arm {
+          case scrutinee_moves_var {
+            Some(vid) -> {
+              if map.has(&bc.vars, &vid.id) {
+                bc.vars[vid.id].state = OsOwned
+                bc.vars[vid.id].unreassigned_path = None
+                vec.push(mut bc.vars[vid.id].case_freeze_spans, arm.span)
+              }
+            }
+            None -> {}
+          }
+        }
+        let guard_tup_modes: Vec(ast.ParamMode) = if is_tup_borrow {
+          vec.repeat(ast.ModeRef, vec.len(tuple_elem_modes))
+        } else {
+          vec.new()
+        }
+        let gres = case bind_pattern_with_views_and_modes(
+          mut bc,
+          env,
+          g_pat,
+          True,
+          &guard_tup_modes,
+          &scrut_view_srcs,
+        ) {
+          Ok(cgp) -> {
+            case check_expr_move(mut bc, env, g_expr) {
+              Ok(cg) -> Ok((cgp, cg))
+              Err(e) -> Err(e)
+            }
+          }
+          Err(e) -> Err(e)
+        }
+        bc.current_depth -= 1
+        case gres {
+          Ok((cgp, cg)) -> {
+            guard_diverged = expr_diverges(&cg)
+            guard_end_drops = if guard_diverged {
+              discard_diverged_scope(mut bc)
+              vec.new()
+            } else {
+              pop_scope_drops(mut bc)
+            }
+            if is_wild_move_arm {
+              case scrutinee_moves_var {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+                    bc.vars[vid.id].state = OsMoved(scrutinee.span)
+                  }
+                }
+                None -> {}
+              }
+            }
+            let post_guard_vars = clone(&bc.vars)
+            if !guard_diverged {
+              let mut g_merge: Vec(BranchPostState) = vec.with_capacity(2)
+              vec.push(mut g_merge, BranchPostState(Some(clone(&arm_entry_vars)), "pattern not matching", arm.pattern.span))
+              vec.push(mut g_merge, BranchPostState(Some(clone(&post_guard_vars)), "`if` guard returning `False`", g_expr.span))
+              merge_branch_states(mut bc, clone(&arm_entry_vars), &g_merge)
+              fallthrough_vars = clone(&bc.vars)
+            }
+            bc.vars = post_guard_vars
+            guard_pat_c = Some(cgp)
+            guard_c = Some(cg)
+          }
+          Err(e) -> {
+            bc_record_error(mut bc, e)
+            discard_diverged_scope(mut bc)
+            if is_wild_move_arm {
+              case scrutinee_moves_var {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+                    bc.vars[vid.id].state = OsMoved(scrutinee.span)
+                  }
+                }
+                None -> {}
+              }
+            }
+            guard_err = True
+          }
+        }
+        let _ = guard_depth
+      }
+      _ -> {}
+    }
+
+    if guard_err {
+      continue
+    }
+
+    push_scope(mut bc)
+    bc.current_depth += 1
+    let arm_depth = bc.current_depth
     let pre_assign_seq = if is_wild_move_arm {
       case scrutinee_moves_var {
         Some(vid) -> {
@@ -1814,7 +1984,8 @@ fn check_case(
     )
     bc.current_depth -= 1
     case res {
-      Ok(CaseArmResult(cpat, cbody, diverged)) -> {
+      Ok(CaseArmResult(cpat, cbody, body_diverged)) -> {
+        let diverged = guard_diverged || body_diverged
         let mut end_drops = if diverged {
           discard_diverged_scope(mut bc)
           vec.new()
@@ -1868,7 +2039,17 @@ fn check_case(
         vec.push(mut post_states, BranchPostState(post_map, "this `case` arm", arm.span))
         vec.push(
           mut arm_results,
-          CheckedCaseArm(cpat, cbody, end_drops, restore_scrutinee, mark_moved_exit, arm.span),
+          CheckedCaseArm(
+            cpat,
+            guard_pat_c,
+            guard_c,
+            guard_end_drops,
+            cbody,
+            end_drops,
+            restore_scrutinee,
+            mark_moved_exit,
+            arm.span,
+          ),
         )
       }
       Err(e) -> {
@@ -1980,4 +2161,397 @@ fn check_if(
 
   merge_branch_states(mut bc, base_vars, &post_states)
   Ok(CekIf(box.new(cond_c), then_c, else_c))
+}
+
+fn compute_chain_fail_drops(
+  bc: mut BorrowChecker,
+  chain_bound_vars: &Vec((types.VarId, types.Type)),
+) -> Vec(DropTarget) {
+  let mut drops: Vec(DropTarget) = vec.new()
+  let mut i = vec.len(chain_bound_vars)
+  while i > 0 {
+    i -= 1
+    let (vid, ty) = clone(&chain_bound_vars[i])
+    if map.has(&bc.vars, &vid.id) {
+      let st_snap = clone(&bc.vars[vid.id].state)
+      case &st_snap {
+        OsOwned -> {
+          if !bc.vars[vid.id].is_copy {
+            vec.push(mut drops, DropTarget(vid, ty, DkVar))
+          }
+        }
+        OsMaybeMoved(_) -> {
+          if !bc.vars[vid.id].is_copy {
+            map.set(mut bc.drop_flag_vars, vid.id, Nil)
+            vec.push(mut drops, DropTarget(vid, ty, DkVar))
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  drops
+}
+
+fn unfreeze_chain_vars(
+  bc: mut BorrowChecker,
+  frozen_view_vars: &Vec(Int),
+  frozen_ref_vars: &Vec(Int),
+  frozen_mut_vars: &Vec(Int),
+) -> Nil {
+  for id in frozen_view_vars {
+    if map.has(&bc.vars, id) {
+      let _ = vec.pop(mut bc.vars[id].view_freeze_spans)
+    }
+  }
+  for id in frozen_ref_vars {
+    if map.has(&bc.vars, id) {
+      let _ = vec.pop(mut bc.vars[id].case_freeze_spans)
+    }
+  }
+  for id in frozen_mut_vars {
+    if map.has(&bc.vars, id) {
+      let _ = vec.pop(mut bc.vars[id].case_mut_freeze_spans)
+    }
+  }
+}
+
+fn check_if_chain(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  conds: &Vec(types.TypedIfCond),
+  then_branch: &types.TypedBlock,
+  else_branch: &Option(Box(types.TypedExpr)),
+) -> Result(CheckedExprKind, span.Diagnostic) {
+  let base_vars = clone(&bc.vars)
+  let chain_start_depth = bc.current_depth + 1
+  let mut checked_conds: Vec(CheckedIfCond) = vec.with_capacity(vec.len(conds))
+  let mut else_entry_states: Vec(BranchPostState) = vec.new()
+  let mut bound_scopes_count = 0
+  let mut chain_bound_vars: Vec((types.VarId, types.Type)) = vec.new()
+  let mut frozen_view_vars: Vec(Int) = vec.new()
+  let mut frozen_ref_vars: Vec(Int) = vec.new()
+  let mut frozen_mut_vars: Vec(Int) = vec.new()
+  let mut chain_diverged = False
+
+  for cl in conds {
+    case cl {
+      types.TicExpr(e) -> {
+        let ec = check_expr_move(mut bc, env, e)?
+        let fail_drops = compute_chain_fail_drops(mut bc, &chain_bound_vars)
+        if expr_diverges(&ec) {
+          chain_diverged = True
+        } else {
+          vec.push(
+            mut else_entry_states,
+            BranchPostState(Some(clone(&bc.vars)), "short-circuiting `if let` condition", e.span),
+          )
+        }
+        vec.push(mut checked_conds, CicExpr(ec, fail_drops))
+      }
+      types.TicLet(pat, scrutinee, scrutinee_mode, scrutinee_var, tuple_elem_modes, tuple_elem_vars, csp) -> {
+        let is_tup_borrow = !vec.is_empty(tuple_elem_modes)
+        let is_borrowed = scrutinee_mode != ast.ModeOwned
+        let is_mut = scrutinee_mode == ast.ModeMut
+        let mut scrut_view_srcs: Vec(ViewSource) = vec.new()
+        let scrut_res: Result(CheckedExpr, span.Diagnostic) = if is_tup_borrow {
+          case &scrutinee.kind {
+            types.TekConstructor(tname, targs, vidx, vname, elems) -> {
+              let ne = vec.len(elems)
+              let mut seen: Vec(AliasUse) = vec.new()
+              let mut alias_err: Option(span.Diagnostic) = None
+              for ei in 0..<ne {
+                let ae = &elems[ei]
+                let em = tuple_elem_modes[ei]
+                let mut sub_uses: Vec(AliasUse) = vec.new()
+                case types.extract_typed_place(ae) {
+                  Some(_) -> collect_place_index_uses(bc, env, ae, mut sub_uses)
+                  None -> collect_expr_alias_uses(bc, env, ae, mut sub_uses)
+                }
+                case check_uses_against_seen(AliasCtxCase, &seen, &sub_uses) {
+                  Ok(_) -> {}
+                  Err(d) -> {
+                    alias_err = Some(d)
+                    break
+                  }
+                }
+                if types.is_view(&ae.ty) {
+                  let vsrcs = collect_view_sources(bc, ae)
+                  for vs in vsrcs {
+                    let ViewSource(sid, spath, sname) = vs
+                    case check_and_push_alias(AliasCtxCase, mut seen, sid, spath, UkRef, ae.span, sname) {
+                      Ok(_) -> {}
+                      Err(d) -> {
+                        alias_err = Some(d)
+                        break
+                      }
+                    }
+                  }
+                  if option.is_some(&alias_err) {
+                    break
+                  }
+                }
+                case types.extract_typed_place(ae) {
+                  Some(types.TypedPlace(id, name, _, path)) -> {
+                    let ukind = case em {
+                      ast.ModeMut -> UkMut
+                      ast.ModeRef -> UkRef
+                      ast.ModeOwned -> {
+                        if types.is_copy(env, &ae.ty) { UkCopyMove } else { UkMove }
+                      }
+                    }
+                    case check_and_push_alias(AliasCtxCase, mut seen, id, path, ukind, ae.span, name) {
+                      Ok(_) -> {}
+                      Err(d) -> {
+                        alias_err = Some(d)
+                        break
+                      }
+                    }
+                  }
+                  None -> {}
+                }
+              }
+              case alias_err {
+                Some(d) -> Err(d)
+                None -> {
+                  let mut checked_elems: Vec(CheckedExpr) = vec.with_capacity(ne)
+                  let mut elem_err: Option(span.Diagnostic) = None
+                  for ei in 0..<ne {
+                    let ae = &elems[ei]
+                    let em = tuple_elem_modes[ei]
+                    let evsrcs = collect_view_sources(&bc, ae)
+                    for vs in evsrcs {
+                      vec.push(mut scrut_view_srcs, vs)
+                    }
+                    let ce_res = if em == ast.ModeMut {
+                      check_place_borrowed(mut bc, env, ae, True)
+                    } else if em == ast.ModeRef {
+                      check_ref_borrowed_expr(mut bc, env, ae)
+                    } else {
+                      check_expr_move(mut bc, env, ae)
+                    }
+                    case ce_res {
+                      Ok(ce) -> vec.push(mut checked_elems, ce)
+                      Err(d) -> {
+                        elem_err = Some(d)
+                        break
+                      }
+                    }
+                  }
+                  case elem_err {
+                    Some(d) -> Err(d)
+                    None -> Ok(CheckedExpr(
+                      CekConstructor(clone(tname), clone(targs), vidx, clone(vname), checked_elems),
+                      clone(&scrutinee.ty),
+                      scrutinee.span,
+                    ))
+                  }
+                }
+              }
+            }
+            _ -> Err(span.diag_new("internal error: expected tuple constructor for borrowed tuple scrutinee", scrutinee.span))
+          }
+        } else if is_borrowed {
+          scrut_view_srcs = collect_view_sources(&bc, scrutinee)
+          if is_mut {
+            check_place_borrowed(mut bc, env, scrutinee, True)
+          } else {
+            check_ref_borrowed_expr(mut bc, env, scrutinee)
+          }
+        } else {
+          scrut_view_srcs = collect_view_sources(&bc, scrutinee)
+          check_expr_move(mut bc, env, scrutinee)
+        }
+        let scrut_c = case scrut_res {
+          Ok(sc) -> sc
+          Err(d) -> {
+            for _ in 0..<bound_scopes_count {
+              discard_diverged_scope(mut bc)
+            }
+            bc.current_depth -= bound_scopes_count
+            unfreeze_chain_vars(mut bc, &frozen_view_vars, &frozen_ref_vars, &frozen_mut_vars)
+            return Err(d)
+          }
+        }
+        let fail_drops = compute_chain_fail_drops(mut bc, &chain_bound_vars)
+        if expr_diverges(&scrut_c) {
+          chain_diverged = True
+        } else {
+          vec.push(
+            mut else_entry_states,
+            BranchPostState(Some(clone(&bc.vars)), "unmatched `if let` pattern", pat.span),
+          )
+        }
+        for src in &scrut_view_srcs {
+          if map.has(&bc.vars, &src.id.id) {
+            vec.push(mut bc.vars[src.id.id].view_freeze_spans, scrutinee.span)
+            vec.push(mut frozen_view_vars, src.id.id)
+          }
+        }
+        if is_tup_borrow {
+          let nt = vec.len(tuple_elem_modes)
+          for ti in 0..<nt {
+            let em = tuple_elem_modes[ti]
+            if em != ast.ModeOwned {
+              case tuple_elem_vars[ti] {
+                Some(vid) -> {
+                  if map.has(&bc.vars, &vid.id) {
+                    if em == ast.ModeMut {
+                      vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+                      vec.push(mut frozen_mut_vars, vid.id)
+                    } else {
+                      vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+                      vec.push(mut frozen_ref_vars, vid.id)
+                    }
+                  }
+                }
+                None -> {}
+              }
+            }
+          }
+        } else if is_borrowed {
+          case scrutinee_var {
+            Some(vid) -> {
+              if map.has(&bc.vars, &vid.id) {
+                if is_mut {
+                  vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+                  vec.push(mut frozen_mut_vars, vid.id)
+                } else {
+                  vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+                  vec.push(mut frozen_ref_vars, vid.id)
+                }
+              }
+            }
+            None -> {}
+          }
+        }
+        push_scope(mut bc)
+        bc.current_depth += 1
+        bound_scopes_count += 1
+        let cpat = case bind_pattern_with_views_and_modes(
+          mut bc,
+          env,
+          pat,
+          is_borrowed,
+          tuple_elem_modes,
+          &scrut_view_srcs,
+        ) {
+          Ok(cp) -> cp
+          Err(d) -> {
+            for _ in 0..<bound_scopes_count {
+              discard_diverged_scope(mut bc)
+            }
+            bc.current_depth -= bound_scopes_count
+            unfreeze_chain_vars(mut bc, &frozen_view_vars, &frozen_ref_vars, &frozen_mut_vars)
+            return Err(d)
+          }
+        }
+        let top = vec.len(&bc.scopes) - 1
+        for entry in &bc.scopes[top] {
+          case entry {
+            SeVar(vid) -> {
+              if map.has(&bc.vars, &vid.id) {
+                let st_owned = case &bc.vars[vid.id].state {
+                  OsOwned -> True
+                  _ -> False
+                }
+                if st_owned && !bc.vars[vid.id].is_copy {
+                  vec.push(mut chain_bound_vars, (vid, clone(&bc.vars[vid.id].ty)))
+                }
+              }
+            }
+            _ -> {}
+          }
+        }
+        vec.push(
+          mut checked_conds,
+          CicLet(cpat, scrut_c, scrutinee_mode, clone(tuple_elem_modes), fail_drops, csp),
+        )
+      }
+    }
+  }
+
+  let then_c = case check_block(mut bc, env, then_branch) {
+    Ok(tc) -> tc
+    Err(e) -> {
+      bc_record_error(mut bc, e)
+      CheckedBlock(vec.new(), None, vec.new(), clone(&then_branch.ty), then_branch.span)
+    }
+  }
+  let then_div = chain_diverged || block_diverges(&then_c)
+  if !then_div {
+    case &then_branch.tail {
+      Some(t) -> {
+        case reject_escaping_view(bc, t, chain_start_depth) {
+          Ok(_) -> {}
+          Err(d) -> bc_record_error(mut bc, d)
+        }
+      }
+      None -> {}
+    }
+  }
+  let mut then_end_drops: Vec(DropTarget) = vec.new()
+  for _ in 0..<bound_scopes_count {
+    if then_div {
+      discard_diverged_scope(mut bc)
+    } else {
+      let ds = pop_scope_drops(mut bc)
+      for d in ds {
+        vec.push(mut then_end_drops, d)
+      }
+    }
+  }
+  bc.current_depth -= bound_scopes_count
+  unfreeze_chain_vars(mut bc, &frozen_view_vars, &frozen_ref_vars, &frozen_mut_vars)
+  let post_then = if then_div { None } else { Some(clone(&bc.vars)) }
+
+  if vec.is_empty(&else_entry_states) {
+    bc.vars = clone(&base_vars)
+  } else {
+    merge_branch_states(mut bc, clone(&base_vars), &else_entry_states)
+  }
+  let else_entry_vars = clone(&bc.vars)
+
+  let mut post_states: Vec(BranchPostState) = vec.with_capacity(2)
+  vec.push(mut post_states, BranchPostState(post_then, "`if` branch", then_branch.span))
+
+  let else_c: Option(Box(CheckedExpr)) = case else_branch {
+    Some(eb) -> {
+      bc.vars = else_entry_vars
+      let ec = case check_expr_move(mut bc, env, eb) {
+        Ok(e) -> e
+        Err(e) -> {
+          bc_record_error(mut bc, e)
+          CheckedExpr(CekNil, clone(&eb.ty), eb.span)
+        }
+      }
+      let pe = if expr_diverges(&ec) { None } else { Some(clone(&bc.vars)) }
+      vec.push(mut post_states, BranchPostState(pe, "`else` branch", ec.span))
+      Some(box.new(ec))
+    }
+    None -> {
+      vec.push(
+        mut post_states,
+        BranchPostState(
+          Some(else_entry_vars),
+          "missing `else` branch (when condition is `False`)",
+          conds_last_span(conds),
+        ),
+      )
+      None
+    }
+  }
+
+  merge_branch_states(mut bc, base_vars, &post_states)
+  Ok(CekIfChain(checked_conds, then_c, then_end_drops, else_c))
+}
+
+fn conds_last_span(conds: &Vec(types.TypedIfCond)) -> span.Span {
+  if vec.is_empty(conds) {
+    return span.Span(0, 0)
+  }
+  case &conds[vec.len(conds) - 1] {
+    types.TicExpr(e) -> e.span
+    types.TicLet(_, _, _, _, _, _, sp) -> sp
+  }
 }

@@ -18,12 +18,10 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Pattern guards and `if let` chains** — support `if` guards in `case` arms and chained `if let` / `&&` bindings (with exhaustiveness and short-circuit drop-flag support) to flatten deeply nested multi-step pattern checks.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
 
-- [ ] **String slicing & `Vec(String)` ergonomics** — add missing string helpers (e.g. `str.slice`, `str.count`) and reduce `str.to_string(...)` ceremony when building `Vec(String)` / `os.exec` argument lists.
 - [ ] **Async I/O `Poller`** (`epoll` / `io_uring`) — event loop paired with OS worker threads, no `async`/`await` coloring.
 
 ## 4. Tooling

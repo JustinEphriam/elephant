@@ -251,7 +251,33 @@ pub fn resolve_expr(
       let rscrut = resolve_expr(mut c, box.unbox(scrutinee))?
       let mut out_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let types.TypedCaseArm(apat, abody, asp) = arm
+        let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
+        let mut rgpat: Option(types.TypedPattern) = None
+        let mut rguard: Option(types.TypedExpr) = None
+        case agpat {
+          Some(gp) -> {
+            let mut gp_res = resolve_pattern(mut c, gp)?
+            let mut g_to_owned: Map(Int, Nil) = map.new()
+            gp_res = fix_copy_pattern_vars(gp_res, &c.env, mut g_to_owned)
+            rgpat = Some(gp_res)
+            case agu {
+              Some(g) -> {
+                let mut mg = g
+                if !map.is_empty(&g_to_owned) {
+                  mg = fix_owned_modes_in_expr(mg, &g_to_owned)
+                }
+                rguard = Some(resolve_expr(mut c, mg)?)
+              }
+              None -> {}
+            }
+          }
+          None -> {
+            case agu {
+              Some(g) -> rguard = Some(resolve_expr(mut c, g)?)
+              None -> {}
+            }
+          }
+        }
         let mut rpat = resolve_pattern(mut c, apat)?
         let mut mbody = abody
         if scrut_mode == ast.ModeRef {
@@ -262,7 +288,7 @@ pub fn resolve_expr(
           }
         }
         let rbody = resolve_expr(mut c, mbody)?
-        vec.push(mut out_arms, types.TypedCaseArm(rpat, rbody, asp))
+        vec.push(mut out_arms, types.TypedCaseArm(rpat, rgpat, rguard, rbody, asp))
       }
       types.TekCase(box.new(rscrut), scrut_mode, scrut_var, tup_modes, tup_vars, out_arms)
     }
@@ -274,6 +300,46 @@ pub fn resolve_expr(
         None -> None
       }
       types.TekIf(box.new(rcond), rthen, relse)
+    }
+    types.TekIfChain(conds, then_b, else_b) -> {
+      let mut out_conds: Vec(types.TypedIfCond) = vec.with_capacity(vec.len(&conds))
+      let mut chain_to_owned: Map(Int, Nil) = map.new()
+      for cl in conds {
+        case cl {
+          types.TicExpr(e) -> {
+            let me = if !map.is_empty(&chain_to_owned) {
+              fix_owned_modes_in_expr(e, &chain_to_owned)
+            } else {
+              e
+            }
+            vec.push(mut out_conds, types.TicExpr(resolve_expr(mut c, me)?))
+          }
+          types.TicLet(pat, scrut, smode, svar, tmodes, tvars, csp) -> {
+            let ms = if !map.is_empty(&chain_to_owned) {
+              fix_owned_modes_in_expr(scrut, &chain_to_owned)
+            } else {
+              scrut
+            }
+            let rscrut = resolve_expr(mut c, ms)?
+            let mut rpat = resolve_pattern(mut c, pat)?
+            if smode == ast.ModeRef {
+              rpat = fix_copy_pattern_vars(rpat, &c.env, mut chain_to_owned)
+            }
+            vec.push(mut out_conds, types.TicLet(rpat, rscrut, smode, svar, tmodes, tvars, csp))
+          }
+        }
+      }
+      let mthen = if !map.is_empty(&chain_to_owned) {
+        fix_owned_modes_in_block(then_b, &chain_to_owned)
+      } else {
+        then_b
+      }
+      let rthen = resolve_block(mut c, mthen)?
+      let relse = case else_b {
+        Some(eb) -> Some(box.new(resolve_expr(mut c, box.unbox(eb))?))
+        None -> None
+      }
+      types.TekIfChain(out_conds, rthen, relse)
     }
     types.TekBlock(b) -> {
       types.TekBlock(resolve_block(mut c, b)?)
@@ -784,10 +850,14 @@ pub fn fix_owned_modes_in_expr(
       let nscrut = box.new(fix_owned_modes_in_expr(box.unbox(scrutinee), to_owned))
       let mut out_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let types.TypedCaseArm(apat, abody, asp) = arm
+        let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
+        let ngu = case agu {
+          Some(g) -> Some(fix_owned_modes_in_expr(g, to_owned))
+          None -> None
+        }
         vec.push(
           mut out_arms,
-          types.TypedCaseArm(apat, fix_owned_modes_in_expr(abody, to_owned), asp),
+          types.TypedCaseArm(apat, agpat, ngu, fix_owned_modes_in_expr(abody, to_owned), asp),
         )
       }
       types.TekCase(nscrut, sb, sv, tm, tv, out_arms)
@@ -800,6 +870,26 @@ pub fn fix_owned_modes_in_expr(
         None -> None
       }
       types.TekIf(ncond, nthen, nelse)
+    }
+    types.TekIfChain(conds, then_b, else_b) -> {
+      let mut nconds: Vec(types.TypedIfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          types.TicExpr(e) -> vec.push(mut nconds, types.TicExpr(fix_owned_modes_in_expr(e, to_owned)))
+          types.TicLet(pat, scrut, smode, svar, tmodes, tvars, csp) -> {
+            vec.push(
+              mut nconds,
+              types.TicLet(pat, fix_owned_modes_in_expr(scrut, to_owned), smode, svar, tmodes, tvars, csp),
+            )
+          }
+        }
+      }
+      let nthen = fix_owned_modes_in_block(then_b, to_owned)
+      let nelse = case else_b {
+        Some(eb) -> Some(box.new(fix_owned_modes_in_expr(box.unbox(eb), to_owned)))
+        None -> None
+      }
+      types.TekIfChain(nconds, nthen, nelse)
     }
     types.TekBlock(b) -> types.TekBlock(fix_owned_modes_in_block(b, to_owned))
     types.TekThreadScope(b) -> types.TekThreadScope(fix_owned_modes_in_block(b, to_owned))
@@ -917,6 +1007,20 @@ pub fn collect_moved_vars_in_block(
         collect_pattern_bound_names(pat, mut inner_shadowed)
         collect_moved_vars_in_block(body, &inner_shadowed, False, mut out)
       }
+      ast.StmtWhileChain(conds, body, _) -> {
+        let mut inner_shadowed = clone(&shadowed)
+        for cl in conds {
+          case cl {
+            ast.IfCondExpr(e) -> collect_moved_vars_in_expr(e, &inner_shadowed, False, mut out)
+            ast.IfCondLet(pat, scrut, _) -> {
+              let s_moves = !is_borrow_ast_expr(scrut)
+              collect_moved_vars_in_expr(scrut, &inner_shadowed, s_moves, mut out)
+              collect_pattern_bound_names(pat, mut inner_shadowed)
+            }
+          }
+        }
+        collect_moved_vars_in_block(body, &inner_shadowed, False, mut out)
+      }
       ast.StmtFor(pat, iter, body, _) -> {
         case iter {
           ast.IterRange(start, end, _) -> {
@@ -1003,12 +1107,34 @@ pub fn collect_moved_vars_in_expr(
       for arm in arms {
         let mut inner_shadowed = clone(shadowed)
         collect_pattern_bound_names(&arm.pattern, mut inner_shadowed)
+        case &arm.guard {
+          Some(g) -> collect_moved_vars_in_expr(g, &inner_shadowed, False, mut out)
+          None -> {}
+        }
         collect_moved_vars_in_expr(&arm.body, &inner_shadowed, in_value_pos, mut out)
       }
     }
     ast.EkIf(cond, then_b, else_b) -> {
       collect_moved_vars_in_expr(cond, shadowed, False, mut out)
       collect_moved_vars_in_block(then_b, shadowed, in_value_pos, mut out)
+      case else_b {
+        Some(eb) -> collect_moved_vars_in_expr(eb, shadowed, in_value_pos, mut out)
+        None -> {}
+      }
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      let mut inner_shadowed = clone(shadowed)
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> collect_moved_vars_in_expr(e, &inner_shadowed, False, mut out)
+          ast.IfCondLet(pat, scrut, _) -> {
+            let s_moves = !is_borrow_ast_expr(scrut)
+            collect_moved_vars_in_expr(scrut, &inner_shadowed, s_moves, mut out)
+            collect_pattern_bound_names(pat, mut inner_shadowed)
+          }
+        }
+      }
+      collect_moved_vars_in_block(then_b, &inner_shadowed, in_value_pos, mut out)
       case else_b {
         Some(eb) -> collect_moved_vars_in_expr(eb, shadowed, in_value_pos, mut out)
         None -> {}
@@ -1080,6 +1206,19 @@ pub fn collect_mutated_vars_in_block(
         collect_mutated_vars_in_expr(scrutinee, &shadowed, mut out)
         let mut inner_shadowed = clone(&shadowed)
         collect_pattern_bound_names(pat, mut inner_shadowed)
+        collect_mutated_vars_in_block(body, &inner_shadowed, mut out)
+      }
+      ast.StmtWhileChain(conds, body, _) -> {
+        let mut inner_shadowed = clone(&shadowed)
+        for cl in conds {
+          case cl {
+            ast.IfCondExpr(e) -> collect_mutated_vars_in_expr(e, &inner_shadowed, mut out)
+            ast.IfCondLet(pat, scrut, _) -> {
+              collect_mutated_vars_in_expr(scrut, &inner_shadowed, mut out)
+              collect_pattern_bound_names(pat, mut inner_shadowed)
+            }
+          }
+        }
         collect_mutated_vars_in_block(body, &inner_shadowed, mut out)
       }
       ast.StmtFor(pat, iter, body, _) -> {
@@ -1196,12 +1335,33 @@ pub fn collect_mutated_vars_in_expr(
       for arm in arms {
         let mut inner_shadowed = clone(shadowed)
         collect_pattern_bound_names(&arm.pattern, mut inner_shadowed)
+        case &arm.guard {
+          Some(g) -> collect_mutated_vars_in_expr(g, &inner_shadowed, mut out)
+          None -> {}
+        }
         collect_mutated_vars_in_expr(&arm.body, &inner_shadowed, mut out)
       }
     }
     ast.EkIf(cond, then_b, else_b) -> {
       collect_mutated_vars_in_expr(cond, shadowed, mut out)
       collect_mutated_vars_in_block(then_b, shadowed, mut out)
+      case else_b {
+        Some(eb) -> collect_mutated_vars_in_expr(eb, shadowed, mut out)
+        None -> {}
+      }
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      let mut inner_shadowed = clone(shadowed)
+      for cl in conds {
+        case cl {
+          ast.IfCondExpr(e) -> collect_mutated_vars_in_expr(e, &inner_shadowed, mut out)
+          ast.IfCondLet(pat, scrut, _) -> {
+            collect_mutated_vars_in_expr(scrut, &inner_shadowed, mut out)
+            collect_pattern_bound_names(pat, mut inner_shadowed)
+          }
+        }
+      }
+      collect_mutated_vars_in_block(then_b, &inner_shadowed, mut out)
       case else_b {
         Some(eb) -> collect_mutated_vars_in_expr(eb, shadowed, mut out)
         None -> {}
@@ -1242,7 +1402,11 @@ pub fn typed_expr_diverges(expr: &types.TypedExpr) -> Bool {
         return True
       }
       for arm in arms {
-        if !typed_expr_diverges(&arm.body) {
+        let g_div = case &arm.guard {
+          Some(g) -> typed_expr_diverges(g)
+          None -> False
+        }
+        if !g_div && !typed_expr_diverges(&arm.body) {
           return False
         }
       }
@@ -1251,6 +1415,24 @@ pub fn typed_expr_diverges(expr: &types.TypedExpr) -> Bool {
     types.TekIf(cond, then_b, else_b) -> {
       if typed_expr_diverges(cond) {
         return True
+      }
+      if !typed_block_diverges(then_b) {
+        return False
+      }
+      case else_b {
+        Some(eb) -> typed_expr_diverges(eb)
+        None -> False
+      }
+    }
+    types.TekIfChain(conds, then_b, else_b) -> {
+      if !vec.is_empty(conds) {
+        let first_div = case &conds[0] {
+          types.TicExpr(e) -> typed_expr_diverges(e)
+          types.TicLet(_, s, _, _, _, _, _) -> typed_expr_diverges(s)
+        }
+        if first_div {
+          return True
+        }
       }
       if !typed_block_diverges(then_b) {
         return False
@@ -1323,11 +1505,37 @@ fn typed_expr_has_unscoped_break(expr: &types.TypedExpr) -> Bool {
         None -> False
       }
     }
+    types.TekIfChain(conds, tb, eb) -> {
+      for cl in conds {
+        let h = case cl {
+          types.TicExpr(e) -> typed_expr_has_unscoped_break(e)
+          types.TicLet(_, s, _, _, _, _, _) -> typed_expr_has_unscoped_break(s)
+        }
+        if h {
+          return True
+        }
+      }
+      if typed_block_has_unscoped_break(tb) {
+        return True
+      }
+      case eb {
+        Some(e) -> typed_expr_has_unscoped_break(e)
+        None -> False
+      }
+    }
     types.TekCase(s, _, _, _, _, arms) -> {
       if typed_expr_has_unscoped_break(s) {
         return True
       }
       for arm in arms {
+        case &arm.guard {
+          Some(g) -> {
+            if typed_expr_has_unscoped_break(g) {
+              return True
+            }
+          }
+          None -> {}
+        }
         if typed_expr_has_unscoped_break(&arm.body) {
           return True
         }
@@ -1499,7 +1707,7 @@ pub fn is_discardable_bool_expr(c: mut Checker, expr: &types.TypedExpr) -> Bool 
         None -> False
       }
     }
-    types.TekIf(_, then_b, else_opt) -> {
+    types.TekIf(_, then_b, else_opt) | types.TekIfChain(_, then_b, else_opt) -> {
       case else_opt {
         Some(eb) -> {
           let then_ok = if typed_block_diverges(then_b)
@@ -1559,7 +1767,7 @@ pub fn coerce_discardable_bool_to_nil(
   expr: types.TypedExpr,
 ) -> types.TypedExpr {
   let is_target = case &expr.kind {
-    types.TekCall(_, _) | types.TekBlock(_) | types.TekIf(_, _, _) | types.TekCase(_, _, _, _, _, _) -> True
+    types.TekCall(_, _) | types.TekBlock(_) | types.TekIf(_, _, _) | types.TekIfChain(_, _, _) | types.TekCase(_, _, _, _, _, _) -> True
     _ -> False
   }
   if !is_target {
@@ -1602,16 +1810,37 @@ pub fn coerce_discardable_bool_to_nil(
       }
       types.TypedExpr(types.TekIf(cond, nt, ne), types.TyNil, sp)
     }
+    types.TekIfChain(conds, then_b, else_opt) -> {
+      let nt = if unifier_resolve(mut c.unifier, &then_b.ty) == types.TyBool {
+        coerce_discardable_bool_block_to_nil(mut c, then_b)
+      } else {
+        then_b
+      }
+      let ne = case else_opt {
+        Some(eb) -> {
+          let e = box.unbox(eb)
+          let e_is_bool = unifier_resolve(mut c.unifier, &e.ty) == types.TyBool
+          let next_e = if e_is_bool {
+            coerce_discardable_bool_to_nil(mut c, e)
+          } else {
+            e
+          }
+          Some(box.new(next_e))
+        }
+        None -> None
+      }
+      types.TypedExpr(types.TekIfChain(conds, nt, ne), types.TyNil, sp)
+    }
     types.TekCase(scrutinee, sb, sv, tm, tv, arms) -> {
       let mut out_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let types.TypedCaseArm(apat, abody, asp) = arm
+        let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
         let nbody = if unifier_resolve(mut c.unifier, &abody.ty) == types.TyBool {
           coerce_discardable_bool_to_nil(mut c, abody)
         } else {
           abody
         }
-        vec.push(mut out_arms, types.TypedCaseArm(apat, nbody, asp))
+        vec.push(mut out_arms, types.TypedCaseArm(apat, agpat, agu, nbody, asp))
       }
       types.TypedExpr(types.TekCase(scrutinee, sb, sv, tm, tv, out_arms), types.TyNil, sp)
     }

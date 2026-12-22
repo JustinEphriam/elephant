@@ -129,6 +129,8 @@ pub fn check_block_slice(
         let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_ty, scrut_mode, &tup_modes)?
         let check_arm = types.TypedCaseArm(
           clone(&typed_pat),
+          None,
+          None,
           types.TypedExpr(types.TekNil, types.TyNil, sp),
           sp,
         )
@@ -166,6 +168,8 @@ pub fn check_block_slice(
           mut arms,
           types.TypedCaseArm(
             typed_pat,
+            None,
+            None,
             types.TypedExpr(types.TekBlock(rest_block), arm0_ty, rest_span),
             sp,
           ),
@@ -237,6 +241,8 @@ pub fn check_block_slice(
           mut arms,
           types.TypedCaseArm(
             typed_pat,
+            None,
+            None,
             types.TypedExpr(types.TekBlock(rest_block), arm0_ty, rest_span),
             sp,
           ),
@@ -249,6 +255,8 @@ pub fn check_block_slice(
               unifier_resolve(mut c.unifier, &scrut_ty),
               else_span,
             ),
+            None,
+            None,
             types.TypedExpr(types.TekBlock(else_typed), types.TyNever, else_span),
             else_span,
           ),
@@ -610,6 +618,8 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         mut arms,
         types.TypedCaseArm(
           typed_pat,
+          None,
+          None,
           types.TypedExpr(types.TekBlock(typed_body), arm_ty, body_span),
           sp,
         ),
@@ -622,6 +632,8 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
             unifier_resolve(mut c.unifier, &scrut_ty),
             scrut_span,
           ),
+          None,
+          None,
           types.TypedExpr(types.TekBreak, types.TyNever, scrut_span),
           scrut_span,
         ),
@@ -633,6 +645,40 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       )
       let mut wstmts: Vec(types.TypedStmt) = vec.with_capacity(1)
       vec.push(mut wstmts, types.TsExpr(case_expr))
+      Ok(
+        types.TsWhile(
+          types.TypedExpr(types.TekBool(True), types.TyBool, sp),
+          types.TypedBlock(wstmts, None, types.TyNil, sp),
+          sp,
+        ),
+      )
+    }
+    ast.StmtWhileChain(conds, body, sp) -> {
+      push_scope(mut c)
+      let typed_conds = case check_if_chain_conds(mut c, conds, "`while let`") {
+        Ok(tc) -> tc
+        Err(d) -> {
+          pop_scope(mut c)
+          return Err(d)
+        }
+      }
+      c.loop_depth += 1
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let body_res = check_block(mut c, body, &nil_exp)
+      c.loop_depth -= 1
+      pop_scope(mut c)
+      let typed_body = body_res?
+      let chain_expr = types.TypedExpr(
+        types.TekIfChain(
+          typed_conds,
+          typed_body,
+          Some(box.new(types.TypedExpr(types.TekBreak, types.TyNever, sp))),
+        ),
+        types.TyNil,
+        sp,
+      )
+      let mut wstmts: Vec(types.TypedStmt) = vec.with_capacity(1)
+      vec.push(mut wstmts, types.TsExpr(chain_expr))
       Ok(
         types.TsWhile(
           types.TypedExpr(types.TekBool(True), types.TyBool, sp),
@@ -704,7 +750,7 @@ pub fn is_coercible_str_lit_expr(expr: &types.TypedExpr) -> Bool {
   case &expr.kind {
     types.TekString(_) | types.TekStrViewLit(_) -> True
     types.TekBlock(b) -> is_coercible_str_lit_block(b)
-    types.TekIf(_, then_b, else_b) -> {
+    types.TekIf(_, then_b, else_b) | types.TekIfChain(_, then_b, else_b) -> {
       case else_b {
         Some(eb) -> is_coercible_str_lit_block(then_b) && is_coercible_str_lit_expr(eb)
         None -> False
@@ -757,11 +803,20 @@ pub fn coerce_str_lit_to_view_expr(expr: types.TypedExpr) -> types.TypedExpr {
       let nty = if ty == types.TyNever { types.TyNever } else { types.TyStrView }
       types.TypedExpr(types.TekIf(cond, ntb, neb), nty, sp)
     }
+    types.TekIfChain(conds, then_b, else_b) -> {
+      let ntb = coerce_str_lit_to_view_block(then_b)
+      let neb: Option(Box(types.TypedExpr)) = case else_b {
+        Some(eb) -> Some(box.new(coerce_str_lit_to_view_expr(box.unbox(eb))))
+        None -> None
+      }
+      let nty = if ty == types.TyNever { types.TyNever } else { types.TyStrView }
+      types.TypedExpr(types.TekIfChain(conds, ntb, neb), nty, sp)
+    }
     types.TekCase(scrut, smode, svar, tmodes, tvars, arms) -> {
       let mut narms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let types.TypedCaseArm(apat, abody, asp) = arm
-        vec.push(mut narms, types.TypedCaseArm(apat, coerce_str_lit_to_view_expr(abody), asp))
+        let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
+        vec.push(mut narms, types.TypedCaseArm(apat, agpat, agu, coerce_str_lit_to_view_expr(abody), asp))
       }
       let nty = if ty == types.TyNever { types.TyNever } else { types.TyStrView }
       types.TypedExpr(types.TekCase(scrut, smode, svar, tmodes, tvars, narms), nty, sp)
@@ -827,6 +882,9 @@ pub fn check_expr_expected(
     }
     ast.EkIf(cond, then_b, else_b) -> {
       check_if_expected(mut c, cond, then_b, else_b, expected, expr.span)
+    }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      check_if_chain_expected(mut c, conds, then_b, else_b, expected, expr.span)
     }
     ast.EkCase(scrutinee, arms) -> {
       check_case_expected(mut c, scrutinee, arms, expected, expr.span)
@@ -994,6 +1052,10 @@ pub fn check_expr(
       let no_exp: Option(types.Type) = None
       check_if_expected(mut c, cond, then_b, else_b, &no_exp, expr.span)
     }
+    ast.EkIfChain(conds, then_b, else_b) -> {
+      let no_exp: Option(types.Type) = None
+      check_if_chain_expected(mut c, conds, then_b, else_b, &no_exp, expr.span)
+    }
     ast.EkBlock(block) -> {
       let no_exp: Option(types.Type) = None
       let tb = check_block(mut c, block, &no_exp)?
@@ -1032,6 +1094,9 @@ pub fn check_array_lit(
   elems: &Vec(ast.Expr),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
+  if vec.is_empty(elems) {
+    return Err(span.diag_new("fixed-size array literal cannot be empty", sp))
+  }
   let elem_ty = unifier_fresh_var(mut c.unifier)
   let mut typed_elems: Vec(types.TypedExpr) = vec.with_capacity(vec.len(elems))
   for e in elems {
@@ -1775,6 +1840,8 @@ fn check_for_pat_body(
   let typed_pat = check_pattern(mut c, pat, elem_ty, var_mode)?
   let check_arm = types.TypedCaseArm(
     clone(&typed_pat),
+    None,
+    None,
     types.TypedExpr(types.TekNil, types.TyNil, pat.span),
     pat.span,
   )
@@ -1807,6 +1874,8 @@ fn check_for_pat_body(
     mut arms,
     types.TypedCaseArm(
       typed_pat,
+      None,
+      None,
       types.TypedExpr(types.TekBlock(body_t), clone(&arm_ty), body_sp),
       pat.span,
     ),
@@ -2133,6 +2202,159 @@ pub fn check_if_expected(
         }
       }
       Ok(types.TypedExpr(types.TekIf(box.new(cond_t), then_t, None), types.TyNil, sp))
+    }
+  }
+}
+
+fn check_if_chain_conds(
+  c: mut Checker,
+  conds: &Vec(ast.IfCond),
+  ctx_label: StrView,
+) -> Result(Vec(types.TypedIfCond), span.Diagnostic) {
+  let mut typed_conds: Vec(types.TypedIfCond) = vec.with_capacity(vec.len(conds))
+  for cl in conds {
+    case cl {
+      ast.IfCondExpr(e) -> {
+        let ct = case check_expr(mut c, e) {
+          Ok(t) -> {
+            case unifier_unify(mut c.unifier, &types.TyBool, &t.ty, t.span) {
+              Ok(_) -> {}
+              Err(d) -> record_error(mut c, d)
+            }
+            t
+          }
+          Err(d) -> {
+            record_error(mut c, d)
+            types.TypedExpr(types.TekBool(True), types.TyBool, e.span)
+          }
+        }
+        vec.push(mut typed_conds, types.TicExpr(ct))
+      }
+      ast.IfCondLet(pat, scrut, csp) -> {
+        let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
+          mut c,
+          scrut,
+          ctx_label,
+        )?
+        let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_t.ty, scrut_mode, &tup_modes)?
+        vec.push(
+          mut typed_conds,
+          types.TicLet(typed_pat, scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars, csp),
+        )
+      }
+    }
+  }
+  Ok(typed_conds)
+}
+
+pub fn check_if_chain_expected(
+  c: mut Checker,
+  conds: &Vec(ast.IfCond),
+  then_branch: &ast.Block,
+  else_branch: &Option(Box(ast.Expr)),
+  expected: &Option(types.Type),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  push_scope(mut c)
+  let typed_conds = case check_if_chain_conds(mut c, conds, "`if let`") {
+    Ok(tc) -> tc
+    Err(d) -> {
+      pop_scope(mut c)
+      return Err(d)
+    }
+  }
+  let first_diverges = if vec.is_empty(&typed_conds) {
+    False
+  } else {
+    case &typed_conds[0] {
+      types.TicExpr(e) -> typed_expr_diverges(e)
+      types.TicLet(_, scrut, _, _, _, _, _) -> typed_expr_diverges(scrut)
+    }
+  }
+
+  case else_branch {
+    Some(eb) -> {
+      let prop_exp: Option(types.Type) = case expected {
+        Some(e) -> {
+          case unifier_resolve(mut c.unifier, e) {
+            types.TyOwnedFn(_, _) | types.TyCStr | types.TyStrView -> Some(clone(e))
+            _ -> None
+          }
+        }
+        None -> None
+      }
+      let res_ty = unifier_fresh_var(mut c.unifier)
+      let mut then_t = case check_block(mut c, then_branch, &prop_exp) {
+        Ok(tb) -> {
+          case reject_block_tail_raw_borrow(mut c, &tb) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+          tb
+        }
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedBlock(vec.new(), None, types.TyNever, then_branch.span)
+        }
+      }
+      pop_scope(mut c)
+      let mut else_t = case check_expr_expected(mut c, eb, &prop_exp) {
+        Ok(ee) -> {
+          case reject_raw_borrow_expr(mut c, &ee) {
+            Ok(_) -> {}
+            Err(d) -> record_error(mut c, d)
+          }
+          ee
+        }
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedExpr(types.TekNil, types.TyNever, eb.span)
+        }
+      }
+      let then_ty = unifier_resolve(mut c.unifier, &then_t.ty)
+      let else_ty = unifier_resolve(mut c.unifier, &else_t.ty)
+      if then_ty == types.TyNil && is_discardable_bool_expr(mut c, &else_t) {
+        else_t = coerce_discardable_bool_to_nil(mut c, else_t)
+      } else if else_ty == types.TyNil && then_tail_is_discardable_bool(mut c, &then_t) {
+        then_t = coerce_discardable_bool_block_to_nil(mut c, then_t)
+      } else if then_ty == types.TyStrView && else_ty == types.TyString && is_coercible_str_lit_expr(&else_t) {
+        else_t = coerce_str_lit_to_view_expr(else_t)
+      } else if else_ty == types.TyStrView && then_ty == types.TyString && is_coercible_str_lit_block(&then_t) {
+        then_t = coerce_str_lit_to_view_block(then_t)
+      }
+      case unifier_unify(mut c.unifier, &res_ty, &then_t.ty, then_t.span) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
+      case unifier_unify(mut c.unifier, &res_ty, &else_t.ty, else_t.span) {
+        Ok(_) -> {}
+        Err(d) -> record_error(mut c, d)
+      }
+      let final_ty = if first_diverges || (typed_block_diverges(&then_t) && typed_expr_diverges(&else_t)) {
+        types.TyNever
+      } else {
+        res_ty
+      }
+      Ok(
+        types.TypedExpr(
+          types.TekIfChain(typed_conds, then_t, Some(box.new(else_t))),
+          final_ty,
+          sp,
+        ),
+      )
+    }
+    None -> {
+      let nil_exp: Option(types.Type) = Some(types.TyNil)
+      let then_t = case check_block(mut c, then_branch, &nil_exp) {
+        Ok(tb) -> tb
+        Err(d) -> {
+          record_error(mut c, d)
+          types.TypedBlock(vec.new(), None, types.TyNil, then_branch.span)
+        }
+      }
+      pop_scope(mut c)
+      let final_ty = if first_diverges { types.TyNever } else { types.TyNil }
+      Ok(types.TypedExpr(types.TekIfChain(typed_conds, then_t, None), final_ty, sp))
     }
   }
 }

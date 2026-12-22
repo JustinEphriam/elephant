@@ -524,6 +524,7 @@ fn collect_from_builtin(
       }
     }
     types.BfSliceLen
+    | types.BfSliceEmpty
     | types.BfSliceIsEmpty
     | types.BfSliceSub
     | types.BfSliceGet
@@ -1000,11 +1001,23 @@ pub fn collect_from_expr(
       let ns = collect_from_expr(mut st, env, box.unbox(scrutinee))
       let mut narms: Vec(borrowcheck.CheckedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
-        let borrowcheck.CheckedCaseArm(pat, body, end_drops, rs, me, asp) = arm
+        let borrowcheck.CheckedCaseArm(pat, gpat, guard, g_end_drops, body, end_drops, rs, me, asp) = arm
+        let ngpat = case gpat {
+          Some(gp) -> {
+            collect_from_pattern(mut st, env, &gp)
+            Some(gp)
+          }
+          None -> None
+        }
+        let nguard = case guard {
+          Some(g) -> Some(collect_from_expr(mut st, env, g))
+          None -> None
+        }
+        let ngd = collect_from_drops(mut st, env, g_end_drops)
         collect_from_pattern(mut st, env, &pat)
         let nb = collect_from_expr(mut st, env, body)
         let nd = collect_from_drops(mut st, env, end_drops)
-        vec.push(mut narms, borrowcheck.CheckedCaseArm(pat, nb, nd, rs, me, asp))
+        vec.push(mut narms, borrowcheck.CheckedCaseArm(pat, ngpat, nguard, ngd, nb, nd, rs, me, asp))
       }
       borrowcheck.CekCase(box.new(ns), scrutinee_mode, scrutinee_moves_var, tuple_elem_modes, narms)
     }
@@ -1016,6 +1029,31 @@ pub fn collect_from_expr(
         None -> None
       }
       borrowcheck.CekIf(box.new(nc), nthen, nelse)
+    }
+    borrowcheck.CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
+      let mut nconds: Vec(borrowcheck.CheckedIfCond) = vec.with_capacity(vec.len(&conds))
+      for cl in conds {
+        case cl {
+          borrowcheck.CicExpr(e, fd) -> {
+            let ne = collect_from_expr(mut st, env, e)
+            let nfd = collect_from_drops(mut st, env, fd)
+            vec.push(mut nconds, borrowcheck.CicExpr(ne, nfd))
+          }
+          borrowcheck.CicLet(pat, scrut, smode, tmodes, fd, csp) -> {
+            collect_from_pattern(mut st, env, &pat)
+            let ns = collect_from_expr(mut st, env, scrut)
+            let nfd = collect_from_drops(mut st, env, fd)
+            vec.push(mut nconds, borrowcheck.CicLet(pat, ns, smode, tmodes, nfd, csp))
+          }
+        }
+      }
+      let nthen = collect_from_block(mut st, env, then_branch)
+      let ntd = collect_from_drops(mut st, env, then_end_drops)
+      let nelse: Option(Box(borrowcheck.CheckedExpr)) = case else_branch {
+        Some(eb) -> Some(box.new(collect_from_expr(mut st, env, box.unbox(eb))))
+        None -> None
+      }
+      borrowcheck.CekIfChain(nconds, nthen, ntd, nelse)
     }
     borrowcheck.CekBlock(b) -> borrowcheck.CekBlock(collect_from_block(mut st, env, b))
     borrowcheck.CekThreadScope(b) -> borrowcheck.CekThreadScope(collect_from_block(mut st, env, b))

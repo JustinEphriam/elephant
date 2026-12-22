@@ -242,6 +242,8 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
   - While inside the arms of `case mut x`, `x` is **frozen** against direct moves, reassignment, or re-borrowing. Also supported in `let ... else` and `while let` (`let Some(v) = mut opt else { ... }`).
 
 - **`let ... else` pattern bindings**: `let pat = expr else { diverge }` binds `pat`'s variables in the remainder of the enclosing block or executes the diverging `else` block (`return`, `break`, `continue`, or diverging expression). Supports both owned and `&`-borrowed scrutinees (`let Some(s) = &opt else { return }` freezes `opt` for the rest of the scope).
+- **Pattern guards (`pat if guard -> body`)**: `case` arms may attach a boolean `if` guard evaluated after matching `pat`. Guard bindings are read-only borrows (`Copy` values bind by copy, Move values bind as `&T`, and the body still receives the arm's real `Owned`/`&`/`mut` mode), so a failing guard falls through cleanly to later arms without consuming or double-dropping the scrutinee. Guarded arms are not counted toward exhaustiveness, and diverging guards (`return`/`?`/`break`/`continue`) drop active temporaries without leaking. Outer Move variables moved inside a guard are tracked with drop flags across subsequent arms.
+- **`if let` and `while let` chains (`&&`)**: `if` and `while` conditions support chaining `let pat = expr` clauses and boolean expressions with `&&` (e.g., `if flag && let Some(x) = &a && x > 0 && let Ok(y) = parse(x) { ... } else { ... }`). Bindings from earlier clauses are visible in subsequent clauses and the body, never in `else` (and borrow freezes end before `else`). Unmatched owned values and earlier owned bindings are dropped on short-circuit failure paths (with drop flags if moved by a later clause). Combining `let` clauses directly with `||` is rejected — parenthesize boolean `||` expressions or use `&&`.
 - **While-let loops (`while let pat = expr { ... }`)**: repeatedly evaluates `expr` (owned or `&`-borrowed) and runs the loop body while it matches `pat`, dropping any unmatched Move value before breaking.
 
 ### 5.3 `while` and `for` Loops
@@ -354,8 +356,9 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
   - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, an immutable string-literal binding (`let s = "lit"`), a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement. `let v: StrView = "lit"`, expected `StrView` propagation into `if`/`case`/block branch arms (including `const` string literals), and unannotated `if`/`case` expressions mixing `StrView` arms with string-literal arms are also supported directly (and `if`/`case` expressions of pure string literals passed to `StrView` parameters coerce zero-alloc). Computed `String` bindings (`let s = a <> b`), `let mut` bindings, owned `String` function parameters, and struct fields intentionally still require `&` so call-site borrows and potential aliasing with `mut` remain visually explicit.
   - `slice.as_str_view(s: Slice(U8)) -> StrView`: zero-copy, provenance-preserving byte-slice-to-`StrView` cast (freezes the backing buffer while the view is live and cannot escape its owner).
-  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`.
+  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
   - `slice.len(s: Slice(a)) -> Int`
+  - `slice.empty() -> Slice(a)`
   - `slice.is_empty(s: Slice(a)) -> Bool`
   - `slice.sub(s: Slice(a), start: Int, end: Int) -> Slice(a)`
   - `slice.get(s: Slice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
@@ -456,6 +459,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.byte_at(s: StrView, idx: Int) -> Option(Int)`
   - `str.push_byte(s: mut String, b: Int) -> Nil`
   - `str.count_byte(s: StrView, b: Int) -> Int`
+  - `str.count(s: StrView, needle: StrView) -> Int` *(counts non-overlapping occurrences; empty `needle` returns `0`)*
   - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
   - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
   - `str.rfind_byte(s: StrView, b: Int) -> Option(Int)`
@@ -483,6 +487,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.push_repeat(s: mut String, b: Int, count: Int) -> Nil`
   - `str.as_view(s: &String) -> StrView`
   - `str.view(s: StrView, start: Int, end: Int) -> StrView`
+  - `str.slice(s: StrView, start: Int, end: Int) -> StrView` *(alias for `str.view`)*
   - `str.to_string(s: StrView) -> String`
   - `str.clear(s: mut String) -> Nil` *(clears length to `0` while keeping allocated capacity)*
   - `str.reserve(s: mut String, additional: Int) -> Nil`
@@ -591,7 +596,7 @@ OS, runtime utility, math, collection, encoding, and networking modules live in 
 - **`std:time`** — wall-clock and monotonic clocks (`now_secs`, `now_ms`, `now_ns`, `monotonic_ns`, `monotonic_secs`, `sleep_ms`, `sleep_secs`), `Instant` stopwatch (`instant_now`, `elapsed_ns`, `elapsed_ms`, `elapsed_secs`), and UTC `DateTime` calendar formatting/parsing (`from_unix_secs`, `from_unix_ns`, `to_unix_secs`, `utc_now`, `format_rfc3339`, `parse_rfc3339`).
 - **`std:io`** — stdio helpers (`println`, `print`, `eprint`, `eprintln`, `flush`, `eflush`, `read_line`, `read_all_stdin`, `println_int`).
 - **`std:fs`** — filesystem operations (`DirEntry(name, is_dir)`, `read_file`, `read_file_into` (direct zero-copy read into reusable `String`), `read_bytes`, `read_bytes_into` (direct zero-copy read into reusable `Vec(U8)`), `write_file`, `write_bytes`, `append_file`, `exists`, `is_dir`, `is_file`, `is_real_dir`, `file_size`, `list_dir`, `read_dir`, `mkdir`, `mkdir_all`, `remove`, `remove_all`, `rename`, `copy`, `canonicalize`), symlinks (`symlink`, `read_link`, `is_symlink`), and streaming `File` handles (`SEEK_SET`/`CUR`/`END`, `open_read`, `open_write`, `open_append`, `file_read`, `file_write`, `file_write_all`, `file_seek`, `file_sync`, `file_close`).
-- **`std:os`** — process and environment utilities (`CmdOutput(status, stdout, stderr)`, `EnvVar(name, value)`, `args`, `exec`, `exec_capture`, `env_get`, `env_set`, `env_remove`, `env_all`, `home_dir`, `cwd`, `set_cwd`, `temp_dir`, `pid`, `exit(code: Int) -> Never`).
+- **`std:os`** — process and environment utilities (`CmdOutput(status, stdout, stderr)`, `EnvVar(name, value)`, `Command(program, args)`, `cmd`, `arg`, `args_from`, `run`, `output`, `args`, `exec`, `exec_capture`, `env_get`, `env_set`, `env_remove`, `env_all`, `home_dir`, `cwd`, `set_cwd`, `temp_dir`, `pid`, `exit(code: Int) -> Never`).
 - **`std:math`** — `<math.h>` wrappers, IEEE-754 bitcasts (`f64_to_bits`, `f64_from_bits`, `f32_to_bits`, `f32_from_bits`), and constants (`PI`, `TAU`, `E`, `SQRT_2`, `LN_2`, `LN_10`, `FRAC_PI_2`, `FRAC_PI_4`, `inf`, `neg_inf`, `nan`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`/`sinh`/`cosh`/`tanh`, `exp`/`exp2`/`ln`/`log2`/`log10`/`pow`/`sqrt`/`cbrt`/`hypot`, `floor`/`ceil`/`round`/`trunc`/`fract`/`fmod`, `is_nan`/`is_inf`/`is_finite`, `copysign`, `sign`, `lerp`, `approx_eq`, `deg_to_rad`, `rad_to_deg`, `gcd`, `lcm`).
 - **`std:rand`** — deterministic `Copy` `Rng` (xoshiro256** seeded via SplitMix64 or OS `/dev/urandom`): `from_seed`, `from_os`, `next_u64`, `next_int`, `int_range`, `float_01`, `float_range`, `bool`, `chance`, `shuffle`, `choose`, `choose_clone`.
 - **`std:sort`** — sorting and search algorithms (`sort_ints`, `sort_floats`, `sort_strings`, `is_sorted_by`, `is_sorted_ints`, `lower_bound_by`, `upper_bound_by`, `binary_search_by`, `binary_search_int`, `dedup_sorted`).

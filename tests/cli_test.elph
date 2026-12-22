@@ -1505,3 +1505,87 @@ test "native assert file line diagnostics and flexible cli flag ordering" {
     "expected unexpected extra path argument, got: {extra_res.stderr}",
   )
 }
+
+fn cli_check_err_case(repo: StrView, base: StrView, name: StrView, src: StrView, expected: StrView) -> Nil {
+  let p = path.join(base, "{name}.elph")
+  assert(result.is_ok(&fs.write_file(&p, src)))
+  let res = case os.cmd(path.join(repo, "elephant")) |> os.arg("check") |> os.arg(&p) |> os.output {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "failed to run check for {name}: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(res.status != 0, "expected `{name}` to fail check")
+  assert(
+    str.contains(&res.stderr, expected),
+    "case `{name}` stderr missing `{expected}`:\n{res.stderr}",
+  )
+}
+
+test "cli negative diagnostics for pattern guards if let chains and empty arrays" {
+  let repo = cli_repo_base()
+  let base = path.join(&os.temp_dir(), "elph_cli_guards_{os.pid()}")
+  let _ = fs.remove_all(&base)
+  assert(result.is_ok(&fs.mkdir_all(&base)))
+  defer {
+    let _ = fs.remove_all(&base)
+  }
+
+  cli_check_err_case(
+    &repo,
+    &base,
+    "guard_non_exhaustive",
+    "pub fn f(o: Option(Int)) -> Int {{\n  case o {{\n    Some(x) if x > 0 -> x\n    None -> 0\n  }}\n}}\n",
+    "guards are not counted toward exhaustiveness",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "guard_unreachable",
+    "pub fn f(o: Option(Int)) -> Int {{\n  case o {{\n    Some(x) -> x\n    Some(x) if x > 0 -> x\n    None -> 0\n  }}\n}}\n",
+    "unreachable `case` arm",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "guard_move_var",
+    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\npub fn f(o: Option(String)) -> Int {{\n  case o {{\n    Some(s) if take(s) -> 1\n    _ -> 0\n  }}\n}}\n",
+    "cannot move owned value `s` out of a `&` borrow",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "guard_mut_var",
+    "pub fn f(o: mut Option(String)) -> Int {{\n  case mut o {{\n    Some(s) if {{\n      str.push(mut s, \"!\")\n      True\n    }} -> 1\n    _ -> 0\n  }}\n}}\n",
+    "cannot take `mut` borrow from a shared `&` parameter",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "if_let_or",
+    "pub fn f(a: Option(Int), b: Bool) -> Int {{\n  if let Some(x) = a || b {{ 1 }} else {{ 0 }}\n}}\n",
+    "cannot combine `||` with `let`",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "if_let_cond_move",
+    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\npub fn f(o: Option(Int)) -> Int {{\n  let outer = \"hi\"\n  if let Some(n) = o && n > 0 && take(outer) {{\n    1\n  }} else {{\n    str.len(&outer)\n  }}\n}}\n",
+    "use of partially moved value",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "if_let_escape_view",
+    "pub fn f(o: Option(String)) -> Int {{\n  let v: StrView = if let Some(s) = o && str.len(&s) > 0 {{\n    str.as_view(&s)\n  }} else {{\n    \"empty\"\n  }}\n  str.len(v)\n}}\n",
+    "cannot return a view",
+  )
+  cli_check_err_case(
+    &repo,
+    &base,
+    "empty_array_rejected",
+    "pub fn main() -> Nil {{\n  let _a = []\n}}\n",
+    "fixed-size array literal cannot be empty",
+  )
+}
