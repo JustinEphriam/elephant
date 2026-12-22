@@ -1,16 +1,12 @@
+import "std:char"
 import "std:fs"
+import "std:path"
 
 const CHUNK_SIZE = 64
 
-pub type PathBatch {
-  PathBatch(arena: Arena, paths: ArenaSlice(ArenaStr))
-}
-
-fn lower_ascii(b: Int) -> Int {
-  case b {
-    'A'..='Z' -> bit.or(b, 32)
-    _ -> b
-  }
+pub type WorkItem {
+  WalkDir(String)
+  ScanFiles(dir: String, names: Vec(String))
 }
 
 pub fn is_c_file(path: StrView) -> Bool {
@@ -22,26 +18,22 @@ pub fn is_c_file(path: StrView) -> Bool {
   }
   let ext_len = len - dot_idx
   case ext_len {
-    2 -> {
-      case lower_ascii(path[dot_idx + 1]) {
-        'c' | 'h' -> True
-        _ -> False
-      }
+    2 -> case char.to_lower(path[dot_idx + 1]) {
+      'c' | 'h' -> True
+      _ -> False
     }
     3 -> {
-      let c1 = lower_ascii(path[dot_idx + 1])
-      let c2 = lower_ascii(path[dot_idx + 2])
+      let c1 = char.to_lower(path[dot_idx + 1])
+      let c2 = char.to_lower(path[dot_idx + 2])
       c1 == 'c' && c2 == 'c'
     }
-    4 -> {
-      let c1 = lower_ascii(path[dot_idx + 1])
-      if c1 != 'c' && c1 != 'h' {
-        False
-      } else {
-        let c2 = lower_ascii(path[dot_idx + 2])
-        let c3 = lower_ascii(path[dot_idx + 3])
-        (c2 == 'p' && c3 == 'p') || (c2 == 'x' && c3 == 'x') || (c2 == '+' && c3 == '+')
-      }
+    4 -> case (
+      char.to_lower(path[dot_idx + 1]),
+      char.to_lower(path[dot_idx + 2]),
+      char.to_lower(path[dot_idx + 3]),
+    ) {
+      ('c' | 'h', 'p', 'p') | ('c' | 'h', 'x', 'x') | ('c' | 'h', '+', '+') -> True
+      _ -> False
     }
     _ -> False
   }
@@ -57,65 +49,81 @@ pub fn join_path_into(dir: StrView, name: StrView, out: mut String) -> Nil {
   str.push(mut out, name)
 }
 
-pub fn join_path(dir: StrView, name: StrView) -> String {
-  let mut out = str.with_capacity(str.len(dir) + str.len(name) + 1)
-  join_path_into(dir, name, mut out)
-  out
-}
-
-pub fn walk_worker(
-  dirs: &Chan(String),
-  jobs: &Chan(PathBatch),
-  walk_wg: &WaitGroup,
+pub fn run_worker(
+  work: &Chan(WorkItem),
+  work_wg: &WaitGroup,
   walk_err: &Mutex(Option(String)),
-) -> Nil {
-  let mut batch_arena = arena.with_capacity(8192)
-  let mut batch_refs: Vec(ArenaStr) = vec.with_capacity(CHUNK_SIZE)
+  tables: &Tables,
+) -> WorkerResult {
+  let mut local = new_worker_result()
   let mut path_buf = str.with_capacity(512)
 
-  while let Some(root_dir) = chan.recv(dirs) {
-    defer wg.done(walk_wg)
-    let mut cur_opt = Some(root_dir)
-    while let Some(cur_dir) = option.take(mut cur_opt) {
-      let mut has_next = False
-      case fs.read_dir(&cur_dir) {
-        Ok(entries) -> {
-          for ent in entries {
-            if ent.is_dir {
-              let sub = join_path(&cur_dir, &ent.name)
-              if !has_next {
-                cur_opt = Some(sub)
-                has_next = True
-              } else {
-                wg.add(walk_wg, 1)
-                let _ = chan.send(dirs, sub)
+  while let Some(item) = chan.recv(work) {
+    defer wg.done(work_wg)
+    case item {
+      WalkDir(root_dir) -> {
+        let mut cur_opt = Some(root_dir)
+        while let Some(cur_dir) = option.take(mut cur_opt) {
+          let mut has_next = False
+          let mut inline_count = 0
+          let mut overflow: Vec(String) = vec.new()
+          case fs.read_dir(&cur_dir) {
+            Ok(entries) -> {
+              for ent in entries {
+                let fs.DirEntry(name:, is_dir:) = ent
+                if is_dir {
+                  let sub = path.join(&cur_dir, &name)
+                  if !has_next {
+                    cur_opt = Some(sub)
+                    has_next = True
+                  } else {
+                    wg.add(work_wg, 1)
+                    let _ = chan.send(work, WalkDir(sub))
+                  }
+                } else if is_c_file(&name) {
+                  if inline_count < CHUNK_SIZE {
+                    inline_count += 1
+                    local.files_found += 1
+                    join_path_into(&cur_dir, &name, mut path_buf)
+                    if analyze_file(&path_buf, tables, mut local.parse) {
+                      local.files_processed += 1
+                    }
+                  } else {
+                    vec.push(mut overflow, name)
+                    if vec.len(&overflow) >= CHUNK_SIZE {
+                      let batch = mem.replace(mut overflow, vec.with_capacity(CHUNK_SIZE))
+                      wg.add(work_wg, 1)
+                      let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: batch))
+                    }
+                  }
+                }
               }
-            } else if is_c_file(&ent.name) {
-              join_path_into(&cur_dir, &ent.name, mut path_buf)
-              let s = arena.alloc_str(mut batch_arena, &path_buf)
-              vec.push(mut batch_refs, s)
-              if vec.len(&batch_refs) >= CHUNK_SIZE {
-                let paths = arena.alloc_slice(mut batch_arena, &batch_refs)
-                let out_arena = mem.replace(mut batch_arena, arena.with_capacity(8192))
-                let _ = chan.send(jobs, PathBatch(arena: out_arena, paths:))
-                vec.clear(mut batch_refs)
+              if !vec.is_empty(&overflow) {
+                wg.add(work_wg, 1)
+                let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: overflow))
               }
+            }
+            Err(e) -> {
+              mutex.with(walk_err, fn(slot) {
+                if option.is_none(slot) {
+                  slot = Some(e)
+                }
+              })
             }
           }
         }
-        Err(e) -> {
-          mutex.with(walk_err, fn(slot) {
-            if option.is_none(slot) {
-              slot = Some(e)
-            }
-          })
+      }
+      ScanFiles(dir:, names:) -> {
+        for name in &names {
+          local.files_found += 1
+          join_path_into(&dir, name, mut path_buf)
+          if analyze_file(&path_buf, tables, mut local.parse) {
+            local.files_processed += 1
+          }
         }
       }
     }
   }
 
-  if !vec.is_empty(&batch_refs) {
-    let paths = arena.alloc_slice(mut batch_arena, &batch_refs)
-    let _ = chan.send(jobs, PathBatch(arena: batch_arena, paths:))
-  }
+  local
 }

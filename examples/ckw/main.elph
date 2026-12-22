@@ -1,83 +1,66 @@
+import "std:fmt"
 import "std:fs"
 import "std:io"
 import "std:os"
 import "std:time"
 
 pub fn main() -> Nil {
-  let start_time = time.now_secs()
+  let start = time.instant_now()
   let tables = init_tables()
 
   let args = os.args()
   if vec.len(&args) < 2 {
-    let prog = if vec.len(&args) > 0 { clone(&args[0]) } else { "ckw" }
-    io.println("Usage: {prog} <file_or_directory>")
+    if vec.len(&args) > 0 {
+      io.println("Usage: {args[0]} <file_or_directory>")
+    } else {
+      io.println("Usage: ckw <file_or_directory>")
+    }
     io.println("Analyzes C keyword frequencies in source files")
     os.exit(1)
   }
 
-  let target = clone(&args[1])
+  let target: StrView = str.as_view(&args[1])
 
-  if !fs.exists(&target) {
+  if !fs.exists(target) {
     io.eprintln("Error: Cannot access {target}")
     os.exit(1)
   }
 
-  let is_directory = fs.is_dir(&target)
-  if !is_directory && !is_c_file(&target) {
+  let is_directory = fs.is_dir(target)
+  if !is_directory && !is_c_file(target) {
     io.eprintln("Error: {target} is not a C source file")
     os.exit(1)
   }
 
+  let cores = thread.cpu_count()
+  let workers = if is_directory { cores } else { 1 }
+
   let totals = if !is_directory {
     let mut single = new_worker_result()
-    let mut buf = str.with_capacity(65536)
     single.files_found = 1
-    if analyze_file_into(&target, &tables, mut buf, mut single.parse) {
+    if analyze_file(target, &tables, mut single.parse) {
       single.files_processed = 1
     }
     single
   } else {
-    let num_workers = thread.cpu_count()
-    let jobs: Chan(PathBatch) = chan.new(256)
-    let dirs: Chan(String) = chan.unbounded()
+    let work: Chan(WorkItem) = chan.unbounded()
     let walk_err: Mutex(Option(String)) = mutex.new(None)
-    let walk_wg = wg.new()
+    let work_wg = wg.new()
 
-    wg.add(&walk_wg, 1)
-    let _ = chan.send(&dirs, clone(&target))
+    wg.add(&work_wg, 1)
+    let _ = chan.send(&work, WalkDir(str.to_string(target)))
 
     let merged = thread.scope {
-      let mut handles = vec.with_capacity(num_workers)
-      for _ in 0..<num_workers {
+      let mut handles = vec.with_capacity(workers)
+      for _ in 0..<workers {
         let h = spawn {
-          let mut local = new_worker_result()
-          let mut file_buf = str.with_capacity(65536)
-          while let Some(batch) = chan.recv(&jobs) {
-            for p in arena.slice(&batch.arena, batch.paths) {
-              local.files_found += 1
-              if analyze_file_into(arena.str(&batch.arena, p), &tables, mut file_buf, mut local.parse) {
-                local.files_processed += 1
-              }
-            }
-          }
-          local
+          run_worker(&work, &work_wg, &walk_err, &tables)
         }
         vec.push(mut handles, h)
       }
 
-      let mut walkers = vec.with_capacity(num_workers)
-      for _ in 0..<num_workers {
-        let wh = spawn {
-          walk_worker(&dirs, &jobs, &walk_wg, &walk_err)
-        }
-        vec.push(mut walkers, wh)
-      }
-      wg.wait(&walk_wg)
-      chan.close(&dirs)
-      for wh in walkers {
-        let _ = thread.join(wh)
-      }
-      chan.close(&jobs)
+      wg.wait(&work_wg)
+      chan.close(&work)
 
       let mut acc = new_worker_result()
       for h in handles {
@@ -103,7 +86,7 @@ pub fn main() -> Nil {
     os.exit(1)
   }
 
-  let processing_time = time.now_secs() - start_time
-  io.println("Processed {format_number(int(totals.files_found))} files...")
+  let processing_time = time.elapsed_secs(&start)
+  io.println("Processed {fmt.int_commas(int(totals.files_found))} files with {workers} worker threads (CPU cores: {cores})...")
   print_results(&totals, &tables, processing_time)
 }
