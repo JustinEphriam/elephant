@@ -1423,3 +1423,85 @@ test "cli backend and ir flags" {
     "expected unknown backend error, got: {bogus_res.stderr}",
   )
 }
+
+test "native assert file line diagnostics and flexible cli flag ordering" {
+  let repo = cli_repo_base()
+  let base = path.join(&os.temp_dir(), "elph_cli_diag_{os.pid()}")
+  let _ = fs.remove_all(&base)
+  assert(result.is_ok(&fs.mkdir_all(&base)))
+  defer {
+    let _ = fs.remove_all(&base)
+  }
+
+  let assert_src = "pub fn main() -> Nil {{\n  let x = 1\n  assert(x == 2, \"boom\")\n}}\n"
+  let assert_file = path.join(&base, "assert_loc.elph")
+  assert(result.is_ok(&fs.write_file(&assert_file, assert_src)))
+  let assert_bin = path.join(&base, "assert_loc")
+  let mut ab_args: Vec(String) = vec.new()
+  vec.push(mut ab_args, str.to_string("build"))
+  vec.push(mut ab_args, str.to_string("--release"))
+  vec.push(mut ab_args, clone(&assert_file))
+  vec.push(mut ab_args, str.to_string("-o"))
+  vec.push(mut ab_args, clone(&assert_bin))
+  let ab_res = cli_exec_elephant(&repo, &ab_args)
+  assert_eq(ab_res.status, 0)
+  let empty_args: Vec(String) = vec.new()
+  let a_run = case os.exec_capture(&assert_bin, vec.as_slice(&empty_args)) {
+    Ok(o) -> o
+    Err(e) -> {
+      assert(False, "failed to exec {assert_bin}: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(a_run.status != 0)
+  assert(
+    !str.contains(&a_run.stderr, "<native>"),
+    "expected real filename instead of <native>, got: {a_run.stderr}",
+  )
+  assert(
+    str.contains(&a_run.stderr, "assert_loc.elph:3"),
+    "expected assert_loc.elph:3, got: {a_run.stderr}",
+  )
+
+  let aeq_src = "pub fn main() -> Nil {{\n  let a = 1\n  let b = 2\n  assert_eq(a, b)\n}}\n"
+  let aeq_file = path.join(&base, "assert_eq_loc.elph")
+  assert(result.is_ok(&fs.write_file(&aeq_file, aeq_src)))
+  let mut ar_args: Vec(String) = vec.new()
+  vec.push(mut ar_args, str.to_string("run"))
+  vec.push(mut ar_args, str.to_string("--release"))
+  vec.push(mut ar_args, clone(&aeq_file))
+  let ar_res = cli_exec_elephant(&repo, &ar_args)
+  assert(ar_res.status != 0)
+  assert(
+    !str.contains(&ar_res.stderr, "<native>"),
+    "expected real filename instead of <native>, got: {ar_res.stderr}",
+  )
+  assert(
+    str.contains(&ar_res.stderr, "assert_eq_loc.elph:4"),
+    "expected assert_eq_loc.elph:4, got: {ar_res.stderr}",
+  )
+
+  let ok_src = "import \"std:io\"\nimport \"std:os\"\npub fn main() -> Nil {{\n  let a = os.args()\n  io.println(\"{{a[1]}}\")\n}}\n"
+  let ok_file = path.join(&base, "echo_arg.elph")
+  assert(result.is_ok(&fs.write_file(&ok_file, ok_src)))
+  let mut run_args: Vec(String) = vec.new()
+  vec.push(mut run_args, str.to_string("run"))
+  vec.push(mut run_args, str.to_string("--release"))
+  vec.push(mut run_args, clone(&ok_file))
+  vec.push(mut run_args, str.to_string("--"))
+  vec.push(mut run_args, str.to_string("arg1"))
+  let run_res = cli_exec_elephant(&repo, &run_args)
+  assert_eq(run_res.status, 0)
+  assert_eq(&run_res.stdout, &"arg1\n")
+
+  let mut extra_args: Vec(String) = vec.new()
+  vec.push(mut extra_args, str.to_string("build"))
+  vec.push(mut extra_args, ok_file)
+  vec.push(mut extra_args, str.to_string("extra.elph"))
+  let extra_res = cli_exec_elephant(&repo, &extra_args)
+  assert(extra_res.status != 0)
+  assert(
+    str.contains(&extra_res.stderr, "unexpected extra path argument"),
+    "expected unexpected extra path argument, got: {extra_res.stderr}",
+  )
+}

@@ -929,12 +929,13 @@ fn detect_direct_link_env() -> Option(DirectLinkEnv) {
 
 fn compile_native_to_binary(
   mp: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
   bin_path: StrView,
   mode: codegen_c.BuildMode,
   asan: Bool,
   c_opts: &CBuildOptions,
 ) -> Result(Nil, String) {
-  let mut ir_mod = ir.lower_program(mp, mode != codegen_c.BmRelease)?
+  let mut ir_mod = ir.lower_program_with_units(mp, units, mode != codegen_c.BmRelease)?
   let opt_level = if mode == codegen_c.BmRelease { 2 } else { 1 }
   ir.optimize_module(mut ir_mod, opt_level)
   ir.verify_module(&ir_mod)?
@@ -1179,7 +1180,7 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   }
   let tmp_bin = path.join(&tmp_dir, "test_runner")
   let test_bld_res = if backend == BackendNative {
-    compile_native_to_binary(&ml.prog, &tmp_bin, mode, asan, &c_opts)
+    compile_native_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
   } else {
     compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
   }
@@ -1210,7 +1211,8 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   }
 }
 
-fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
+fn run_build_cmd(args: &Vec(String)) -> Nil {
+  let mut input_path: Option(String) = None
   let mut out_path: Option(String) = None
   let mut emit_c = False
   let mut emit_ir = False
@@ -1221,7 +1223,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
-  let mut i = 3
+  let mut i = 2
   while i < nargs {
     case try_parse_c_flag(args, mut i, mut c_opts) {
       Ok(True) -> continue
@@ -1260,18 +1262,41 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
       mode = codegen_c.BmRelease
     } else if str.eq(&args[i], "--allow-ffi") {
       allow_ffi = True
-    } else {
+    } else if str.eq(&args[i], "-h") || str.eq(&args[i], "--help") {
+      print_usage()
+      return Nil
+    } else if str.starts_with(&args[i], "-") {
       let mut msg = "error: unknown flag `"
       str.push(mut msg, &args[i])
       str.push(mut msg, "`")
       io.eprintln(&msg)
       os.exit(1)
+    } else {
+      if option.is_some(&input_path) {
+        let mut msg = "error: unexpected extra path argument `"
+        str.push(mut msg, &args[i])
+        str.push(mut msg, "`")
+        io.eprintln(&msg)
+        os.exit(1)
+      }
+      input_path = Some(clone(&args[i]))
     }
     i += 1
   }
 
+  let target_path = case input_path {
+    Some(p) -> p
+    None -> {
+      io.eprintln("error: missing input file or directory")
+      print_usage()
+      os.exit(1)
+      return Nil
+    }
+  }
+  let target_view = str.as_view(&target_path)
+
   let backend = resolve_backend(backend_opt, mode)
-  let ml = case monomorphize_path(input_path, allow_ffi) {
+  let ml = case monomorphize_path(target_view, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
@@ -1280,14 +1305,14 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     }
   }
 
-  let stem = stem_for_path(input_path)
+  let stem = stem_for_path(target_view)
   let bin_path = case out_path {
     Some(p) -> p
     None -> clone(&stem)
   }
 
   if emit_ir {
-    let mut ir_mod = case ir.lower_program(&ml.prog, mode != codegen_c.BmRelease) {
+    let mut ir_mod = case ir.lower_program_with_units(&ml.prog, &ml.units, mode != codegen_c.BmRelease) {
       Ok(m) -> m
       Err(e) -> {
         io.eprintln("error: {e}")
@@ -1319,7 +1344,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 
   if emit_asm {
-    let mut ir_mod = case ir.lower_program(&ml.prog, mode != codegen_c.BmRelease) {
+    let mut ir_mod = case ir.lower_program_with_units(&ml.prog, &ml.units, mode != codegen_c.BmRelease) {
       Ok(m) -> m
       Err(e) -> {
         io.eprintln("error: {e}")
@@ -1366,7 +1391,7 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 
   let build_res = if backend == BackendNative {
-    compile_native_to_binary(&ml.prog, &bin_path, mode, asan, &c_opts)
+    compile_native_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan, &c_opts)
   } else {
     compile_program_to_binary(&ml.prog, &ml.units, &bin_path, mode, asan, &c_opts)
   }
@@ -1379,14 +1404,15 @@ fn run_build_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
 }
 
-fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
+fn run_run_cmd(args: &Vec(String)) -> Nil {
+  let mut input_path: Option(String) = None
   let mut mode = codegen_c.BmChecked
   let mut asan = False
   let mut allow_ffi = False
   let mut backend_opt: Option(Backend) = None
   let mut c_opts = c_build_options_empty()
   let nargs = vec.len(args)
-  let mut idx = 3
+  let mut idx = 2
   while idx < nargs {
     case try_parse_c_flag(args, mut idx, mut c_opts) {
       Ok(True) -> continue
@@ -1419,10 +1445,34 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     } else if str.eq(&args[idx], "--") {
       idx += 1
       break
+    } else if option.is_none(&input_path) {
+      if str.eq(&args[idx], "-h") || str.eq(&args[idx], "--help") {
+        print_usage()
+        return Nil
+      } else if str.starts_with(&args[idx], "-") {
+        let mut msg = "error: unknown flag `"
+        str.push(mut msg, &args[idx])
+        str.push(mut msg, "`")
+        io.eprintln(&msg)
+        os.exit(1)
+      } else {
+        input_path = Some(clone(&args[idx]))
+        idx += 1
+      }
     } else {
       break
     }
   }
+  let target_path = case input_path {
+    Some(p) -> p
+    None -> {
+      io.eprintln("error: missing input file or directory")
+      print_usage()
+      os.exit(1)
+      return Nil
+    }
+  }
+  let target_view = str.as_view(&target_path)
   let backend = resolve_backend(backend_opt, mode)
   let mut prog_args: Vec(String) = vec.new()
   while idx < nargs {
@@ -1430,7 +1480,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
     idx += 1
   }
 
-  let ml = case monomorphize_path(input_path, allow_ffi) {
+  let ml = case monomorphize_path(target_view, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
       io.eprint(&err)
@@ -1450,7 +1500,7 @@ fn run_run_cmd(input_path: StrView, args: &Vec(String)) -> Nil {
   }
   let tmp_bin = path.join(&tmp_dir, "prog")
   let run_bld_res = if backend == BackendNative {
-    compile_native_to_binary(&ml.prog, &tmp_bin, mode, asan, &c_opts)
+    compile_native_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
   } else {
     compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, &c_opts)
   }
@@ -1529,22 +1579,12 @@ pub fn main() -> Nil {
 
   if str.eq(&args[1], "test") {
     run_test_cmd(&args)
-    return Nil
-  }
-  if str.eq(&args[1], "check") {
+  } else if str.eq(&args[1], "check") {
     run_check_cmd(&args)
-    return Nil
-  }
-  if nargs < 3 {
-    print_usage()
-    os.exit(1)
-  }
-
-  let input_path = clone(&args[2])
-  if str.eq(&args[1], "build") {
-    run_build_cmd(&input_path, &args)
+  } else if str.eq(&args[1], "build") {
+    run_build_cmd(&args)
   } else if str.eq(&args[1], "run") {
-    run_run_cmd(&input_path, &args)
+    run_run_cmd(&args)
   } else {
     print_usage()
     os.exit(1)

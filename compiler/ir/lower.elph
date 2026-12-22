@@ -1,5 +1,6 @@
 import "../span"
 import "../ast"
+import "../pkg"
 import "../types"
 import "../borrowcheck"
 import "../mono"
@@ -2379,9 +2380,12 @@ fn lower_builtin_call(
       let fail_bb = ir_add_block(mut f, "assert_fail")
       ir_set_term(mut f, cur_bb, TermCondBr(cond, ok_bb, vec.new(), fail_bb, vec.new()))
 
-      let f_gid = ctx_intern_cstr(mut ctx, "<native>")
-      let f_ptr = ir_emit(mut f, fail_bb, IrPtr, OpGlobalAddr(f_gid))
-      let line_v = ir_emit(mut f, fail_bb, IrI64, OpConstInt(u64(call_span.start)))
+      let (file_gid, line_num) = case resolve_ir_source_loc(&ctx.source_units, call_span.start) {
+        Some(loc) -> (ctx_intern_cstr(mut ctx, &loc.file), loc.line)
+        None -> (ctx_intern_cstr(mut ctx, "<native>"), call_span.start)
+      }
+      let f_ptr = ir_emit(mut f, fail_bb, IrPtr, OpGlobalAddr(file_gid))
+      let line_v = ir_emit(mut f, fail_bb, IrI64, OpConstInt(u64(line_num)))
       let msg_svp = if vec.len(args) > 1 {
         lv_to_ptr(&prog.env, mut f, fail_bb, &arg_lvs[1], &types.TyStrView)
       } else {
@@ -2427,9 +2431,12 @@ fn lower_builtin_call(
       let r_sv_sl = emit_str_as_view_slot(&prog.env, mut f, fbb, r_str_p)
       let l_svp = ir_emit(mut f, fbb, IrPtr, OpSlotAddr(l_sv_sl))
       let r_svp = ir_emit(mut f, fbb, IrPtr, OpSlotAddr(r_sv_sl))
-      let f_gid = ctx_intern_cstr(mut ctx, "<native>")
-      let f_ptr = ir_emit(mut f, fbb, IrPtr, OpGlobalAddr(f_gid))
-      let line_v = ir_emit(mut f, fbb, IrI64, OpConstInt(u64(call_span.start)))
+      let (file_gid, line_num) = case resolve_ir_source_loc(&ctx.source_units, call_span.start) {
+        Some(loc) -> (ctx_intern_cstr(mut ctx, &loc.file), loc.line)
+        None -> (ctx_intern_cstr(mut ctx, "<native>"), call_span.start)
+      }
+      let f_ptr = ir_emit(mut f, fbb, IrPtr, OpGlobalAddr(file_gid))
+      let line_v = ir_emit(mut f, fbb, IrI64, OpConstInt(u64(line_num)))
       let eq_flag = ir_emit(mut f, fbb, IrI8, OpConstInt(if expect_eq { 1u64 } else { 0u64 }))
       let mut ca: Vec(ValueId) = vec.with_capacity(5)
       vec.push(mut ca, f_ptr)
@@ -4320,6 +4327,15 @@ pub fn is_std_rt_include(inc: &ast.ExternInclude) -> Bool {
 }
 
 pub fn lower_program(prog: &mono.MonoProgram, checked: Bool) -> Result(IrModule, String) {
+  let empty_units: Vec(pkg.SourceUnit) = vec.new()
+  lower_program_with_units(prog, &empty_units, checked)
+}
+
+pub fn lower_program_with_units(
+  prog: &mono.MonoProgram,
+  units: &Vec(pkg.SourceUnit),
+  checked: Bool,
+) -> Result(IrModule, String) {
   let mod_entry = if prog.test_mode { "main" } else { "el_fn_main" }
   let mut ctx = LowerCtx(
     ir_module_new(&mod_entry),
@@ -4328,6 +4344,7 @@ pub fn lower_program(prog: &mono.MonoProgram, checked: Bool) -> Result(IrModule,
     map.new(),
     map.new(),
     map.new(),
+    build_ir_source_units(units),
   )
   for mf in &prog.functions {
     map.set(
@@ -4393,6 +4410,6 @@ pub fn lower_program(prog: &mono.MonoProgram, checked: Bool) -> Result(IrModule,
   for lf in lowered_fns {
     vec.push(mut ctx.module.functions, lf)
   }
-  let LowerCtx(module, _, _, _, _, _) = ctx
+  let LowerCtx(module, _, _, _, _, _, _) = ctx
   Ok(module)
 }
