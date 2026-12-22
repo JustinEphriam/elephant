@@ -2400,23 +2400,39 @@ fn emit_debug_at_ptr(
   ty: &types.Type,
 ) -> LoweredVal {
   case ty {
-    types.TyInt -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_int", val_ptr, IrPtr, &types.TyString)
+    types.TyInt -> {
+      let v = ir_emit(mut f, cur_bb, IrI64, OpLoad(val_ptr, IrI64))
+      emit_call_1_agg(&prog.env, mut f, cur_bb, "el_int_to_string", v, IrI64, &types.TyString)
+    }
     types.TyI8 | types.TyI16 | types.TyI32 -> {
       let from_ir = ir_type_of(&prog.env, ty)
       let raw = ir_emit(mut f, cur_bb, clone(&from_ir), OpLoad(val_ptr, clone(&from_ir)))
       let v = ir_emit(mut f, cur_bb, IrI64, OpSext(raw, from_ir))
       emit_call_1_agg(&prog.env, mut f, cur_bb, "el_int_to_string", v, IrI64, &types.TyString)
     }
-    types.TyU64 -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_u64", val_ptr, IrPtr, &types.TyString)
+    types.TyU64 -> {
+      let v = ir_emit(mut f, cur_bb, IrI64, OpLoad(val_ptr, IrI64))
+      emit_call_1_agg(&prog.env, mut f, cur_bb, "el_u64_to_string", v, IrI64, &types.TyString)
+    }
     types.TyU8 | types.TyU16 | types.TyU32 -> {
       let from_ir = ir_type_of(&prog.env, ty)
       let raw = ir_emit(mut f, cur_bb, clone(&from_ir), OpLoad(val_ptr, clone(&from_ir)))
       let v = ir_emit(mut f, cur_bb, IrI64, OpZext(raw, from_ir))
       emit_call_1_agg(&prog.env, mut f, cur_bb, "el_u64_to_string", v, IrI64, &types.TyString)
     }
-    types.TyFloat -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_float", val_ptr, IrPtr, &types.TyString)
-    types.TyF32 -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_f32", val_ptr, IrPtr, &types.TyString)
-    types.TyBool -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_bool", val_ptr, IrPtr, &types.TyString)
+    types.TyFloat -> {
+      let v = ir_emit(mut f, cur_bb, IrF64, OpLoad(val_ptr, IrF64))
+      emit_call_1_agg(&prog.env, mut f, cur_bb, "el_float_to_string", v, IrF64, &types.TyString)
+    }
+    types.TyF32 -> {
+      let raw = ir_emit(mut f, cur_bb, IrF32, OpLoad(val_ptr, IrF32))
+      let v = ir_emit(mut f, cur_bb, IrF64, OpFloatCast(raw, IrF32))
+      emit_call_1_agg(&prog.env, mut f, cur_bb, "el_float_to_string", v, IrF64, &types.TyString)
+    }
+    types.TyBool -> {
+      let v = ir_emit(mut f, cur_bb, IrI8, OpLoad(val_ptr, IrI8))
+      emit_call_1_agg(&prog.env, mut f, cur_bb, "el_bool_to_string", v, IrI8, &types.TyString)
+    }
     types.TyNil | types.TyNever -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_nil", val_ptr, IrPtr, &types.TyString)
     types.TyString -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_debug_string", val_ptr, IrPtr, &types.TyString)
     types.TyStrView -> emit_call_1_agg(&prog.env, mut f, cur_bb, "el_str_view_debug", val_ptr, IrPtr, &types.TyString)
@@ -3011,23 +3027,30 @@ fn emit_vec_repeat(
   let one = ir_emit(mut f, abb, IrI64, OpConstInt(1u64))
 
   if types.is_copy(&prog.env, elem_ty) {
-    let hdr_bb = ir_add_block(mut f, "vrep_hdr")
-    let body_bb = ir_add_block(mut f, "vrep_body")
-    let mut init_args: Vec(ValueId) = vec.with_capacity(1)
-    vec.push(mut init_args, zero)
-    ir_set_term(mut f, abb, TermBr(hdr_bb, init_args))
+    if esz == 1 {
+      let b8 = lv_to_scalar(mut f, abb, val_lv)
+      let b32 = ir_emit(mut f, abb, IrI32, OpZext(b8, IrI8))
+      emit_libc_memset(mut f, abb, data_p, b32, count_val)
+      ir_set_term(mut f, abb, TermBr(done_bb, vec.new()))
+    } else {
+      let hdr_bb = ir_add_block(mut f, "vrep_hdr")
+      let body_bb = ir_add_block(mut f, "vrep_body")
+      let mut init_args: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut init_args, zero)
+      ir_set_term(mut f, abb, TermBr(hdr_bb, init_args))
 
-    let i_v = ir_add_block_param(mut f, hdr_bb, IrI64)
-    let more = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, i_v, count_val, IrI64))
-    ir_set_term(mut f, hdr_bb, TermCondBr(more, body_bb, vec.new(), done_bb, vec.new()))
+      let i_v = ir_add_block_param(mut f, hdr_bb, IrI64)
+      let more = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, i_v, count_val, IrI64))
+      ir_set_term(mut f, hdr_bb, TermCondBr(more, body_bb, vec.new(), done_bb, vec.new()))
 
-    let off = ir_emit(mut f, body_bb, IrI64, OpMul(i_v, stride, True, False))
-    let dst = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
-    store_lv_to_ptr(&prog.env, mut f, body_bb, dst, val_lv, elem_ty)
-    let ni = ir_emit(mut f, body_bb, IrI64, OpAdd(i_v, one, True, False))
-    let mut next_args: Vec(ValueId) = vec.with_capacity(1)
-    vec.push(mut next_args, ni)
-    ir_set_term(mut f, body_bb, TermBr(hdr_bb, next_args))
+      let off = ir_emit(mut f, body_bb, IrI64, OpMul(i_v, stride, True, False))
+      let dst = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
+      store_lv_to_ptr(&prog.env, mut f, body_bb, dst, val_lv, elem_ty)
+      let ni = ir_emit(mut f, body_bb, IrI64, OpAdd(i_v, one, True, False))
+      let mut next_args: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut next_args, ni)
+      ir_set_term(mut f, body_bb, TermBr(hdr_bb, next_args))
+    }
   } else {
     let val_p = lv_to_ptr(&prog.env, mut f, abb, val_lv, elem_ty)
     let last_v = ir_emit(mut f, abb, IrI64, OpSub(count_val, one, True, False))

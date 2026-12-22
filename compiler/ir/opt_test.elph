@@ -1198,3 +1198,109 @@ test "wave 6 multi-loop ivsr and slp vectorize" {
   assert_eq(v_muls, 1)
   assert_eq(v_adds, 1)
 }
+
+test "wave 7 prop_dom_conds exit_param rotate copy_slot_ret and switch simplify" {
+  let mut m_pc = ir_module_new("prop_dom")
+  let mut f_pc = ir_fn_new("prop_dom", True, IrI8)
+  let p_a = ir_add_scalar_param(mut f_pc, "a", IrI64)
+  let p_b = ir_add_scalar_param(mut f_pc, "b", IrI64)
+  let pb0 = ir_add_block(mut f_pc, "entry")
+  let pb1 = ir_add_block(mut f_pc, "then_b")
+  let pb2 = ir_add_block(mut f_pc, "else_b")
+  let pc = ir_emit(mut f_pc, pb0, IrI8, OpICmp(CmpSlt, p_a, p_b, IrI64))
+  ir_set_term(mut f_pc, pb0, TermCondBr(pc, pb1, vec.new(), pb2, vec.new()))
+  ir_set_term(mut f_pc, pb1, TermRet(Some(pc)))
+  ir_set_term(mut f_pc, pb2, TermRet(Some(pc)))
+  vec.push(mut m_pc.functions, f_pc)
+  assert(prop_dom_conds_fn(mut m_pc.functions[0]), "prop_dom_conds failed")
+  assert(result.is_ok(&verify_module(&m_pc)), "prop_dom_conds verify failed")
+  let mut saw_one = False
+  let mut saw_zero = False
+  for inst in &m_pc.functions[0].blocks[1].insts {
+    case &inst.op {
+      OpConstInt(v) -> {
+        if v == 1u64 { saw_one = True }
+      }
+      _ -> {}
+    }
+  }
+  for inst in &m_pc.functions[0].blocks[2].insts {
+    case &inst.op {
+      OpConstInt(v) -> {
+        if v == 0u64 { saw_zero = True }
+      }
+      _ -> {}
+    }
+  }
+  assert(saw_one && saw_zero)
+
+  let mut m_rt = ir_module_new("rot_exit")
+  let mut f_rt = ir_fn_new("rot_exit", True, IrI64)
+  let rn = ir_add_scalar_param(mut f_rt, "n", IrI64)
+  let rf = ir_add_scalar_param(mut f_rt, "f", IrI8)
+  let rb0 = ir_add_block(mut f_rt, "entry")
+  let rb1 = ir_add_block(mut f_rt, "hdr")
+  let rb2 = ir_add_block(mut f_rt, "body")
+  let rb3 = ir_add_block(mut f_rt, "step")
+  let rb4 = ir_add_block(mut f_rt, "exit")
+  let rz = ir_emit(mut f_rt, rb0, IrI64, OpConstInt(0u64))
+  let ro = ir_emit(mut f_rt, rb0, IrI64, OpConstInt(1u64))
+  let mut r_init: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut r_init, rz)
+  ir_set_term(mut f_rt, rb0, TermBr(rb1, r_init))
+  let ri = ir_add_block_param(mut f_rt, rb1, IrI64)
+  let rc = ir_emit(mut f_rt, rb1, IrI8, OpICmp(CmpSlt, ri, rn, IrI64))
+  ir_set_term(mut f_rt, rb1, TermCondBr(rc, rb2, vec.new(), rb4, vec.new()))
+  ir_set_term(mut f_rt, rb2, TermCondBr(rf, rb4, vec.new(), rb3, vec.new()))
+  let ri_n = ir_emit(mut f_rt, rb3, IrI64, OpAdd(ri, ro, True, False))
+  let mut r_back: Vec(ValueId) = vec.with_capacity(1)
+  vec.push(mut r_back, ri_n)
+  ir_set_term(mut f_rt, rb3, TermBr(rb1, r_back))
+  ir_set_term(mut f_rt, rb4, TermRet(Some(ri)))
+  vec.push(mut m_rt.functions, f_rt)
+  assert(rotate_loops_fn(mut m_rt.functions[0]), "rotate_loops exit param failed")
+  assert(result.is_ok(&verify_module(&m_rt)), "rotate_loops exit param verify failed")
+  assert_eq(vec.len(&m_rt.functions[0].blocks[4].params), 1)
+
+  let mut m_cs = ir_module_new("copy_ret")
+  let mut f_cs = ir_fn_new("copy_ret", True, IrAgg(24, 8, AbiMemory))
+  let sl_a = ir_add_slot(mut f_cs, "a", 24, 8)
+  let sl_b = ir_add_slot(mut f_cs, "b", 24, 8)
+  let cb0 = ir_add_block(mut f_cs, "entry")
+  let pa = ir_emit(mut f_cs, cb0, IrPtr, OpSlotAddr(sl_a))
+  let pb = ir_emit(mut f_cs, cb0, IrPtr, OpSlotAddr(sl_b))
+  ir_emit_void(mut f_cs, cb0, OpMemcpy(pb, pa, 24))
+  ir_set_term(mut f_cs, cb0, TermRet(Some(pb)))
+  vec.push(mut m_cs.functions, f_cs)
+  assert(copy_slot_elide_fn(mut m_cs.functions[0]), "copy_slot_elide ret failed")
+  assert(result.is_ok(&verify_module(&m_cs)), "copy_slot_elide ret verify failed")
+  case &m_cs.functions[0].blocks[0].term {
+    TermRet(Some(rv)) -> assert_eq(rv.id, pa.id)
+    _ -> assert(False, "expected TermRet(pa)")
+  }
+
+  let mut m_sw = ir_module_new("sw_simp")
+  let mut f_sw = ir_fn_new("sw_simp", True, IrI64)
+  let stag = ir_add_scalar_param(mut f_sw, "tag", IrI32)
+  let sb0 = ir_add_block(mut f_sw, "entry")
+  let sb1 = ir_add_block(mut f_sw, "node")
+  let sb2 = ir_add_block(mut f_sw, "done")
+  let mut scases: Vec(IrSwitchCase) = vec.with_capacity(2)
+  vec.push(mut scases, IrSwitchCase(0, sb2))
+  vec.push(mut scases, IrSwitchCase(1, sb1))
+  ir_set_term(mut f_sw, sb0, TermSwitch(stag, IrI32, scases, sb2))
+  let sv1 = ir_emit(mut f_sw, sb1, IrI64, OpConstInt(1u64))
+  ir_set_term(mut f_sw, sb1, TermRet(Some(sv1)))
+  let sv0 = ir_emit(mut f_sw, sb2, IrI64, OpConstInt(0u64))
+  ir_set_term(mut f_sw, sb2, TermRet(Some(sv0)))
+  vec.push(mut m_sw.functions, f_sw)
+  assert(sccp_simplify_fn(mut m_sw.functions[0]), "sccp switch simplify failed")
+  assert(result.is_ok(&verify_module(&m_sw)), "sccp switch simplify verify failed")
+  case &m_sw.functions[0].blocks[0].term {
+    TermCondBr(_, tb, _, eb, _) -> {
+      assert_eq(tb.id, sb1.id)
+      assert_eq(eb.id, sb2.id)
+    }
+    _ -> assert(False, "expected TermCondBr from simplified switch")
+  }
+}

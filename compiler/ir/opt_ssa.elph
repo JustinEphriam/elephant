@@ -2066,6 +2066,152 @@ pub fn sccp_simplify_fn(f: mut IrFn) -> Bool {
   if changed {
     opt_apply_repl(mut f, &repl)
   }
+  if simplify_switches_fn(mut f) {
+    changed = True
+  }
+  changed
+}
+
+fn simplify_switches_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  let mut changed = False
+  for bi in 0..<nb {
+    let sw_opt = case &f.blocks[bi].term {
+      TermSwitch(val, val_ty, cases, def_bb) -> {
+        let mut kept: Vec(IrSwitchCase) = vec.new()
+        for c in cases {
+          if c.target.id != def_bb.id {
+            vec.push(mut kept, clone(c))
+          }
+        }
+        if vec.len(&kept) < vec.len(cases) {
+          Some((val, clone(val_ty), kept, def_bb))
+        } else {
+          None
+        }
+      }
+      _ -> None
+    }
+    case sw_opt {
+      Some((val, val_ty, kept, def_bb)) -> {
+        let n_kept = vec.len(&kept)
+        if n_kept == 0 {
+          f.blocks[bi].term = TermBr(def_bb, vec.new())
+        } else if n_kept == 1 {
+          let c0 = &kept[0]
+          let cv = ir_emit(mut f, BlockId(bi), clone(&val_ty), OpConstInt(i64_bits_to_u64(c0.val)))
+          let eq = ir_emit(mut f, BlockId(bi), IrI8, OpICmp(CmpEq, val, cv, val_ty))
+          f.blocks[bi].term = TermCondBr(eq, c0.target, vec.new(), def_bb, vec.new())
+        } else {
+          f.blocks[bi].term = TermSwitch(val, val_ty, kept, def_bb)
+        }
+        changed = True
+      }
+      None -> {}
+    }
+  }
+  changed
+}
+
+pub fn prop_dom_conds_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb < 2 {
+    return False
+  }
+  let cfg = build_cfg_info(f)
+  let mut changed = False
+  let mut uses: Vec(Int) = vec.new()
+  for bi in 0..<nb {
+    if cfg.rpo_pos[bi] < 0 {
+      continue
+    }
+    let cond_br = case &f.blocks[bi].term {
+      TermCondBr(cond, tb, _, eb, _) -> {
+        if tb.id != eb.id {
+          Some((cond.id, tb.id, eb.id))
+        } else {
+          None
+        }
+      }
+      _ -> None
+    }
+    let (cid, tid, eid) = case cond_br {
+      Some(t) -> t
+      None -> continue
+    }
+    if cid < 0 || cid >= f.next_val {
+      continue
+    }
+    let edges = [(tid, 1u64), (eid, 0u64)]
+    for (succ, cval) in &edges {
+      if succ == bi || succ < 0 || succ >= nb || cfg.rpo_pos[succ] < 0 {
+        continue
+      }
+      if vec.len(&cfg.preds[succ]) != 1 || cfg.preds[succ][0] != bi {
+        continue
+      }
+      let mut any_use = False
+      for di in 0..<nb {
+        if di == bi || cfg.rpo_pos[di] < 0 || !cfg_dominates(&cfg, succ, di) {
+          continue
+        }
+        for inst in &f.blocks[di].insts {
+          vec.clear(mut uses)
+          opt_collect_op_uses(&inst.op, mut uses)
+          for u in &uses {
+            if u == cid {
+              any_use = True
+              break
+            }
+          }
+          if any_use {
+            break
+          }
+        }
+        if any_use {
+          break
+        }
+        vec.clear(mut uses)
+        opt_collect_term_uses(&f.blocks[di].term, mut uses)
+        for u in &uses {
+          if u == cid {
+            any_use = True
+            break
+          }
+        }
+        if any_use {
+          break
+        }
+      }
+      if !any_use {
+        continue
+      }
+      let mut repl = opt_make_ident_repl(f.next_val)
+      let c_dst = ir_fresh_val(mut f)
+      repl[cid] = c_dst.id
+      let c_inst = IrInst(Some(c_dst), IrI8, OpConstInt(cval))
+      let succ_cap = vec.len(&f.blocks[succ].insts) + 1
+      let old_s = mem.replace(mut f.blocks[succ].insts, vec.with_capacity(succ_cap))
+      vec.push(mut f.blocks[succ].insts, c_inst)
+      for oi in old_s {
+        let mut ni = oi
+        opt_remap_op(mut ni.op, &repl, False)
+        vec.push(mut f.blocks[succ].insts, ni)
+      }
+      opt_remap_term(mut f.blocks[succ].term, &repl, False)
+      for di in 0..<nb {
+        if di == succ || di == bi || cfg.rpo_pos[di] < 0 || !cfg_dominates(&cfg, succ, di) {
+          continue
+        }
+        let n_di = vec.len(&f.blocks[di].insts)
+        for ii in 0..<n_di {
+          opt_remap_op(mut f.blocks[di].insts[ii].op, &repl, False)
+        }
+        opt_remap_term(mut f.blocks[di].term, &repl, False)
+      }
+      changed = True
+    }
+  }
   changed
 }
 
@@ -2743,6 +2889,7 @@ pub fn copy_slot_elide_fn(f: mut IrFn) -> Bool {
       }
       let mut i2 = i1 + 1
       let mut found_i2 = -1
+      let mut hit_barrier = False
       while i2 < ni {
         let mut is_match = False
         let mut is_barrier = False
@@ -2772,6 +2919,7 @@ pub fn copy_slot_elide_fn(f: mut IrFn) -> Bool {
           break
         }
         if is_barrier {
+          hit_barrier = True
           break
         }
         i2 += 1
@@ -2785,6 +2933,25 @@ pub fn copy_slot_elide_fn(f: mut IrFn) -> Bool {
         slot_disq[sid] = True
         blk_changed = True
         any_changed = True
+      } else if !hit_barrier {
+        let ret_matches = case &f.blocks[bi].term {
+          TermRet(Some(rv)) -> {
+            let src_ok = if one_addr {
+              rv.id == first_dst
+            } else {
+              rv.id >= 0 && rv.id < nv && addr_of_slot[rv.id] == sid && val_uses[rv.id] == 1
+            }
+            src_ok && rv.id != orig_v.id
+          }
+          _ -> False
+        }
+        if ret_matches {
+          f.blocks[bi].term = TermRet(Some(orig_v))
+          drop_inst[i1] = True
+          slot_disq[sid] = True
+          blk_changed = True
+          any_changed = True
+        }
       }
     }
     if blk_changed {

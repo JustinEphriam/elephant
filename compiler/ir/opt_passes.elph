@@ -882,6 +882,7 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
       }
       let body_is_then = t_in
       let body_id = if body_is_then { t_id } else { e_id }
+      let exit_id = if body_is_then { e_id } else { t_id }
       if body_id == h || vec.len(&cfg.preds[body_id]) != 1 || cfg.preds[body_id][0] != h {
         continue
       }
@@ -894,6 +895,23 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
       }
       if !body_dom_all {
         continue
+      }
+
+      let mut exit_ok = exit_id != h && exit_id >= 0 && exit_id < nb && cfg_dominates(&cfg, h, exit_id)
+      if exit_ok {
+        for ep in &cfg.preds[exit_id] {
+          if !in_loop[ep] {
+            exit_ok = False
+            break
+          }
+          case &f.blocks[ep].term {
+            TermSwitch(_, _, _, _) -> {
+              exit_ok = False
+              break
+            }
+            _ -> {}
+          }
+        }
       }
 
       let n_hp = vec.len(&f.blocks[h].params)
@@ -941,6 +959,7 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
       }
 
       let mut param_used_in_body = vec.repeat(False, n_hp)
+      let mut param_used_outside = vec.repeat(False, n_hp)
       let mut uses_ok = True
       let mut tmp_uses: Vec(Int) = vec.new()
       for bi in 0..<nb {
@@ -959,8 +978,11 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
               let pk = h_param_idx[u]
               if pk >= 0 {
                 if !in_loop[bi] {
-                  uses_ok = False
-                  break
+                  if !exit_ok || !cfg_dominates(&cfg, exit_id, bi) {
+                    uses_ok = False
+                    break
+                  }
+                  param_used_outside[pk] = True
                 }
                 param_used_in_body[pk] = True
               }
@@ -984,8 +1006,11 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
             let pk = h_param_idx[u]
             if pk >= 0 {
               if !in_loop[bi] {
-                uses_ok = False
-                break
+                if !exit_ok || !cfg_dominates(&cfg, exit_id, bi) {
+                  uses_ok = False
+                  break
+                }
+                param_used_outside[pk] = True
               }
               param_used_in_body[pk] = True
             }
@@ -1000,13 +1025,16 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
       }
 
       let mut body_repl = opt_make_ident_repl(orig_nv)
+      let mut exit_repl = opt_make_ident_repl(orig_nv)
+      let mut exit_pks: Vec(Int) = vec.new()
       let mut any_promoted = False
+      let mut any_exit_promoted = False
       for k in 0..<n_hp {
         if param_used_in_body[k] {
           let pty = clone(&f.blocks[h].params[k].ty)
           let pval = f.blocks[h].params[k].val
           let new_bp = ir_fresh_val(mut f)
-          vec.push(mut f.blocks[body_id].params, IrBlockParam(new_bp, pty))
+          vec.push(mut f.blocks[body_id].params, IrBlockParam(new_bp, clone(&pty)))
           body_repl[pval.id] = new_bp.id
           case mut f.blocks[h].term {
             TermCondBr(_, _, ta, _, ea) -> {
@@ -1019,6 +1047,23 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
             _ -> {}
           }
           any_promoted = True
+          if param_used_outside[k] {
+            let new_ep = ir_fresh_val(mut f)
+            vec.push(mut f.blocks[exit_id].params, IrBlockParam(new_ep, pty))
+            exit_repl[pval.id] = new_ep.id
+            vec.push(mut exit_pks, k)
+            case mut f.blocks[h].term {
+              TermCondBr(_, _, ta, _, ea) -> {
+                if body_is_then {
+                  vec.push(mut ea, pval)
+                } else {
+                  vec.push(mut ta, pval)
+                }
+              }
+              _ -> {}
+            }
+            any_exit_promoted = True
+          }
         }
       }
       if any_promoted {
@@ -1029,6 +1074,49 @@ pub fn rotate_loops_fn(f: mut IrFn) -> Bool {
               opt_remap_op(mut f.blocks[bi].insts[ii].op, &body_repl, False)
             }
             opt_remap_term(mut f.blocks[bi].term, &body_repl, False)
+          }
+        }
+      }
+      if any_exit_promoted {
+        let mut exit_body_vals: Vec(ValueId) = vec.with_capacity(vec.len(&exit_pks))
+        for pk in &exit_pks {
+          let pv = f.blocks[h].params[pk].val.id
+          vec.push(mut exit_body_vals, ValueId(body_repl[pv]))
+        }
+        let mut is_latch = vec.repeat(False, nb)
+        for l in &back_srcs {
+          is_latch[l] = True
+        }
+        for bi in 0..<nb {
+          if in_loop[bi] && bi != h && !is_latch[bi] {
+            case mut f.blocks[bi].term {
+              TermBr(t, args) -> {
+                if t.id == exit_id {
+                  for ebv in &exit_body_vals {
+                    vec.push(mut args, ebv)
+                  }
+                }
+              }
+              TermCondBr(_, tb, ta, eb, ea) -> {
+                if tb.id == exit_id {
+                  for ebv in &exit_body_vals {
+                    vec.push(mut ta, ebv)
+                  }
+                }
+                if eb.id == exit_id {
+                  for ebv in &exit_body_vals {
+                    vec.push(mut ea, ebv)
+                  }
+                }
+              }
+              _ -> {}
+            }
+          } else if !in_loop[bi] && cfg_dominates(&cfg, exit_id, bi) {
+            let ni = vec.len(&f.blocks[bi].insts)
+            for ii in 0..<ni {
+              opt_remap_op(mut f.blocks[bi].insts[ii].op, &exit_repl, False)
+            }
+            opt_remap_term(mut f.blocks[bi].term, &exit_repl, False)
           }
         }
       }
@@ -3570,6 +3658,10 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
   }
   let _ = sccp_simplify_fn(mut f)
   let _ = gvn_cse_fn(mut f)
+  if prop_dom_conds_fn(mut f) {
+    let _ = sccp_simplify_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
+  }
   if if_convert_select_fn(mut f) {
     if sccp_simplify_fn(mut f) {
       let _ = dce_fn(mut f)
@@ -3587,6 +3679,7 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     let _ = dce_fn(mut f)
     let _ = cfg_cleanup_fn(mut f)
   }
+  let _ = copy_slot_elide_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
   let _ = split_loop_live_ranges_fn(mut f)

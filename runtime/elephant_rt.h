@@ -67,6 +67,9 @@ EL_RT_FN ElNil el_nil(void) {
     return n;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noreturn))
+#endif
 EL_RT_FN void el_panic(const char* msg) {
     fprintf(stderr, "elephant panic: %s\n", msg);
     exit(1);
