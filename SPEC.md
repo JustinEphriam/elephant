@@ -11,7 +11,7 @@ Elephant compiles to standard C11 and links into standalone native binaries usin
 Four rules explain the whole language. Every feature should follow from them.
 
 1. **One owner, automatic drop.** Every value has exactly one owner. When the owner goes out of scope, the value is dropped. `Copy` types (numbers, `Bool`, `Handle`, `Arena*` handles, and ADTs made only of `Copy` fields) are duplicated instead of moved. Everything else moves. There is no GC and no reference counting except in the explicitly shared `Chan` and `WaitGroup`.
-2. **Borrows are second-class.** `&x`, `mut x`, `StrView`, `Slice(a)` and inline closures may be passed down into calls. They can never be stored in a struct, container or `const`, and never returned. This is what removes lifetime annotations. The compiler only has to check a call and its callees, never an unbounded future.
+2. **Borrows are second-class.** `&x`, `mut x`, `StrView`, `Slice(a)` and inline closures may be passed down into calls. They can never be stored in a struct, container, tuple, `Option`/`Result`, or `const`, and `&x`/`mut x`/closures can never be returned. Named user functions may return bare `StrView` or `Slice(a)` derived from static literals or `&`/`mut`/view parameters without lifetime annotations; the call site freezes the union of borrowed/view arguments. This keeps the language lifetime-free.
 3. **Long-lived links are owned data or `Copy` handles.** Anything that must outlive a call or form a graph uses `Box` (tree edges), `Pool`/`Handle` (graphs, parent links, entity systems), or `Arena`/`ArenaRef` (bulk-lifetime data). Handles are generation-checked, so a stale handle is detected rather than dangling.
 4. **Everything else is compile-time.** Generics are monomorphized. `==`, `Map` hashing and `debug` are derived structurally. Constants, `case` exhaustiveness and ownership are all checked before any C is emitted. Nothing in the language needs a runtime type system, so generated C stays plain and fast.
 
@@ -178,7 +178,7 @@ let b = clone(&a) // `a` and `b` are independent owners
 
 ## 4. Second-Class Borrows (Zero `'a` Lifetimes)
 
-Elephant has **second-class borrows**: references can appear as function parameters, as scoped local read-only `&` aliases (`let v = &place`), or as the scrutinee of `case &x` / `case mut x`. They cannot be stored inside ADTs/structs, placed in `Vec`/`Box`, bound as `mut` in `let`, or returned from functions.
+Elephant has **second-class borrows**: bare `&T`/`mut T` references can appear as function parameters, as scoped local read-only `&` aliases (`let v = &place`), or as the scrutinee of `case &x` / `case mut x`. They cannot be stored inside ADTs/structs, placed in `Vec`/`Box`, bound as `mut` in `let`, or returned from functions. For returning bare `StrView` and `Slice(a)` views from named user functions without `'a` lifetimes, see §4.5.
 
 Because a borrow can never outlive the function call, local block, or `case` expression that created it, **no lifetime annotations exist**.
 
@@ -213,6 +213,17 @@ First-class escaping closures have Move type `Fn(A, B) -> R` and expression synt
 - **Owned captures**: Captures `Copy` outer variables by copy and Move outer variables by move into a heap-allocated environment (zero heap allocation when capture-free). Capturing `&T`/`mut T` parameters, `StrView`, `Slice(a)`, `ArenaRef`/`ArenaSlice`/`ArenaStr`, `Thread`, or second-class `fn(...)` values is rejected at compile time.
 - **Calling (`mut`)**: Invoking a variable, field, or container element of type `Fn(...)` mutably borrows the closure place (`let mut f = make_counter(0); f()`), allowing stateful mutation of captured `let mut` bindings; temporary `Fn` rvalues can also be called directly (`make_adder(5)(10)`) and dropped afterward.
 - **Ownership & cloning**: `Fn` values can be bound in `let`, stored in structs/`Vec`/`Map`, returned from functions, captured by `spawn`, and automatically dropped via RAII. Calling `clone(&f)` deep-clones the captured environment unless the closure captures a non-clonable `Arena`.
+
+### 4.5 Lifetime-Free View Returns (`StrView` & `Slice(a)`)
+Named user functions may return bare `StrView` or `Slice(a)` (including generic functions like `fn head(xs: Slice(a), n: Int) -> Slice(a)`) with zero `'a` lifetime annotations:
+```gleam
+fn first_word(s: StrView) -> StrView { ... }
+fn find_match(items: &Vec(String), prefix: StrView) -> StrView { ... }
+fn slice_head(xs: Slice(a), n: Int) -> Slice(a) { if n <= 0 { &[] } else { slice.sub(xs, 0, n) } }
+```
+- **Callee rules**: Returned views (implicit block tail or explicit `return expr`) may only derive from static literals, `StrView`/`Slice` parameters, or `&`/`mut` parameters. Read-only borrow provenance propagates through `let` aliases, `case &x` / `case opt`, `if let`, `let ... else`, and `for x in &xs` / `for x in xs`. Returning a view that borrows a local variable, an owned non-view parameter (including `Copy` `[T; N]` parameters), a temporary value, or a mutable variable pinned by a pending `defer` is rejected at compile time.
+- **Caller rules**: Calling a view-returning user function rejects temporary arguments (rvalue borrows or coerced temporaries such as `id_view(&str.to_string("hi"))` or `id_slice(&[1, 2])`). The returned view conservatively freezes the **union** of all borrowed and view arguments' provenances at the call site until the view is no longer live.
+- **Boundaries**: Compound types containing views (`Option(StrView)`, `Result(StrView, E)`, `(StrView, Int)`, structs, ADTs, containers, fixed-size arrays), `fn(...)`/`Fn(...)` closures, `spawn`, `extern fn`, `const`, and instantiating generic type parameters with views remain banned.
 
 ---
 
@@ -352,11 +363,11 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `arr.as_slice(a: &[T; N]) -> Slice(T)`
   - `arr.slice(a: &[T; N], start: Int, end: Int) -> Slice(T)`
 - **Second-class Views (`StrView`, `Slice(a)`)**:
-  - Contiguous read-only fat-pointer views (`data + len`) that cannot be returned from functions, stored inside structs/enums/containers/`const`, declared `let mut`, passed by `&`/`mut`, captured in `spawn`, instantiated as generic type arguments, constructed from temporary rvalues, or returned out of blocks outliving a local source variable.
+  - Contiguous read-only fat-pointer views (`data + len`). Bare `StrView` and `Slice(a)` may be returned from named user functions without `'a` lifetimes (see §4.5); they remain banned inside structs/enums/tuples/`Option`/`Result`/containers/`const`, closures, `spawn`, `extern fn`, `let mut`, `&`/`mut` parameters, generic type arguments, temporaries, or escaping a local source variable.
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
   - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, an immutable string-literal binding (`let s = "lit"`), a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement. `let v: StrView = "lit"`, expected `StrView` propagation into `if`/`case`/block branch arms (including `const` string literals), and unannotated `if`/`case` expressions mixing `StrView` arms with string-literal arms are also supported directly (and `if`/`case` expressions of pure string literals passed to `StrView` parameters coerce zero-alloc). Computed `String` bindings (`let s = a <> b`), `let mut` bindings, owned `String` function parameters, and struct fields intentionally still require `&` so call-site borrows and potential aliasing with `mut` remain visually explicit.
   - `slice.as_str_view(s: Slice(U8)) -> StrView`: zero-copy, provenance-preserving byte-slice-to-`StrView` cast (freezes the backing buffer while the view is live and cannot escape its owner).
-  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
+  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter—or in expected `Slice(a)` return and branch positions (`if`, `if let`, `case`, `return`)—produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
   - `slice.len(s: Slice(a)) -> Int`
   - `slice.empty() -> Slice(a)`
   - `slice.is_empty(s: Slice(a)) -> Bool`
@@ -688,7 +699,7 @@ Top-level `test "name" { ... }` blocks declare unit tests inside any `.elph` fil
 
 ## 10. Patterns: Keeping References Out of Structs
 
-Because Elephant forbids storing `&T`, `mut T`, `StrView`, or `Slice(a)` inside structs, containers, or return values, there are no lifetime annotations (`'a`). Use these five idiomatic patterns instead:
+Because Elephant forbids storing `&T`, `mut T`, `StrView`, or `Slice(a)` inside structs, containers, tuples, `Option`/`Result`, or returning `&T`/`mut T`, there are no lifetime annotations (`'a`). Named user functions may return bare `StrView`/`Slice(a)` directly; for everything else, use these five idiomatic patterns instead:
 
 1. **Owning struct + per-call `mut` / `&` borrow** *(parsers, VMs, state machines)*:
    - Store the owned `String` or `Vec` in the struct and pass `mut p` / `&p` to helper functions (`Parser(src: String, pos: Int)` in `examples/calc.elph`, `Vm(stack: Vec(Int), pc: Int, steps: Int)` in `examples/stack_vm.elph`).

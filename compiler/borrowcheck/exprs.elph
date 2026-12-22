@@ -57,7 +57,7 @@ pub fn check_expr_move(
       check_binary_move(mut bc, env, op, lhs, rhs, lhs_borrow, rhs_borrow)?
     }
     types.TekCall(callee, args) -> {
-      check_call(mut bc, env, callee, args, expr.span)?
+      check_call(mut bc, env, callee, args, types.is_view(&expr.ty), expr.span)?
     }
     types.TekFieldAccess(target, field_idx, field_name) -> {
       return check_field_access_move(mut bc, env, expr, target, field_idx, field_name)
@@ -114,7 +114,11 @@ pub fn check_expr_move(
     }
     types.TekReturn(value) -> {
       let val_c: Option(Box(CheckedExpr)) = case value {
-        Some(v) -> Some(box.new(check_expr_move(mut bc, env, v)?))
+        Some(v) -> {
+          let vc = check_expr_move(mut bc, env, v)?
+          reject_escaping_fn_return_view(bc, v)?
+          Some(box.new(vc))
+        }
         None -> None
       }
       let drops = all_live_drops(bc)
@@ -1166,10 +1170,11 @@ fn check_call_aliasing(
   env: &types.TypeEnv,
   callee: &types.Callee,
   args: &Vec(types.TypedCallArg),
+  returns_view: Bool,
   call_span: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
   let dummy = types.TypedExpr(types.TekNil, types.TyNil, call_span)
-  check_call_aliasing_inner(bc, env, callee, False, &dummy, args, call_span)
+  check_call_aliasing_inner(bc, env, callee, False, &dummy, args, returns_view, call_span)
 }
 
 fn check_call_aliasing_inner(
@@ -1179,6 +1184,7 @@ fn check_call_aliasing_inner(
   has_extra_mut_place: Bool,
   extra_mut_place: &types.TypedExpr,
   args: &Vec(types.TypedCallArg),
+  returns_view: Bool,
   call_span: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
   case callee {
@@ -1194,6 +1200,23 @@ fn check_call_aliasing_inner(
             "cannot create a view from a temporary value; bind it to a variable first",
             args[0].span,
           ))
+        }
+      }
+    }
+    types.CalleeUser(_, _) -> {
+      if returns_view {
+        for a in args {
+          let is_temp = a.pass_mode == types.PassTempBorrow
+            || (
+              (a.param_mode != ast.ModeOwned || a.view_coercion != types.VcNone)
+                && option.is_none(&types.extract_typed_place(&a.expr))
+            )
+          if is_temp {
+            return Err(span.diag_new(
+              "cannot create a view from a temporary value; bind it to a variable first",
+              a.span,
+            ))
+          }
         }
       }
     }
@@ -1313,9 +1336,10 @@ fn check_call(
   env: &types.TypeEnv,
   callee: &types.Callee,
   args: &Vec(types.TypedCallArg),
+  returns_view: Bool,
   call_span: span.Span,
 ) -> Result(CheckedExprKind, span.Diagnostic) {
-  check_call_aliasing(bc, env, callee, args, call_span)?
+  check_call_aliasing(bc, env, callee, args, returns_view, call_span)?
   let cargs = check_call_args_list(mut bc, env, args)?
   Ok(CekCall(clone(callee), cargs))
 }
@@ -1370,7 +1394,7 @@ fn check_owned_closure_call(
   call_span: span.Span,
 ) -> Result(CheckedExprKind, span.Diagnostic) {
   let dummy_callee = types.CalleeUser("", vec.new())
-  check_call_aliasing_inner(bc, env, &dummy_callee, is_place, callee, args, call_span)?
+  check_call_aliasing_inner(bc, env, &dummy_callee, is_place, callee, args, False, call_span)?
   let callee_c = if is_place {
     check_place_borrowed(mut bc, env, callee, True)?
   } else {
@@ -1676,18 +1700,24 @@ fn check_case_arm_inner(
   tuple_elem_modes: &Vec(ast.ParamMode),
   allow_wildcard_scrutinee: Bool,
   scrut_view_srcs: &Vec(ViewSource),
+  scrut_borrow_srcs: &Option(Vec(ViewSource)),
+  elem_view_srcs: &Vec(Vec(ViewSource)),
+  elem_borrow_srcs: &Vec(Option(Vec(ViewSource))),
   arm_depth: Int,
 ) -> Result(CaseArmResult, span.Diagnostic) {
   let cpat = if allow_wildcard_scrutinee {
     CheckedPattern(CpkWildcard(None), clone(&arm.pattern.ty), arm.pattern.span)
   } else {
-    bind_pattern_with_views_and_modes(
+    bind_pattern_full(
       mut bc,
       env,
       &arm.pattern,
       scrutinee_borrowed,
       tuple_elem_modes,
       scrut_view_srcs,
+      scrut_borrow_srcs,
+      elem_view_srcs,
+      elem_borrow_srcs,
     )?
   }
   let cbody = check_expr_move(mut bc, env, &arm.body)?
@@ -1713,6 +1743,9 @@ fn check_case(
   let is_mut = scrutinee_mode == ast.ModeMut
   let mut scrutinee_moves_var: Option(types.VarId) = None
   let mut scrut_view_srcs: Vec(ViewSource) = vec.new()
+  let mut scrut_borrow_srcs: Option(Vec(ViewSource)) = None
+  let mut elem_view_srcs: Vec(Vec(ViewSource)) = vec.new()
+  let mut elem_borrow_srcs: Vec(Option(Vec(ViewSource))) = vec.new()
   let scrut_c = if is_tup_borrow {
     case &scrutinee.kind {
       types.TekConstructor(tname, targs, vidx, vname, elems) -> {
@@ -1753,9 +1786,21 @@ fn check_case(
           let ae = &elems[ei]
           let em = tuple_elem_modes[ei]
           let evsrcs = collect_view_sources(&bc, ae)
-          for vs in evsrcs {
-            vec.push(mut scrut_view_srcs, vs)
+          for vs in &evsrcs {
+            vec.push(mut scrut_view_srcs, clone(vs))
           }
+          vec.push(mut elem_view_srcs, evsrcs)
+          let ebsrcs: Option(Vec(ViewSource)) = if em == ast.ModeRef {
+            case types.extract_typed_place(ae) {
+              Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                Some(resolve_place_view_sources(&bc, pid, &pname, &ppath))
+              }
+              None -> None
+            }
+          } else {
+            None
+          }
+          vec.push(mut elem_borrow_srcs, ebsrcs)
           let ce = if em == ast.ModeMut {
             check_place_borrowed(mut bc, env, ae, True)?
           } else if em == ast.ModeRef {
@@ -1775,6 +1820,14 @@ fn check_case(
     }
   } else if is_borrowed {
     scrut_view_srcs = collect_view_sources(&bc, scrutinee)
+    if !is_mut {
+      case types.extract_typed_place(scrutinee) {
+        Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+          scrut_borrow_srcs = Some(resolve_place_view_sources(&bc, pid, &pname, &ppath))
+        }
+        None -> {}
+      }
+    }
     if is_mut {
       check_place_borrowed(mut bc, env, scrutinee, True)?
     } else {
@@ -1877,13 +1930,16 @@ fn check_case(
         } else {
           vec.new()
         }
-        let gres = case bind_pattern_with_views_and_modes(
+        let gres = case bind_pattern_full(
           mut bc,
           env,
           g_pat,
           True,
           &guard_tup_modes,
           &scrut_view_srcs,
+          &scrut_borrow_srcs,
+          &elem_view_srcs,
+          &elem_borrow_srcs,
         ) {
           Ok(cgp) -> {
             case check_expr_move(mut bc, env, g_expr) {
@@ -1980,6 +2036,9 @@ fn check_case(
       tuple_elem_modes,
       is_wild_move_arm,
       &scrut_view_srcs,
+      &scrut_borrow_srcs,
+      &elem_view_srcs,
+      &elem_borrow_srcs,
       arm_depth,
     )
     bc.current_depth -= 1
@@ -2254,6 +2313,9 @@ fn check_if_chain(
         let is_borrowed = scrutinee_mode != ast.ModeOwned
         let is_mut = scrutinee_mode == ast.ModeMut
         let mut scrut_view_srcs: Vec(ViewSource) = vec.new()
+        let mut scrut_borrow_srcs: Option(Vec(ViewSource)) = None
+        let mut elem_view_srcs: Vec(Vec(ViewSource)) = vec.new()
+        let mut elem_borrow_srcs: Vec(Option(Vec(ViewSource))) = vec.new()
         let scrut_res: Result(CheckedExpr, span.Diagnostic) = if is_tup_borrow {
           case &scrutinee.kind {
             types.TekConstructor(tname, targs, vidx, vname, elems) -> {
@@ -2320,9 +2382,21 @@ fn check_if_chain(
                     let ae = &elems[ei]
                     let em = tuple_elem_modes[ei]
                     let evsrcs = collect_view_sources(&bc, ae)
-                    for vs in evsrcs {
-                      vec.push(mut scrut_view_srcs, vs)
+                    for vs in &evsrcs {
+                      vec.push(mut scrut_view_srcs, clone(vs))
                     }
+                    vec.push(mut elem_view_srcs, evsrcs)
+                    let ebsrcs: Option(Vec(ViewSource)) = if em == ast.ModeRef {
+                      case types.extract_typed_place(ae) {
+                        Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                          Some(resolve_place_view_sources(&bc, pid, &pname, &ppath))
+                        }
+                        None -> None
+                      }
+                    } else {
+                      None
+                    }
+                    vec.push(mut elem_borrow_srcs, ebsrcs)
                     let ce_res = if em == ast.ModeMut {
                       check_place_borrowed(mut bc, env, ae, True)
                     } else if em == ast.ModeRef {
@@ -2353,6 +2427,14 @@ fn check_if_chain(
           }
         } else if is_borrowed {
           scrut_view_srcs = collect_view_sources(&bc, scrutinee)
+          if !is_mut {
+            case types.extract_typed_place(scrutinee) {
+              Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                scrut_borrow_srcs = Some(resolve_place_view_sources(&bc, pid, &pname, &ppath))
+              }
+              None -> {}
+            }
+          }
           if is_mut {
             check_place_borrowed(mut bc, env, scrutinee, True)
           } else {
@@ -2428,13 +2510,16 @@ fn check_if_chain(
         push_scope(mut bc)
         bc.current_depth += 1
         bound_scopes_count += 1
-        let cpat = case bind_pattern_with_views_and_modes(
+        let cpat = case bind_pattern_full(
           mut bc,
           env,
           pat,
           is_borrowed,
           tuple_elem_modes,
           &scrut_view_srcs,
+          &scrut_borrow_srcs,
+          &elem_view_srcs,
+          &elem_borrow_srcs,
         ) {
           Ok(cp) -> cp
           Err(d) -> {

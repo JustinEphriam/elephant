@@ -722,11 +722,7 @@ pub fn resolve_place_view_sources(
   ppath: &Vec(Int),
 ) -> Vec(ViewSource) {
   case map.get_clone(&bc.view_sources, &pid.id) {
-    Some(srcs) -> {
-      if !vec.is_empty(&srcs) {
-        return srcs
-      }
-    }
+    Some(srcs) -> return srcs
     None -> {}
   }
   let mut out: Vec(ViewSource) = vec.new()
@@ -778,6 +774,31 @@ pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(V
             vec.new()
           }
         }
+        types.CalleeUser(_, _) -> {
+          let mut out: Vec(ViewSource) = vec.new()
+          for a in args {
+            if a.view_coercion != types.VcNone
+              || a.pass_mode == types.PassBorrowRef
+              || a.pass_mode == types.PassBorrowMut
+            {
+              case types.extract_typed_place(&a.expr) {
+                Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+                  let more = resolve_place_view_sources(bc, pid, &pname, &ppath)
+                  for item in more {
+                    vec.push(mut out, item)
+                  }
+                }
+                None -> {}
+              }
+            } else if types.is_view(&a.expr.ty) {
+              let more = collect_view_sources(bc, &a.expr)
+              for item in more {
+                vec.push(mut out, item)
+              }
+            }
+          }
+          out
+        }
         _ -> vec.new()
       }
     }
@@ -817,6 +838,43 @@ pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(V
   }
 }
 
+fn reject_defer_mut_view_source(
+  bc: &BorrowChecker,
+  vs_src: &ViewSource,
+  vs: &VarState,
+  expr_span: span.Span,
+  start_scope_idx: Int,
+) -> Result(Nil, span.Diagnostic) {
+  let is_mut = vs.mutable || (case &vs.state {
+    OsMutBorrow -> True
+    _ -> False
+  })
+  if !is_mut {
+    return Ok(Nil)
+  }
+  let n = vec.len(&bc.scopes)
+  for si in start_scope_idx..<n {
+    for entry in &bc.scopes[si] {
+      case entry {
+        SeDefer(dexpr, _, pinned_vars) -> {
+          for pid in pinned_vars {
+            if pid == vs_src.id {
+              let mut d = span.diag_new(
+                "cannot return a view borrowing mutable variable `{vs_src.name}` across a pending `defer`",
+                expr_span,
+              )
+              d = span.diag_with_note(d, "pending `defer` registered here", dexpr.span)
+              return Err(d)
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  Ok(Nil)
+}
+
 pub fn reject_escaping_view(
   bc: &BorrowChecker,
   expr: &types.TypedExpr,
@@ -844,6 +902,62 @@ pub fn reject_escaping_view(
             "convert the view to an owned `String` or `Vec` before returning (e.g. `str.to_string(...)` or `slice.to_vec(...)`)",
           ))
         }
+        if !vec.is_empty(&bc.scopes) {
+          reject_defer_mut_view_source(bc, &vs_src, &vs, expr.span, vec.len(&bc.scopes) - 1)?
+        }
+      }
+      None -> {}
+    }
+  }
+  Ok(Nil)
+}
+
+pub fn reject_escaping_fn_return_view(
+  bc: &BorrowChecker,
+  expr: &types.TypedExpr,
+) -> Result(Nil, span.Diagnostic) {
+  if !types.is_view(&expr.ty) {
+    return Ok(Nil)
+  }
+  let sources = collect_view_sources(bc, expr)
+  for vs_src in sources {
+    case map.get_clone(&bc.vars, &vs_src.id.id) {
+      Some(vs) -> {
+        if vs.decl_depth >= 1 {
+          let mut d = span.diag_new(
+            "cannot return a view borrowing local variable `{vs_src.name}` from this function",
+            expr.span,
+          )
+          d = span.diag_with_note(
+            d,
+            "local variable `{vs_src.name}` declared here",
+            vs.decl_span,
+          )
+          return Err(span.diag_with_help(
+            d,
+            "convert the view to an owned `String` or `Vec` before returning (e.g. `str.to_string(...)` or `slice.to_vec(...)`)",
+          ))
+        }
+        let is_ok_param = types.is_view(&vs.ty) || (case &vs.state {
+          OsSharedBorrow | OsMutBorrow -> True
+          _ -> False
+        })
+        if !is_ok_param {
+          let mut d = span.diag_new(
+            "cannot return a view borrowing owned parameter `{vs_src.name}` from this function",
+            expr.span,
+          )
+          d = span.diag_with_note(
+            d,
+            "owned parameter `{vs_src.name}` is dropped when this function returns",
+            vs.decl_span,
+          )
+          return Err(span.diag_with_help(
+            d,
+            "borrow the parameter instead (e.g. `&String`, `&Vec(...)`, `StrView`, or `Slice(...)`) or return an owned value",
+          ))
+        }
+        reject_defer_mut_view_source(bc, &vs_src, &vs, expr.span, 0)?
       }
       None -> {}
     }
@@ -991,7 +1105,21 @@ pub fn bind_pattern(
 ) -> Result(CheckedPattern, span.Diagnostic) {
   let empty_srcs: Vec(ViewSource) = vec.new()
   let empty_modes: Vec(ast.ParamMode) = vec.new()
-  bind_pattern_inner(mut bc, env, pat, borrowed, &empty_modes, True, &empty_srcs)
+  let no_bsrcs: Option(Vec(ViewSource)) = None
+  let empty_evsrcs: Vec(Vec(ViewSource)) = vec.new()
+  let empty_ebsrcs: Vec(Option(Vec(ViewSource))) = vec.new()
+  bind_pattern_inner(
+    mut bc,
+    env,
+    pat,
+    borrowed,
+    &empty_modes,
+    True,
+    &empty_srcs,
+    &no_bsrcs,
+    &empty_evsrcs,
+    &empty_ebsrcs,
+  )
 }
 
 pub fn bind_pattern_with_views(
@@ -1002,7 +1130,21 @@ pub fn bind_pattern_with_views(
   scrut_view_srcs: &Vec(ViewSource),
 ) -> Result(CheckedPattern, span.Diagnostic) {
   let empty_modes: Vec(ast.ParamMode) = vec.new()
-  bind_pattern_inner(mut bc, env, pat, borrowed, &empty_modes, True, scrut_view_srcs)
+  let no_bsrcs: Option(Vec(ViewSource)) = None
+  let empty_evsrcs: Vec(Vec(ViewSource)) = vec.new()
+  let empty_ebsrcs: Vec(Option(Vec(ViewSource))) = vec.new()
+  bind_pattern_inner(
+    mut bc,
+    env,
+    pat,
+    borrowed,
+    &empty_modes,
+    True,
+    scrut_view_srcs,
+    &no_bsrcs,
+    &empty_evsrcs,
+    &empty_ebsrcs,
+  )
 }
 
 pub fn bind_pattern_with_views_and_modes(
@@ -1013,7 +1155,46 @@ pub fn bind_pattern_with_views_and_modes(
   tuple_elem_modes: &Vec(ast.ParamMode),
   scrut_view_srcs: &Vec(ViewSource),
 ) -> Result(CheckedPattern, span.Diagnostic) {
-  bind_pattern_inner(mut bc, env, pat, borrowed, tuple_elem_modes, True, scrut_view_srcs)
+  let no_bsrcs: Option(Vec(ViewSource)) = None
+  let empty_evsrcs: Vec(Vec(ViewSource)) = vec.new()
+  let empty_ebsrcs: Vec(Option(Vec(ViewSource))) = vec.new()
+  bind_pattern_inner(
+    mut bc,
+    env,
+    pat,
+    borrowed,
+    tuple_elem_modes,
+    True,
+    scrut_view_srcs,
+    &no_bsrcs,
+    &empty_evsrcs,
+    &empty_ebsrcs,
+  )
+}
+
+pub fn bind_pattern_full(
+  bc: mut BorrowChecker,
+  env: &types.TypeEnv,
+  pat: &types.TypedPattern,
+  borrowed: Bool,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  scrut_view_srcs: &Vec(ViewSource),
+  scrut_borrow_srcs: &Option(Vec(ViewSource)),
+  elem_view_srcs: &Vec(Vec(ViewSource)),
+  elem_borrow_srcs: &Vec(Option(Vec(ViewSource))),
+) -> Result(CheckedPattern, span.Diagnostic) {
+  bind_pattern_inner(
+    mut bc,
+    env,
+    pat,
+    borrowed,
+    tuple_elem_modes,
+    True,
+    scrut_view_srcs,
+    scrut_borrow_srcs,
+    elem_view_srcs,
+    elem_borrow_srcs,
+  )
 }
 
 pub fn bind_pattern_inner(
@@ -1024,8 +1205,13 @@ pub fn bind_pattern_inner(
   tuple_elem_modes: &Vec(ast.ParamMode),
   register_vars: Bool,
   scrut_view_srcs: &Vec(ViewSource),
+  scrut_borrow_srcs: &Option(Vec(ViewSource)),
+  elem_view_srcs: &Vec(Vec(ViewSource)),
+  elem_borrow_srcs: &Vec(Option(Vec(ViewSource))),
 ) -> Result(CheckedPattern, span.Diagnostic) {
   let empty_modes: Vec(ast.ParamMode) = vec.new()
+  let empty_evsrcs: Vec(Vec(ViewSource)) = vec.new()
+  let empty_ebsrcs: Vec(Option(Vec(ViewSource))) = vec.new()
   let kind = case &pat.kind {
     types.TpkWildcard -> {
       let drop_temp_id = if !borrowed && vec.is_empty(tuple_elem_modes) && !types.is_copy(env, &pat.ty) {
@@ -1038,8 +1224,13 @@ pub fn bind_pattern_inner(
     types.TpkVar(id, name, mode) -> {
       if register_vars {
         add_var(mut bc, env, id, clone(name), clone(&pat.ty), mode == ast.ModeMut, mode, pat.span)
-        if types.is_view(&pat.ty) && !vec.is_empty(scrut_view_srcs) {
+        if types.is_view(&pat.ty) {
           map.set(mut bc.view_sources, id.id, clone(scrut_view_srcs))
+        } else if mode == ast.ModeRef {
+          case scrut_borrow_srcs {
+            Some(bsrcs) -> map.set(mut bc.view_sources, id.id, clone(bsrcs))
+            None -> {}
+          }
         }
       }
       CpkVar(id, clone(name), mode)
@@ -1070,6 +1261,9 @@ pub fn bind_pattern_inner(
             tuple_elem_modes,
             register_vars && i == 0,
             scrut_view_srcs,
+            scrut_borrow_srcs,
+            elem_view_srcs,
+            elem_borrow_srcs,
           )?,
         )
       }
@@ -1087,10 +1281,34 @@ pub fn bind_pattern_inner(
         } else {
           pat_borrowed
         }
-        vec.push(
-          mut cargs,
-          bind_pattern_inner(mut bc, env, &args[i], elem_borrowed, &empty_modes, register_vars, scrut_view_srcs)?,
-        )
+        let child_res = if use_tup_modes && !vec.is_empty(elem_view_srcs) && !vec.is_empty(elem_borrow_srcs) {
+          bind_pattern_inner(
+            mut bc,
+            env,
+            &args[i],
+            elem_borrowed,
+            &empty_modes,
+            register_vars,
+            &elem_view_srcs[i],
+            &elem_borrow_srcs[i],
+            &empty_evsrcs,
+            &empty_ebsrcs,
+          )
+        } else {
+          bind_pattern_inner(
+            mut bc,
+            env,
+            &args[i],
+            elem_borrowed,
+            &empty_modes,
+            register_vars,
+            scrut_view_srcs,
+            scrut_borrow_srcs,
+            &empty_evsrcs,
+            &empty_ebsrcs,
+          )
+        }
+        vec.push(mut cargs, child_res?)
       }
       CpkConstructor(
         clone(type_name),

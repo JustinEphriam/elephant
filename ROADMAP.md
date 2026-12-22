@@ -18,6 +18,9 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
+- [ ] **Mutable owned parameters** — allow mutating owned function parameters locally without `let mut tmp = param` rebind ceremony (keeping `mut param: T` as exclusive borrow; zero ABI or runtime cost).
+- [ ] **Two-phase borrows & pure `Copy` field reads with moves** — reserve `mut` borrows until call arguments are evaluated (e.g. `vec.push(mut v, vec.len(&v))`) and allow pure `Copy` field reads alongside a moved variable (e.g. `Node(scrut, scrut.span)`) without manual `let tmp = ...` hoisting.
+- [ ] **Local nested `fn` helpers / scoped `let`-bound closures** — allow local helper `fn` declarations (or non-escaping `let`-bound closures) inside function bodies without hoisting one-off helpers to top-level or forcing escaping `Fn(...)` move captures / `mut` calls.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
@@ -40,6 +43,7 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 6. Compiler Speed
 
+- [ ] **Skip `*_test.elph` during non-test builds** — skip parsing and checking `*_test.elph` files (including `std/*/*_test.elph`) during `build`/`check`/`run`; speeds up normal builds and avoids stage-0 bootstrap coupling when stdlib tests adopt new syntax.
 - [ ] **Tune `-O2` shard concurrency & load balancing** — cap heavy shards near physical core count; balance by code size, not name hash.
 - [ ] **Whole-binary cache for unchanged `run` / `test`** — hash sources, flags, compiler version; skip frontend and link on a hit.
 - [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC)*.
@@ -49,8 +53,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 Async `Poller`, user-defined interfaces, `elephant fmt`, LSP (not scheduled until the language spec and core semantics are nailed down).
 
 ## Evidence-gated
-
-**Lifetime-free `StrView` / `Slice(a)` function returns** *(needs research)* — evaluate allowing user functions to return bare second-class `StrView` / `Slice(a)` (still banned in structs, tuples, `Option`/`Result`, containers, `Fn`, `spawn`, and `const`) with zero `'a` annotations by verifying locally that returned views derive only from `&`/view parameters (or static literals) and conservatively attaching the union of all borrowed/view call-site arguments' provenances. Weigh first-shot LLM ergonomics against the slippery slope toward views inside ADTs (`Option(StrView)` / `Result(StrView, E)`).
 
 **Second-class borrow-carrying structs** — a struct holding a `StrView` / `Slice` / `&` that can be passed down but never returned, stored, or put in a container (transitive, no lifetimes). Not scheduled. Revisit only if the self-hosted compiler or a comparable large program shows repeated friction:
 - cloning an input only to satisfy ownership (e.g. `run(clone(src))` on large inputs),

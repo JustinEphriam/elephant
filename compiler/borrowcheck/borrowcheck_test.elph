@@ -373,3 +373,90 @@ test "borrowcheck pattern guards and if let chain drop flags" {
     "cannot return a view",
   )
 }
+
+test "borrowcheck lifetime-free view returns" {
+  assert_bc_ok("fn lit() -> StrView {{ \"hello\" }}\n")
+  assert_bc_ok("fn id_sv(s: StrView) -> StrView {{ s }}\n")
+  assert_bc_ok("fn id_str(s: &String) -> StrView {{ str.as_view(s) }}\n")
+  assert_bc_ok("fn id_slice(xs: Slice(a)) -> Slice(a) {{ xs }}\n")
+  assert_bc_ok("fn vec_head(v: &Vec(a)) -> Slice(a) {{ vec.slice(v, 0, 1) }}\n")
+  assert_bc_ok("fn arena_view(a: &Arena, r: ArenaStr) -> StrView {{ arena.str(a, r) }}\n")
+  assert_bc_ok("fn from_opt_case(o: &Option(String)) -> StrView {{\n  case o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n")
+  assert_bc_ok("fn from_opt_if_let(o: &Option(String)) -> StrView {{\n  if let Some(s) = o && str.len(s) > 0 {{\n    str.as_view(s)\n  }} else {{\n    \"\"\n  }}\n}}\n")
+  assert_bc_ok("fn from_opt_let_else(o: &Option(String)) -> StrView {{\n  let Some(s) = o else {{ return \"\" }}\n  str.as_view(s)\n}}\n")
+  assert_bc_ok("fn find_hit(items: &Vec(String), target: StrView) -> StrView {{\n  for s in items {{\n    if str.eq(s, target) {{\n      return str.as_view(s)\n    }}\n  }}\n  \"\"\n}}\n")
+  assert_bc_ok("fn find_pair(pairs: &Vec((String, String)), key: StrView) -> StrView {{\n  for (k, v) in pairs {{\n    if str.eq(k, key) {{\n      return str.as_view(v)\n    }}\n  }}\n  \"\"\n}}\n")
+  assert_bc_ok("fn pick(a: StrView, b: StrView) -> StrView {{\n  if str.len(a) >= str.len(b) {{ a }} else {{ b }}\n}}\n")
+  assert_bc_ok("fn strip_dots(s: StrView) -> StrView {{\n  if str.starts_with(s, \".\") {{\n    strip_dots(str.slice(s, 1, str.len(s)))\n  }} else {{\n    s\n  }}\n}}\n")
+  assert_bc_ok("fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n")
+  assert_bc_ok("fn pick_mut(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let b = str.to_string(\"bbb\")\n  let p = pick_mut(&a, &b)\n  let _ = str.len(p)\n}}\n")
+
+  assert_bc_err(
+    "fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  str.as_view(&s)\n}}\n",
+    "cannot return a view borrowing local variable `s`",
+  )
+  assert_bc_err(
+    "fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  return str.as_view(&s)\n}}\n",
+    "cannot return a view borrowing local variable `s` from this function",
+  )
+  assert_bc_err(
+    "fn bad(s: String) -> StrView {{\n  str.as_view(&s)\n}}\n",
+    "cannot return a view borrowing owned parameter `s` from this function",
+  )
+  assert_bc_err(
+    "fn bad(s: String) -> StrView {{\n  return str.as_view(&s)\n}}\n",
+    "cannot return a view borrowing owned parameter `s` from this function",
+  )
+  assert_bc_err(
+    "fn bad(a: [Int; 4]) -> Slice(Int) {{\n  arr.as_slice(&a)\n}}\n",
+    "cannot return a view borrowing owned parameter `a` from this function",
+  )
+  assert_bc_err(
+    "fn bad(o: Option(String)) -> StrView {{\n  case &o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
+    "cannot return a view borrowing owned parameter `o` from this function",
+  )
+  assert_bc_err(
+    "fn make_opt() -> Option(String) {{ Some(str.to_string(\"x\")) }}\nfn bad() -> StrView {{\n  case &make_opt() {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
+    "cannot return a view borrowing local variable",
+  )
+  assert_bc_err(
+    "fn make_vec() -> Vec(String) {{ vec.from([str.to_string(\"x\")]) }}\nfn bad() -> StrView {{\n  for s in &make_vec() {{\n    return str.as_view(s)\n  }}\n  \"\"\n}}\n",
+    "cannot return a view borrowing local variable",
+  )
+  assert_bc_err(
+    "fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let _v = id_view(&str.to_string(\"hi\"))\n}}\n",
+    "cannot create a view from a temporary value",
+  )
+  assert_bc_err(
+    "fn from_ref(s: &String) -> StrView {{ str.as_view(s) }}\nfn main() -> Nil {{\n  let _v = from_ref(\"hi\")\n}}\n",
+    "cannot create a view from a temporary value",
+  )
+  assert_bc_err(
+    "fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&vec.from([1, 2]))\n}}\n",
+    "cannot create a view from a temporary value",
+  )
+  assert_bc_err(
+    "fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&[1, 2])\n}}\n",
+    "cannot create a view from a temporary value",
+  )
+  assert_bc_err(
+    "fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = id_view(&s)\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
+    "cannot borrow `s` as `mut`",
+  )
+  assert_bc_err(
+    "fn pick(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let mut b = str.to_string(\"bbb\")\n  let v = pick(&a, &b)\n  str.push(mut b, \"!\")\n  let _ = str.len(v)\n}}\n",
+    "cannot borrow `b` as `mut`",
+  )
+  assert_bc_err(
+    "fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = push_and_view(mut s)\n  str.push(mut s, \"?\")\n  let _ = str.len(v)\n}}\n",
+    "cannot borrow `s` as `mut`",
+  )
+  assert_bc_err(
+    "fn id_view(s: StrView) -> StrView {{ s }}\nfn push_and_read(a: mut String, b: StrView) -> Int {{\n  str.push(mut a, b)\n  str.len(a)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let _ = push_and_read(mut s, id_view(&s))\n}}\n",
+    "cannot borrow `s`",
+  )
+  assert_bc_err(
+    "fn bad(s: mut String) -> StrView {{\n  defer str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n",
+    "pending `defer`",
+  )
+}

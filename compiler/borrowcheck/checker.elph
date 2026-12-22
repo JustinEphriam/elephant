@@ -89,6 +89,12 @@ fn check_fn(
     )
   }
   let body = check_block(mut bc, env, &f.body)?
+  if !block_diverges(&body) && types.is_view(&f.ret_type) {
+    case &f.body.tail {
+      Some(t) -> reject_escaping_fn_return_view(&bc, t)?
+      None -> {}
+    }
+  }
   let param_end_drops = pop_scope_drops(mut bc)
   Ok(CheckedFn(
     f.is_pub,
@@ -589,6 +595,19 @@ fn check_stmt_in_block(
       push_scope(mut bc)
       bc.current_depth += 1
       add_var(mut bc, env, var_id, clone(var_name), clone(elem_ty), False, var_mode, sp)
+      if borrowed && var_mode == ast.ModeRef {
+        if iter_kind == types.ForSlice {
+          map.set(mut bc.view_sources, var_id.id, clone(&slice_sources))
+        } else if option.is_none(&iter_id) {
+          case types.extract_typed_place(iter) {
+            Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+              let srcs = resolve_place_view_sources(&bc, pid, &pname, &ppath)
+              map.set(mut bc.view_sources, var_id.id, srcs)
+            }
+            None -> {}
+          }
+        }
+      }
       let body_res = check_block(mut bc, env, body)
       let body_res2 = case body_res {
         Ok(b) -> {
