@@ -1624,8 +1624,12 @@ fn emit_call_inst(
       Some(s) -> s
       None -> ir.SlotId(0)
     }
-    let rso = frame.slot_offs[rs.id]
-    vec.push(mut gp_moves, MoveItem(MlSlotAddr(0 - rso), MlGp(REG_RDI), 8))
+    if frame.alloc.nrvo_slot[rs.id] {
+      vec.push(mut gp_moves, MoveItem(MlSpill(frame.sret_off), MlGp(REG_RDI), 8))
+    } else {
+      let rso = frame.slot_offs[rs.id]
+      vec.push(mut gp_moves, MoveItem(MlSlotAddr(0 - rso), MlGp(REG_RDI), 8))
+    }
   }
   emit_parallel_moves_gp(mut buf, &gp_moves)
   emit_parallel_moves_xmm(mut buf, &xmm_moves, frame.copy_scratch_off)
@@ -1969,7 +1973,11 @@ fn emit_binary_gp_op(
             case val_const_imm(frame, r, 8) {
               Some(imm) -> {
                 if imm != 0 {
-                  x64_lea_m(mut ctx.buf, dr, lr, imm)
+                  if dr == lr {
+                    x64_alu_ri(mut ctx.buf, ALU_ADD, 8, dr, imm)
+                  } else {
+                    x64_lea_m(mut ctx.buf, dr, lr, imm)
+                  }
                 } else if dr != lr {
                   x64_mov_rr(mut ctx.buf, 8, dr, lr)
                 }
@@ -2118,6 +2126,120 @@ fn emit_cmp_mem_imm_for_ptr(
   x64_cmp_mi(mut buf, b, pr, 0, imm)
 }
 
+fn emit_cmp_mem_reg_for_ptr(
+  buf: mut X64Buf,
+  frame: &FnFrame,
+  b: Int,
+  ptr_id: Int,
+  src_reg: Int,
+) -> Nil {
+  let ptr = ir.ValueId(ptr_id)
+  if ptr_id >= 0 && ptr_id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[ptr_id] {
+    case &frame.alloc.addr_modes[ptr_id] {
+      AmSlot(sid, disp) -> {
+        let off = disp - frame.slot_offs[sid]
+        x64_alu_mr(mut buf, ALU_CMP, b, REG_RBP, off, src_reg)
+        return Nil
+      }
+      AmBaseDisp(base, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        x64_alu_mr(mut buf, ALU_CMP, b, br, disp, src_reg)
+        return Nil
+      }
+      AmSib(base, idx, sc, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        let ir_reg = case val_gp_reg(frame, ir.ValueId(idx)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(idx), REG_R11, &ir.IrI64)
+            REG_R11
+          }
+        }
+        x64_alu_mr_sib(mut buf, ALU_CMP, b, br, ir_reg, sc, disp, src_reg)
+        return Nil
+      }
+      AmNone -> {}
+    }
+  }
+  let pr = case val_gp_reg(frame, ptr) {
+    Some(r) -> r
+    None -> {
+      emit_load_val(mut buf, frame, ptr, REG_R10, &ir.IrPtr)
+      REG_R10
+    }
+  }
+  x64_alu_mr(mut buf, ALU_CMP, b, pr, 0, src_reg)
+}
+
+fn emit_cmp_reg_mem_for_ptr(
+  buf: mut X64Buf,
+  frame: &FnFrame,
+  b: Int,
+  dst_reg: Int,
+  ptr_id: Int,
+) -> Nil {
+  let ptr = ir.ValueId(ptr_id)
+  if ptr_id >= 0 && ptr_id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[ptr_id] {
+    case &frame.alloc.addr_modes[ptr_id] {
+      AmSlot(sid, disp) -> {
+        let off = disp - frame.slot_offs[sid]
+        x64_alu_rm(mut buf, ALU_CMP, b, dst_reg, REG_RBP, off)
+        return Nil
+      }
+      AmBaseDisp(base, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        x64_alu_rm(mut buf, ALU_CMP, b, dst_reg, br, disp)
+        return Nil
+      }
+      AmSib(base, idx, sc, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        let ir_reg = case val_gp_reg(frame, ir.ValueId(idx)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(idx), REG_R11, &ir.IrI64)
+            REG_R11
+          }
+        }
+        x64_alu_rm_sib(mut buf, ALU_CMP, b, dst_reg, br, ir_reg, sc, disp)
+        return Nil
+      }
+      AmNone -> {}
+    }
+  }
+  let pr = case val_gp_reg(frame, ptr) {
+    Some(r) -> r
+    None -> {
+      emit_load_val(mut buf, frame, ptr, REG_R10, &ir.IrPtr)
+      REG_R10
+    }
+  }
+  x64_alu_rm(mut buf, ALU_CMP, b, dst_reg, pr, 0)
+}
+
 fn emit_cmp_pair(
   buf: mut X64Buf,
   frame: &FnFrame,
@@ -2127,19 +2249,42 @@ fn emit_cmp_pair(
 ) -> Nil {
   let b = scalar_bytes(op_ty)
   let l_mptr = folded_fload_ptr_of(frame, l)
-  if l_mptr >= 0 && r.id >= 0 && r.id < vec.len(&frame.alloc.const_ints) {
-    case frame.alloc.const_ints[r.id] {
-      Some(uv) -> {
-        case imm_for_width(uv, b) {
-          Some(imm) -> {
-            emit_cmp_mem_imm_for_ptr(mut buf, frame, b, l_mptr, imm)
-            return Nil
+  if l_mptr >= 0 {
+    if r.id >= 0 && r.id < vec.len(&frame.alloc.const_ints) {
+      case frame.alloc.const_ints[r.id] {
+        Some(uv) -> {
+          case imm_for_width(uv, b) {
+            Some(imm) -> {
+              emit_cmp_mem_imm_for_ptr(mut buf, frame, b, l_mptr, imm)
+              return Nil
+            }
+            None -> {}
           }
-          None -> {}
         }
+        None -> {}
       }
-      None -> {}
     }
+    let rr = case val_gp_reg(frame, r) {
+      Some(rg) -> rg
+      None -> {
+        emit_load_val(mut buf, frame, r, REG_RAX, op_ty)
+        REG_RAX
+      }
+    }
+    emit_cmp_mem_reg_for_ptr(mut buf, frame, b, l_mptr, rr)
+    return Nil
+  }
+  let r_mptr = folded_fload_ptr_of(frame, r)
+  if r_mptr >= 0 {
+    let lr = case val_gp_reg(frame, l) {
+      Some(rg) -> rg
+      None -> {
+        emit_load_val(mut buf, frame, l, REG_RAX, op_ty)
+        REG_RAX
+      }
+    }
+    emit_cmp_reg_mem_for_ptr(mut buf, frame, b, lr, r_mptr)
+    return Nil
   }
   case val_gp_reg(frame, l) {
     Some(lr) -> {
@@ -2600,7 +2745,11 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
           case val_gp_reg(frame, base) {
             Some(br) -> {
               if off != 0 {
-                x64_lea_m(mut ctx.buf, dr, br, off)
+                if dr == br {
+                  x64_alu_ri(mut ctx.buf, ALU_ADD, 8, dr, off)
+                } else {
+                  x64_lea_m(mut ctx.buf, dr, br, off)
+                }
               } else if dr != br {
                 x64_mov_rr(mut ctx.buf, 8, dr, br)
               }
@@ -4082,6 +4231,7 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
 
   if ctx.buf.emit_bin {
     buf_align_nop(mut ctx.buf.code, 16)
+    x64_mark_fn_align(mut ctx.buf)
   } else {
     if f.is_exported {
       str.push(mut ctx.buf.asm, ".globl {f.name}\n")
@@ -4157,6 +4307,7 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
     if is_loop_hdr[bi] {
       if ctx.buf.emit_bin {
         buf_align_nop(mut ctx.buf.code, 16)
+        x64_mark_fn_align(mut ctx.buf)
       } else {
         str.push(mut ctx.buf.asm, ".p2align 4,,15\n")
       }
@@ -4325,7 +4476,7 @@ pub fn emit_module(m: &ir.IrModule) -> String {
 pub fn emit_module_elf(m: &ir.IrModule) -> Vec(U8) {
   let ctx = emit_module_internal(m, True)
   let EmitCtx(buf, _, rodata, _, _, _, _, _, _, _, _, _, _, _, _, fn_syms, _, _, _, _, _, _) = ctx
-  let X64Buf(_, code, _, ro_relocs, sym_refs, _, _, _) = buf
+  let X64Buf(_, code, _, ro_relocs, sym_refs, _, _, _, _, _, _) = buf
   build_elf64_obj(
     code,
     &rodata,

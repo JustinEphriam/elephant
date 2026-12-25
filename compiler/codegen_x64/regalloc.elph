@@ -1045,9 +1045,17 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
               None -> {}
             }
           }
-          ir.OpCall(_, _, _, _, rslot) | ir.OpCallIndirect(_, _, _, _, rslot) -> {
+          ir.OpCall(_, _, _, rty, rslot) | ir.OpCallIndirect(_, _, _, rty, rslot) -> {
             case rslot {
-              Some(s) -> cand[s.id] = False
+              Some(s) -> {
+                let sret_ok = case rty {
+                  ir.IrAgg(csz, _, ir.AbiMemory) -> csz == nrvo_ret_sz
+                  _ -> False
+                }
+                if !sret_ok {
+                  cand[s.id] = False
+                }
+              }
               None -> {}
             }
           }
@@ -1134,6 +1142,28 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             }
             if ds >= 0 && ds == ss {
               cand[ds] = False
+            }
+          }
+          ir.OpCall(_, _, _, rty, rslot) | ir.OpCallIndirect(_, _, _, rty, rslot) -> {
+            case rslot {
+              Some(s) -> {
+                slot_used_blk[s.id][bi] = True
+                let sret_ok = case rty {
+                  ir.IrAgg(csz, _, ir.AbiMemory) -> csz == nrvo_ret_sz
+                  _ -> False
+                }
+                if !sret_ok {
+                  cand[s.id] = False
+                }
+              }
+              None -> {}
+            }
+            vec.clear(mut tmp_uses)
+            ir.opt_collect_op_uses(&inst.op, mut tmp_uses)
+            for u in &tmp_uses {
+              if u >= 0 && u < nv && val_slot[u] >= 0 {
+                cand[val_slot[u]] = False
+              }
             }
           }
           _ -> {
@@ -1671,17 +1701,24 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
                             Some(cdv) -> cdv.id >= 0 && cdv.id < nv && folded_val[cdv.id]
                             None -> False
                           }
-                          if !cmp_folded_sel && l.id == dv.id && r.id != dv.id && regalloc_type_bytes(op_ty) == lb && r.id >= 0 && r.id < nv {
-                            case const_ints[r.id] {
-                              Some(uv) -> {
-                                if option.is_some(&imm_for_width(uv, lb)) {
-                                  folded_fload_ptr[dv.id] = ptr.id
-                                  folded_val[dv.id] = True
-                                }
+                          if !cmp_folded_sel && regalloc_type_bytes(op_ty) == lb {
+                            if l.id == dv.id && r.id != dv.id && r.id >= 0 && r.id < nv && folded_fload_ptr[r.id] < 0 {
+                              let imm_ok = case const_ints[r.id] {
+                                Some(uv) -> option.is_some(&imm_for_width(uv, lb))
+                                None -> False
                               }
-                              None -> {}
+                              if imm_ok || !imm_only[r.id] {
+                                folded_fload_ptr[dv.id] = ptr.id
+                                folded_val[dv.id] = True
+                              }
+                              stop = True
+                            } else if r.id == dv.id && l.id != dv.id && l.id >= 0 && l.id < nv && folded_fload_ptr[l.id] < 0 && !imm_only[l.id] {
+                              folded_fload_ptr[dv.id] = ptr.id
+                              folded_val[dv.id] = True
+                              stop = True
+                            } else if l.id == dv.id || r.id == dv.id {
+                              stop = True
                             }
-                            stop = True
                           } else if l.id == dv.id || r.id == dv.id {
                             stop = True
                           }

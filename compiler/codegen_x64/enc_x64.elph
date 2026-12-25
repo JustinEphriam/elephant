@@ -210,7 +210,7 @@ fn norm_w(width: Int) -> Int {
 }
 
 pub type LblFixup {
-  LblFixup(patch_off: Int, lbl_id: Int)
+  LblFixup(op_off: Int, lbl_id: Int, kind: Int, cc: Int)
 }
 
 pub type X64Buf {
@@ -223,6 +223,9 @@ pub type X64Buf {
     lbl_pos: Vec(Int),
     lbl_fixups: Vec(LblFixup),
     fn_lbl_prefix: String,
+    fn_last_align_pos: Int,
+    fn_ro_start: Int,
+    fn_sym_start: Int,
   )
 }
 
@@ -236,6 +239,9 @@ pub fn x64_buf_new(emit_bin: Bool) -> X64Buf {
     vec.new(),
     vec.new(),
     str.to_string(""),
+    0,
+    0,
+    0,
   )
 }
 
@@ -245,8 +251,17 @@ pub fn x64_begin_fn(b: mut X64Buf, fn_lbl_prefix: StrView, n_prealloc_lbls: Int)
     vec.push(mut b.lbl_pos, -1)
   }
   vec.clear(mut b.lbl_fixups)
+  b.fn_last_align_pos = vec.len(&b.code)
+  b.fn_ro_start = vec.len(&b.ro_relocs)
+  b.fn_sym_start = vec.len(&b.sym_refs)
   if !b.emit_bin {
     b.fn_lbl_prefix = str.to_string(fn_lbl_prefix)
+  }
+}
+
+pub fn x64_mark_fn_align(b: mut X64Buf) -> Nil {
+  if b.emit_bin {
+    b.fn_last_align_pos = vec.len(&b.code)
   }
 }
 
@@ -268,12 +283,115 @@ pub fn x64_finish_fn_labels(b: mut X64Buf) -> Nil {
   if !b.emit_bin {
     return Nil
   }
-  let n = vec.len(&b.lbl_fixups)
-  for i in 0..<n {
-    let fx = b.lbl_fixups[i]
+  let base = b.fn_last_align_pos
+  let nf = vec.len(&b.lbl_fixups)
+  let nl = vec.len(&b.lbl_pos)
+  let n_ro = vec.len(&b.ro_relocs)
+  let n_sym = vec.len(&b.sym_refs)
+  for _ in 0..<4 {
+    let old_end = vec.len(&b.code)
+    if old_end <= base {
+      break
+    }
+    let mut relax = vec.repeat(False, nf)
+    let mut any_relax = False
+    for fi in 0..<nf {
+      let fx = b.lbl_fixups[fi]
+      if (fx.kind == 0 || fx.kind == 1) && fx.op_off >= base && fx.lbl_id >= 0 && fx.lbl_id < nl {
+        let target = b.lbl_pos[fx.lbl_id]
+        if target >= 0 {
+          let orig_len = if fx.kind == 0 { 5 } else { 6 }
+          let fwd_rel = target - (fx.op_off + orig_len)
+          let bwd_rel = target - (fx.op_off + 2)
+          if (target >= fx.op_off + orig_len && fwd_rel >= 0 && fwd_rel <= 127)
+            || (target < fx.op_off && bwd_rel >= -128 && bwd_rel < 0) {
+            relax[fi] = True
+            any_relax = True
+          }
+        }
+      }
+    }
+    if !any_relax {
+      break
+    }
+    let tail_len = old_end - base
+    let mut new_off = vec.repeat(0, tail_len + 1)
+    let mut fixup_at = vec.repeat(-1, tail_len)
+    for fi in 0..<nf {
+      if relax[fi] {
+        fixup_at[b.lbl_fixups[fi].op_off - base] = fi
+      }
+    }
+    let mut new_tail: Vec(U8) = vec.with_capacity(tail_len)
+    let mut p = 0
+    while p < tail_len {
+      let cur_new = base + vec.len(&new_tail)
+      new_off[p] = cur_new
+      let fi = fixup_at[p]
+      if fi >= 0 {
+        let fx = b.lbl_fixups[fi]
+        let orig_len = if fx.kind == 0 { 5 } else { 6 }
+        for k in 1..<orig_len {
+          new_off[p + k] = cur_new
+        }
+        if fx.kind == 0 {
+          buf_push_u8(mut new_tail, 0xEB)
+          buf_push_u8(mut new_tail, 0)
+          b.lbl_fixups[fi].kind = 2
+        } else {
+          buf_push_u8(mut new_tail, 0x70 + fx.cc)
+          buf_push_u8(mut new_tail, 0)
+          b.lbl_fixups[fi].kind = 3
+        }
+        p += orig_len
+      } else {
+        vec.push(mut new_tail, b.code[base + p])
+        p += 1
+      }
+    }
+    new_off[tail_len] = base + vec.len(&new_tail)
+    while vec.len(&b.code) > base {
+      let _ = vec.pop(mut b.code)
+    }
+    for byte in &new_tail {
+      vec.push(mut b.code, byte)
+    }
+    for lid in 0..<nl {
+      let lp = b.lbl_pos[lid]
+      if lp >= base {
+        b.lbl_pos[lid] = new_off[lp - base]
+      }
+    }
+    for fi in 0..<nf {
+      let fo = b.lbl_fixups[fi].op_off
+      if fo >= base {
+        b.lbl_fixups[fi].op_off = new_off[fo - base]
+      }
+    }
+    for ri in b.fn_ro_start..<n_ro {
+      let ro = b.ro_relocs[ri].code_off
+      if ro >= base {
+        b.ro_relocs[ri].code_off = new_off[ro - base]
+      }
+    }
+    for si in b.fn_sym_start..<n_sym {
+      let so = b.sym_refs[si].code_off
+      if so >= base {
+        b.sym_refs[si].code_off = new_off[so - base]
+      }
+    }
+  }
+  for fi in 0..<nf {
+    let fx = b.lbl_fixups[fi]
     let target = b.lbl_pos[fx.lbl_id]
-    let rel = target - (fx.patch_off + 4)
-    buf_patch_i32_le(mut b.code, fx.patch_off, rel)
+    if fx.kind == 0 {
+      buf_patch_i32_le(mut b.code, fx.op_off + 1, target - (fx.op_off + 5))
+    } else if fx.kind == 1 {
+      buf_patch_i32_le(mut b.code, fx.op_off + 2, target - (fx.op_off + 6))
+    } else {
+      let rel8 = target - (fx.op_off + 2)
+      b.code[fx.op_off + 1] = u8(int(bit.and(i64_to_u64_bits(rel8), 255u64)))
+    }
   }
 }
 
@@ -679,6 +797,69 @@ pub fn x64_alu_rm(b: mut X64Buf, op: Int, width: Int, dst: Int, base: Int, disp:
   emit_modrm_mem(mut b.code, dst, base, disp)
 }
 
+pub fn x64_alu_mr(b: mut X64Buf, op: Int, width: Int, base: Int, disp: Int, src: Int) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    {alu_mnem(op)} {pq} {fmt_mem(base, disp)}, {gp_reg_name(src, w)}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, src, 0, base, w == 1 && src >= 4)
+  buf_push_u8(mut b.code, op * 8 + (if w == 1 { 0 } else { 1 }))
+  emit_modrm_mem(mut b.code, src, base, disp)
+}
+
+pub fn x64_alu_rm_sib(
+  b: mut X64Buf,
+  op: Int,
+  width: Int,
+  dst: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    {alu_mnem(op)} {gp_reg_name(dst, w)}, {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, dst, idx, base, w == 1 && dst >= 4)
+  buf_push_u8(mut b.code, op * 8 + (if w == 1 { 2 } else { 3 }))
+  emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_alu_mr_sib(
+  b: mut X64Buf,
+  op: Int,
+  width: Int,
+  base: Int,
+  idx: Int,
+  scale_log2: Int,
+  disp: Int,
+  src: Int,
+) -> Nil {
+  let w = norm_w(width)
+  if !b.emit_bin {
+    let pq = mem_ptr_qual(w)
+    str.push(mut b.asm, "    {alu_mnem(op)} {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}, {gp_reg_name(src, w)}\n")
+    return Nil
+  }
+  if w == 2 {
+    buf_push_u8(mut b.code, 0x66)
+  }
+  emit_rex(mut b.code, w == 8, src, idx, base, w == 1 && src >= 4)
+  buf_push_u8(mut b.code, op * 8 + (if w == 1 { 0 } else { 1 }))
+  emit_modrm_sib_scaled(mut b.code, src, base, idx, scale_log2, disp)
+}
+
 pub fn x64_alu_ri(b: mut X64Buf, op: Int, width: Int, dst: Int, imm: Int) -> Nil {
   let w = norm_w(width)
   if !b.emit_bin {
@@ -898,18 +1079,19 @@ pub fn x64_jmp_lbl(b: mut X64Buf, lbl_id: Int) -> Nil {
     str.push(mut b.asm, "    jmp {b.fn_lbl_prefix}_L{lbl_id}\n")
     return Nil
   }
+  let op_off = vec.len(&b.code)
   if lbl_id >= 0 && lbl_id < vec.len(&b.lbl_pos) && b.lbl_pos[lbl_id] >= 0 {
-    let rel8 = b.lbl_pos[lbl_id] - (vec.len(&b.code) + 2)
+    let rel8 = b.lbl_pos[lbl_id] - (op_off + 2)
     if rel8 >= -128 && rel8 <= 127 {
       buf_push_u8(mut b.code, 0xEB)
       buf_push_u8(mut b.code, rel8)
+      vec.push(mut b.lbl_fixups, LblFixup(op_off, lbl_id, 2, 0))
       return Nil
     }
   }
   buf_push_u8(mut b.code, 0xE9)
-  let off = vec.len(&b.code)
   buf_push_u32_le(mut b.code, 0)
-  vec.push(mut b.lbl_fixups, LblFixup(off, lbl_id))
+  vec.push(mut b.lbl_fixups, LblFixup(op_off, lbl_id, 0, 0))
 }
 
 pub fn x64_jcc_lbl(b: mut X64Buf, cc: Int, lbl_id: Int) -> Nil {
@@ -917,19 +1099,20 @@ pub fn x64_jcc_lbl(b: mut X64Buf, cc: Int, lbl_id: Int) -> Nil {
     str.push(mut b.asm, "    j{cc_name(cc)} {b.fn_lbl_prefix}_L{lbl_id}\n")
     return Nil
   }
+  let op_off = vec.len(&b.code)
   if lbl_id >= 0 && lbl_id < vec.len(&b.lbl_pos) && b.lbl_pos[lbl_id] >= 0 {
-    let rel8 = b.lbl_pos[lbl_id] - (vec.len(&b.code) + 2)
+    let rel8 = b.lbl_pos[lbl_id] - (op_off + 2)
     if rel8 >= -128 && rel8 <= 127 {
       buf_push_u8(mut b.code, 0x70 + cc)
       buf_push_u8(mut b.code, rel8)
+      vec.push(mut b.lbl_fixups, LblFixup(op_off, lbl_id, 3, cc))
       return Nil
     }
   }
   buf_push_u8(mut b.code, 0x0F)
   buf_push_u8(mut b.code, 0x80 + cc)
-  let off = vec.len(&b.code)
   buf_push_u32_le(mut b.code, 0)
-  vec.push(mut b.lbl_fixups, LblFixup(off, lbl_id))
+  vec.push(mut b.lbl_fixups, LblFixup(op_off, lbl_id, 1, cc))
 }
 
 pub fn x64_call_sym(b: mut X64Buf, sym_name: StrView) -> Nil {
