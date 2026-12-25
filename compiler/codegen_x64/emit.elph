@@ -916,11 +916,16 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
 
   let n_slots = vec.len(&f.slots)
   let mut slot_offs: Vec(Int) = vec.with_capacity(n_slots)
-  for s in &f.slots {
-    let al = if s.align < 1 { 1 } else { s.align }
-    let sz = if s.size < 1 { 1 } else { s.size }
-    cur = ir.align_up(cur + sz, al)
-    vec.push(mut slot_offs, cur)
+  for si in 0..<n_slots {
+    if alloc.nrvo_slot[si] {
+      vec.push(mut slot_offs, 0)
+    } else {
+      let s = &f.slots[si]
+      let al = if s.align < 1 { 1 } else { s.align }
+      let sz = if s.size < 1 { 1 } else { s.size }
+      cur = ir.align_up(cur + sz, al)
+      vec.push(mut slot_offs, cur)
+    }
   }
 
   let mut spill_offs: Vec(Int) = vec.with_capacity(alloc.n_spills)
@@ -950,12 +955,76 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
     _ -> {}
   }
 
-  if has_vec_spill {
-    cur = ir.align_up(cur + 16, 16)
-  } else {
-    cur = ir.align_up(cur + 8, 8)
+  let mut needs_copy_scratch = alloc.n_spills > 0 || has_vec_spill
+  case &f.ret_ty {
+    ir.IrAgg(_, _, ir.AbiOneReg(_)) | ir.IrAgg(_, _, ir.AbiTwoReg(_, _)) -> {
+      needs_copy_scratch = True
+    }
+    _ -> {}
   }
-  let copy_scratch_off = cur
+  if !needs_copy_scratch {
+    for p in &f.params {
+      case &p.ty {
+        ir.IrAgg(_, _, ir.AbiOneReg(_)) | ir.IrAgg(_, _, ir.AbiTwoReg(_, _)) -> {
+          needs_copy_scratch = True
+          break
+        }
+        _ -> {}
+      }
+    }
+  }
+  if !needs_copy_scratch {
+    for blk in &f.blocks {
+      if vec.len(&blk.params) >= 2 {
+        needs_copy_scratch = True
+        break
+      }
+      for inst in &blk.insts {
+        case &inst.op {
+          ir.OpCall(_, _, arg_tys, rty, _) | ir.OpCallIndirect(_, _, arg_tys, rty, _) -> {
+            case rty {
+              ir.IrAgg(_, _, ir.AbiOneReg(_)) | ir.IrAgg(_, _, ir.AbiTwoReg(_, _)) -> {
+                needs_copy_scratch = True
+                break
+              }
+              _ -> {}
+            }
+            let mut n_fl = 0
+            for at in arg_tys {
+              case at {
+                ir.IrAgg(_, _, ir.AbiOneReg(_)) | ir.IrAgg(_, _, ir.AbiTwoReg(_, _)) -> {
+                  needs_copy_scratch = True
+                  break
+                }
+                ir.IrF32 | ir.IrF64 | ir.IrV2F64 -> n_fl += 1
+                _ -> {}
+              }
+            }
+            if n_fl >= 2 {
+              needs_copy_scratch = True
+            }
+            if needs_copy_scratch {
+              break
+            }
+          }
+          _ -> {}
+        }
+      }
+      if needs_copy_scratch {
+        break
+      }
+    }
+  }
+  let copy_scratch_off = if needs_copy_scratch {
+    if has_vec_spill {
+      cur = ir.align_up(cur + 16, 16)
+    } else {
+      cur = ir.align_up(cur + 8, 8)
+    }
+    cur
+  } else {
+    0
+  }
 
   let total_frame = ir.align_up(cur, 16)
   let sub_rsp_size = total_frame - cs_bytes
@@ -1040,12 +1109,16 @@ fn emit_epilogue(buf: mut X64Buf, frame: &FnFrame) -> Nil {
     return Nil
   }
   if frame.cs_bytes == 0 {
-    x64_mov_rr(mut buf, 8, REG_RSP, REG_RBP)
+    if frame.sub_rsp_size > 0 {
+      x64_mov_rr(mut buf, 8, REG_RSP, REG_RBP)
+    }
     x64_pop_r(mut buf, REG_RBP)
     x64_ret(mut buf)
     return Nil
   }
-  x64_lea_m(mut buf, REG_RSP, REG_RBP, 0 - frame.cs_bytes)
+  if frame.sub_rsp_size > 0 {
+    x64_lea_m(mut buf, REG_RSP, REG_RBP, 0 - frame.cs_bytes)
+  }
   let mut k = 5
   while k > 0 {
     k -= 1
@@ -1967,6 +2040,84 @@ fn emit_binary_gp_op(
   }
 }
 
+fn val_uses_gp_reg(frame: &FnFrame, v: ir.ValueId, dr: Int) -> Bool {
+  if val_gp_reg(frame, v) == Some(dr) {
+    return True
+  }
+  let mptr = folded_fload_ptr_of(frame, v)
+  if mptr >= 0 {
+    if mptr < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[mptr] {
+      case &frame.alloc.addr_modes[mptr] {
+        AmBaseDisp(base, _) -> return val_gp_reg(frame, ir.ValueId(base)) == Some(dr)
+        AmSib(base, idx, _, _) -> {
+          return val_gp_reg(frame, ir.ValueId(base)) == Some(dr)
+            || val_gp_reg(frame, ir.ValueId(idx)) == Some(dr)
+        }
+        _ -> {}
+      }
+    }
+    return val_gp_reg(frame, ir.ValueId(mptr)) == Some(dr)
+  }
+  False
+}
+
+fn emit_cmp_mem_imm_for_ptr(
+  buf: mut X64Buf,
+  frame: &FnFrame,
+  b: Int,
+  ptr_id: Int,
+  imm: Int,
+) -> Nil {
+  let ptr = ir.ValueId(ptr_id)
+  if ptr_id >= 0 && ptr_id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[ptr_id] {
+    case &frame.alloc.addr_modes[ptr_id] {
+      AmSlot(sid, disp) -> {
+        let off = disp - frame.slot_offs[sid]
+        x64_cmp_mi(mut buf, b, REG_RBP, off, imm)
+        return Nil
+      }
+      AmBaseDisp(base, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        x64_cmp_mi(mut buf, b, br, disp, imm)
+        return Nil
+      }
+      AmSib(base, idx, sc, disp) -> {
+        let br = case val_gp_reg(frame, ir.ValueId(base)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+            REG_R10
+          }
+        }
+        let ir_reg = case val_gp_reg(frame, ir.ValueId(idx)) {
+          Some(r) -> r
+          None -> {
+            emit_load_val(mut buf, frame, ir.ValueId(idx), REG_R11, &ir.IrI64)
+            REG_R11
+          }
+        }
+        x64_cmp_mi_sib(mut buf, b, br, ir_reg, sc, disp, imm)
+        return Nil
+      }
+      AmNone -> {}
+    }
+  }
+  let pr = case val_gp_reg(frame, ptr) {
+    Some(r) -> r
+    None -> {
+      emit_load_val(mut buf, frame, ptr, REG_R10, &ir.IrPtr)
+      REG_R10
+    }
+  }
+  x64_cmp_mi(mut buf, b, pr, 0, imm)
+}
+
 fn emit_cmp_pair(
   buf: mut X64Buf,
   frame: &FnFrame,
@@ -1975,6 +2126,21 @@ fn emit_cmp_pair(
   op_ty: &ir.IrType,
 ) -> Nil {
   let b = scalar_bytes(op_ty)
+  let l_mptr = folded_fload_ptr_of(frame, l)
+  if l_mptr >= 0 && r.id >= 0 && r.id < vec.len(&frame.alloc.const_ints) {
+    case frame.alloc.const_ints[r.id] {
+      Some(uv) -> {
+        case imm_for_width(uv, b) {
+          Some(imm) -> {
+            emit_cmp_mem_imm_for_ptr(mut buf, frame, b, l_mptr, imm)
+            return Nil
+          }
+          None -> {}
+        }
+      }
+      None -> {}
+    }
+  }
   case val_gp_reg(frame, l) {
     Some(lr) -> {
       let rhs_op = gp_rhs_operand(mut buf, frame, r, b)
@@ -2324,12 +2490,16 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
     ir.OpSlotAddr(s) -> {
       case inst.dst {
         Some(dv) -> {
-          let so = frame.slot_offs[s.id]
           let dr = case val_gp_reg(frame, dv) {
             Some(r) -> r
             None -> REG_RAX
           }
-          x64_lea_m(mut ctx.buf, dr, REG_RBP, 0 - so)
+          if frame.alloc.nrvo_slot[s.id] {
+            x64_mov_rm(mut ctx.buf, 8, dr, REG_RBP, 0 - frame.sret_off)
+          } else {
+            let so = frame.slot_offs[s.id]
+            x64_lea_m(mut ctx.buf, dr, REG_RBP, 0 - so)
+          }
           if option.is_none(&val_gp_reg(frame, dv)) {
             emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
           }
@@ -3234,7 +3404,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
               SelCondCmp(op, _) -> {
                 case op {
                   ir.OpICmp(_, l, r, _) -> {
-                    if val_gp_reg(frame, l) == Some(dr) || val_gp_reg(frame, r) == Some(dr) {
+                    if val_uses_gp_reg(frame, l, dr) || val_uses_gp_reg(frame, r, dr) {
                       aliases_in = True
                     }
                   }
@@ -3388,21 +3558,32 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
     ir.OpIntToFloat(v, from_ty, signed) -> {
       case inst.dst {
         Some(dv) -> {
-          emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
           let fb = ir_type_bytes(from_ty)
           let is_f32 = inst.ty == ir.IrF32
           let dx = case val_xmm_num(frame, dv) {
             Some(x) -> x
             None -> 0
           }
-          if signed {
+          if signed && fb == 8 {
+            let sr = case val_gp_reg(frame, v) {
+              Some(r) -> r
+              None -> {
+                emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
+                REG_RAX
+              }
+            }
+            x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, sr)
+          } else if signed {
+            emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
             if fb == 1 || fb == 2 || fb == 4 {
               x64_movsx_rr(mut ctx.buf, fb, REG_RAX, REG_RAX)
             }
             x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
           } else if fb < 8 {
+            emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
             x64_cvtsi2s_xr(mut ctx.buf, is_f32, dx, REG_RAX)
           } else {
+            emit_load_val(mut ctx.buf, frame, v, REG_RAX, from_ty)
             let hi_lbl = x64_new_label(mut ctx.buf)
             let dn_lbl = x64_new_label(mut ctx.buf)
             x64_test_rr(mut ctx.buf, 8, REG_RAX, REG_RAX)
@@ -3428,15 +3609,22 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
     ir.OpFloatToInt(v, from_ty, signed) -> {
       case inst.dst {
         Some(dv) -> {
-          emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
           let is_f32 = from_ty == ir.IrF32
           let dr = case val_gp_reg(frame, dv) {
             Some(rg) -> rg
             None -> REG_RAX
           }
           if signed || ir_type_bytes(&inst.ty) < 8 {
-            x64_cvtts2si_rx(mut ctx.buf, is_f32, dr, 0)
+            let sx = case val_xmm_num(frame, v) {
+              Some(x) -> x
+              None -> {
+                emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
+                0
+              }
+            }
+            x64_cvtts2si_rx(mut ctx.buf, is_f32, dr, sx)
           } else {
+            emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
             let hi_lbl = x64_new_label(mut ctx.buf)
             let dn_lbl = x64_new_label(mut ctx.buf)
             let lim_off = if is_f32 { ctx.ro_f32_2p63 } else { ctx.ro_f64_2p63 }
@@ -3798,26 +3986,48 @@ fn emit_term(
             ir.IrVoid -> {}
             ir.IrF32 | ir.IrF64 -> emit_load_fval(mut buf, frame, rv, 0, &f.ret_ty)
             ir.IrAgg(sz, _, abi) -> {
-              let pr = case val_gp_reg(frame, rv) {
-                Some(r) -> r
-                None -> {
-                  emit_load_val(mut buf, frame, rv, REG_R10, &ir.IrPtr)
-                  REG_R10
-                }
-              }
+              let is_nrvo = rv.id >= 0 && rv.id < vec.len(&frame.alloc.nrvo_ret_val) && frame.alloc.nrvo_ret_val[rv.id]
               case abi {
                 ir.AbiMemory -> {
-                  x64_mov_rm(mut buf, 8, REG_RCX, REG_RBP, 0 - frame.sret_off)
-                  emit_copy_mem(mut buf, REG_RCX, 0, pr, 0, sz)
-                  x64_mov_rr(mut buf, 8, REG_RAX, REG_RCX)
+                  if is_nrvo {
+                    case val_gp_reg(frame, rv) {
+                      Some(pr2) -> x64_mov_rr(mut buf, 8, REG_RAX, pr2)
+                      None -> x64_mov_rm(mut buf, 8, REG_RAX, REG_RBP, 0 - frame.sret_off)
+                    }
+                  } else {
+                    let pr = case val_gp_reg(frame, rv) {
+                      Some(r) -> r
+                      None -> {
+                        emit_load_val(mut buf, frame, rv, REG_R10, &ir.IrPtr)
+                        REG_R10
+                      }
+                    }
+                    x64_mov_rm(mut buf, 8, REG_RCX, REG_RBP, 0 - frame.sret_off)
+                    emit_copy_mem(mut buf, REG_RCX, 0, pr, 0, sz)
+                    x64_mov_rr(mut buf, 8, REG_RAX, REG_RCX)
+                  }
                 }
                 ir.AbiOneReg(rc) -> {
+                  let pr = case val_gp_reg(frame, rv) {
+                    Some(r) -> r
+                    None -> {
+                      emit_load_val(mut buf, frame, rv, REG_R10, &ir.IrPtr)
+                      REG_R10
+                    }
+                  }
                   case rc {
                     ir.RcSse -> emit_mem_to_sse(mut buf, 0, pr, 0, sz, frame.copy_scratch_off)
                     _ -> emit_mem_to_reg(mut buf, REG_RAX, pr, 0, sz, frame.copy_scratch_off)
                   }
                 }
                 ir.AbiTwoReg(lo, hi) -> {
+                  let pr = case val_gp_reg(frame, rv) {
+                    Some(r) -> r
+                    None -> {
+                      emit_load_val(mut buf, frame, rv, REG_R10, &ir.IrPtr)
+                      REG_R10
+                    }
+                  }
                   let sz0 = if sz < 8 { sz } else { 8 }
                   let sz1 = sz - 8
                   if lo == ir.RcSse {
@@ -3896,29 +4106,30 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
 
   emit_prologue_params(mut ctx.buf, f, &frame)
 
+  let cfg = ir.build_cfg_info(f)
   let mut is_loop_hdr = vec.repeat(False, nb)
   for pj in 0..<nb {
     case &f.blocks[pj].term {
       ir.TermBr(t, _) -> {
-        if t.id > 0 && t.id <= pj && t.id < nb {
+        if t.id > 0 && t.id <= pj && t.id < nb && ir.cfg_dominates(&cfg, t.id, pj) {
           is_loop_hdr[t.id] = True
         }
       }
       ir.TermCondBr(_, tb, _, eb, _) -> {
-        if tb.id > 0 && tb.id <= pj && tb.id < nb {
+        if tb.id > 0 && tb.id <= pj && tb.id < nb && ir.cfg_dominates(&cfg, tb.id, pj) {
           is_loop_hdr[tb.id] = True
         }
-        if eb.id > 0 && eb.id <= pj && eb.id < nb {
+        if eb.id > 0 && eb.id <= pj && eb.id < nb && ir.cfg_dominates(&cfg, eb.id, pj) {
           is_loop_hdr[eb.id] = True
         }
       }
       ir.TermSwitch(_, _, cases, def_bb) -> {
         for c in cases {
-          if c.target.id > 0 && c.target.id <= pj && c.target.id < nb {
+          if c.target.id > 0 && c.target.id <= pj && c.target.id < nb && ir.cfg_dominates(&cfg, c.target.id, pj) {
             is_loop_hdr[c.target.id] = True
           }
         }
-        if def_bb.id > 0 && def_bb.id <= pj && def_bb.id < nb {
+        if def_bb.id > 0 && def_bb.id <= pj && def_bb.id < nb && ir.cfg_dominates(&cfg, def_bb.id, pj) {
           is_loop_hdr[def_bb.id] = True
         }
       }
