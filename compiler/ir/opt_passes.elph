@@ -3340,8 +3340,8 @@ fn slp_emit_vec(
         slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(vid)), IrV2F64, OpLoad(ValueId(pa), IrV2F64)))
         let e0 = ir_fresh_val(mut f).id
         let e1 = ir_fresh_val(mut f).id
-        slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
         slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(e1)), IrF64, OpVecExtract(ValueId(vid), 1)))
+        slp_push_inst(mut st, lb, place_idx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
         vec.push(mut st.bridges, SlpBridge(a, e0, lb, place_idx))
         vec.push(mut st.bridges, SlpBridge(b, e1, lb, place_idx))
         vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, lb, place_idx))
@@ -3376,8 +3376,8 @@ fn slp_emit_vec(
         let bridge_idx = if max_orig >= aidx { max_orig } else { aidx }
         let e0 = ir_fresh_val(mut f).id
         let e1 = ir_fresh_val(mut f).id
-        slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
         slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(e1)), IrF64, OpVecExtract(ValueId(vid), 1)))
+        slp_push_inst(mut st, cur_bi, aidx, IrInst(Some(ValueId(e0)), IrF64, OpVecExtract(ValueId(vid), 0)))
         vec.push(mut st.bridges, SlpBridge(a, e0, cur_bi, bridge_idx))
         vec.push(mut st.bridges, SlpBridge(b, e1, cur_bi, bridge_idx))
         vec.push(mut st.pair_cache, SlpPairCache(a, b, vid, cur_bi, aidx))
@@ -3616,6 +3616,150 @@ pub fn slp_vectorize_fn(f: mut IrFn) -> Bool {
   True
 }
 
+pub fn slp_vectorize_extract_pairs_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb == 0 {
+    return False
+  }
+  let mut any_changed = False
+  for _ in 0..<3 {
+    let nv = f.next_val
+    let mut ext_vec = vec.repeat(-1, nv)
+    let mut ext_lane = vec.repeat(-1, nv)
+    for bi in 0..<nb {
+      for inst in &f.blocks[bi].insts {
+        case &inst.op {
+          OpVecExtract(v, lane) -> {
+            if lane == 0 || lane == 1 {
+              case inst.dst {
+                Some(dv) -> {
+                  if dv.id >= 0 && dv.id < nv && v.id >= 0 && v.id < nv {
+                    ext_vec[dv.id] = v.id
+                    ext_lane[dv.id] = lane
+                  }
+                }
+                None -> {}
+              }
+            }
+          }
+          _ -> {}
+        }
+      }
+    }
+    let mut round_changed = False
+    for bi in 0..<nb {
+      let ni = vec.len(&f.blocks[bi].insts)
+      if ni < 2 {
+        continue
+      }
+      let mut used = vec.repeat(False, ni)
+      let mut drop_i = vec.repeat(False, ni)
+      let mut repl_at: Vec(Option(Vec(IrInst))) = vec.repeat(None, ni)
+      let mut blk_changed = False
+      for i0 in 0..<ni {
+        if used[i0] {
+          continue
+        }
+        if f.blocks[bi].insts[i0].ty != IrF64 {
+          continue
+        }
+        let d0 = case f.blocks[bi].insts[i0].dst {
+          Some(dv) -> dv
+          None -> continue
+        }
+        let k0 = slp_fp_bin_kind(&f.blocks[bi].insts[i0].op)
+        if k0 == 0 {
+          continue
+        }
+        let l0 = slp_fp_bin_lhs(&f.blocks[bi].insts[i0].op)
+        let r0 = slp_fp_bin_rhs(&f.blocks[bi].insts[i0].op)
+        if l0 < 0 || l0 >= nv || r0 < 0 || r0 >= nv {
+          continue
+        }
+        let va = ext_vec[l0]
+        let vb = ext_vec[r0]
+        let lane0 = ext_lane[l0]
+        if va < 0 || vb < 0 || (lane0 != 0 && lane0 != 1) || ext_lane[r0] != lane0 {
+          continue
+        }
+        let lane1 = 1 - lane0
+        let mut i1 = i0 + 1
+        while i1 < ni {
+          if used[i1] {
+            i1 += 1
+            continue
+          }
+          if f.blocks[bi].insts[i1].ty != IrF64 {
+            i1 += 1
+            continue
+          }
+          let d1 = case f.blocks[bi].insts[i1].dst {
+            Some(dv) -> dv
+            None -> {
+              i1 += 1
+              continue
+            }
+          }
+          if slp_fp_bin_kind(&f.blocks[bi].insts[i1].op) != k0 {
+            i1 += 1
+            continue
+          }
+          let l1 = slp_fp_bin_lhs(&f.blocks[bi].insts[i1].op)
+          let r1 = slp_fp_bin_rhs(&f.blocks[bi].insts[i1].op)
+          if l1 < 0 || l1 >= nv || r1 < 0 || r1 >= nv {
+            i1 += 1
+            continue
+          }
+          let direct = ext_vec[l1] == va && ext_lane[l1] == lane1 && ext_vec[r1] == vb && ext_lane[r1] == lane1
+          let comm = (k0 == 1 || k0 == 3) && ext_vec[l1] == vb && ext_lane[l1] == lane1 && ext_vec[r1] == va && ext_lane[r1] == lane1
+          if direct || comm {
+            let vres = ir_fresh_val(mut f)
+            let d_lane0 = if lane0 == 0 { d0 } else { d1 }
+            let d_lane1 = if lane0 == 0 { d1 } else { d0 }
+            let mut seq: Vec(IrInst) = vec.with_capacity(3)
+            vec.push(mut seq, IrInst(Some(vres), IrV2F64, slp_make_fp_bin(k0, ValueId(va), ValueId(vb))))
+            vec.push(mut seq, IrInst(Some(d_lane1), IrF64, OpVecExtract(vres, 1)))
+            vec.push(mut seq, IrInst(Some(d_lane0), IrF64, OpVecExtract(vres, 0)))
+            repl_at[i0] = Some(seq)
+            drop_i[i1] = True
+            used[i0] = True
+            used[i1] = True
+            blk_changed = True
+            round_changed = True
+            break
+          }
+          i1 += 1
+        }
+      }
+      if blk_changed {
+        let old_insts = mem.replace(mut f.blocks[bi].insts, vec.new())
+        let mut new_insts: Vec(IrInst) = vec.with_capacity(ni + 4)
+        for ii in 0..<ni {
+          case &repl_at[ii] {
+            Some(seq) -> {
+              for si in seq {
+                vec.push(mut new_insts, clone(si))
+              }
+            }
+            None -> {
+              if !drop_i[ii] {
+                vec.push(mut new_insts, clone(&old_insts[ii]))
+              }
+            }
+          }
+        }
+        f.blocks[bi].insts = new_insts
+      }
+    }
+    if round_changed {
+      any_changed = True
+    } else {
+      break
+    }
+  }
+  any_changed
+}
+
 fn run_sroa_fixpoint(f: mut IrFn) -> Nil {
   for _ in 0..<3 {
     if !sroa_fn(mut f) {
@@ -3689,9 +3833,216 @@ fn op_safe_for_memzero_scan(op: &IrOp) -> Bool {
   }
 }
 
-fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
+fn build_const_zero_map(f: &IrFn) -> Vec(Bool) {
+  let nv = f.next_val
+  let mut is_zero = vec.repeat(False, nv)
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case inst.dst {
+        Some(dv) -> {
+          if dv.id >= 0 && dv.id < nv {
+            case &inst.op {
+              OpConstInt(v) -> {
+                if v == 0u64 {
+                  is_zero[dv.id] = True
+                }
+              }
+              OpConstNull -> is_zero[dv.id] = True
+              OpConstFloat(bits) -> {
+                if bits == 0u64 {
+                  is_zero[dv.id] = True
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  is_zero
+}
+
+fn disq_val_slot(ai: &AliasInfo, slot_elig: mut Vec(Bool), vid: Int) -> Nil {
+  let nv = vec.len(&ai.bases)
+  if vid >= 0 && vid < nv {
+    case &ai.bases[vid] {
+      PbSlot(sid, _, _) -> slot_elig[sid] = False
+      _ -> {}
+    }
+  }
+}
+
+pub fn fold_zero_slot_memcpy_fn(f: mut IrFn) -> Bool {
+  let n_slots = vec.len(&f.slots)
+  if n_slots == 0 || vec.is_empty(&f.blocks) {
+    return False
+  }
   let ai = build_alias_info(f)
   let nv = vec.len(&ai.bases)
+  let is_zero = build_const_zero_map(f)
+  let mut slot_elig: Vec(Bool) = vec.with_capacity(n_slots)
+  for s in 0..<n_slots {
+    vec.push(mut slot_elig, f.slots[s].size > 0)
+  }
+  let mut slot_has_full_zero = vec.repeat(False, n_slots)
+  let mut slot_has_memcpy_read = vec.repeat(False, n_slots)
+  for p in &f.params {
+    case p.slot {
+      Some(s) -> slot_elig[s.id] = False
+      None -> {}
+    }
+  }
+  let mut uses: Vec(Int) = vec.new()
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpSlotAddr(_) | OpPtrAddImm(_, _) -> {}
+        OpMemzero(dst, sz) -> {
+          if dst.id >= 0 && dst.id < nv {
+            case &ai.bases[dst.id] {
+              PbSlot(sid, off, exact) -> {
+                if exact && off == 0 && sz >= f.slots[sid].size {
+                  slot_has_full_zero[sid] = True
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        OpStore(p, val, _) -> {
+          disq_val_slot(&ai, mut slot_elig, val.id)
+          if p.id >= 0 && p.id < nv {
+            case &ai.bases[p.id] {
+              PbSlot(sid, _, _) -> {
+                if val.id < 0 || val.id >= nv || !is_zero[val.id] {
+                  slot_elig[sid] = False
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        OpMemcpy(dst, src, csz) -> {
+          disq_val_slot(&ai, mut slot_elig, dst.id)
+          if src.id >= 0 && src.id < nv {
+            case &ai.bases[src.id] {
+              PbSlot(ssid, off, exact) -> {
+                let dst_same = dst.id >= 0 && dst.id < nv && case &ai.bases[dst.id] {
+                  PbSlot(dsid, _, _) -> dsid == ssid
+                  _ -> False
+                }
+                if exact && off >= 0 && off + csz <= f.slots[ssid].size && !dst_same {
+                  slot_has_memcpy_read[ssid] = True
+                } else {
+                  slot_elig[ssid] = False
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        OpCall(_, _, _, _, rslot) | OpCallIndirect(_, _, _, _, rslot) -> {
+          case rslot {
+            Some(s) -> slot_elig[s.id] = False
+            None -> {}
+          }
+          vec.clear(mut uses)
+          opt_collect_op_uses(&inst.op, mut uses)
+          for u in &uses {
+            disq_val_slot(&ai, mut slot_elig, u)
+          }
+        }
+        _ -> {
+          vec.clear(mut uses)
+          opt_collect_op_uses(&inst.op, mut uses)
+          for u in &uses {
+            disq_val_slot(&ai, mut slot_elig, u)
+          }
+        }
+      }
+    }
+    vec.clear(mut uses)
+    opt_collect_term_uses(&b.term, mut uses)
+    for u in &uses {
+      disq_val_slot(&ai, mut slot_elig, u)
+    }
+  }
+  let mut qualified = vec.repeat(False, n_slots)
+  let mut any_qual = False
+  for s in 0..<n_slots {
+    if slot_elig[s] && slot_has_full_zero[s] && slot_has_memcpy_read[s] {
+      qualified[s] = True
+      any_qual = True
+    }
+  }
+  if !any_qual {
+    return False
+  }
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    let mut kept: Vec(IrInst) = vec.with_capacity(ni)
+    for ii in 0..<ni {
+      let mut drop = False
+      let mut repl_op: Option(IrOp) = None
+      case &f.blocks[bi].insts[ii].op {
+        OpMemcpy(dst, src, csz) -> {
+          if src.id >= 0 && src.id < nv {
+            case &ai.bases[src.id] {
+              PbSlot(ssid, _, True) -> {
+                if qualified[ssid] {
+                  repl_op = Some(OpMemzero(dst, csz))
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        OpMemzero(dst, _) -> {
+          if dst.id >= 0 && dst.id < nv {
+            case &ai.bases[dst.id] {
+              PbSlot(sid, _, _) -> {
+                if qualified[sid] {
+                  drop = True
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        OpStore(p, _, _) -> {
+          if p.id >= 0 && p.id < nv {
+            case &ai.bases[p.id] {
+              PbSlot(sid, _, _) -> {
+                if qualified[sid] {
+                  drop = True
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+      if drop {
+        continue
+      }
+      case repl_op {
+        Some(op) -> vec.push(mut kept, IrInst(f.blocks[bi].insts[ii].dst, clone(&f.blocks[bi].insts[ii].ty), op))
+        None -> vec.push(mut kept, clone(&f.blocks[bi].insts[ii]))
+      }
+    }
+    f.blocks[bi].insts = kept
+  }
+  True
+}
+
+pub fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
+  let ai = build_alias_info(f)
+  let nv = vec.len(&ai.bases)
+  let is_zero = build_const_zero_map(f)
   let nb = vec.len(&f.blocks)
   let mut changed = False
   for bi in 0..<nb {
@@ -3710,11 +4061,13 @@ fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
                   bit.shl(1u64, sz) - 1u64
                 }
                 let mut covered = 0u64
+                let mut non_zero_covered = 0u64
+                let mut zero_store_idxs: Vec(Int) = vec.new()
                 let mut jj = ii + 1
                 while jj < ni {
                   let sop = &f.blocks[bi].insts[jj].op
                   case sop {
-                    OpStore(p, _, sty) -> {
+                    OpStore(p, val, sty) -> {
                       if p.id < 0 || p.id >= nv {
                         break
                       }
@@ -3731,6 +4084,12 @@ fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
                                 0xFFFFFFFFFFFFFFFFu64
                               } else {
                                 bit.shl(bit.shl(1u64, ssz) - 1u64, shift)
+                              }
+                              let val_is_zero = val.id >= 0 && val.id < nv && is_zero[val.id]
+                              if val_is_zero && bit.and(non_zero_covered, bits) == 0u64 {
+                                vec.push(mut zero_store_idxs, jj)
+                              } else {
+                                non_zero_covered = bit.or(non_zero_covered, bits)
                               }
                               covered = bit.or(covered, bits)
                               if covered == full_mask {
@@ -3751,6 +4110,12 @@ fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
                     }
                   }
                   jj += 1
+                }
+                if !dead[ii] && !vec.is_empty(&zero_store_idxs) {
+                  for zj in &zero_store_idxs {
+                    dead[zj] = True
+                    any_dead = True
+                  }
                 }
               }
               _ -> {}
@@ -3813,12 +4178,14 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     let _ = dce_fn(mut f)
   }
   if slp_vectorize_fn(mut f) {
+    let _ = slp_vectorize_extract_pairs_fn(mut f)
     let _ = licm_fn(mut f)
     let _ = gvn_cse_fn(mut f)
     let _ = dce_fn(mut f)
     let _ = cfg_cleanup_fn(mut f)
   }
   let _ = copy_slot_elide_fn(mut f)
+  let _ = fold_zero_slot_memcpy_fn(mut f)
   let _ = elim_dead_memzero_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)

@@ -257,8 +257,15 @@ fn push_unique_succ(v: mut Vec(Int), x: Int) -> Nil {
 }
 
 fn push_front_unique(v: mut Vec(Int), x: Int) -> Nil {
-  for e in &v {
-    if e == x {
+  let n = vec.len(&v)
+  for i in 0..<n {
+    if v[i] == x {
+      let mut j = i
+      while j > 0 {
+        v[j] = v[j - 1]
+        j -= 1
+      }
+      v[0] = x
       return Nil
     }
   }
@@ -291,6 +298,8 @@ fn alloc_from_pool(
   is_gp: Bool,
   lo_r: Int,
   hi_r: Int,
+  xmm_hot_thresh: Int,
+  spill_weight: &Vec(Int),
 ) -> Option(Int) {
   let av = avoid_val[iv.vid]
   let avoid_r = if av >= 0 && av < vec.len(locs) {
@@ -315,14 +324,20 @@ fn alloc_from_pool(
       }
       LocXmm(r) -> {
         if !is_gp && r >= lo_r && r <= hi_r && r != avoid_r && !reg_busy[r] {
-          return Some(r)
+          let skip_cold_hi = xmm_hot_thresh > 0
+            && iv.weight >= xmm_hot_thresh
+            && r >= 6
+            && spill_weight[pv] < xmm_hot_thresh
+          if !skip_cold_hi {
+            return Some(r)
+          }
         }
       }
       _ -> {}
     }
   }
   let mut fallback_r = -1
-  if !is_gp && iv.weight < 100 {
+  if !is_gp && iv.weight < xmm_hot_thresh {
     let mut r = hi_r
     while r >= lo_r {
       if !reg_busy[r] && reg_allowed(is_gp, r, iv.crosses_rdx_clobber) {
@@ -387,6 +402,8 @@ fn run_linear_scan(
   locs: mut Vec(ValLoc),
   n_spills: mut Int,
   spill_is_16: mut Vec(Bool),
+  xmm_hot_thresh: Int,
+  spill_weight: &Vec(Int),
 ) -> Nil {
   let mut active: Vec(LiveInterval) = vec.new()
   let mut active_reg: Vec(Int) = vec.new()
@@ -429,7 +446,7 @@ fn run_linear_scan(
     }
     let hi_r = n_regs - 1
 
-    case alloc_from_pool(&iv, hint_reg, partners, avoid_val, &locs, &reg_busy, is_gp, lo_r, hi_r) {
+    case alloc_from_pool(&iv, hint_reg, partners, avoid_val, &locs, &reg_busy, is_gp, lo_r, hi_r, xmm_hot_thresh, spill_weight) {
       Some(r) -> {
         reg_busy[r] = True
         locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
@@ -1567,6 +1584,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   }
 
   let blk_weights = compute_block_weights(f)
+  let mut max_xmm_blk_weight = 0
   let mut blk_start: Vec(Int) = vec.with_capacity(nb)
   let mut blk_end: Vec(Int) = vec.with_capacity(nb)
   let mut blk_has_call = vec.repeat(False, nb)
@@ -1581,6 +1599,9 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
       spill_weight[bp.val.id] = spill_weight[bp.val.id] + bw
       if ir.ir_type_is_xmm(&bp.ty) {
         is_float[bp.val.id] = True
+        if bw > max_xmm_blk_weight {
+          max_xmm_blk_weight = bw
+        }
       }
       if ir.ir_type_is_vec(&bp.ty) {
         is_vec[bp.val.id] = True
@@ -1683,6 +1704,9 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
               spill_weight[dv.id] = spill_weight[dv.id] + bw
               if ir.ir_type_is_xmm(&inst.ty) {
                 is_float[dv.id] = True
+                if bw > max_xmm_blk_weight {
+                  max_xmm_blk_weight = bw
+                }
               }
               if ir.ir_type_is_vec(&inst.ty) {
                 is_vec[dv.id] = True
@@ -1804,6 +1828,9 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
       for u in &tmp_uses {
         if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
           spill_weight[u] = spill_weight[u] + bw
+          if is_float[u] && bw > max_xmm_blk_weight {
+            max_xmm_blk_weight = bw
+          }
           if upos > iv_end[u] {
             iv_end[u] = upos
           }
@@ -1848,6 +1875,9 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     for u in &tmp_uses {
       if u >= 0 && u < nv && !imm_only[u] && !folded_val[u] {
         spill_weight[u] = spill_weight[u] + bw
+        if is_float[u] && bw > max_xmm_blk_weight {
+          max_xmm_blk_weight = bw
+        }
         if tpos > iv_end[u] {
           iv_end[u] = tpos
         }
@@ -2202,10 +2232,11 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   sort_intervals(mut gp_ivs)
   sort_intervals(mut xmm_ivs)
 
+  let xmm_hot_thresh = if max_xmm_blk_weight > 1 { max_xmm_blk_weight } else { 0 }
   let mut n_spills = 0
   let mut spill_is_16: Vec(Bool) = vec.new()
-  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16)
-  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16)
+  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, 0, &spill_weight)
+  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, xmm_hot_thresh, &spill_weight)
   while vec.len(&spill_is_16) < n_spills {
     vec.push(mut spill_is_16, False)
   }

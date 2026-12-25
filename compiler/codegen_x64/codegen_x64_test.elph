@@ -2283,3 +2283,109 @@ test "wave 9 generalized branch fusion and non-variadic call al elision" {
   let asm_nv = emit_module(&m_nv)
   assert(!str.contains(&asm_nv, "xor eax, eax"), "did not expect xor eax, eax for malloc/free")
 }
+
+test "wave 10 backward partner promotion and dynamic xmm hot threshold" {
+  let mut m_bp = ir.ir_module_new("w10_bwd_partner")
+  let mut f_bp = ir.ir_fn_new("bwd_partner", True, ir.IrF64)
+  let init_r = ir.ir_add_scalar_param(mut f_bp, "init_r", ir.IrF64)
+  let init_i = ir.ir_add_scalar_param(mut f_bp, "init_i", ir.IrF64)
+  let n_lim = ir.ir_add_scalar_param(mut f_bp, "n", ir.IrI64)
+  let b0 = ir.ir_add_block(mut f_bp, "entry")
+  let b1 = ir.ir_add_block(mut f_bp, "loop")
+  let b2 = ir.ir_add_block(mut f_bp, "exit")
+  let c0 = ir.ir_emit(mut f_bp, b0, ir.IrI64, ir.OpConstInt(0u64))
+  let c1 = ir.ir_emit(mut f_bp, b0, ir.IrI64, ir.OpConstInt(1u64))
+  ir.ir_set_term(mut f_bp, b0, ir.TermBr(b1, vec.from([init_r, init_i, c0])))
+  let zr = ir.ir_add_block_param(mut f_bp, b1, ir.IrF64)
+  let zi = ir.ir_add_block_param(mut f_bp, b1, ir.IrF64)
+  let idx = ir.ir_add_block_param(mut f_bp, b1, ir.IrI64)
+  let two_zr = ir.ir_emit(mut f_bp, b1, ir.IrF64, ir.OpFAdd(zr, zr))
+  let zi_mul = ir.ir_emit(mut f_bp, b1, ir.IrF64, ir.OpFMul(two_zr, zi))
+  let zi_next = ir.ir_emit(mut f_bp, b1, ir.IrF64, ir.OpFAdd(zi_mul, init_i))
+  let zr_next = ir.ir_emit(mut f_bp, b1, ir.IrF64, ir.OpFAdd(zr, init_r))
+  let idx_n = ir.ir_emit(mut f_bp, b1, ir.IrI64, ir.OpAdd(idx, c1, False, False))
+  let cond = ir.ir_emit(mut f_bp, b1, ir.IrI8, ir.OpICmp(ir.CmpSlt, idx_n, n_lim, ir.IrI64))
+  ir.ir_set_term(mut f_bp, b1, ir.TermCondBr(cond, b1, vec.from([zr_next, zi_next, idx_n]), b2, vec.from([zi_next])))
+  let out_v = ir.ir_add_block_param(mut f_bp, b2, ir.IrF64)
+  ir.ir_set_term(mut f_bp, b2, ir.TermRet(Some(out_v)))
+  vec.push(mut m_bp.functions, f_bp)
+  let ra_bp = allocate_regs(&m_bp.functions[0])
+  let zi_reg = case ra_bp.locs[zi.id] {
+    LocXmm(r) -> r
+    _ -> -1
+  }
+  let zim_reg = case ra_bp.locs[zi_mul.id] {
+    LocXmm(r) -> r
+    _ -> -2
+  }
+  assert(zi_reg >= 0, "expected zi in xmm reg")
+  assert_eq(zim_reg, zi_reg)
+
+  let mut m_xh = ir.ir_module_new("w10_xmm_hot")
+  let mut f_xh = ir.ir_fn_new("xmm_hot_3", True, ir.IrF64)
+  let n_outer = ir.ir_add_scalar_param(mut f_xh, "no", ir.IrI64)
+  let n_mid = ir.ir_add_scalar_param(mut f_xh, "nm", ir.IrI64)
+  let n_in = ir.ir_add_scalar_param(mut f_xh, "ni", ir.IrI64)
+  let xb0 = ir.ir_add_block(mut f_xh, "entry")
+  let xb1 = ir.ir_add_block(mut f_xh, "outer")
+  let xb2 = ir.ir_add_block(mut f_xh, "mid")
+  let xb3 = ir.ir_add_block(mut f_xh, "inner")
+  let xb4 = ir.ir_add_block(mut f_xh, "mid_end")
+  let xb5 = ir.ir_add_block(mut f_xh, "outer_end")
+  let xb6 = ir.ir_add_block(mut f_xh, "exit")
+  let xc0 = ir.ir_emit(mut f_xh, xb0, ir.IrI64, ir.OpConstInt(0u64))
+  let xc1 = ir.ir_emit(mut f_xh, xb0, ir.IrI64, ir.OpConstInt(1u64))
+  let mid_only_k = ir.ir_emit(mut f_xh, xb0, ir.IrF64, ir.OpConstFloat(0x3ff8000000000000u64))
+  let zero_f = ir.ir_emit(mut f_xh, xb0, ir.IrF64, ir.OpConstFloat(0u64))
+  ir.ir_set_term(mut f_xh, xb0, ir.TermBr(xb1, vec.from([xc0, zero_f])))
+  let oi = ir.ir_add_block_param(mut f_xh, xb1, ir.IrI64)
+  let oa = ir.ir_add_block_param(mut f_xh, xb1, ir.IrF64)
+  ir.ir_set_term(mut f_xh, xb1, ir.TermBr(xb2, vec.from([xc0, oa])))
+  let mi = ir.ir_add_block_param(mut f_xh, xb2, ir.IrI64)
+  let ma = ir.ir_add_block_param(mut f_xh, xb2, ir.IrF64)
+  let mb = ir.ir_emit(mut f_xh, xb2, ir.IrF64, ir.OpFAdd(ma, mid_only_k))
+  ir.ir_set_term(mut f_xh, xb2, ir.TermBr(xb3, vec.from([xc0, mb])))
+  let ii = ir.ir_add_block_param(mut f_xh, xb3, ir.IrI64)
+  let ia = ir.ir_add_block_param(mut f_xh, xb3, ir.IrF64)
+  let ia_n = ir.ir_emit(mut f_xh, xb3, ir.IrF64, ir.OpFMul(ia, ia))
+  let ii_n = ir.ir_emit(mut f_xh, xb3, ir.IrI64, ir.OpAdd(ii, xc1, False, False))
+  let ic = ir.ir_emit(mut f_xh, xb3, ir.IrI8, ir.OpICmp(ir.CmpSlt, ii_n, n_in, ir.IrI64))
+  ir.ir_set_term(mut f_xh, xb3, ir.TermCondBr(ic, xb3, vec.from([ii_n, ia_n]), xb4, vec.from([ia_n])))
+  let ma_out = ir.ir_add_block_param(mut f_xh, xb4, ir.IrF64)
+  let mi_n = ir.ir_emit(mut f_xh, xb4, ir.IrI64, ir.OpAdd(mi, xc1, False, False))
+  let mc = ir.ir_emit(mut f_xh, xb4, ir.IrI8, ir.OpICmp(ir.CmpSlt, mi_n, n_mid, ir.IrI64))
+  ir.ir_set_term(mut f_xh, xb4, ir.TermCondBr(mc, xb2, vec.from([mi_n, ma_out]), xb5, vec.from([ma_out])))
+  let oa_out = ir.ir_add_block_param(mut f_xh, xb5, ir.IrF64)
+  let oi_n = ir.ir_emit(mut f_xh, xb5, ir.IrI64, ir.OpAdd(oi, xc1, False, False))
+  let oc = ir.ir_emit(mut f_xh, xb5, ir.IrI8, ir.OpICmp(ir.CmpSlt, oi_n, n_outer, ir.IrI64))
+  ir.ir_set_term(mut f_xh, xb5, ir.TermCondBr(oc, xb1, vec.from([oi_n, oa_out]), xb6, vec.from([oa_out])))
+  let xr = ir.ir_add_block_param(mut f_xh, xb6, ir.IrF64)
+  ir.ir_set_term(mut f_xh, xb6, ir.TermRet(Some(xr)))
+  vec.push(mut m_xh.functions, f_xh)
+  let ra_xh = allocate_regs(&m_xh.functions[0])
+  let mid_k_reg = case ra_xh.locs[mid_only_k.id] {
+    LocXmm(r) -> r
+    _ -> -1
+  }
+  let inner_a_reg = case ra_xh.locs[ia.id] {
+    LocXmm(r) -> r
+    _ -> -1
+  }
+  assert(mid_k_reg >= 6, "expected depth-2 constant in high xmm reg, got {mid_k_reg}")
+  assert(inner_a_reg >= 0 && inner_a_reg < 6, "expected depth-3 hot val in low xmm reg, got {inner_a_reg}")
+
+  let mut m_lf = ir.ir_module_new("w10_xmm_noloop")
+  let mut f_lf = ir.ir_fn_new("xmm_noloop", True, ir.IrF64)
+  let xa = ir.ir_add_scalar_param(mut f_lf, "a", ir.IrF64)
+  let xb = ir.ir_add_scalar_param(mut f_lf, "b", ir.IrF64)
+  let lb0 = ir.ir_add_block(mut f_lf, "entry")
+  let ls = ir.ir_emit(mut f_lf, lb0, ir.IrF64, ir.OpFAdd(xa, xb))
+  ir.ir_set_term(mut f_lf, lb0, ir.TermRet(Some(ls)))
+  vec.push(mut m_lf.functions, f_lf)
+  let ra_lf = allocate_regs(&m_lf.functions[0])
+  let ls_reg = case ra_lf.locs[ls.id] {
+    LocXmm(r) -> r
+    _ -> -1
+  }
+  assert(ls_reg >= 0 && ls_reg < 6, "expected loop-free xmm val in low xmm reg, got {ls_reg}")
+}

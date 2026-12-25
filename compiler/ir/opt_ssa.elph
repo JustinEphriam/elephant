@@ -2994,6 +2994,93 @@ pub fn copy_slot_elide_fn(f: mut IrFn) -> Bool {
       }
     }
   }
+
+  let ret_sz = case &f.ret_ty {
+    IrAgg(sz, _, _) -> sz
+    _ -> 0
+  }
+  if ret_sz > 0 {
+    let mut pure_ret_slot = vec.repeat(-1, nb)
+    for bi in 0..<nb {
+      if !vec.is_empty(&f.blocks[bi].params) {
+        continue
+      }
+      let mut all_pure = True
+      for inst in &f.blocks[bi].insts {
+        case &inst.op {
+          OpSlotAddr(_) | OpConstInt(_) | OpConstFloat(_) | OpConstNull -> {}
+          _ -> {
+            all_pure = False
+            break
+          }
+        }
+      }
+      if !all_pure {
+        continue
+      }
+      case &f.blocks[bi].term {
+        TermRet(Some(rv)) -> {
+          if rv.id >= 0 && rv.id < nv {
+            let rsid = addr_of_slot[rv.id]
+            if rsid >= 0 && !slot_disq[rsid] {
+              pure_ret_slot[bi] = rsid
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+    for bi in 0..<nb {
+      let rsid = case &f.blocks[bi].term {
+        TermBr(tb, args) -> {
+          if vec.is_empty(args) && tb.id != bi && tb.id >= 0 && tb.id < nb {
+            pure_ret_slot[tb.id]
+          } else {
+            -1
+          }
+        }
+        _ -> -1
+      }
+      if rsid < 0 {
+        continue
+      }
+      let ni = vec.len(&f.blocks[bi].insts)
+      let mut ii = ni
+      while ii > 0 {
+        ii -= 1
+        let mut action = 0
+        let mut src_val = ValueId(0)
+        case &f.blocks[bi].insts[ii].op {
+          OpMemcpy(dst, src, csz) -> {
+            if dst.id >= 0 && dst.id < nv && addr_of_slot[dst.id] == rsid && csz >= ret_sz && src.id >= 0 && src.id < nv && src.id != dst.id {
+              action = 1
+              src_val = src
+            } else {
+              action = 2
+            }
+          }
+          OpSlotAddr(_) | OpPtrAddImm(_, _) | OpConstInt(_) | OpConstFloat(_) | OpConstNull -> {}
+          _ -> action = 2
+        }
+        if action == 1 {
+          let old_insts = mem.replace(mut f.blocks[bi].insts, vec.with_capacity(ni - 1))
+          let mut idx = 0
+          for inst in old_insts {
+            if idx != ii {
+              vec.push(mut f.blocks[bi].insts, inst)
+            }
+            idx += 1
+          }
+          f.blocks[bi].term = TermRet(Some(src_val))
+          any_changed = True
+          break
+        }
+        if action == 2 {
+          break
+        }
+      }
+    }
+  }
   any_changed
 }
 

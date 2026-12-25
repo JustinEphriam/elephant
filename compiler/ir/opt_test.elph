@@ -1399,3 +1399,231 @@ test "wave 9 fmul by two and dead memzero elimination" {
   vec.push(mut m_r.functions, fr)
   assert(!elim_dead_memzero_fn(mut m_r.functions[0]), "memzero before load must be kept")
 }
+
+test "wave 10 tail ret copy elide, zero slot memcpy fold, dom cond thread, and extract pair slp" {
+  let mut m_tr = ir_module_new("w10_tail_ret")
+  let mut f_tr = ir_fn_new("tail_ret_ok", True, IrAgg(24, 8, AbiMemory))
+  let c_tr = ir_add_scalar_param(mut f_tr, "c", IrI8)
+  let s_res = ir_add_slot(mut f_tr, "if_res", 24, 8)
+  let s_a = ir_add_slot(mut f_tr, "a", 24, 8)
+  let s_b = ir_add_slot(mut f_tr, "b", 24, 8)
+  let tb0 = ir_add_block(mut f_tr, "entry")
+  let tb1 = ir_add_block(mut f_tr, "then")
+  let tb2 = ir_add_block(mut f_tr, "else")
+  let tb3 = ir_add_block(mut f_tr, "ret")
+  let p_res = ir_emit(mut f_tr, tb0, IrPtr, OpSlotAddr(s_res))
+  ir_set_term(mut f_tr, tb0, TermCondBr(c_tr, tb1, vec.new(), tb2, vec.new()))
+  let p_a = ir_emit(mut f_tr, tb1, IrPtr, OpSlotAddr(s_a))
+  ir_emit_void(mut f_tr, tb1, OpMemzero(p_a, 24))
+  ir_emit_void(mut f_tr, tb1, OpMemcpy(p_res, p_a, 24))
+  ir_set_term(mut f_tr, tb1, TermBr(tb3, vec.new()))
+  let p_b = ir_emit(mut f_tr, tb2, IrPtr, OpSlotAddr(s_b))
+  ir_emit_void(mut f_tr, tb2, OpMemzero(p_b, 24))
+  ir_emit_void(mut f_tr, tb2, OpMemcpy(p_res, p_b, 24))
+  ir_set_term(mut f_tr, tb2, TermBr(tb3, vec.new()))
+  ir_set_term(mut f_tr, tb3, TermRet(Some(p_res)))
+  vec.push(mut m_tr.functions, f_tr)
+  assert(copy_slot_elide_fn(mut m_tr.functions[0]), "expected cross-block tail ret elide")
+  assert(result.is_ok(&verify_module(&m_tr)), "tail_ret_ok verify failed")
+  case &m_tr.functions[0].blocks[tb1.id].term {
+    TermRet(Some(rv)) -> assert_eq(rv.id, p_a.id)
+    _ -> assert(False, "expected tb1 direct ret")
+  }
+  case &m_tr.functions[0].blocks[tb2.id].term {
+    TermRet(Some(rv)) -> assert_eq(rv.id, p_b.id)
+    _ -> assert(False, "expected tb2 direct ret")
+  }
+
+  let mut m_tn = ir_module_new("w10_tail_ret_neg")
+  let mut f_tn = ir_fn_new("tail_ret_neg", True, IrAgg(24, 8, AbiMemory))
+  let v_tn = ir_add_scalar_param(mut f_tn, "v", IrI32)
+  let sn_res = ir_add_slot(mut f_tn, "if_res", 24, 8)
+  let sn_a = ir_add_slot(mut f_tn, "a", 24, 8)
+  let nb0 = ir_add_block(mut f_tn, "entry")
+  let nb1 = ir_add_block(mut f_tn, "ret")
+  let pn_res = ir_emit(mut f_tn, nb0, IrPtr, OpSlotAddr(sn_res))
+  let pn_a = ir_emit(mut f_tn, nb0, IrPtr, OpSlotAddr(sn_a))
+  ir_emit_void(mut f_tn, nb0, OpMemzero(pn_a, 24))
+  ir_emit_void(mut f_tn, nb0, OpMemcpy(pn_res, pn_a, 24))
+  ir_emit_void(mut f_tn, nb0, OpStore(pn_res, v_tn, IrI32))
+  ir_set_term(mut f_tn, nb0, TermBr(nb1, vec.new()))
+  ir_set_term(mut f_tn, nb1, TermRet(Some(pn_res)))
+  vec.push(mut m_tn.functions, f_tn)
+  assert(!copy_slot_elide_fn(mut m_tn.functions[0]), "store after memcpy must block tail ret elide")
+
+  let mut m_zf = ir_module_new("w10_zero_fold")
+  let mut f_zf = ir_fn_new("zero_fold_ok", True, IrVoid)
+  let dst_zf = ir_add_scalar_param(mut f_zf, "dst", IrPtr)
+  let sz_slot = ir_add_slot(mut f_zf, "leaf", 24, 8)
+  let zb0 = ir_add_block(mut f_zf, "entry")
+  let zp = ir_emit(mut f_zf, zb0, IrPtr, OpSlotAddr(sz_slot))
+  ir_emit_void(mut f_zf, zb0, OpMemzero(zp, 24))
+  let zi0 = ir_emit(mut f_zf, zb0, IrI32, OpConstInt(0u64))
+  ir_emit_void(mut f_zf, zb0, OpStore(zp, zi0, IrI32))
+  ir_emit_void(mut f_zf, zb0, OpMemcpy(dst_zf, zp, 24))
+  ir_set_term(mut f_zf, zb0, TermRet(None))
+  vec.push(mut m_zf.functions, f_zf)
+  assert(fold_zero_slot_memcpy_fn(mut m_zf.functions[0]), "expected zero slot memcpy fold")
+  assert(result.is_ok(&verify_module(&m_zf)), "zero_fold_ok verify failed")
+  let mut saw_mz = False
+  for inst in &m_zf.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpMemcpy(_, _, _) -> assert(False, "expected memcpy folded to memzero")
+      OpStore(_, _, _) -> assert(False, "expected redundant zero store dropped")
+      OpMemzero(d, sz) -> {
+        assert_eq(d.id, dst_zf.id)
+        assert_eq(sz, 24)
+        saw_mz = True
+      }
+      _ -> {}
+    }
+  }
+  assert(saw_mz, "expected OpMemzero on dst")
+
+  let mut m_zn1 = ir_module_new("w10_zero_fold_nz")
+  let mut f_zn1 = ir_fn_new("zero_fold_nz", True, IrVoid)
+  let d_zn1 = ir_add_scalar_param(mut f_zn1, "dst", IrPtr)
+  let s_zn1 = ir_add_slot(mut f_zn1, "leaf", 24, 8)
+  let b_zn1 = ir_add_block(mut f_zn1, "entry")
+  let p_zn1 = ir_emit(mut f_zn1, b_zn1, IrPtr, OpSlotAddr(s_zn1))
+  ir_emit_void(mut f_zn1, b_zn1, OpMemzero(p_zn1, 24))
+  let one_zn1 = ir_emit(mut f_zn1, b_zn1, IrI32, OpConstInt(1u64))
+  ir_emit_void(mut f_zn1, b_zn1, OpStore(p_zn1, one_zn1, IrI32))
+  ir_emit_void(mut f_zn1, b_zn1, OpMemcpy(d_zn1, p_zn1, 24))
+  ir_set_term(mut f_zn1, b_zn1, TermRet(None))
+  vec.push(mut m_zn1.functions, f_zn1)
+  assert(!fold_zero_slot_memcpy_fn(mut m_zn1.functions[0]), "non-zero store must block zero fold")
+
+  let mut m_zn2 = ir_module_new("w10_zero_fold_negzero")
+  let mut f_zn2 = ir_fn_new("zero_fold_negzero", True, IrVoid)
+  let d_zn2 = ir_add_scalar_param(mut f_zn2, "dst", IrPtr)
+  let s_zn2 = ir_add_slot(mut f_zn2, "leaf", 24, 8)
+  let b_zn2 = ir_add_block(mut f_zn2, "entry")
+  let p_zn2 = ir_emit(mut f_zn2, b_zn2, IrPtr, OpSlotAddr(s_zn2))
+  ir_emit_void(mut f_zn2, b_zn2, OpMemzero(p_zn2, 24))
+  let nz_f = ir_emit(mut f_zn2, b_zn2, IrF64, OpConstFloat(0x8000000000000000u64))
+  ir_emit_void(mut f_zn2, b_zn2, OpStore(p_zn2, nz_f, IrF64))
+  ir_emit_void(mut f_zn2, b_zn2, OpMemcpy(d_zn2, p_zn2, 24))
+  ir_set_term(mut f_zn2, b_zn2, TermRet(None))
+  vec.push(mut m_zn2.functions, f_zn2)
+  assert(!fold_zero_slot_memcpy_fn(mut m_zn2.functions[0]), "negative zero float store must block zero fold")
+
+  let mut m_zn3 = ir_module_new("w10_zero_fold_esc")
+  let mut f_zn3 = ir_fn_new("zero_fold_esc", True, IrI32)
+  let d_zn3 = ir_add_scalar_param(mut f_zn3, "dst", IrPtr)
+  let s_zn3 = ir_add_slot(mut f_zn3, "leaf", 24, 8)
+  let b_zn3 = ir_add_block(mut f_zn3, "entry")
+  let p_zn3 = ir_emit(mut f_zn3, b_zn3, IrPtr, OpSlotAddr(s_zn3))
+  ir_emit_void(mut f_zn3, b_zn3, OpMemzero(p_zn3, 24))
+  ir_emit_void(mut f_zn3, b_zn3, OpMemcpy(d_zn3, p_zn3, 24))
+  let ld_zn3 = ir_emit(mut f_zn3, b_zn3, IrI32, OpLoad(p_zn3, IrI32))
+  ir_set_term(mut f_zn3, b_zn3, TermRet(Some(ld_zn3)))
+  vec.push(mut m_zn3.functions, f_zn3)
+  assert(!fold_zero_slot_memcpy_fn(mut m_zn3.functions[0]), "load from slot must block zero fold")
+
+  let mut m_zs = ir_module_new("w10_zero_store_elim")
+  let mut f_zs = ir_fn_new("zero_store_elim", True, IrI32)
+  let nz_v = ir_add_scalar_param(mut f_zs, "nz", IrI32)
+  let s_zs = ir_add_slot(mut f_zs, "st", 16, 8)
+  let b_zs = ir_add_block(mut f_zs, "entry")
+  let p_zs = ir_emit(mut f_zs, b_zs, IrPtr, OpSlotAddr(s_zs))
+  let z_i32 = ir_emit(mut f_zs, b_zs, IrI32, OpConstInt(0u64))
+  ir_emit_void(mut f_zs, b_zs, OpMemzero(p_zs, 16))
+  ir_emit_void(mut f_zs, b_zs, OpStore(p_zs, z_i32, IrI32))
+  let p_zs4 = ir_emit(mut f_zs, b_zs, IrPtr, OpPtrAddImm(p_zs, 4))
+  ir_emit_void(mut f_zs, b_zs, OpStore(p_zs4, nz_v, IrI32))
+  ir_emit_void(mut f_zs, b_zs, OpStore(p_zs4, z_i32, IrI32))
+  let r_zs = ir_emit(mut f_zs, b_zs, IrI32, OpLoad(p_zs4, IrI32))
+  ir_set_term(mut f_zs, b_zs, TermRet(Some(r_zs)))
+  vec.push(mut m_zs.functions, f_zs)
+  assert(elim_dead_memzero_fn(mut m_zs.functions[0]), "expected redundant zero store dropped")
+  let mut st_cnt = 0
+  for inst in &m_zs.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpStore(_, _, _) -> st_cnt += 1
+      _ -> {}
+    }
+  }
+  assert_eq(st_cnt, 2)
+
+  let mut m_dc = ir_module_new("w10_dom_cond")
+  let mut f_dc = ir_fn_new("dom_cond", True, IrI64)
+  let c1_dc = ir_add_scalar_param(mut f_dc, "c1", IrI8)
+  let c2_dc = ir_add_scalar_param(mut f_dc, "c2", IrI8)
+  let r_dc = ir_add_scalar_param(mut f_dc, "r", IrI64)
+  let db0 = ir_add_block(mut f_dc, "entry")
+  let db1 = ir_add_block(mut f_dc, "hdr")
+  let db2 = ir_add_block(mut f_dc, "pre")
+  let db3 = ir_add_block(mut f_dc, "inner")
+  let db4 = ir_add_block(mut f_dc, "join")
+  let db5 = ir_add_block(mut f_dc, "exit")
+  let one_dc = ir_emit(mut f_dc, db0, IrI64, OpConstInt(1u64))
+  ir_set_term(mut f_dc, db0, TermBr(db1, vec.new()))
+  let _ = ir_emit(mut f_dc, db1, IrI64, OpAdd(r_dc, one_dc, False, False))
+  ir_set_term(mut f_dc, db1, TermCondBr(c1_dc, db2, vec.new(), db4, vec.new()))
+  ir_set_term(mut f_dc, db2, TermBr(db3, vec.new()))
+  ir_set_term(mut f_dc, db3, TermCondBr(c2_dc, db3, vec.new(), db4, vec.new()))
+  ir_set_term(mut f_dc, db4, TermCondBr(c1_dc, db1, vec.new(), db5, vec.new()))
+  ir_set_term(mut f_dc, db5, TermRet(Some(r_dc)))
+  vec.push(mut m_dc.functions, f_dc)
+  assert(thread_dom_cond_fn(mut m_dc.functions[0]), "expected dom cond threading")
+  assert(result.is_ok(&verify_module(&m_dc)), "dom_cond verify failed")
+  case &m_dc.functions[0].blocks[db1.id].term {
+    TermCondBr(_, tb, _, eb, _) -> {
+      assert_eq(tb.id, db2.id)
+      assert_eq(eb.id, db5.id)
+    }
+    _ -> assert(False, "expected db1 cond br")
+  }
+  case &m_dc.functions[0].blocks[db3.id].term {
+    TermCondBr(_, tb, _, eb, _) -> {
+      assert_eq(tb.id, db3.id)
+      assert_eq(eb.id, db1.id)
+    }
+    _ -> assert(False, "expected db3 cond br")
+  }
+
+  let mut m_ep = ir_module_new("w10_ext_pair")
+  let mut f_ep = ir_fn_new("ext_pair", True, IrF64)
+  let pv = ir_add_scalar_param(mut f_ep, "v", IrV2F64)
+  let eb0 = ir_add_block(mut f_ep, "entry")
+  let e0 = ir_emit(mut f_ep, eb0, IrF64, OpVecExtract(pv, 0))
+  let e1 = ir_emit(mut f_ep, eb0, IrF64, OpVecExtract(pv, 1))
+  let mm0 = ir_emit(mut f_ep, eb0, IrF64, OpFMul(e0, e0))
+  let mm1 = ir_emit(mut f_ep, eb0, IrF64, OpFMul(e1, e1))
+  let sm = ir_emit(mut f_ep, eb0, IrF64, OpFAdd(mm0, mm1))
+  ir_set_term(mut f_ep, eb0, TermRet(Some(sm)))
+  vec.push(mut m_ep.functions, f_ep)
+  assert(slp_vectorize_extract_pairs_fn(mut m_ep.functions[0]), "expected extract pair slp")
+  assert(result.is_ok(&verify_module(&m_ep)), "ext_pair verify failed")
+  let mut saw_vmul = False
+  let mut first_ext_lane = -1
+  let mut second_ext_lane = -1
+  for inst in &m_ep.functions[0].blocks[0].insts {
+    if inst.ty == IrV2F64 {
+      case &inst.op {
+        OpFMul(l, r) -> {
+          if l.id == pv.id && r.id == pv.id {
+            saw_vmul = True
+          }
+        }
+        _ -> {}
+      }
+    }
+    if saw_vmul {
+      case &inst.op {
+        OpVecExtract(_, lane) -> {
+          if first_ext_lane < 0 {
+            first_ext_lane = lane
+          } else if second_ext_lane < 0 {
+            second_ext_lane = lane
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  assert(saw_vmul, "expected vector fmul on IrV2F64")
+  assert_eq(first_ext_lane, 1)
+  assert_eq(second_ext_lane, 0)
+}

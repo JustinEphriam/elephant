@@ -655,6 +655,135 @@ fn jt_eval_const(jt: &JtTarget, cv: U64) -> Bool {
   }
 }
 
+pub fn thread_dom_cond_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb < 3 {
+    return False
+  }
+  let cfg = build_cfg_info(f)
+  let mut changed = False
+  for jb in 1..<nb {
+    if cfg.rpo_pos[jb] < 0 || !vec.is_empty(&f.blocks[jb].params) || !vec.is_empty(&f.blocks[jb].insts) {
+      continue
+    }
+    let jb_info = case &f.blocks[jb].term {
+      TermCondBr(cond, tb, ta, eb, ea) -> {
+        if tb.id != jb && eb.id != jb && tb.id != eb.id {
+          Some((cond.id, tb, clone(ta), eb, clone(ea)))
+        } else {
+          None
+        }
+      }
+      _ -> None
+    }
+    let (cid, j_tb, j_ta, j_eb, j_ea) = case jb_info {
+      Some(t) -> t
+      None -> continue
+    }
+    let mut matching_brs: Vec(Int) = vec.new()
+    for bi in 0..<nb {
+      if cfg.rpo_pos[bi] < 0 {
+        continue
+      }
+      case &f.blocks[bi].term {
+        TermCondBr(bc, br_tb, _, br_eb, _) -> {
+          if bc.id == cid && br_tb.id != br_eb.id {
+            vec.push(mut matching_brs, bi)
+          }
+        }
+        _ -> {}
+      }
+    }
+    if vec.is_empty(&matching_brs) {
+      continue
+    }
+    let preds = clone(&cfg.preds[jb])
+    for p in &preds {
+      if p == jb || p < 0 || p >= nb || cfg.rpo_pos[p] < 0 {
+        continue
+      }
+      let direct_repl: Option(IrTerm) = case &f.blocks[p].term {
+        TermCondBr(pc, p_tb, p_ta, p_eb, p_ea) -> {
+          if pc.id == cid && p_tb.id != p_eb.id {
+            if p_tb.id == jb {
+              Some(TermCondBr(pc, j_tb, clone(&j_ta), p_eb, clone(p_ea)))
+            } else if p_eb.id == jb {
+              Some(TermCondBr(pc, p_tb, clone(p_ta), j_eb, clone(&j_ea)))
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+      case direct_repl {
+        Some(nt) -> {
+          f.blocks[p].term = nt
+          changed = True
+          continue
+        }
+        None -> {}
+      }
+      let mut known = -1
+      for br_b in &matching_brs {
+        if br_b == p {
+          continue
+        }
+        case &f.blocks[br_b].term {
+          TermCondBr(_, br_tb, _, br_eb, _) -> {
+            if br_tb.id != br_b && br_tb.id >= 0 && br_tb.id < nb && vec.len(&cfg.preds[br_tb.id]) == 1 && cfg.preds[br_tb.id][0] == br_b && cfg_dominates(&cfg, br_tb.id, p) {
+              known = 1
+              break
+            } else if br_eb.id != br_b && br_eb.id >= 0 && br_eb.id < nb && vec.len(&cfg.preds[br_eb.id]) == 1 && cfg.preds[br_eb.id][0] == br_b && cfg_dominates(&cfg, br_eb.id, p) {
+              known = 0
+              break
+            }
+          }
+          _ -> {}
+        }
+      }
+      if known >= 0 {
+        let target = if known == 1 { j_tb } else { j_eb }
+        let targs = if known == 1 { clone(&j_ta) } else { clone(&j_ea) }
+        let dom_repl: Option(IrTerm) = case &f.blocks[p].term {
+          TermBr(t, _) -> {
+            if t.id == jb {
+              Some(TermBr(target, clone(&targs)))
+            } else {
+              None
+            }
+          }
+          TermCondBr(pc, pt, pta, pe, pea) -> {
+            let n_pt = if pt.id == jb { target } else { pt }
+            let n_pta = if pt.id == jb { clone(&targs) } else { clone(pta) }
+            let n_pe = if pe.id == jb { target } else { pe }
+            let n_pea = if pe.id == jb { clone(&targs) } else { clone(pea) }
+            if pt.id == jb || pe.id == jb {
+              Some(TermCondBr(pc, n_pt, n_pta, n_pe, n_pea))
+            } else {
+              None
+            }
+          }
+          _ -> None
+        }
+        case dom_repl {
+          Some(nt) -> {
+            f.blocks[p].term = nt
+            changed = True
+          }
+          None -> {}
+        }
+      }
+    }
+    if changed {
+      return True
+    }
+  }
+  False
+}
+
 fn jump_thread_fn(f: mut IrFn) -> Bool {
   let n = vec.len(&f.blocks)
   if n < 3 {
@@ -1686,6 +1815,11 @@ pub fn cfg_cleanup_fn(f: mut IrFn) -> Bool {
     }
 
     if jump_thread_fn(mut f) {
+      pass_changed = True
+      let _ = remove_unreachable_blocks(mut f)
+    }
+
+    if thread_dom_cond_fn(mut f) {
       pass_changed = True
       let _ = remove_unreachable_blocks(mut f)
     }
