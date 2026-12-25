@@ -495,6 +495,9 @@ pub fn check_call(
   if str.eq(&fn_name, "assert") {
     return check_assert_call(mut c, args, sp)
   }
+  if str.eq(&fn_name, "str.find") || str.eq(&fn_name, "str.find_byte") {
+    return check_str_find_call(mut c, &fn_name, args, sp)
+  }
   if str.eq(&fn_name, "assert_eq") || str.eq(&fn_name, "assert_ne") {
     return check_assert_eq_call(mut c, &fn_name, args, sp)
   }
@@ -600,7 +603,11 @@ pub fn check_call(
     let expected_ty = types.substitute_type(&sig.params[idx].ty, &sub)
     let prev_once = c.allow_once_closure_move
     c.allow_once_closure_move = is_once_callee && types.is_fn(&sig.params[idx].ty)
-    let typed_arg_res = check_call_arg(mut c, &ordered_args[idx], param_mode, &expected_ty)
+    let typed_arg_res = if idx == 1 && is_map_str_lookup_builtin(&sig.builtin) {
+      check_map_key_ref_arg(mut c, &ordered_args[idx], &expected_ty)
+    } else {
+      check_call_arg(mut c, &ordered_args[idx], param_mode, &expected_ty)
+    }
     c.allow_once_closure_move = prev_once
     vec.push(mut typed_args, typed_arg_res?)
   }
@@ -1059,6 +1066,152 @@ pub fn check_arr_slice_call(
           args[0].value.span,
         ),
       )
+    }
+  }
+}
+
+pub fn check_str_find_call(
+  c: mut Checker,
+  fn_name: StrView,
+  args: &Vec(ast.CallArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+  let argc = vec.len(args)
+  if argc != 2 && argc != 3 {
+    return Err(span.diag_new("function `{fn_name}` expects 2 or 3 arguments, found {argc}", sp))
+  }
+  let is_byte = str.eq(fn_name, "str.find_byte")
+  let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(3)
+  vec.push(mut typed_args, check_call_arg(mut c, &args[0].value, ast.ModeOwned, &types.TyStrView)?)
+  if is_byte {
+    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyInt)?)
+  } else {
+    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
+  }
+  if argc == 3 {
+    vec.push(mut typed_args, check_call_arg(mut c, &args[2].value, ast.ModeOwned, &types.TyInt)?)
+  } else {
+    vec.push(
+      mut typed_args,
+      types.TypedCallArg(
+        types.TypedExpr(types.TekInt(ast.signed_pos(0u64)), types.TyInt, sp),
+        types.PassMove,
+        False,
+        types.VcNone,
+        ast.ModeOwned,
+        sp,
+      ),
+    )
+  }
+  let bkind = if is_byte { types.BfStrFindByte } else { types.BfStrFindSub }
+  Ok(
+    types.TypedExpr(
+      types.TekCall(types.CalleeBuiltin(bkind, vec.new()), typed_args),
+      ty_opt(types.TyInt),
+      sp,
+    ),
+  )
+}
+
+fn is_map_str_lookup_builtin(b: &Option(types.BuiltinFn)) -> Bool {
+  case b {
+    Some(
+      types.BfMapHas
+      | types.BfMapGet
+      | types.BfMapGetClone
+      | types.BfMapRemove
+      | types.BfMapWith
+      | types.BfMapWithMut,
+    ) -> True
+    _ -> False
+  }
+}
+
+pub fn check_map_key_ref_arg(
+  c: mut Checker,
+  arg: &ast.Expr,
+  expected_ty: &types.Type,
+) -> Result(types.TypedCallArg, span.Diagnostic) {
+  let r_exp = unifier_resolve(mut c.unifier, expected_ty)
+  if r_exp != types.TyString {
+    return check_ref_call_arg(mut c, arg, expected_ty)
+  }
+  case &arg.kind {
+    ast.EkBorrow(_, _) -> check_ref_call_arg(mut c, arg, expected_ty)
+    ast.EkString(lit) -> {
+      Ok(
+        types.TypedCallArg(
+          types.TypedExpr(types.TekStrViewLit(clone(lit)), types.TyStrView, arg.span),
+          types.PassMove,
+          False,
+          types.VcViewToStrRef,
+          ast.ModeRef,
+          arg.span,
+        ),
+      )
+    }
+    _ -> {
+      let inner_t = check_expr(mut c, arg)?
+      let r_inner = unifier_resolve(mut c.unifier, &inner_t.ty)
+      if r_inner == types.TyStrView {
+        return Ok(
+          types.TypedCallArg(
+            inner_t,
+            types.PassMove,
+            False,
+            types.VcViewToStrRef,
+            ast.ModeRef,
+            arg.span,
+          ),
+        )
+      }
+      let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+        mut c,
+        &inner_t.ty,
+        expected_ty,
+      )
+      unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+      case types.extract_typed_place(&inner_t) {
+        Some(types.TypedPlace(_, name, mode, path)) -> {
+          let is_cp = types.is_copy(&c.env, &r_inner)
+          if mode == ast.ModeOwned && !is_cp {
+            let hint = if vec.is_empty(&path) {
+              "cannot pass owned variable `{name}` to `&` parameter without `&` (write `&{name}`)"
+            } else {
+              "cannot pass owned record field to `&` parameter without `&`"
+            }
+            return Err(span.diag_new(&hint, arg.span))
+          }
+          let pass_mode = if mode == ast.ModeOwned {
+            types.PassTempBorrow
+          } else {
+            types.PassBorrowRef
+          }
+          Ok(
+            types.TypedCallArg(
+              inner_t,
+              pass_mode,
+              deref_box,
+              types.VcNone,
+              ast.ModeRef,
+              arg.span,
+            ),
+          )
+        }
+        None -> {
+          Ok(
+            types.TypedCallArg(
+              inner_t,
+              types.PassTempBorrow,
+              deref_box,
+              types.VcNone,
+              ast.ModeRef,
+              arg.span,
+            ),
+          )
+        }
+      }
     }
   }
 }

@@ -792,7 +792,7 @@ pub fn emit_stmt(
             _,
           ) -> {
             let idx_arg = if kind == types.IdxMap {
-              let kptr = emit_borrowed_operand(
+              let kptr = emit_map_key_operand(
                 mut g,
                 prog,
                 index,
@@ -842,7 +842,7 @@ pub fn emit_stmt(
           borrowcheck.CpsIndex(index, index_borrow, index_drop_temp, _, container_ty, _) -> {
             case container_ty {
               types.TyMap(k_ty, _) -> {
-                let key_ptr = emit_borrowed_operand(
+                let key_ptr = emit_map_key_operand(
                   mut g,
                   prog,
                   index,
@@ -2247,7 +2247,7 @@ fn emit_index_expr(
     }
   } else {
     let idx_arg = if kind == types.IdxMap {
-      let kptr = emit_borrowed_operand(
+      let kptr = emit_map_key_operand(
         mut g,
         prog,
         index,
@@ -2390,7 +2390,7 @@ pub fn emit_place_ptr(
         }
       }
       let idx_arg = if kind == types.IdxMap {
-        let kptr = emit_borrowed_operand(
+        let kptr = emit_map_key_operand(
           mut g,
           prog,
           index,
@@ -2487,6 +2487,45 @@ pub fn emit_borrowed_operand(
     vec.push(mut post_drops, TempDrop(clone(&tmp), clone(&expr.ty)))
   }
   "&{tmp}"
+}
+
+pub fn emit_map_key_operand(
+  g: mut Codegen,
+  prog: &mono.MonoProgram,
+  expr: &borrowcheck.CheckedExpr,
+  borrow: Option(types.ArgPassMode),
+  drop_temp: Bool,
+  drop_flags: &Map(Int, Nil),
+  ret_sink: StrView,
+  buf: mut String,
+  depth: Int,
+  post_drops: mut Vec(TempDrop),
+) -> String {
+  if expr.ty == types.TyStrView {
+    let sv_val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+    if borrowcheck.expr_diverges(expr) {
+      return "NULL"
+    }
+    let sv_tmp = fresh_tmp(mut g)
+    let s_tmp = fresh_tmp(mut g)
+    indent(mut buf, depth)
+    str.push(mut buf, "ElStrView {sv_tmp} = {sv_val};\n")
+    indent(mut buf, depth)
+    str.push(mut buf, "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n")
+    return "&{s_tmp}"
+  }
+  emit_borrowed_operand(
+    mut g,
+    prog,
+    expr,
+    borrow,
+    drop_temp,
+    drop_flags,
+    ret_sink,
+    mut buf,
+    depth,
+    mut post_drops,
+  )
 }
 
 pub fn emit_str_view_operand(
@@ -2707,6 +2746,18 @@ pub fn emit_call_args_c(
       }
       types.VcArrToSlice(len) -> {
         emit_arr_to_slice_coercion(&a.expr.ty, a.deref_box, &carg, len)
+      }
+      types.VcViewToStrRef -> {
+        let sv_tmp = fresh_tmp(mut g)
+        let s_tmp = fresh_tmp(mut g)
+        indent(mut buf, depth)
+        str.push(mut buf, "ElStrView {sv_tmp} = {carg};\n")
+        indent(mut buf, depth)
+        str.push(
+          mut buf,
+          "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n",
+        )
+        "&{s_tmp}"
       }
     }
     vec.push(mut c_args, coerced)

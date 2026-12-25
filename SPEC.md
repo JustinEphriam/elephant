@@ -390,7 +390,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `slice.find(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(a)` *(requires `a` to be `Clone`; short-circuits)*
   - `slice.find_index(xs: Slice(a), pred: fn(&a) -> Bool) -> Option(Int)` *(short-circuits)*
   - `slice.count(xs: Slice(a), pred: fn(&a) -> Bool) -> Int`
-- **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types)*
+- **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types. On `Map(String, v)`, read/lookup operations `map.has`, `map.get`, `map.get_clone`, `map.remove`, `map.with`, `map.with_mut`, and `m[k]` also accept `StrView` and string literals zero-allocation, while `map.set` still requires owned `String`.)*
   - `map.new() -> Map(k, v)`
   - `map.with_capacity(cap: Int) -> Map(k, v)`
   - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`
@@ -475,10 +475,12 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
   - `str.push_byte(s: mut String, b: Int) -> Nil`
   - `str.count_byte(s: StrView, b: Int) -> Int`
   - `str.count(s: StrView, needle: StrView) -> Int` *(counts non-overlapping occurrences; empty `needle` returns `0`)*
-  - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
+  - `str.find_byte(s: StrView, b: Int, from: Int = 0) -> Option(Int)`
   - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
+  - `str.find(s: StrView, needle: StrView, from: Int = 0) -> Option(Int)`
   - `str.rfind_byte(s: StrView, b: Int) -> Option(Int)`
   - `str.rfind_sub(s: StrView, needle: StrView) -> Option(Int)`
+  - `str.rfind(s: StrView, needle: StrView) -> Option(Int)`
   - `str.to_lower(s: StrView) -> String`
   - `str.to_upper(s: StrView) -> String`
   - `str.contains(s: StrView, needle: StrView) -> Bool`

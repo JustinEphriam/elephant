@@ -256,6 +256,27 @@ fn deref_boxes_ptr(
   p
 }
 
+fn emit_strview_as_str_ref_ptr(
+  env: &types.TypeEnv,
+  f: mut IrFn,
+  cur_bb: BlockId,
+  sv_lv: &LoweredVal,
+) -> ValueId {
+  let sv_p = lv_to_ptr(env, mut f, cur_bb, sv_lv, &types.TyStrView)
+  let dp = ir_emit(mut f, cur_bb, IrPtr, OpLoad(sv_p, IrPtr))
+  let lp = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sv_p, 8))
+  let len_v = ir_emit(mut f, cur_bb, IrI64, OpLoad(lp, IrI64))
+  let z64 = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+  let sl = alloc_slot_for_ty(env, mut f, "sv_as_str", &types.TyString)
+  let sp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
+  ir_emit_void(mut f, cur_bb, OpStore(sp, dp, IrPtr))
+  let sp_len = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 8))
+  ir_emit_void(mut f, cur_bb, OpStore(sp_len, len_v, IrI64))
+  let sp_cap = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 16))
+  ir_emit_void(mut f, cur_bb, OpStore(sp_cap, z64, IrI64))
+  sp
+}
+
 fn lower_borrowed_key_ptr(
   ctx: mut LowerCtx,
   prog: &mono.MonoProgram,
@@ -267,6 +288,14 @@ fn lower_borrowed_key_ptr(
   key_drop_temp: Bool,
   post_drops: mut Vec(TempDropItem),
 ) -> Result(Option(ValueId), String) {
+  if key_expr.ty == types.TyStrView {
+    let klv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, key_expr)?
+    case &klv {
+      LvNever -> return Ok(None)
+      _ -> {}
+    }
+    return Ok(Some(emit_strview_as_str_ref_ptr(&prog.env, mut f, cur_bb, &klv)))
+  }
   let is_ref = case key_borrow {
     Some(types.PassBorrowRef) -> True
     _ -> False
@@ -3208,6 +3237,10 @@ fn lower_call_args(
         let sp_len = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 8))
         ir_emit_void(mut f, cur_bb, OpStore(sp_len, len_v, IrI64))
         LvAggSlot(sl, sp, ir_type_of(&prog.env, &slice_t))
+      }
+      types.VcViewToStrRef -> {
+        let sp = emit_strview_as_str_ref_ptr(&prog.env, mut f, cur_bb, &raw_lv)
+        LvScalar(sp, IrPtr)
       }
     }
     if track_temp {
