@@ -3635,6 +3635,145 @@ fn optimize_fn_level1(f: mut IrFn) -> Nil {
   compact_fn(mut f)
 }
 
+fn memzero_store_bytes(ty: &IrType) -> Int {
+  case ty {
+    IrI8 -> 1
+    IrI16 -> 2
+    IrI32 | IrF32 -> 4
+    IrI64 | IrF64 | IrPtr -> 8
+    IrV2F64 -> 16
+    _ -> 0
+  }
+}
+
+fn op_safe_for_memzero_scan(op: &IrOp) -> Bool {
+  case op {
+    OpConstInt(_)
+    | OpConstFloat(_)
+    | OpConstNull
+    | OpSlotAddr(_)
+    | OpPtrAddImm(_, _)
+    | OpPtrAdd(_, _)
+    | OpAdd(_, _, _, _)
+    | OpSub(_, _, _, _)
+    | OpMul(_, _, _, _)
+    | OpBitAnd(_, _)
+    | OpBitOr(_, _)
+    | OpBitXor(_, _)
+    | OpShl(_, _, _)
+    | OpShr(_, _, _, _)
+    | OpNeg(_, _)
+    | OpBitNot(_)
+    | OpFAdd(_, _)
+    | OpFSub(_, _)
+    | OpFMul(_, _)
+    | OpFDiv(_, _)
+    | OpFNeg(_)
+    | OpFSqrt(_)
+    | OpFAbs(_)
+    | OpSext(_, _)
+    | OpZext(_, _)
+    | OpTrunc(_, _)
+    | OpIntToFloat(_, _, _)
+    | OpFloatToInt(_, _, _)
+    | OpFloatCast(_, _)
+    | OpICmp(_, _, _, _)
+    | OpFCmp(_, _, _, _)
+    | OpSelect(_, _, _)
+    | OpVecSplat(_)
+    | OpVecPack(_, _)
+    | OpVecExtract(_, _)
+    | OpFnAddr(_)
+    | OpGlobalAddr(_) -> True
+    _ -> False
+  }
+}
+
+fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
+  let ai = build_alias_info(f)
+  let nv = vec.len(&ai.bases)
+  let nb = vec.len(&f.blocks)
+  let mut changed = False
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    let mut dead = vec.repeat(False, ni)
+    let mut any_dead = False
+    for ii in 0..<ni {
+      case &f.blocks[bi].insts[ii].op {
+        OpMemzero(dst, sz) -> {
+          if sz >= 1 && sz <= 64 && dst.id >= 0 && dst.id < nv {
+            case &ai.bases[dst.id] {
+              PbSlot(sid, off0, True) -> {
+                let full_mask = if sz == 64 {
+                  0xFFFFFFFFFFFFFFFFu64
+                } else {
+                  bit.shl(1u64, sz) - 1u64
+                }
+                let mut covered = 0u64
+                let mut jj = ii + 1
+                while jj < ni {
+                  let sop = &f.blocks[bi].insts[jj].op
+                  case sop {
+                    OpStore(p, _, sty) -> {
+                      if p.id < 0 || p.id >= nv {
+                        break
+                      }
+                      case &ai.bases[p.id] {
+                        PbSlot(psid, poff, exact) -> {
+                          if psid == sid {
+                            if !exact {
+                              break
+                            }
+                            let ssz = memzero_store_bytes(sty)
+                            if ssz > 0 && poff >= off0 && poff + ssz <= off0 + sz {
+                              let shift = poff - off0
+                              let bits = if ssz == 64 {
+                                0xFFFFFFFFFFFFFFFFu64
+                              } else {
+                                bit.shl(bit.shl(1u64, ssz) - 1u64, shift)
+                              }
+                              covered = bit.or(covered, bits)
+                              if covered == full_mask {
+                                dead[ii] = True
+                                any_dead = True
+                                break
+                              }
+                            }
+                          }
+                        }
+                        _ -> break
+                      }
+                    }
+                    _ -> {
+                      if !op_safe_for_memzero_scan(sop) {
+                        break
+                      }
+                    }
+                  }
+                  jj += 1
+                }
+              }
+              _ -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+    if any_dead {
+      let mut kept: Vec(IrInst) = vec.with_capacity(ni)
+      for ii in 0..<ni {
+        if !dead[ii] {
+          vec.push(mut kept, clone(&f.blocks[bi].insts[ii]))
+        }
+      }
+      f.blocks[bi].insts = kept
+      changed = True
+    }
+  }
+  changed
+}
+
 fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = cfg_cleanup_fn(mut f)
   let _ = copy_slot_elide_fn(mut f)
@@ -3680,6 +3819,7 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     let _ = cfg_cleanup_fn(mut f)
   }
   let _ = copy_slot_elide_fn(mut f)
+  let _ = elim_dead_memzero_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
   let _ = split_loop_live_ranges_fn(mut f)

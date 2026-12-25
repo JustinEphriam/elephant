@@ -1304,3 +1304,98 @@ test "wave 7 prop_dom_conds exit_param rotate copy_slot_ret and switch simplify"
     _ -> assert(False, "expected TermCondBr from simplified switch")
   }
 }
+
+test "wave 9 fmul by two and dead memzero elimination" {
+  let mut m_f = ir_module_new("w9_fmul2")
+  let mut f = ir_fn_new("fmul2", True, IrF64)
+  let x = ir_add_scalar_param(mut f, "x", IrF64)
+  let bb = ir_add_block(mut f, "entry")
+  let two = ir_emit(mut f, bb, IrF64, OpConstFloat(0x4000000000000000u64))
+  let three = ir_emit(mut f, bb, IrF64, OpConstFloat(0x4008000000000000u64))
+  let m1 = ir_emit(mut f, bb, IrF64, OpFMul(x, two))
+  let m2 = ir_emit(mut f, bb, IrF64, OpFMul(two, m1))
+  let m3 = ir_emit(mut f, bb, IrF64, OpFMul(m2, three))
+  ir_set_term(mut f, bb, TermRet(Some(m3)))
+  vec.push(mut m_f.functions, f)
+  assert(sccp_simplify_fn(mut m_f.functions[0]), "expected fmul 2.0 simplification")
+  assert(result.is_ok(&verify_module(&m_f)), "fmul2 verify failed")
+  let mut add_cnt = 0
+  let mut mul_cnt = 0
+  for inst in &m_f.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpFAdd(a, b) -> {
+        if a.id == b.id {
+          add_cnt += 1
+        }
+      }
+      OpFMul(_, _) -> mul_cnt += 1
+      _ -> {}
+    }
+  }
+  assert_eq(add_cnt, 2)
+  assert_eq(mul_cnt, 1)
+
+  let mut m_f32 = ir_module_new("w9_fmul2_f32")
+  let mut f32 = ir_fn_new("fmul2_f32", True, IrF32)
+  let x32 = ir_add_scalar_param(mut f32, "x", IrF32)
+  let b32 = ir_add_block(mut f32, "entry")
+  let two32 = ir_emit(mut f32, b32, IrF32, OpConstFloat(0x40000000u64))
+  let r32 = ir_emit(mut f32, b32, IrF32, OpFMul(x32, two32))
+  ir_set_term(mut f32, b32, TermRet(Some(r32)))
+  vec.push(mut m_f32.functions, f32)
+  assert(sccp_simplify_fn(mut m_f32.functions[0]), "expected f32 fmul 2.0 simplification")
+  assert(result.is_ok(&verify_module(&m_f32)), "fmul2_f32 verify failed")
+
+  let mut m_z = ir_module_new("w9_memzero_dead")
+  let mut fz = ir_fn_new("mz_dead", True, IrI64)
+  let v0 = ir_add_scalar_param(mut fz, "a", IrI64)
+  let v1 = ir_add_scalar_param(mut fz, "b", IrI64)
+  let s0 = ir_add_slot(mut fz, "pair", 16, 8)
+  let bz = ir_add_block(mut fz, "entry")
+  let p0 = ir_emit(mut fz, bz, IrPtr, OpSlotAddr(s0))
+  ir_emit_void(mut fz, bz, OpMemzero(p0, 16))
+  ir_emit_void(mut fz, bz, OpStore(p0, v0, IrI64))
+  let p1 = ir_emit(mut fz, bz, IrPtr, OpPtrAddImm(p0, 8))
+  ir_emit_void(mut fz, bz, OpStore(p1, v1, IrI64))
+  let loaded = ir_emit(mut fz, bz, IrI64, OpLoad(p0, IrI64))
+  ir_set_term(mut fz, bz, TermRet(Some(loaded)))
+  vec.push(mut m_z.functions, fz)
+  assert(elim_dead_memzero_fn(mut m_z.functions[0]), "expected dead memzero eliminated")
+  assert(result.is_ok(&verify_module(&m_z)), "mz_dead verify failed")
+  for inst in &m_z.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpMemzero(_, _) -> assert(False, "memzero should have been removed")
+      _ -> {}
+    }
+  }
+
+  let mut m_p = ir_module_new("w9_memzero_partial")
+  let mut fp = ir_fn_new("mz_partial", True, IrI64)
+  let pv0 = ir_add_scalar_param(mut fp, "a", IrI64)
+  let sp0 = ir_add_slot(mut fp, "pair", 16, 8)
+  let bp = ir_add_block(mut fp, "entry")
+  let pp0 = ir_emit(mut fp, bp, IrPtr, OpSlotAddr(sp0))
+  ir_emit_void(mut fp, bp, OpMemzero(pp0, 16))
+  ir_emit_void(mut fp, bp, OpStore(pp0, pv0, IrI64))
+  let pp1 = ir_emit(mut fp, bp, IrPtr, OpPtrAddImm(pp0, 8))
+  let pl = ir_emit(mut fp, bp, IrI64, OpLoad(pp1, IrI64))
+  ir_set_term(mut fp, bp, TermRet(Some(pl)))
+  vec.push(mut m_p.functions, fp)
+  assert(!elim_dead_memzero_fn(mut m_p.functions[0]), "partial memzero must be kept")
+
+  let mut m_r = ir_module_new("w9_memzero_read")
+  let mut fr = ir_fn_new("mz_read", True, IrI64)
+  let rv0 = ir_add_scalar_param(mut fr, "a", IrI64)
+  let rv1 = ir_add_scalar_param(mut fr, "b", IrI64)
+  let sr0 = ir_add_slot(mut fr, "pair", 16, 8)
+  let br = ir_add_block(mut fr, "entry")
+  let pr0 = ir_emit(mut fr, br, IrPtr, OpSlotAddr(sr0))
+  ir_emit_void(mut fr, br, OpMemzero(pr0, 16))
+  ir_emit_void(mut fr, br, OpStore(pr0, rv0, IrI64))
+  let pr1 = ir_emit(mut fr, br, IrPtr, OpPtrAddImm(pr0, 8))
+  let rl = ir_emit(mut fr, br, IrI64, OpLoad(pr1, IrI64))
+  ir_emit_void(mut fr, br, OpStore(pr1, rv1, IrI64))
+  ir_set_term(mut fr, br, TermRet(Some(rl)))
+  vec.push(mut m_r.functions, fr)
+  assert(!elim_dead_memzero_fn(mut m_r.functions[0]), "memzero before load must be kept")
+}

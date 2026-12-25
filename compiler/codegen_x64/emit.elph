@@ -1193,6 +1193,114 @@ type CallArgLoc {
   CalStack(arg_idx: Int, stack_off: Int, bytes: Int, is_agg: Bool)
 }
 
+fn is_non_variadic_callee(callee: StrView) -> Bool {
+  if str.starts_with(callee, "el_") {
+    return True
+  }
+  case callee {
+    "malloc"
+    | "free"
+    | "realloc"
+    | "calloc"
+    | "memset"
+    | "memcpy"
+    | "memmove"
+    | "memchr"
+    | "memcmp"
+    | "strlen"
+    | "strcmp"
+    | "strncmp"
+    | "pthread_create"
+    | "pthread_join"
+    | "pthread_mutex_lock"
+    | "pthread_mutex_unlock"
+    | "pthread_mutex_trylock"
+    | "pthread_mutex_init"
+    | "pthread_mutex_destroy"
+    | "pthread_cond_wait"
+    | "pthread_cond_signal"
+    | "pthread_cond_broadcast"
+    | "pthread_cond_init"
+    | "pthread_cond_destroy"
+    | "read"
+    | "write"
+    | "close"
+    | "lseek"
+    | "fsync"
+    | "fstat"
+    | "stat"
+    | "lstat"
+    | "clock_gettime"
+    | "nanosleep"
+    | "getrandom"
+    | "sin"
+    | "cos"
+    | "tan"
+    | "asin"
+    | "acos"
+    | "atan"
+    | "atan2"
+    | "exp"
+    | "log"
+    | "log2"
+    | "log10"
+    | "pow"
+    | "floor"
+    | "ceil"
+    | "round"
+    | "trunc"
+    | "fmod"
+    | "hypot"
+    | "sinh"
+    | "cosh"
+    | "tanh"
+    | "cbrt"
+    | "fma"
+    | "exit"
+    | "_exit"
+    | "abort"
+    | "strtoll"
+    | "strtoull"
+    | "strtod"
+    | "getenv"
+    | "setenv"
+    | "unsetenv"
+    | "getcwd"
+    | "chdir"
+    | "mkdir"
+    | "rmdir"
+    | "unlink"
+    | "rename"
+    | "symlink"
+    | "readlink"
+    | "access"
+    | "opendir"
+    | "readdir"
+    | "closedir"
+    | "fork"
+    | "waitpid"
+    | "pipe"
+    | "dup2"
+    | "execvp"
+    | "sysconf"
+    | "socket"
+    | "bind"
+    | "listen"
+    | "accept"
+    | "connect"
+    | "setsockopt"
+    | "send"
+    | "recv"
+    | "shutdown"
+    | "getaddrinfo"
+    | "freeaddrinfo"
+    | "poll"
+    | "getpid"
+    | "isatty" -> True
+    _ -> False
+  }
+}
+
 fn emit_call_inst(
   buf: mut X64Buf,
   frame: &FnFrame,
@@ -1456,7 +1564,7 @@ fn emit_call_inst(
       x64_call_r(mut buf, REG_R11)
     }
     None -> {
-      if !str.starts_with(callee, "el_") {
+      if !is_non_variadic_callee(callee) {
         x64_alu_rr(mut buf, ALU_XOR, 4, REG_RAX, REG_RAX)
       }
       x64_call_sym(mut buf, callee)
@@ -3844,24 +3952,26 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
     }
     x64_bind_label(mut ctx.buf, b.id.id)
     let ni = vec.len(&b.insts)
-    let is_fused = frame.alloc.fused_icmp_blk[bi] || frame.alloc.fused_fcmp_blk[bi]
-    let limit = if is_fused { ni - 1 } else { ni }
+    let fused_idx = frame.alloc.fused_cmp_idx[bi]
     let mut active_sel_cond = -1
     let mut active_sel_cc = CC_NE
-    for ii in 0..<limit {
+    for ii in 0..<ni {
+      if ii == fused_idx {
+        continue
+      }
       let mut sel_mode = SelCondVal
       let mut matched_sel = False
       case &b.insts[ii].op {
         ir.OpSelect(cond, _, _) -> {
           if cond.id >= 0 && cond.id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[cond.id] {
-            if ii > 0 {
+            if ii > 0 && ii - 1 != fused_idx {
               case &b.insts[ii - 1].op {
                 ir.OpICmp(pred, _, _, _) -> {
                   case b.insts[ii - 1].dst {
                     Some(cv) -> {
                       if cv.id == cond.id {
                         let mut keep_flags = False
-                        if ii + 1 < limit {
+                        if ii + 1 < ni && ii + 1 != fused_idx {
                           case &b.insts[ii + 1].op {
                             ir.OpSelect(c2, _, _) -> {
                               if c2.id == cond.id {
@@ -3897,8 +4007,8 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
       }
       emit_inst(mut ctx, &frame, &b.insts[ii], &sel_mode)
     }
-    let fused_op = if is_fused {
-      Some(clone(&b.insts[ni - 1].op))
+    let fused_op = if fused_idx >= 0 {
+      Some(clone(&b.insts[fused_idx].op))
     } else {
       None
     }

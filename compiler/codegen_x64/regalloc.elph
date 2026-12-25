@@ -26,6 +26,7 @@ pub type RegAllocResult {
     used_callee_saved: Vec(Bool),
     fused_icmp_blk: Vec(Bool),
     fused_fcmp_blk: Vec(Bool),
+    fused_cmp_idx: Vec(Int),
     imm_only: Vec(Bool),
     folded_val: Vec(Bool),
     folded_fload_ptr: Vec(Int),
@@ -255,6 +256,27 @@ fn push_unique_succ(v: mut Vec(Int), x: Int) -> Nil {
   vec.push(mut v, x)
 }
 
+fn push_front_unique(v: mut Vec(Int), x: Int) -> Nil {
+  for e in &v {
+    if e == x {
+      return Nil
+    }
+  }
+  vec.insert(mut v, 0, x)
+}
+
+fn is_zero_emit_between_cmp_br(op: &ir.IrOp) -> Bool {
+  case op {
+    ir.OpSlotAddr(_)
+    | ir.OpPtrAddImm(_, _)
+    | ir.OpPtrAdd(_, _)
+    | ir.OpConstInt(_)
+    | ir.OpConstNull
+    | ir.OpConstFloat(_) -> True
+    _ -> False
+  }
+}
+
 fn reg_allowed(is_gp: Bool, r: Int, crosses_rdx: Bool) -> Bool {
   !(is_gp && crosses_rdx && r == 2)
 }
@@ -300,14 +322,30 @@ fn alloc_from_pool(
     }
   }
   let mut fallback_r = -1
-  for r in lo_r..=hi_r {
-    if !reg_busy[r] && reg_allowed(is_gp, r, iv.crosses_rdx_clobber) {
-      if r == avoid_r {
-        if fallback_r < 0 {
-          fallback_r = r
+  if !is_gp && iv.weight < 100 {
+    let mut r = hi_r
+    while r >= lo_r {
+      if !reg_busy[r] && reg_allowed(is_gp, r, iv.crosses_rdx_clobber) {
+        if r == avoid_r {
+          if fallback_r < 0 {
+            fallback_r = r
+          }
+        } else {
+          return Some(r)
         }
-      } else {
-        return Some(r)
+      }
+      r -= 1
+    }
+  } else {
+    for r in lo_r..=hi_r {
+      if !reg_busy[r] && reg_allowed(is_gp, r, iv.crosses_rdx_clobber) {
+        if r == avoid_r {
+          if fallback_r < 0 {
+            fallback_r = r
+          }
+        } else {
+          return Some(r)
+        }
       }
     }
   }
@@ -717,54 +755,6 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
         use_count[u] = use_count[u] + 1
       }
     }
-  }
-
-  let mut fused_icmp_blk: Vec(Bool) = vec.with_capacity(nb)
-  let mut fused_fcmp_blk: Vec(Bool) = vec.with_capacity(nb)
-  for bi in 0..<nb {
-    let blk = &f.blocks[bi]
-    let ni = vec.len(&blk.insts)
-    let mut is_fi = False
-    let mut is_ff = False
-    if ni > 0 {
-      case &blk.insts[ni - 1].op {
-        ir.OpICmp(_, _, _, _) -> {
-          case blk.insts[ni - 1].dst {
-            Some(cv) -> {
-              case &blk.term {
-                ir.TermCondBr(cond, _, _, _, _) -> {
-                  is_fi = cond.id == cv.id && use_count[cv.id] == 1
-                }
-                _ -> {}
-              }
-            }
-            None -> {}
-          }
-        }
-        ir.OpFCmp(pred, _, _, _) -> {
-          let ord = pred == ir.FCmpLt
-            || pred == ir.FCmpLe
-            || pred == ir.FCmpGt
-            || pred == ir.FCmpGe
-          if ord {
-            case blk.insts[ni - 1].dst {
-              Some(cv) -> {
-                case &blk.term {
-                  ir.TermCondBr(cond, _, _, _, _) -> {
-                    is_ff = cond.id == cv.id && use_count[cv.id] == 1
-                  }
-                  _ -> {}
-                }
-              }
-              None -> {}
-            }
-          }
-        }
-        _ -> {}
-      }
-    }
-    vec.push(mut fused_icmp_blk, is_fi)
-    vec.push(mut fused_fcmp_blk, is_ff)
   }
 
   for bi in 0..<nb {
@@ -1457,6 +1447,62 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     }
   }
 
+  let mut fused_icmp_blk: Vec(Bool) = vec.with_capacity(nb)
+  let mut fused_fcmp_blk: Vec(Bool) = vec.with_capacity(nb)
+  let mut fused_cmp_idx: Vec(Int) = vec.with_capacity(nb)
+  for bi in 0..<nb {
+    let blk = &f.blocks[bi]
+    let ni = vec.len(&blk.insts)
+    let mut is_fi = False
+    let mut is_ff = False
+    let mut fidx = -1
+    if ni > 0 {
+      case &blk.term {
+        ir.TermCondBr(cond, _, _, _, _) -> {
+          let mut k = ni - 1
+          while k >= 0 {
+            let inst = &blk.insts[k]
+            case inst.dst {
+              Some(dv) -> {
+                if dv.id == cond.id {
+                  if use_count[dv.id] == 1 && !folded_val[dv.id] && !imm_only[dv.id] {
+                    case &inst.op {
+                      ir.OpICmp(_, _, _, _) -> {
+                        is_fi = True
+                        fidx = k
+                      }
+                      ir.OpFCmp(pred, _, _, _) -> {
+                        let ord = pred == ir.FCmpLt
+                          || pred == ir.FCmpLe
+                          || pred == ir.FCmpGt
+                          || pred == ir.FCmpGe
+                        if ord {
+                          is_ff = True
+                          fidx = k
+                        }
+                      }
+                      _ -> {}
+                    }
+                  }
+                  break
+                } else if imm_only[dv.id] || (folded_val[dv.id] && is_zero_emit_between_cmp_br(&inst.op)) {
+                  k -= 1
+                } else {
+                  break
+                }
+              }
+              None -> break
+            }
+          }
+        }
+        _ -> {}
+      }
+    }
+    vec.push(mut fused_icmp_blk, is_fi)
+    vec.push(mut fused_fcmp_blk, is_ff)
+    vec.push(mut fused_cmp_idx, fidx)
+  }
+
   let has_sret = case &f.ret_ty {
     ir.IrAgg(_, _, ir.AbiMemory) -> True
     _ -> False
@@ -1550,7 +1596,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     let ni = vec.len(&blk.insts)
     for ii in 0..<ni {
       let inst = &blk.insts[ii]
-      let is_fused_last = (fused_icmp_blk[bi] || fused_fcmp_blk[bi]) && ii == ni - 1
+      let is_fused_last = ii == fused_cmp_idx[bi]
       let ipos = pos
       case &inst.op {
         ir.OpCall(_, args, arg_tys, _, _) -> {
@@ -1733,7 +1779,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     let ni = vec.len(&blk.insts)
     for ii in 0..<ni {
       let inst = &blk.insts[ii]
-      let is_fused_last = (fused_icmp_blk[bi] || fused_fcmp_blk[bi]) && ii == ni - 1
+      let is_fused_last = ii == fused_cmp_idx[bi]
       let upos = if is_fused_last { blk_end[bi] } else { blk_start[bi] + 1 + ii }
       if !is_fused_last {
         case inst.dst {
@@ -1934,6 +1980,82 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
             }
             None -> {}
           }
+          let rhs_opt = case &inst.op {
+            ir.OpAdd(_, r, _, _)
+            | ir.OpMul(_, r, _, _)
+            | ir.OpBitAnd(_, r)
+            | ir.OpBitOr(_, r)
+            | ir.OpBitXor(_, r)
+            | ir.OpFAdd(_, r)
+            | ir.OpFMul(_, r) -> Some(r.id)
+            _ -> None
+          }
+          case rhs_opt {
+            Some(rid) -> {
+              if rid >= 0 && rid < nv && rid != dv.id && iv_end[rid] <= ipos {
+                push_unique_succ(mut partners[dv.id], rid)
+              }
+            }
+            None -> {}
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
+  let mut bwd_bi = nb
+  while bwd_bi > 0 {
+    bwd_bi -= 1
+    let blk = &f.blocks[bwd_bi]
+    let mut bwd_ii = vec.len(&blk.insts)
+    while bwd_ii > 0 {
+      bwd_ii -= 1
+      let inst = &blk.insts[bwd_ii]
+      let ipos = blk_start[bwd_bi] + 1 + bwd_ii
+      case inst.dst {
+        Some(dv) -> {
+          if !defined[dv.id] || imm_only[dv.id] || folded_val[dv.id] || vec.is_empty(&partners[dv.id]) {
+            continue
+          }
+          let pvs = clone(&partners[dv.id])
+          case &inst.op {
+            ir.OpAdd(l, r, _, _)
+            | ir.OpBitAnd(l, r)
+            | ir.OpBitOr(l, r)
+            | ir.OpBitXor(l, r)
+            | ir.OpFAdd(l, r)
+            | ir.OpFMul(l, r) -> {
+              if l.id >= 0 && l.id < nv && l.id != dv.id && iv_end[l.id] <= ipos {
+                for pv in &pvs {
+                  if pv != l.id && pv != r.id && pv >= 0 && pv < nv && iv_start[pv] < iv_start[l.id] {
+                    push_front_unique(mut partners[l.id], pv)
+                  }
+                }
+              }
+              if r.id >= 0 && r.id < nv && r.id != dv.id && iv_end[r.id] <= ipos {
+                for pv in &pvs {
+                  if pv != l.id && pv != r.id && pv >= 0 && pv < nv && iv_start[pv] < iv_start[r.id] {
+                    push_front_unique(mut partners[r.id], pv)
+                  }
+                }
+              }
+            }
+            ir.OpSub(l, _, _, _)
+            | ir.OpFSub(l, _)
+            | ir.OpFDiv(l, _)
+            | ir.OpShl(l, _, _)
+            | ir.OpShr(l, _, _, _) -> {
+              if l.id >= 0 && l.id < nv && l.id != dv.id && iv_end[l.id] <= ipos {
+                for pv in &pvs {
+                  if pv != l.id && pv >= 0 && pv < nv && iv_start[pv] < iv_start[l.id] {
+                    push_front_unique(mut partners[l.id], pv)
+                  }
+                }
+              }
+            }
+            _ -> {}
+          }
         }
         None -> {}
       }
@@ -1982,7 +2104,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     while ii > 0 {
       ii -= 1
       let inst = &blk.insts[ii]
-      let is_fused_last = (fused_icmp_blk[bi] || fused_fcmp_blk[bi]) && ii == ni - 1
+      let is_fused_last = ii == fused_cmp_idx[bi]
       if !is_fused_last {
         case inst.dst {
           Some(dv) -> {
@@ -2306,6 +2428,7 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     used_cs,
     fused_icmp_blk,
     fused_fcmp_blk,
+    fused_cmp_idx,
     imm_only,
     folded_val,
     folded_fload_ptr,
