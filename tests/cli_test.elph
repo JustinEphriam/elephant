@@ -1652,3 +1652,255 @@ test "cli negative diagnostics for pattern guards if let chains and empty arrays
     "use of moved value",
   )
 }
+
+test "cli skips _test.elph during non-test builds and imported test files without --all" {
+  let repo = cli_repo_base()
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let base = path.join(&td, "elph_skip_tests_{pid}")
+  let app_dir = path.join(&base, "app")
+  let sub_dir = path.join(&app_dir, "sub")
+  let bin_out = path.join(&base, "app_bin")
+  let _ = fs.remove_all(&base)
+  defer {
+    let _ = fs.remove_all(&base)
+  }
+
+  assert(result.is_ok(&fs.mkdir_all(&sub_dir)))
+  assert(result.is_ok(&fs.write_file(&path.join(&sub_dir, "sub.elph"), "pub fn val() -> Int {{ 42 }}\ntest \"sub inline\" {{ assert_eq(val(), 42) }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&sub_dir, "sub_test.elph"), "fn ??? broken\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&app_dir, "main.elph"), "import \"std:io\"\nimport \"sub\"\npub fn main() -> Nil {{ io.println(\"val={{sub.val()}}\") }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&app_dir, "broken_test.elph"), "fn ??? broken\n")))
+
+  let mut check_args: Vec(String) = vec.new()
+  vec.push(mut check_args, str.to_string("check"))
+  vec.push(mut check_args, clone(&app_dir))
+  let r_check = cli_exec_elephant(&repo, &check_args)
+  assert(r_check.status == 0, "check should skip _test.elph:\n{r_check.stderr}")
+
+  let mut build_args: Vec(String) = vec.new()
+  vec.push(mut build_args, str.to_string("build"))
+  vec.push(mut build_args, clone(&app_dir))
+  vec.push(mut build_args, str.to_string("-o"))
+  vec.push(mut build_args, clone(&bin_out))
+  let r_build = cli_exec_elephant(&repo, &build_args)
+  assert(r_build.status == 0, "build should skip _test.elph:\n{r_build.stderr}")
+
+  let mut run_args: Vec(String) = vec.new()
+  vec.push(mut run_args, str.to_string("run"))
+  vec.push(mut run_args, clone(&app_dir))
+  let r_run = cli_exec_elephant(&repo, &run_args)
+  assert(r_run.status == 0, "run should skip _test.elph:\n{r_run.stderr}")
+  assert(str.contains(&r_run.stdout, "val=42"))
+
+  let mut test_args: Vec(String) = vec.new()
+  vec.push(mut test_args, str.to_string("test"))
+  vec.push(mut test_args, clone(&app_dir))
+  let r_test_bad = cli_exec_elephant(&repo, &test_args)
+  assert(r_test_bad.status != 0, "test should fail on root broken_test.elph")
+
+  let mut check_t_args: Vec(String) = vec.new()
+  vec.push(mut check_t_args, str.to_string("check"))
+  vec.push(mut check_t_args, path.join(&app_dir, "broken_test.elph"))
+  let r_check_t_bad = cli_exec_elephant(&repo, &check_t_args)
+  assert(r_check_t_bad.status != 0, "explicit check on broken_test.elph should fail")
+
+  assert(result.is_ok(&fs.write_file(&path.join(&app_dir, "broken_test.elph"), "test \"root ok\" {{ assert(True) }}\n")))
+  let r_check_t_ok = cli_exec_elephant(&repo, &check_t_args)
+  assert(r_check_t_ok.status == 0, "explicit check on valid _test.elph should succeed:\n{r_check_t_ok.stderr}")
+
+  let r_test_ok = cli_exec_elephant(&repo, &test_args)
+  assert(r_test_ok.status == 0, "test without --all should skip sub_test.elph:\n{r_test_ok.stderr}")
+  assert(str.contains(&r_test_ok.stdout, "PASS  root ok"))
+
+  vec.push(mut test_args, str.to_string("--all"))
+  let r_test_all = cli_exec_elephant(&repo, &test_args)
+  assert(r_test_all.status != 0, "test --all should fail on sub_test.elph")
+}
+
+fn cli_count_ext(dir: StrView, ext: StrView) -> Int {
+  case fs.list_dir(dir) {
+    Ok(xs) -> {
+      let mut n = 0
+      for x in &xs {
+        if str.ends_with(x, ext) {
+          n += 1
+        }
+      }
+      n
+    }
+    Err(_) -> 0
+  }
+}
+
+fn cli_first_bin_meta(dir: StrView) -> Option(fs.FileMeta) {
+  case fs.list_dir(dir) {
+    Ok(xs) -> {
+      for x in &xs {
+        if str.ends_with(x, ".bin") {
+          case fs.file_meta(&path.join(dir, x)) {
+            Ok(m) -> return Some(m)
+            Err(_) -> return None
+          }
+        }
+      }
+      None
+    }
+    Err(_) -> None
+  }
+}
+
+fn cli_run_cached_env(
+  repo: StrView,
+  env_assign: StrView,
+  sub_args: &Vec(String),
+) -> os.CmdOutput {
+  let elph = path.join(repo, "elephant")
+  let mut argv: Vec(String) = vec.new()
+  vec.push(mut argv, str.to_string(env_assign))
+  vec.push(mut argv, elph)
+  for a in sub_args {
+    vec.push(mut argv, clone(a))
+  }
+  case os.exec_capture("env", vec.as_slice(&argv)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "env exec failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+}
+
+test "cli whole-binary cache accelerates and invalidates run and test" {
+  let repo = cli_repo_base()
+  let td = os.temp_dir()
+  let pid = os.pid()
+  let base = path.join(&td, "elph_bincache_{pid}")
+  let pkg_dir = path.join(&base, "pkg")
+  let cache_dir = path.join(&base, "cache")
+  let nocache_dir = path.join(&base, "nocache")
+  let bin_cache_dir = path.join(&cache_dir, "bin_cache")
+  let _ = fs.remove_all(&base)
+  defer {
+    let _ = fs.remove_all(&base)
+  }
+
+  assert(result.is_ok(&fs.mkdir_all(&pkg_dir)))
+  assert(result.is_ok(&fs.write_file(&path.join(&pkg_dir, "data.txt"), "AAA")))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_dir, "main.elph"),
+    "import \"std:io\"\nimport \"std:os\"\nconst EMB = embed_str(\"data.txt\")\npub fn main() -> Nil {{\n  let a = os.args()\n  let extra = if vec.len(&a) > 1 {{ clone(&a[1]) }} else {{ str.to_string(\"none\") }}\n  io.println(\"V1:{{EMB}}:{{extra}}\")\n}}\n",
+  )))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_dir, "pkg_test.elph"),
+    "test \"t_alpha\" {{ assert_eq(1, 1) }}\ntest \"t_beta\" {{ assert_eq(2, 2) }}\n",
+  )))
+
+  let env_c = "ELEPHANT_CACHE_DIR={cache_dir}"
+  let mut run1_args: Vec(String) = vec.new()
+  vec.push(mut run1_args, str.to_string("run"))
+  vec.push(mut run1_args, clone(&pkg_dir))
+  vec.push(mut run1_args, str.to_string("--"))
+  vec.push(mut run1_args, str.to_string("first"))
+  let r1 = cli_run_cached_env(&repo, &env_c, &run1_args)
+  assert(r1.status == 0, "run 1 failed:\n{r1.stderr}")
+  assert(str.contains(&r1.stdout, "V1:AAA:first"), "got: {r1.stdout}")
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), 1)
+  assert_eq(cli_count_ext(&bin_cache_dir, ".manifest"), 1)
+  let m1 = case cli_first_bin_meta(&bin_cache_dir) {
+    Some(m) -> m
+    None -> {
+      assert(False, "expected cached .bin file")
+      return Nil
+    }
+  }
+
+  let mut run2_args: Vec(String) = vec.new()
+  vec.push(mut run2_args, str.to_string("run"))
+  vec.push(mut run2_args, clone(&pkg_dir))
+  vec.push(mut run2_args, str.to_string("--"))
+  vec.push(mut run2_args, str.to_string("second"))
+  let r2 = cli_run_cached_env(&repo, &env_c, &run2_args)
+  assert(r2.status == 0, "run 2 failed:\n{r2.stderr}")
+  assert(str.contains(&r2.stdout, "V1:AAA:second"), "got: {r2.stdout}")
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), 1)
+  let m2 = case cli_first_bin_meta(&bin_cache_dir) {
+    Some(m) -> m
+    None -> {
+      assert(False, "expected cached .bin file after hit")
+      return Nil
+    }
+  }
+  assert_eq(m1.ino, m2.ino)
+  assert_eq(m1.mtime_sec, m2.mtime_sec)
+  assert_eq(m1.mtime_nsec, m2.mtime_nsec)
+
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_dir, "main.elph"),
+    "import \"std:io\"\nimport \"std:os\"\nconst EMB = embed_str(\"data.txt\")\npub fn main() -> Nil {{\n  let a = os.args()\n  let extra = if vec.len(&a) > 1 {{ clone(&a[1]) }} else {{ str.to_string(\"none\") }}\n  io.println(\"V2:{{EMB}}:{{extra}}\")\n}}\n",
+  )))
+  let r3 = cli_run_cached_env(&repo, &env_c, &run2_args)
+  assert(r3.status == 0, "run 3 failed:\n{r3.stderr}")
+  assert(str.contains(&r3.stdout, "V2:AAA:second"), "got: {r3.stdout}")
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), 2)
+
+  assert(result.is_ok(&fs.write_file(&path.join(&pkg_dir, "data.txt"), "BBB")))
+  let r4 = cli_run_cached_env(&repo, &env_c, &run2_args)
+  assert(r4.status == 0, "run 4 failed:\n{r4.stderr}")
+  assert(str.contains(&r4.stdout, "V2:BBB:second"), "got: {r4.stdout}")
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), 3)
+
+  assert(result.is_ok(&fs.write_file(&path.join(&pkg_dir, "extra.elph"), "fn added_helper() -> Int {{ 9 }}\n")))
+  let r5 = cli_run_cached_env(&repo, &env_c, &run2_args)
+  assert(r5.status == 0, "run 5 failed:\n{r5.stderr}")
+  assert(str.contains(&r5.stdout, "V2:BBB:second"), "got: {r5.stdout}")
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), 4)
+
+  let mut test1_args: Vec(String) = vec.new()
+  vec.push(mut test1_args, str.to_string("test"))
+  vec.push(mut test1_args, clone(&pkg_dir))
+  let rt1 = cli_run_cached_env(&repo, &env_c, &test1_args)
+  assert(rt1.status == 0, "test 1 failed:\n{rt1.stderr}")
+  assert(str.contains(&rt1.stdout, "PASS  t_alpha"))
+  assert(str.contains(&rt1.stdout, "PASS  t_beta"))
+  let bins_after_t1 = cli_count_ext(&bin_cache_dir, ".bin")
+  assert_eq(bins_after_t1, 5)
+  assert_eq(cli_count_ext(&bin_cache_dir, ".manifest"), 2)
+
+  let mut test2_args: Vec(String) = vec.new()
+  vec.push(mut test2_args, str.to_string("test"))
+  vec.push(mut test2_args, clone(&pkg_dir))
+  vec.push(mut test2_args, str.to_string("--filter"))
+  vec.push(mut test2_args, str.to_string("alpha"))
+  let rt2 = cli_run_cached_env(&repo, &env_c, &test2_args)
+  assert(rt2.status == 0, "test 2 failed:\n{rt2.stderr}")
+  assert(str.contains(&rt2.stdout, "PASS  t_alpha"))
+  assert(!str.contains(&rt2.stdout, "t_beta"))
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), bins_after_t1)
+
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_dir, "pkg_test.elph"),
+    "test \"t_gamma\" {{ assert_eq(3, 3) }}\n",
+  )))
+  let rt3 = cli_run_cached_env(&repo, &env_c, &test1_args)
+  assert(rt3.status == 0, "test 3 failed:\n{rt3.stderr}")
+  assert(str.contains(&rt3.stdout, "PASS  t_gamma"))
+  assert_eq(cli_count_ext(&bin_cache_dir, ".bin"), bins_after_t1 + 1)
+
+  let elph = path.join(&repo, "elephant")
+  let mut nc_argv: Vec(String) = vec.new()
+  vec.push(mut nc_argv, str.to_string("ELEPHANT_NO_CACHE=1"))
+  vec.push(mut nc_argv, "ELEPHANT_CACHE_DIR={nocache_dir}")
+  vec.push(mut nc_argv, elph)
+  vec.push(mut nc_argv, str.to_string("run"))
+  vec.push(mut nc_argv, clone(&pkg_dir))
+  let r_nc = case os.exec_capture("env", vec.as_slice(&nc_argv)) {
+    Ok(r) -> r
+    Err(e) -> {
+      assert(False, "nocache run failed: {e}")
+      os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+    }
+  }
+  assert(r_nc.status == 0, "nocache run failed:\n{r_nc.stderr}")
+  assert(!fs.exists(&path.join(&nocache_dir, "bin_cache")))
+}

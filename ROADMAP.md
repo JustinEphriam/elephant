@@ -41,9 +41,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 6. Compiler Speed
 
-- [ ] **Skip `*_test.elph` during non-test builds** — skip parsing and checking `*_test.elph` files (including `std/*/*_test.elph`) during `build`/`check`/`run`; speeds up normal builds and avoids stage-0 bootstrap coupling when stdlib tests adopt new syntax.
-- [ ] **Tune `-O2` shard concurrency & load balancing** — cap heavy shards near physical core count; balance by code size, not name hash.
-- [ ] **Whole-binary cache for unchanged `run` / `test`** — hash sources, flags, compiler version; skip frontend and link on a hit.
 - [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC)*.
 
 ## Deferred

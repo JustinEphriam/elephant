@@ -29,17 +29,36 @@ pub fn generate_c_with_options(
   out
 }
 
-fn shard_bucket(name: StrView, num_shards: Int) -> Int {
-  let n = str.len(name)
-  let mut h: U64 = 0x9E3779B97F4A7C15u64
-  for i in 0..<n {
-    h = bit.xor(h, u64(name[i] + 1))
-    h = bit.xor(h, bit.shl(h, 13))
-    h = bit.xor(h, bit.shr(h, 7))
-    h = bit.xor(h, bit.shl(h, 17))
+type ShardItem {
+  ShardItem(name: String, body: String, size: Int)
+}
+
+fn pack_shard_items(
+  items: mut Vec(ShardItem),
+  num_buckets: Int,
+  prefix: StrView,
+) -> Vec(String) {
+  let k = if num_buckets < 1 { 1 } else { num_buckets }
+  vec.sort_by(mut items, fn(a, b) {
+    if a.size != b.size {
+      if a.size > b.size { -1 } else { 1 }
+    } else {
+      str.cmp(&a.name, &b.name)
+    }
+  })
+  let mut buckets = vec.repeat(str.to_string(prefix), k)
+  let mut sizes = vec.repeat(0, k)
+  for item in &items {
+    let mut best = 0
+    for bi in 1..<k {
+      if sizes[bi] < sizes[best] {
+        best = bi
+      }
+    }
+    str.push(mut buckets[best], &item.body)
+    sizes[best] += item.size
   }
-  let masked = int(bit.and(h, 0x7FFFFFFFu64))
-  masked % num_shards
+  buckets
 }
 
 pub fn generate_sharded_c_with_options(
@@ -51,19 +70,24 @@ pub fn generate_sharded_c_with_options(
   let mut g = codegen_new(prog, units, mode)
   let needed = compute_needed_helpers(prog)
   let k = if num_shards < 1 { 1 } else { num_shards }
-  let helper_k = if k >= 8 { 2 } else { 1 }
+  let helper_k = if k >= 12 {
+    3
+  } else if k >= 6 {
+    2
+  } else {
+    1
+  }
   let fn_k = if k > helper_k { k - helper_k } else { 1 }
   emit_program_header(mut g, prog, &needed, True)
   let mut header_out = mem.replace(mut g.out, str.with_capacity(4096))
 
   let prefix = "#include \"el_decls.h\"\n\n"
   let prefix_len = str.len(prefix)
-  let mut helper_bodies = vec.repeat(str.to_string(prefix), helper_k)
-  let mut shard_bodies = vec.repeat(str.to_string(prefix), fn_k)
+  let mut helper_items: Vec(ShardItem) = vec.new()
+  let mut fn_items: Vec(ShardItem) = vec.new()
 
   for ty in &prog.value_types {
     let cname = mono.c_type_name(ty)
-    let b = shard_bucket(&cname, helper_k)
     emit_type_drop_and_clone(mut g, prog, ty, "", needs_drop(ty), needs_clone(&needed, ty))
     case ty {
       types.TyVec(inner) -> emit_vec_heavy_impls(mut g, prog, inner, "", vec_op_mask(&needed, inner))
@@ -91,13 +115,15 @@ pub fn generate_sharded_c_with_options(
     if needs_debug(&needed, ty) {
       emit_type_debug(mut g, prog, ty, "")
     }
-    str.push(mut helper_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut helper_items, ShardItem(cname, body, body_len))
+    }
   }
   for inner in &prog.box_types {
     let m = mono.mangle_type(inner)
     let bname = "El_Box__{m}"
-    let b = shard_bucket(&bname, helper_k)
     let box_ty = types.TyBox(box.new(clone(inner)))
     emit_box_impls(mut g, prog, inner, "", needs_clone(&needed, &box_ty))
     if types.is_eq_type(&prog.env, &box_ty) && needs_eq(&needed, &box_ty) {
@@ -109,37 +135,51 @@ pub fn generate_sharded_c_with_options(
     if needs_debug(&needed, &box_ty) {
       emit_box_debug(mut g, inner, "")
     }
-    str.push(mut helper_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut helper_items, ShardItem(bname, body, body_len))
+    }
   }
 
   for sp in &prog.spawns {
-    let b = shard_bucket(&sp.c_name, fn_k)
     emit_spawn_fn_with_linkage(mut g, prog, sp, "")
-    str.push(mut shard_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut fn_items, ShardItem(clone(&sp.c_name), body, body_len))
+    }
   }
   for cl in &prog.closures {
-    let b = shard_bucket(&cl.c_name, fn_k)
     emit_closure_drop_uncalled(mut g, prog, cl, "")
     emit_closure_fn_with_linkage(mut g, prog, cl, "")
-    str.push(mut shard_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut fn_items, ShardItem(clone(&cl.c_name), body, body_len))
+    }
   }
   for oc in &prog.owned_closures {
-    let b = shard_bucket(&oc.c_name, fn_k)
     emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "")
     emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "")
     emit_owned_closure_fn_with_linkage(mut g, prog, oc, "")
-    str.push(mut shard_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut fn_items, ShardItem(clone(&oc.c_name), body, body_len))
+    }
   }
   for f in &prog.functions {
-    let b = shard_bucket(&f.c_name, fn_k)
     emit_fn_with_linkage(mut g, prog, f, "")
-    str.push(mut shard_bodies[b], &g.out)
-    str.clear(mut g.out)
+    let body_len = str.len(&g.out)
+    if body_len > 0 {
+      let body = mem.replace(mut g.out, str.with_capacity(1024))
+      vec.push(mut fn_items, ShardItem(clone(&f.c_name), body, body_len))
+    }
   }
+
+  let helper_bodies = pack_shard_items(mut helper_items, helper_k, prefix)
+  let shard_bodies = pack_shard_items(mut fn_items, fn_k, prefix)
 
   if !vec.is_empty(&g.str_blobs) {
     emit_str_blob_decls(&g, mut header_out)

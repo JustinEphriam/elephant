@@ -713,3 +713,77 @@ pub fn main() -> Nil {{
   let out_sharded = sharded_cc_and_run("shard_multi", &sharded, &vec.new())
   assert_eq(str.as_view(&out_sharded), str.as_view(&out_flat))
 }
+
+test "codegen sharded C balances large functions across shards by size" {
+  let mut src = str.to_string("")
+  for li in 0..<4 {
+    str.push(mut src, "fn big_{li}(x: Int) -> Int {{\n  let mut acc = x\n")
+    for k in 0..<25 {
+      str.push(mut src, "  acc = if acc % 2 == 0 {{ acc + {k + li} }} else {{ acc + {k + 1} }}\n")
+    }
+    str.push(mut src, "  acc\n}}\n")
+  }
+  for si in 0..<16 {
+    str.push(mut src, "fn tiny_{si}(x: Int) -> Int {{ x + {si} }}\n")
+  }
+  str.push(mut src, "pub fn main() -> Nil {{\n  let mut s = 0\n")
+  for li in 0..<4 {
+    str.push(mut src, "  s += big_{li}({li})\n")
+  }
+  for si in 0..<16 {
+    str.push(mut src, "  s += tiny_{si}({si})\n")
+  }
+  str.push(mut src, "  echo(\"{{s}}\")\n}}\n")
+
+  let m = case parser.parse_source(&src) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "parse failed: {d.message}")
+      return Nil
+    }
+  }
+  let tm = case typecheck.typecheck_module(&m) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "typecheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let cm = case borrowcheck.borrowcheck_module(&tm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "borrowcheck failed: {d.message}")
+      return Nil
+    }
+  }
+  let mp = case mono.monomorphize(&cm) {
+    Ok(v) -> v
+    Err(d) -> {
+      assert(False, "mono failed: {d.message}")
+      return Nil
+    }
+  }
+  let mut units: Vec(pkg.SourceUnit) = vec.with_capacity(1)
+  vec.push(mut units, pkg.SourceUnit("<test>", clone(&src), 0, 0, "", False))
+  let flat_c = generate_c_with_options(&mp, &units, BmRelease)
+  let sharded = generate_sharded_c_with_options(&mp, &units, BmRelease, 5)
+
+  let mut big_shards = 0
+  for sb in &sharded.shards {
+    let mut hits = 0
+    for li in 0..<4 {
+      if str.contains(sb, "int64_t el_fn_big_{li}(") {
+        hits += 1
+      }
+    }
+    assert(hits <= 1, "expected LPT packing to spread big functions across distinct shards, got {hits} in one shard")
+    if hits == 1 {
+      big_shards += 1
+    }
+  }
+  assert_eq(big_shards, 4)
+
+  let out_flat = cc_and_run("shard_lpt_flat", &flat_c, &vec.new())
+  let out_sharded = sharded_cc_and_run("shard_lpt_multi", &sharded, &vec.new())
+  assert_eq(str.as_view(&out_sharded), str.as_view(&out_flat))
+}

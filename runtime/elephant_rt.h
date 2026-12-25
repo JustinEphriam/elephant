@@ -753,11 +753,10 @@ EL_RT_FN ElString el_str_view_concat(ElStrView a, ElStrView b) {
     size_t blen = b.len > 0 ? (size_t)b.len : 0;
     size_t len = alen + blen;
     size_t cap = len + 1;
-    char* buf = (char*)malloc(cap);
+    char* buf = (char*)calloc(1, cap);
     if (!buf) el_panic("out of memory");
     if (a.data && alen > 0) memcpy(buf, a.data, alen);
     if (b.data && blen > 0) memcpy(buf + alen, b.data, blen);
-    buf[len] = '\0';
     ElString out = { buf, len, cap };
     return out;
 }

@@ -19,11 +19,25 @@ type Backend {
 }
 
 type CheckedLoaded {
-  CheckedLoaded(module: borrowcheck.CheckedModule, units: Vec(pkg.SourceUnit))
+  CheckedLoaded(
+    module: borrowcheck.CheckedModule,
+    units: Vec(pkg.SourceUnit),
+    scanned_dirs: Vec(pkg.ScannedDir),
+    embed_files: Vec(String),
+  )
 }
 
 type MonomorphizedLoaded {
-  MonomorphizedLoaded(prog: mono.MonoProgram, units: Vec(pkg.SourceUnit))
+  MonomorphizedLoaded(
+    prog: mono.MonoProgram,
+    units: Vec(pkg.SourceUnit),
+    scanned_dirs: Vec(pkg.ScannedDir),
+    embed_files: Vec(String),
+  )
+}
+
+type BinDeps {
+  BinDeps(dirs: Vec(pkg.ScannedDir), files: Vec(String))
 }
 
 type Hash128 {
@@ -31,11 +45,11 @@ type Hash128 {
 }
 
 type ShardMiss {
-  ShardMiss(idx: Int, tmp_o: String, final_o: String, use_rename: Bool)
+  ShardMiss(idx: Int, tmp_o: String, final_o: String, use_rename: Bool, size: Int)
 }
 
 type ShardJob {
-  ShardJob(cc: String, args: Vec(String), tmp_o: String, final_o: String, use_rename: Bool)
+  ShardJob(cc: String, args: Vec(String), tmp_o: String, final_o: String, use_rename: Bool, size: Int)
 }
 
 type CBuildOptions {
@@ -138,8 +152,12 @@ fn resolve_backend(explicit: Option(Backend), mode: codegen_c.BuildMode) -> Back
   }
 }
 
-fn check_loaded_path(input_path: StrView, allow_ffi: Bool) -> Result(CheckedLoaded, String) {
-  let loaded = case pkg.load_package_from_path(input_path) {
+fn check_loaded_path(
+  input_path: StrView,
+  allow_ffi: Bool,
+  test_mode: pkg.TestLoadMode,
+) -> Result(CheckedLoaded, String) {
+  let loaded = case pkg.load_package_from_path_with_mode(input_path, test_mode) {
     Ok(l) -> l
     Err(e) -> return Err(e)
   }
@@ -152,23 +170,23 @@ fn check_loaded_path(input_path: StrView, allow_ffi: Bool) -> Result(CheckedLoad
     Ok(c) -> c
     Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
   }
-  let pkg.LoadedPackageProgram(_, units) = loaded
-  Ok(CheckedLoaded(checked, units))
+  let pkg.LoadedPackageProgram(_, units, scanned_dirs, embed_files) = loaded
+  Ok(CheckedLoaded(checked, units, scanned_dirs, embed_files))
 }
 
 fn check_path(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String) {
-  let _ = check_loaded_path(input_path, allow_ffi)?
+  let _ = check_loaded_path(input_path, allow_ffi, pkg.LoadNoTests)?
   Ok(Nil)
 }
 
 fn monomorphize_path(input_path: StrView, allow_ffi: Bool) -> Result(MonomorphizedLoaded, String) {
-  let cl = check_loaded_path(input_path, allow_ffi)?
-  let CheckedLoaded(module, units) = cl
+  let cl = check_loaded_path(input_path, allow_ffi, pkg.LoadNoTests)?
+  let CheckedLoaded(module, units, scanned_dirs, embed_files) = cl
   let mp = case mono.monomorphize(&module) {
     Ok(m) -> m
     Err(d) -> return Err(pkg.format_package_diagnostic(&units, &d))
   }
-  Ok(MonomorphizedLoaded(mp, units))
+  Ok(MonomorphizedLoaded(mp, units, scanned_dirs, embed_files))
 }
 
 fn monomorphize_path_tests(
@@ -176,13 +194,14 @@ fn monomorphize_path_tests(
   include_imports: Bool,
   allow_ffi: Bool,
 ) -> Result(MonomorphizedLoaded, String) {
-  let cl = check_loaded_path(input_path, allow_ffi)?
-  let CheckedLoaded(module, units) = cl
+  let test_mode = if include_imports { pkg.LoadAllTests } else { pkg.LoadRootTests }
+  let cl = check_loaded_path(input_path, allow_ffi, test_mode)?
+  let CheckedLoaded(module, units, scanned_dirs, embed_files) = cl
   let mp = case mono.monomorphize_tests(&module, include_imports) {
     Ok(m) -> m
     Err(d) -> return Err(pkg.format_package_diagnostic(&units, &d))
   }
-  Ok(MonomorphizedLoaded(mp, units))
+  Ok(MonomorphizedLoaded(mp, units, scanned_dirs, embed_files))
 }
 
 fn print_usage() -> Nil {
@@ -220,6 +239,20 @@ fn hash128_update(h: Hash128, s: StrView) -> Hash128 {
   let mut hi = h.hi
   for i in 0..<n {
     lo = bit.xor(lo, u64(s[i] + 1))
+    lo = bit.xor(rotl64(lo, 11), bit.shr(lo, 7))
+    hi = bit.xor(rotl64(hi, 19), lo)
+  }
+  lo = bit.xor(lo, u64(n))
+  hi = bit.xor(hi, rotl64(lo, 31))
+  hash128_mix(lo, hi)
+}
+
+fn hash128_update_bytes(h: Hash128, data: Slice(U8)) -> Hash128 {
+  let n = slice.len(data)
+  let mut lo = h.lo
+  let mut hi = h.hi
+  for i in 0..<n {
+    lo = bit.xor(lo, u64(data[i]) + 1u64)
     lo = bit.xor(rotl64(lo, 11), bit.shr(lo, 7))
     hi = bit.xor(rotl64(hi, 19), lo)
   }
@@ -272,6 +305,546 @@ fn resolve_cache_dir() -> Option(String) {
     None -> {}
   }
   Some(path.join(&os.temp_dir(), "elephant_obj_cache"))
+}
+
+fn find_byte(s: StrView, ch: Int) -> Option(Int) {
+  let n = str.len(s)
+  for i in 0..<n {
+    if s[i] == ch {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn detect_physical_cores(logical: Int) -> Int {
+  case fs.read_file("/proc/cpuinfo") {
+    Ok(txt) -> {
+      let mut cores: Map(String, Nil) = map.new()
+      let mut phys_id = str.to_string("0")
+      let mut core_id = str.to_string("")
+      let mut have_core = False
+      let lines = str.split(&txt, "\n")
+      for raw_line in &lines {
+        let line = str.trim(raw_line)
+        if str.is_empty(line) {
+          if have_core {
+            map.set(mut cores, "{phys_id}:{core_id}", Nil)
+            phys_id = str.to_string("0")
+            core_id = str.to_string("")
+            have_core = False
+          }
+          continue
+        }
+        let colon = find_byte(line, ':')
+        case colon {
+          Some(ci) -> {
+            let key = str.trim(str.view(line, 0, ci))
+            let val = str.trim(str.view(line, ci + 1, str.len(line)))
+            if str.eq(key, "processor") && have_core {
+              map.set(mut cores, "{phys_id}:{core_id}", Nil)
+              phys_id = str.to_string("0")
+              core_id = str.to_string("")
+              have_core = False
+            } else if str.eq(key, "physical id") {
+              phys_id = str.to_string(val)
+            } else if str.eq(key, "core id") {
+              core_id = str.to_string(val)
+              have_core = True
+            }
+          }
+          None -> {}
+        }
+      }
+      if have_core {
+        map.set(mut cores, "{phys_id}:{core_id}", Nil)
+      }
+      let n = map.len(&cores)
+      if n > 0 {
+        return int.min(n, logical)
+      }
+    }
+    Err(_) -> {}
+  }
+  if logical >= 4 { logical / 2 } else { logical }
+}
+
+fn resolve_shard_workers(mode: codegen_c.BuildMode, asan: Bool, njobs: Int) -> Int {
+  case os.env_get("ELEPHANT_JOBS") {
+    Some(v) -> {
+      case int.parse(str.trim(&v)) {
+        Ok(j) -> {
+          if j > 0 {
+            return int.min(j, njobs)
+          }
+        }
+        Err(_) -> {}
+      }
+    }
+    None -> {}
+  }
+  let logical = int.max(1, thread.cpu_count())
+  let phys = detect_physical_cores(logical)
+  let cap = if mode == codegen_c.BmRelease && !asan {
+    phys
+  } else {
+    int.min(logical, 16)
+  }
+  int.min(int.max(1, cap), njobs)
+}
+
+fn path_is_manifest_safe(p: StrView) -> Bool {
+  let n = str.len(p)
+  for i in 0..<n {
+    let b = p[i]
+    if b == 10 || b == 13 || b == 9 {
+      return False
+    }
+  }
+  True
+}
+
+fn canonical_or_cwd(p: StrView) -> String {
+  case fs.canonicalize(p) {
+    Ok(c) -> c
+    Err(_) -> {
+      if path.is_abs(p) {
+        str.to_string(p)
+      } else {
+        case os.cwd() {
+          Ok(cwd) -> path.join(&cwd, p)
+          Err(_) -> str.to_string(p)
+        }
+      }
+    }
+  }
+}
+
+fn compiler_exe_fingerprint() -> Option(String) {
+  let exe = case fs.canonicalize("/proc/self/exe") {
+    Ok(p) -> p
+    Err(_) -> return None
+  }
+  let meta = case fs.file_meta("/proc/self/exe") {
+    Ok(m) -> m
+    Err(_) -> return None
+  }
+  Some("{exe}|{meta.dev}|{meta.ino}|{meta.size}|{meta.mtime_sec}|{meta.mtime_nsec}")
+}
+
+fn compute_bin_cfg_key(
+  cmd_kind: StrView,
+  target: StrView,
+  backend: Backend,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+  allow_ffi: Bool,
+  include_imports: Bool,
+  c_opts: &CBuildOptions,
+) -> Option(String) {
+  let canon_target = case fs.canonicalize(target) {
+    Ok(c) -> c
+    Err(_) -> return None
+  }
+  let exe_fp = case compiler_exe_fingerprint() {
+    Some(fp) -> fp
+    None -> return None
+  }
+  let is_dir_flag = if fs.is_dir(&canon_target) { "D" } else { "F" }
+  let backend_s = if backend == BackendNative { "native" } else { "c" }
+  let mode_s = if mode == codegen_c.BmRelease { "release" } else { "checked" }
+  let asan_s = if asan { "1" } else { "0" }
+  let ffi_s = if allow_ffi { "1" } else { "0" }
+  let all_s = if include_imports { "1" } else { "0" }
+  let cc = resolve_cc()
+  let linker_env = option.unwrap_or(os.env_get("ELEPHANT_LINKER"), "")
+  let root_env = option.unwrap_or(os.env_get("ELEPHANT_ROOT"), "")
+  let std_dir = case pkg.resolve_std_dir() {
+    Some(sd) -> canonical_or_cwd(&sd)
+    None -> str.to_string("")
+  }
+
+  let mut h = hash128_init()
+  h = hash128_update(h, "elph-bin-v1|")
+  h = hash128_update(h, cmd_kind)
+  h = hash128_update(h, "|T:")
+  h = hash128_update(h, &canon_target)
+  h = hash128_update(h, "|K:")
+  h = hash128_update(h, &is_dir_flag)
+  h = hash128_update(h, "|E:")
+  h = hash128_update(h, &exe_fp)
+  h = hash128_update(h, "|B:")
+  h = hash128_update(h, &backend_s)
+  h = hash128_update(h, "|M:")
+  h = hash128_update(h, &mode_s)
+  h = hash128_update(h, "|A:")
+  h = hash128_update(h, &asan_s)
+  h = hash128_update(h, "|F:")
+  h = hash128_update(h, &ffi_s)
+  h = hash128_update(h, "|I:")
+  h = hash128_update(h, &all_s)
+  h = hash128_update(h, "|CC:")
+  h = hash128_update(h, &cc)
+  h = hash128_update(h, "|LD:")
+  h = hash128_update(h, &linker_env)
+  h = hash128_update(h, "|ER:")
+  h = hash128_update(h, &root_env)
+  h = hash128_update(h, "|SD:")
+  h = hash128_update(h, &std_dir)
+  for inc_dir in &c_opts.include_dirs {
+    let cp = canonical_or_cwd(inc_dir)
+    h = hash128_update(h, "|CI:")
+    h = hash128_update(h, &cp)
+  }
+  for lib_dir in &c_opts.lib_dirs {
+    let cp = canonical_or_cwd(lib_dir)
+    h = hash128_update(h, "|CL:")
+    h = hash128_update(h, &cp)
+  }
+  for lib in &c_opts.link_libs {
+    h = hash128_update(h, "|LL:")
+    h = hash128_update(h, lib)
+  }
+  Some(hash128_key(hash128_finalize(h)))
+}
+
+fn hash_scanned_dir(dir: StrView, include_tests: Bool) -> Result(String, String) {
+  let files = pkg.collect_elph_files_for_mode(dir, include_tests)?
+  let mut h = hash128_init()
+  let cnt = int.to_string(vec.len(&files))
+  h = hash128_update(h, &cnt)
+  for f in &files {
+    h = hash128_update(h, "\n")
+    h = hash128_update(h, f)
+  }
+  Ok(hash128_key(hash128_finalize(h)))
+}
+
+fn hash_file_bytes(file_path: StrView, scratch: mut Vec(U8)) -> Result(String, String) {
+  fs.read_bytes_into(file_path, mut scratch)?
+  let h = hash128_update_bytes(hash128_init(), vec.as_slice(&scratch))
+  Ok(hash128_key(hash128_finalize(h)))
+}
+
+fn try_bin_cache_lookup(bin_cache_dir: StrView, cfg_key: StrView) -> Option(String) {
+  let man_path = path.join(bin_cache_dir, "{cfg_key}.manifest")
+  let man_text = case fs.read_file(&man_path) {
+    Ok(s) -> s
+    Err(_) -> return None
+  }
+  let lines = str.split(&man_text, "\n")
+  if vec.len(&lines) < 2 {
+    return None
+  }
+  if !str.eq(&lines[0], "elph-bin-manifest-v1") {
+    return None
+  }
+  if !str.starts_with(&lines[1], "BIN\t") {
+    return None
+  }
+  let bin_key = str.view(&lines[1], 4, str.len(&lines[1]))
+  if str.is_empty(bin_key) {
+    return None
+  }
+  let bin_path = path.join(bin_cache_dir, "{bin_key}.bin")
+  if !fs.is_file(&bin_path) {
+    return None
+  }
+  let mut scratch: Vec(U8) = vec.with_capacity(65536)
+  let nlines = vec.len(&lines)
+  for li in 2..<nlines {
+    let line = &lines[li]
+    if str.is_empty(line) {
+      continue
+    }
+    let parts = str.split(line, "\t")
+    if str.eq(&parts[0], "DIR") {
+      if vec.len(&parts) != 4 {
+        return None
+      }
+      let inc_tests = str.eq(&parts[1], "1")
+      case hash_scanned_dir(&parts[2], inc_tests) {
+        Ok(got) -> {
+          if !str.eq(&got, &parts[3]) {
+            return None
+          }
+        }
+        Err(_) -> return None
+      }
+    } else if str.eq(&parts[0], "FILE") {
+      if vec.len(&parts) != 3 {
+        return None
+      }
+      case hash_file_bytes(&parts[2], mut scratch) {
+        Ok(got) -> {
+          if !str.eq(&got, &parts[1]) {
+            return None
+          }
+        }
+        Err(_) -> return None
+      }
+    } else {
+      return None
+    }
+  }
+  Some(bin_path)
+}
+
+fn extract_local_include(line: StrView) -> Option(String) {
+  let t = str.trim(line)
+  if !str.starts_with(t, "#include \"") {
+    return None
+  }
+  let rest = str.view(t, 10, str.len(t))
+  case find_byte(rest, '"') {
+    Some(end_q) -> {
+      if end_q > 0 {
+        Some(str.to_string(str.view(rest, 0, end_q)))
+      } else {
+        None
+      }
+    }
+    None -> None
+  }
+}
+
+fn collect_local_headers_recursive(
+  header_path: StrView,
+  include_dirs: &Vec(String),
+  out: mut Vec(String),
+  seen: mut Map(String, Nil),
+  depth: Int,
+) -> Nil {
+  let header_key = str.to_string(header_path)
+  if depth > 4 || map.has(&seen, &header_key) {
+    return Nil
+  }
+  map.set(mut seen, clone(&header_key), Nil)
+  vec.push(mut out, header_key)
+  let contents = case fs.read_file(header_path) {
+    Ok(s) -> s
+    Err(_) -> return Nil
+  }
+  let base_dir = path.dirname(header_path)
+  let lines = str.split(&contents, "\n")
+  for line in &lines {
+    case extract_local_include(line) {
+      Some(rel) -> {
+        let mut resolved: Option(String) = None
+        let cand_rel = if str.is_empty(&base_dir) {
+          clone(&rel)
+        } else {
+          path.join(&base_dir, &rel)
+        }
+        if fs.is_file(&cand_rel) {
+          resolved = Some(cand_rel)
+        } else if fs.is_file(&rel) {
+          resolved = Some(rel)
+        } else {
+          for inc_dir in include_dirs {
+            let cand = path.join(inc_dir, &rel)
+            if fs.is_file(&cand) {
+              resolved = Some(cand)
+              break
+            }
+          }
+        }
+        case resolved {
+          Some(hp) -> {
+            let canon = case fs.canonicalize(&hp) {
+              Ok(c) -> c
+              Err(_) -> hp
+            }
+            collect_local_headers_recursive(&canon, include_dirs, mut out, mut seen, depth + 1)
+          }
+          None -> {}
+        }
+      }
+      None -> {}
+    }
+  }
+}
+
+fn add_dep_file(p: StrView, out: mut Vec(String), seen: mut Map(String, Nil)) -> Nil {
+  let canon = case fs.canonicalize(p) {
+    Ok(c) -> c
+    Err(_) -> str.to_string(p)
+  }
+  if !map.has(&seen, &canon) {
+    map.set(mut seen, clone(&canon), Nil)
+    vec.push(mut out, canon)
+  }
+}
+
+fn collect_bin_cache_deps(ml: &MonomorphizedLoaded, c_opts: &CBuildOptions) -> Option(BinDeps) {
+  let mut dirs: Vec(pkg.ScannedDir) = vec.new()
+  let mut seen_dirs: Map(String, Nil) = map.new()
+  for sd in &ml.scanned_dirs {
+    if !path_is_manifest_safe(&sd.dir) {
+      return None
+    }
+    let flag = if sd.include_tests { "1" } else { "0" }
+    let key = "{flag}\t{sd.dir}"
+    if !map.has(&seen_dirs, &key) {
+      map.set(mut seen_dirs, key, Nil)
+      vec.push(mut dirs, clone(sd))
+    }
+  }
+  vec.sort_by(mut dirs, fn(a, b) {
+    let c = str.cmp(&a.dir, &b.dir)
+    if c != 0 {
+      c
+    } else if a.include_tests == b.include_tests {
+      0
+    } else if a.include_tests {
+      1
+    } else {
+      -1
+    }
+  })
+
+  let mut files: Vec(String) = vec.new()
+  let mut seen_files: Map(String, Nil) = map.new()
+  for u in &ml.units {
+    add_dep_file(&u.filename, mut files, mut seen_files)
+  }
+  for ef in &ml.embed_files {
+    add_dep_file(ef, mut files, mut seen_files)
+  }
+  for es in &ml.prog.externs.sources {
+    add_dep_file(&es.path, mut files, mut seen_files)
+  }
+  for inc in &ml.prog.externs.includes {
+    if !inc.is_system {
+      let mut resolved: Option(String) = None
+      if fs.is_file(&inc.path) {
+        resolved = Some(clone(&inc.path))
+      } else {
+        for inc_dir in &c_opts.include_dirs {
+          let cand = path.join(inc_dir, &inc.path)
+          if fs.is_file(&cand) {
+            resolved = Some(cand)
+            break
+          }
+        }
+      }
+      case resolved {
+        Some(hp) -> {
+          let canon = case fs.canonicalize(&hp) {
+            Ok(c) -> c
+            Err(_) -> hp
+          }
+          collect_local_headers_recursive(&canon, &c_opts.include_dirs, mut files, mut seen_files, 0)
+        }
+        None -> {}
+      }
+    }
+  }
+  for lnk in &ml.prog.externs.links {
+    if lnk.is_path && fs.is_file(&lnk.lib) {
+      add_dep_file(&lnk.lib, mut files, mut seen_files)
+    }
+  }
+  for f in &files {
+    if !path_is_manifest_safe(f) {
+      return None
+    }
+  }
+  vec.sort_by(mut files, fn(a, b) { str.cmp(a, b) })
+  Some(BinDeps(dirs, files))
+}
+
+fn build_or_fetch_cached_binary(
+  bin_cache_dir: StrView,
+  cfg_key: StrView,
+  ml: &MonomorphizedLoaded,
+  backend: Backend,
+  mode: codegen_c.BuildMode,
+  asan: Bool,
+  c_opts: &CBuildOptions,
+) -> Result(Option(String), String) {
+  let deps = case collect_bin_cache_deps(ml, c_opts) {
+    Some(d) -> d
+    None -> return Ok(None)
+  }
+  case fs.mkdir_all(bin_cache_dir) {
+    Ok(_) -> {}
+    Err(_) -> return Ok(None)
+  }
+
+  let mut ch = hash128_init()
+  ch = hash128_update(ch, cfg_key)
+  let mut manifest_body = str.to_string("")
+  for d in &deps.dirs {
+    let dh = case hash_scanned_dir(&d.dir, d.include_tests) {
+      Ok(h) -> h
+      Err(_) -> return Ok(None)
+    }
+    let flag = if d.include_tests { "1" } else { "0" }
+    ch = hash128_update(ch, "|D:")
+    ch = hash128_update(ch, &flag)
+    ch = hash128_update(ch, ":")
+    ch = hash128_update(ch, &d.dir)
+    ch = hash128_update(ch, ":")
+    ch = hash128_update(ch, &dh)
+    str.push(mut manifest_body, "DIR\t{flag}\t{d.dir}\t{dh}\n")
+  }
+  let mut scratch: Vec(U8) = vec.with_capacity(65536)
+  for f in &deps.files {
+    let fh = case hash_file_bytes(f, mut scratch) {
+      Ok(h) -> h
+      Err(_) -> return Ok(None)
+    }
+    ch = hash128_update(ch, "|F:")
+    ch = hash128_update(ch, f)
+    ch = hash128_update(ch, ":")
+    ch = hash128_update(ch, &fh)
+    str.push(mut manifest_body, "FILE\t{fh}\t{f}\n")
+  }
+  let content_key = hash128_key(hash128_finalize(ch))
+  let final_bin = path.join(bin_cache_dir, "{content_key}.bin")
+  let pid = os.pid()
+  if !fs.is_file(&final_bin) {
+    let tmp_bin = path.join(bin_cache_dir, "{content_key}.bin.tmp.{pid}")
+    let bld_res = if backend == BackendNative {
+      compile_native_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, c_opts)
+    } else {
+      compile_program_to_binary(&ml.prog, &ml.units, &tmp_bin, mode, asan, c_opts)
+    }
+    case bld_res {
+      Ok(_) -> {}
+      Err(e) -> {
+        let _ = fs.remove(&tmp_bin)
+        return Err(e)
+      }
+    }
+    case fs.rename(&tmp_bin, &final_bin) {
+      Ok(_) -> {}
+      Err(e) -> {
+        let _ = fs.remove(&tmp_bin)
+        if !fs.is_file(&final_bin) {
+          return Err("failed to store cached binary `{final_bin}`: {e}")
+        }
+      }
+    }
+  }
+  let manifest = "elph-bin-manifest-v1\nBIN\t{content_key}\n{manifest_body}"
+  let final_man = path.join(bin_cache_dir, "{cfg_key}.manifest")
+  let tmp_man = path.join(bin_cache_dir, "{cfg_key}.manifest.tmp.{pid}")
+  case fs.write_file(&tmp_man, &manifest) {
+    Ok(_) -> {
+      case fs.rename(&tmp_man, &final_man) {
+        Ok(_) -> {}
+        Err(_) -> {
+          let _ = fs.remove(&tmp_man)
+        }
+      }
+    }
+    Err(_) -> {
+      let _ = fs.remove(&tmp_man)
+    }
+  }
+  Ok(Some(final_bin))
 }
 
 fn append_base_c_flags(cc_args: mut Vec(String), mode: codegen_c.BuildMode, asan: Bool) -> Nil {
@@ -736,7 +1309,8 @@ fn compile_sharded_c_to_binary(
     let hit = use_rename && fs.exists(&final_o)
     vec.push(mut link_objs, clone(&final_o))
     if !hit {
-      vec.push(mut misses, ShardMiss(i, tmp_o, final_o, use_rename))
+      let sz = str.len(&sharded.shards[i])
+      vec.push(mut misses, ShardMiss(i, tmp_o, final_o, use_rename, sz))
     }
   }
 
@@ -752,7 +1326,7 @@ fn compile_sharded_c_to_binary(
     }
     let mut jobs: Vec(ShardJob) = vec.with_capacity(vec.len(&misses))
     for m in misses {
-      let ShardMiss(m_idx, tmp_o, final_o, use_rename) = m
+      let ShardMiss(m_idx, tmp_o, final_o, use_rename, sz) = m
       let c_path = path.join(&work_dir, "shard_{m_idx}.c")
       case fs.write_file(&c_path, &sharded.shards[m_idx]) {
         Ok(_) -> {}
@@ -770,28 +1344,66 @@ fn compile_sharded_c_to_binary(
       vec.push(mut c_args, c_path)
       vec.push(mut c_args, "-o")
       vec.push(mut c_args, clone(&tmp_o))
-      vec.push(mut jobs, ShardJob(clone(&cc), c_args, tmp_o, final_o, use_rename))
+      vec.push(mut jobs, ShardJob(clone(&cc), c_args, tmp_o, final_o, use_rename, sz))
     }
+    vec.sort_by(mut jobs, fn(a, b) {
+      if a.size != b.size {
+        if a.size > b.size { -1 } else { 1 }
+      } else {
+        str.cmp(&a.final_o, &b.final_o)
+      }
+    })
     let njobs = vec.len(&jobs)
     if njobs == 1 {
       run_shard_job(&jobs[0])?
     } else {
-      let results = thread.scope {
-        let mut handles: Vec(Thread(Result(Nil, String))) = vec.with_capacity(njobs)
+      let workers = resolve_shard_workers(mode, asan, njobs)
+      if workers == 1 {
         for ji in 0..<njobs {
-          let h = spawn {
-            run_shard_job(&jobs[ji])
+          run_shard_job(&jobs[ji])?
+        }
+      } else {
+        let next_idx = mutex.new(0)
+        let errors: Mutex(Vec(String)) = mutex.new(vec.new())
+        let _ = thread.scope {
+          let mut handles: Vec(Thread(Nil)) = vec.with_capacity(workers)
+          for _ in 0..<workers {
+            let h = spawn {
+              while True {
+                let ji = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+                  let idx = cur
+                  if idx < njobs {
+                    cur += 1
+                  }
+                  idx
+                })
+                if ji >= njobs {
+                  break
+                }
+                case run_shard_job(&jobs[ji]) {
+                  Ok(_) -> {}
+                  Err(e) -> {
+                    mutex.with(&errors, fn(errs: mut Vec(String)) -> Nil {
+                      vec.push(mut errs, e)
+                    })
+                  }
+                }
+              }
+              Nil
+            }
+            vec.push(mut handles, h)
           }
-          vec.push(mut handles, h)
+          for h in handles {
+            let _ = thread.join(h)
+          }
+          Nil
         }
-        let mut out: Vec(Result(Nil, String)) = vec.with_capacity(njobs)
-        for h in handles {
-          vec.push(mut out, thread.join(h))
+        let errs = mutex.with(&errors, fn(es: mut Vec(String)) -> Vec(String) {
+          mem.replace(mut es, vec.new())
+        })
+        if !vec.is_empty(&errs) {
+          return Err(clone(&errs[0]))
         }
-        out
-      }
-      for r in results {
-        r?
       }
     }
   }
@@ -846,9 +1458,14 @@ fn compile_program_to_binary(
     }
     return compile_c_to_binary(&c_source, &tmp_c, bin_path, mode, asan, &mp.externs, c_opts)
   }
-  let cpus = thread.cpu_count()
+  let logical = int.max(1, thread.cpu_count())
+  let phys = detect_physical_cores(logical)
   let max_for_prog = vec.len(&mp.functions) / 4
-  let mut num_shards = if cpus > 32 { 32 } else { cpus }
+  let mut num_shards = if mode == codegen_c.BmRelease && !asan {
+    int.min(int.max(phys, phys + (phys / 2)), 24)
+  } else {
+    int.min(logical, 24)
+  }
   if num_shards > max_for_prog {
     num_shards = max_for_prog
   }
@@ -1160,6 +1777,41 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
 
   let backend = resolve_backend(backend_opt, mode)
   let target = option.unwrap_or(input_path, ".")
+  let mut run_args: Vec(String) = vec.new()
+  case filter {
+    Some(pat) -> {
+      vec.push(mut run_args, "--filter")
+      vec.push(mut run_args, pat)
+    }
+    None -> {}
+  }
+  let bin_cache_dir_opt = case resolve_cache_dir() {
+    Some(d) -> Some(path.join(&d, "bin_cache"))
+    None -> None
+  }
+  let cfg_key_opt = case &bin_cache_dir_opt {
+    Some(_) -> compute_bin_cfg_key("test", &target, backend, mode, asan, allow_ffi, include_imports, &c_opts)
+    None -> None
+  }
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case try_bin_cache_lookup(bdir, ck) {
+        Some(cached_bin) -> {
+          case os.exec(&cached_bin, vec.as_slice(&run_args)) {
+            Ok(st) -> os.exit(st)
+            Err(e) -> {
+              io.eprintln("error: failed to execute test binary: {e}")
+              os.exit(1)
+            }
+          }
+          return Nil
+        }
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+
   let ml = case monomorphize_path_tests(&target, include_imports, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
@@ -1168,6 +1820,30 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
       return Nil
     }
   }
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case build_or_fetch_cached_binary(bdir, ck, &ml, backend, mode, asan, &c_opts) {
+        Ok(Some(cached_bin)) -> {
+          case os.exec(&cached_bin, vec.as_slice(&run_args)) {
+            Ok(st) -> os.exit(st)
+            Err(e) -> {
+              io.eprintln("error: failed to execute test binary: {e}")
+              os.exit(1)
+            }
+          }
+          return Nil
+        }
+        Ok(None) -> {}
+        Err(e) -> {
+          io.eprintln("error: {e}")
+          os.exit(1)
+          return Nil
+        }
+      }
+    }
+    _ -> {}
+  }
+
   let pid = os.pid()
   let td = os.temp_dir()
   let tmp_dir = path.join(&td, "elephant_test_runner_{pid}")
@@ -1191,14 +1867,6 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
       io.eprintln("error: {e}")
       os.exit(1)
     }
-  }
-  let mut run_args: Vec(String) = vec.new()
-  case filter {
-    Some(pat) -> {
-      vec.push(mut run_args, "--filter")
-      vec.push(mut run_args, pat)
-    }
-    None -> {}
   }
   let res = os.exec(&tmp_bin, vec.as_slice(&run_args))
   let _ = fs.remove_all(&tmp_dir)
@@ -1480,6 +2148,33 @@ fn run_run_cmd(args: &Vec(String)) -> Nil {
     idx += 1
   }
 
+  let bin_cache_dir_opt = case resolve_cache_dir() {
+    Some(d) -> Some(path.join(&d, "bin_cache"))
+    None -> None
+  }
+  let cfg_key_opt = case &bin_cache_dir_opt {
+    Some(_) -> compute_bin_cfg_key("run", target_view, backend, mode, asan, allow_ffi, False, &c_opts)
+    None -> None
+  }
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case try_bin_cache_lookup(bdir, ck) {
+        Some(cached_bin) -> {
+          case os.exec(&cached_bin, vec.as_slice(&prog_args)) {
+            Ok(st) -> os.exit(st)
+            Err(e) -> {
+              io.eprintln("error: failed to execute binary: {e}")
+              os.exit(1)
+            }
+          }
+          return Nil
+        }
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+
   let ml = case monomorphize_path(target_view, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
@@ -1488,6 +2183,30 @@ fn run_run_cmd(args: &Vec(String)) -> Nil {
       return Nil
     }
   }
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case build_or_fetch_cached_binary(bdir, ck, &ml, backend, mode, asan, &c_opts) {
+        Ok(Some(cached_bin)) -> {
+          case os.exec(&cached_bin, vec.as_slice(&prog_args)) {
+            Ok(st) -> os.exit(st)
+            Err(e) -> {
+              io.eprintln("error: failed to execute binary: {e}")
+              os.exit(1)
+            }
+          }
+          return Nil
+        }
+        Ok(None) -> {}
+        Err(e) -> {
+          io.eprintln("error: {e}")
+          os.exit(1)
+          return Nil
+        }
+      }
+    }
+    _ -> {}
+  }
+
   let pid = os.pid()
   let td = os.temp_dir()
   let tmp_dir = path.join(&td, "elephant_run_{pid}")

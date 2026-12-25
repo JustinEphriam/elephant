@@ -30,8 +30,23 @@ pub fn trusted_ffi_ranges(units: &Vec(SourceUnit)) -> Vec(span.Span) {
   out
 }
 
+pub type TestLoadMode {
+  LoadNoTests
+  LoadRootTests
+  LoadAllTests
+}
+
+pub type ScannedDir {
+  ScannedDir(dir: String, include_tests: Bool)
+}
+
 pub type LoadedPackageProgram {
-  LoadedPackageProgram(module: ast.Module, units: Vec(SourceUnit))
+  LoadedPackageProgram(
+    module: ast.Module,
+    units: Vec(SourceUnit),
+    scanned_dirs: Vec(ScannedDir),
+    embed_files: Vec(String),
+  )
 }
 
 type ExtraNote {
@@ -65,6 +80,9 @@ type Loader {
     visiting: Map(String, Nil),
     packages: Vec(RawPackage),
     std_canons: Vec(String),
+    test_mode: TestLoadMode,
+    scanned_dirs: Vec(ScannedDir),
+    embed_files: Vec(String),
   )
 }
 
@@ -332,6 +350,16 @@ pub fn expand_embeds(
   m: ast.Module,
   source_file: StrView,
 ) -> Result(ast.Module, span.Diagnostic) {
+  let mut dummy: Vec(String) = vec.new()
+  expand_embeds_with_deps(m, source_file, True, mut dummy)
+}
+
+fn expand_embeds_with_deps(
+  m: ast.Module,
+  source_file: StrView,
+  include_tests: Bool,
+  embed_files: mut Vec(String),
+) -> Result(ast.Module, span.Diagnostic) {
   let raw_dir = path.dirname(source_file)
   let base_dir = if str.is_empty(&raw_dir) { str.to_string(".") } else { raw_dir }
   let ast.Module(imports, consts, types, functions, tests, externs) = m
@@ -339,7 +367,7 @@ pub fn expand_embeds(
   let mut out_consts: Vec(ast.ConstDef) = vec.with_capacity(vec.len(&consts))
   for c in consts {
     let ast.ConstDef(is_pub, name, ty, val, sp) = c
-    let new_val = expand_embeds_in_expr(val, &base_dir)?
+    let new_val = expand_embeds_in_expr(val, &base_dir, mut embed_files)?
     vec.push(mut out_consts, ast.ConstDef(is_pub, name, ty, new_val, sp))
   }
 
@@ -358,20 +386,23 @@ pub fn expand_embeds(
     for p in params {
       let ast.Param(pname, pmode, pmut, pty, pdef, psp) = p
       let new_def = case pdef {
-        Some(d) -> Some(expand_embeds_in_expr(d, &base_dir)?)
+        Some(d) -> Some(expand_embeds_in_expr(d, &base_dir, mut embed_files)?)
         None -> None
       }
       vec.push(mut out_params, ast.Param(pname, pmode, pmut, pty, new_def, psp))
     }
-    let new_body = expand_embeds_in_block(body, &base_dir)?
+    let new_body = expand_embeds_in_block(body, &base_dir, mut embed_files)?
     vec.push(mut out_fns, ast.FnDef(is_pub, name, out_params, ret_type, new_body, sp))
   }
 
-  let mut out_tests: Vec(ast.TestDef) = vec.with_capacity(vec.len(&tests))
-  for t in tests {
-    let ast.TestDef(tname, is_root, body, sp) = t
-    let new_body = expand_embeds_in_block(body, &base_dir)?
-    vec.push(mut out_tests, ast.TestDef(tname, is_root, new_body, sp))
+  let mut out_tests: Vec(ast.TestDef) = vec.new()
+  if include_tests {
+    out_tests = vec.with_capacity(vec.len(&tests))
+    for t in tests {
+      let ast.TestDef(tname, is_root, body, sp) = t
+      let new_body = expand_embeds_in_block(body, &base_dir, mut embed_files)?
+      vec.push(mut out_tests, ast.TestDef(tname, is_root, new_body, sp))
+    }
   }
 
   let ast.ExternDecls(e_incs, e_links, e_srcs, e_types, e_fns) = externs
@@ -453,14 +484,15 @@ pub fn expand_embeds(
 fn expand_embeds_in_block(
   block: ast.Block,
   base_dir: StrView,
+  embed_files: mut Vec(String),
 ) -> Result(ast.Block, span.Diagnostic) {
   let ast.Block(stmts, tail, sp) = block
   let mut out_stmts: Vec(ast.Stmt) = vec.with_capacity(vec.len(&stmts))
   for s in stmts {
-    vec.push(mut out_stmts, expand_embeds_in_stmt(s, base_dir)?)
+    vec.push(mut out_stmts, expand_embeds_in_stmt(s, base_dir, mut embed_files)?)
   }
   let out_tail = case tail {
-    Some(t) -> Some(box.new(expand_embeds_in_expr(box.unbox(t), base_dir)?))
+    Some(t) -> Some(box.new(expand_embeds_in_expr(box.unbox(t), base_dir, mut embed_files)?))
     None -> None
   }
   Ok(ast.Block(out_stmts, out_tail, sp))
@@ -469,19 +501,20 @@ fn expand_embeds_in_block(
 fn expand_embeds_in_stmt(
   stmt: ast.Stmt,
   base_dir: StrView,
+  embed_files: mut Vec(String),
 ) -> Result(ast.Stmt, span.Diagnostic) {
   case stmt {
     ast.StmtLet(name, mutable, ty, val, sp) -> {
-      let nv = expand_embeds_in_expr(val, base_dir)?
+      let nv = expand_embeds_in_expr(val, base_dir, mut embed_files)?
       Ok(ast.StmtLet(name, mutable, ty, nv, sp))
     }
     ast.StmtLetElse(pat, val, else_body, sp) -> {
-      let nv = expand_embeds_in_expr(val, base_dir)?
-      let nb = expand_embeds_in_block(else_body, base_dir)?
+      let nv = expand_embeds_in_expr(val, base_dir, mut embed_files)?
+      let nb = expand_embeds_in_block(else_body, base_dir, mut embed_files)?
       Ok(ast.StmtLetElse(pat, nv, nb, sp))
     }
     ast.StmtLetPat(pat, val, sp) -> {
-      let nv = expand_embeds_in_expr(val, base_dir)?
+      let nv = expand_embeds_in_expr(val, base_dir, mut embed_files)?
       Ok(ast.StmtLetPat(pat, nv, sp))
     }
     ast.StmtAssign(target, val, sp) -> {
@@ -491,58 +524,61 @@ fn expand_embeds_in_stmt(
         case st {
           ast.StepField(f) -> vec.push(mut out_steps, ast.StepField(f))
           ast.StepIndex(idx) -> {
-            let nidx = expand_embeds_in_expr(idx, base_dir)?
+            let nidx = expand_embeds_in_expr(idx, base_dir, mut embed_files)?
             vec.push(mut out_steps, ast.StepIndex(nidx))
           }
         }
       }
-      let nv = expand_embeds_in_expr(val, base_dir)?
+      let nv = expand_embeds_in_expr(val, base_dir, mut embed_files)?
       Ok(ast.StmtAssign(ast.AssignTarget(root, out_steps, tsp), nv, sp))
     }
     ast.StmtWhile(cond, body, sp) -> {
-      let nc = expand_embeds_in_expr(cond, base_dir)?
-      let nb = expand_embeds_in_block(body, base_dir)?
+      let nc = expand_embeds_in_expr(cond, base_dir, mut embed_files)?
+      let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
       Ok(ast.StmtWhile(nc, nb, sp))
     }
     ast.StmtWhileLet(pat, scrut, body, sp) -> {
-      let ns = expand_embeds_in_expr(scrut, base_dir)?
-      let nb = expand_embeds_in_block(body, base_dir)?
+      let ns = expand_embeds_in_expr(scrut, base_dir, mut embed_files)?
+      let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
       Ok(ast.StmtWhileLet(pat, ns, nb, sp))
     }
     ast.StmtWhileChain(conds, body, sp) -> {
       let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
       for cl in conds {
         case cl {
-          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir)?))
+          ast.IfCondExpr(e) -> {
+            vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
+          }
           ast.IfCondLet(pat, s, csp) -> {
-            let ns = expand_embeds_in_expr(s, base_dir)?
+            let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
             vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
           }
         }
       }
-      let nb = expand_embeds_in_block(body, base_dir)?
+      let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
       Ok(ast.StmtWhileChain(out_conds, nb, sp))
     }
     ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
         ast.IterRange(s, e, inc) -> {
-          let ns = expand_embeds_in_expr(s, base_dir)?
-          let ne = expand_embeds_in_expr(e, base_dir)?
+          let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
+          let ne = expand_embeds_in_expr(e, base_dir, mut embed_files)?
           ast.IterRange(ns, ne, inc)
         }
-        ast.IterCollection(e) -> ast.IterCollection(expand_embeds_in_expr(e, base_dir)?)
+        ast.IterCollection(e) -> ast.IterCollection(expand_embeds_in_expr(e, base_dir, mut embed_files)?)
       }
-      let nb = expand_embeds_in_block(body, base_dir)?
+      let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
       Ok(ast.StmtFor(pat, niter, nb, sp))
     }
-    ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir)?, sp))
-    ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir)?))
+    ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir, mut embed_files)?, sp))
+    ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
   }
 }
 
 fn expand_embeds_in_expr(
   expr: ast.Expr,
   base_dir: StrView,
+  embed_files: mut Vec(String),
 ) -> Result(ast.Expr, span.Diagnostic) {
   let ast.Expr(kind, sp) = expr
   case kind {
@@ -560,7 +596,7 @@ fn expand_embeds_in_expr(
         case p {
           ast.InterpLit(s) -> vec.push(mut out, ast.InterpLit(s))
           ast.InterpExpr(e) -> {
-            vec.push(mut out, ast.InterpExpr(expand_embeds_in_expr(e, base_dir)?))
+            vec.push(mut out, ast.InterpExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
           }
         }
       }
@@ -569,34 +605,34 @@ fn expand_embeds_in_expr(
     ast.EkArrayLit(elems) -> {
       let mut out: Vec(ast.Expr) = vec.with_capacity(vec.len(&elems))
       for e in elems {
-        vec.push(mut out, expand_embeds_in_expr(e, base_dir)?)
+        vec.push(mut out, expand_embeds_in_expr(e, base_dir, mut embed_files)?)
       }
       Ok(ast.Expr(ast.EkArrayLit(out), sp))
     }
     ast.EkArrayRepeat(val, len) -> {
-      let nv = expand_embeds_in_expr(box.unbox(val), base_dir)?
+      let nv = expand_embeds_in_expr(box.unbox(val), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkArrayRepeat(box.new(nv), len), sp))
     }
     ast.EkIndex(target, index) -> {
-      let nt = expand_embeds_in_expr(box.unbox(target), base_dir)?
-      let ni = expand_embeds_in_expr(box.unbox(index), base_dir)?
+      let nt = expand_embeds_in_expr(box.unbox(target), base_dir, mut embed_files)?
+      let ni = expand_embeds_in_expr(box.unbox(index), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkIndex(box.new(nt), box.new(ni)), sp))
     }
     ast.EkBorrow(m, inner) -> {
-      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir)?
+      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkBorrow(m, box.new(ni)), sp))
     }
     ast.EkUnary(op, inner) -> {
-      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir)?
+      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkUnary(op, box.new(ni)), sp))
     }
     ast.EkTry(inner) -> {
-      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir)?
+      let ni = expand_embeds_in_expr(box.unbox(inner), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkTry(box.new(ni)), sp))
     }
     ast.EkBinary(op, lhs, rhs) -> {
-      let nl = expand_embeds_in_expr(box.unbox(lhs), base_dir)?
-      let nr = expand_embeds_in_expr(box.unbox(rhs), base_dir)?
+      let nl = expand_embeds_in_expr(box.unbox(lhs), base_dir, mut embed_files)?
+      let nr = expand_embeds_in_expr(box.unbox(rhs), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkBinary(op, box.new(nl), box.new(nr)), sp))
     }
     ast.EkCall(callee, args) -> {
@@ -634,49 +670,54 @@ fn expand_embeds_in_expr(
             span.diag_new("`embed_str` file `{rel_path}` is not valid UTF-8", sp),
           )
         }
+        let dep = case fs.canonicalize(&full_path) {
+          Ok(c) -> c
+          Err(_) -> full_path
+        }
+        vec.push(mut embed_files, dep)
         return Ok(ast.Expr(ast.EkString(contents), sp))
       }
-      let nc = expand_embeds_in_expr(box.unbox(callee), base_dir)?
+      let nc = expand_embeds_in_expr(box.unbox(callee), base_dir, mut embed_files)?
       let mut out_args: Vec(ast.CallArg) = vec.with_capacity(vec.len(&args))
       for a in args {
         let ast.CallArg(lbl, aval) = a
-        let nv = expand_embeds_in_expr(aval, base_dir)?
+        let nv = expand_embeds_in_expr(aval, base_dir, mut embed_files)?
         vec.push(mut out_args, ast.CallArg(lbl, nv))
       }
       Ok(ast.Expr(ast.EkCall(box.new(nc), out_args), sp))
     }
     ast.EkFieldAccess(target, field) -> {
-      let nt = expand_embeds_in_expr(box.unbox(target), base_dir)?
+      let nt = expand_embeds_in_expr(box.unbox(target), base_dir, mut embed_files)?
       Ok(ast.Expr(ast.EkFieldAccess(box.new(nt), field), sp))
     }
     ast.EkConstructor(m, name, args) -> {
       let mut out_args: Vec(ast.ConstructorArg) = vec.with_capacity(vec.len(&args))
       for a in args {
         let ast.ConstructorArg(lbl, aval) = a
-        let nv = expand_embeds_in_expr(aval, base_dir)?
+        let nv = expand_embeds_in_expr(aval, base_dir, mut embed_files)?
         vec.push(mut out_args, ast.ConstructorArg(lbl, nv))
       }
       Ok(ast.Expr(ast.EkConstructor(m, name, out_args), sp))
     }
     ast.EkCase(scrut, arms) -> {
-      let ns = expand_embeds_in_expr(box.unbox(scrut), base_dir)?
+      let ns = expand_embeds_in_expr(box.unbox(scrut), base_dir, mut embed_files)?
       let mut out_arms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
         let ast.CaseArm(pat, guard, body, asp) = arm
         let ng = case guard {
-          Some(g) -> Some(expand_embeds_in_expr(g, base_dir)?)
+          Some(g) -> Some(expand_embeds_in_expr(g, base_dir, mut embed_files)?)
           None -> None
         }
-        let nb = expand_embeds_in_expr(body, base_dir)?
+        let nb = expand_embeds_in_expr(body, base_dir, mut embed_files)?
         vec.push(mut out_arms, ast.CaseArm(pat, ng, nb, asp))
       }
       Ok(ast.Expr(ast.EkCase(box.new(ns), out_arms), sp))
     }
     ast.EkIf(cond, then_b, else_b) -> {
-      let nc = expand_embeds_in_expr(box.unbox(cond), base_dir)?
-      let nt = expand_embeds_in_block(then_b, base_dir)?
+      let nc = expand_embeds_in_expr(box.unbox(cond), base_dir, mut embed_files)?
+      let nt = expand_embeds_in_block(then_b, base_dir, mut embed_files)?
       let ne = case else_b {
-        Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir)?))
+        Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir, mut embed_files)?))
         None -> None
       }
       Ok(ast.Expr(ast.EkIf(box.new(nc), nt, ne), sp))
@@ -685,29 +726,31 @@ fn expand_embeds_in_expr(
       let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
       for cl in conds {
         case cl {
-          ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir)?))
+          ast.IfCondExpr(e) -> {
+            vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
+          }
           ast.IfCondLet(pat, s, csp) -> {
-            let ns = expand_embeds_in_expr(s, base_dir)?
+            let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
             vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
           }
         }
       }
-      let nt = expand_embeds_in_block(then_b, base_dir)?
+      let nt = expand_embeds_in_block(then_b, base_dir, mut embed_files)?
       let ne = case else_b {
-        Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir)?))
+        Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir, mut embed_files)?))
         None -> None
       }
       Ok(ast.Expr(ast.EkIfChain(out_conds, nt, ne), sp))
     }
-    ast.EkBlock(b) -> Ok(ast.Expr(ast.EkBlock(expand_embeds_in_block(b, base_dir)?), sp))
-    ast.EkSpawn(b) -> Ok(ast.Expr(ast.EkSpawn(expand_embeds_in_block(b, base_dir)?), sp))
+    ast.EkBlock(b) -> Ok(ast.Expr(ast.EkBlock(expand_embeds_in_block(b, base_dir, mut embed_files)?), sp))
+    ast.EkSpawn(b) -> Ok(ast.Expr(ast.EkSpawn(expand_embeds_in_block(b, base_dir, mut embed_files)?), sp))
     ast.EkThreadScope(b) -> {
-      Ok(ast.Expr(ast.EkThreadScope(expand_embeds_in_block(b, base_dir)?), sp))
+      Ok(ast.Expr(ast.EkThreadScope(expand_embeds_in_block(b, base_dir, mut embed_files)?), sp))
     }
     ast.EkClosure(params, ret, b) -> {
       Ok(
         ast.Expr(
-          ast.EkClosure(params, ret, expand_embeds_in_block(b, base_dir)?),
+          ast.EkClosure(params, ret, expand_embeds_in_block(b, base_dir, mut embed_files)?),
           sp,
         ),
       )
@@ -715,14 +758,14 @@ fn expand_embeds_in_expr(
     ast.EkOwnedClosure(params, ret, b) -> {
       Ok(
         ast.Expr(
-          ast.EkOwnedClosure(params, ret, expand_embeds_in_block(b, base_dir)?),
+          ast.EkOwnedClosure(params, ret, expand_embeds_in_block(b, base_dir, mut embed_files)?),
           sp,
         ),
       )
     }
     ast.EkReturn(v) -> {
       let nv = case v {
-        Some(inner) -> Some(box.new(expand_embeds_in_expr(box.unbox(inner), base_dir)?))
+        Some(inner) -> Some(box.new(expand_embeds_in_expr(box.unbox(inner), base_dir, mut embed_files)?))
         None -> None
       }
       Ok(ast.Expr(ast.EkReturn(nv), sp))
@@ -1222,11 +1265,32 @@ fn collect_std_canons() -> Vec(String) {
   out
 }
 
-fn new_loader() -> Loader {
-  Loader(vec.new(), 0, map.new(), map.new(), vec.new(), collect_std_canons())
+fn include_pkg_tests(mode: TestLoadMode, is_root: Bool) -> Bool {
+  case mode {
+    LoadNoTests -> False
+    LoadRootTests -> is_root
+    LoadAllTests -> True
+  }
 }
 
-fn collect_elph_files(dir: StrView) -> Result(Vec(String), String) {
+fn new_loader(test_mode: TestLoadMode) -> Loader {
+  Loader(
+    vec.new(),
+    0,
+    map.new(),
+    map.new(),
+    vec.new(),
+    collect_std_canons(),
+    test_mode,
+    vec.new(),
+    vec.new(),
+  )
+}
+
+pub fn collect_elph_files_for_mode(
+  dir: StrView,
+  include_tests: Bool,
+) -> Result(Vec(String), String) {
   let entries = case fs.read_dir(dir) {
     Ok(es) -> es
     Err(e) -> {
@@ -1235,6 +1299,9 @@ fn collect_elph_files(dir: StrView) -> Result(Vec(String), String) {
   }
   let mut out: Vec(String) = vec.new()
   for ent in &entries {
+    if !include_tests && str.ends_with(&ent.name, "_test.elph") {
+      continue
+    }
     let full = path.join(dir, &ent.name)
     if fs.is_file(&full) && str.eq(&path.ext(&ent.name), "elph") {
       vec.push(mut out, full)
@@ -1244,7 +1311,11 @@ fn collect_elph_files(dir: StrView) -> Result(Vec(String), String) {
   Ok(out)
 }
 
-fn parse_file(loader: mut Loader, file_path: StrView) -> Result(ParsedFile, String) {
+fn parse_file(
+  loader: mut Loader,
+  file_path: StrView,
+  include_tests: Bool,
+) -> Result(ParsedFile, String) {
   let source = case fs.read_file(file_path) {
     Ok(s) -> s
     Err(e) -> {
@@ -1268,7 +1339,7 @@ fn parse_file(loader: mut Loader, file_path: StrView) -> Result(ParsedFile, Stri
       return Err(span.format_diagnostic(&source, &filename, &d))
     }
   }
-  let expanded = case expand_embeds(parsed, file_path) {
+  let expanded = case expand_embeds_with_deps(parsed, file_path, include_tests, mut loader.embed_files) {
     Ok(m) -> m
     Err(d) -> {
       return Err(span.format_diagnostic(&source, &filename, &d))
@@ -1397,16 +1468,30 @@ fn load_package_dir(
   }
   map.set(mut loader.visiting, clone(&canon), Nil)
 
-  let elph_files = collect_elph_files(&canon)?
+  let inc_tests = include_pkg_tests(loader.test_mode, is_root)
+  let elph_files = collect_elph_files_for_mode(&canon, inc_tests)?
   if vec.is_empty(&elph_files) {
     let _ = map.remove(mut loader.visiting, &canon)
+    if !inc_tests {
+      case collect_elph_files_for_mode(&canon, True) {
+        Ok(all_f) -> {
+          if !vec.is_empty(&all_f) {
+            return Err(
+              "error: package directory `{canon}` contains only `*_test.elph` files (use `elephant test`)",
+            )
+          }
+        }
+        Err(_) -> {}
+      }
+    }
     return Err("error: package directory `{canon}` contains no `.elph` files")
   }
+  vec.push(mut loader.scanned_dirs, ScannedDir(clone(&canon), inc_tests))
 
   let start_unit = vec.len(&loader.units)
   let mut parsed_files: Vec(ParsedFile) = vec.with_capacity(vec.len(&elph_files))
   for f in &elph_files {
-    vec.push(mut parsed_files, parse_file(mut loader, f)?)
+    vec.push(mut parsed_files, parse_file(mut loader, f, inc_tests)?)
   }
 
   let pkg_idx = alloc_package(mut loader, clone(&canon), parsed_files, is_root)?
@@ -1438,8 +1523,12 @@ fn load_single_file_root(loader: mut Loader, file_path: StrView) -> Result(Int, 
     }
   }
   map.set(mut loader.visiting, clone(&canon_dir), Nil)
+  let inc_tests = case loader.test_mode {
+    LoadNoTests -> str.ends_with(file_path, "_test.elph")
+    LoadRootTests | LoadAllTests -> True
+  }
   let start_unit = vec.len(&loader.units)
-  let parsed = parse_file(mut loader, file_path)?
+  let parsed = parse_file(mut loader, file_path, inc_tests)?
   let end_unit = vec.len(&loader.units)
   let is_std = is_std_dir(&loader.std_canons, &canon_dir)
   for ui in start_unit..<end_unit {
@@ -2437,7 +2526,14 @@ fn rewrite_pattern(
 }
 
 pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgram, String) {
-  let mut loader = new_loader()
+  load_package_from_path_with_mode(input_path, LoadAllTests)
+}
+
+pub fn load_package_from_path_with_mode(
+  input_path: StrView,
+  test_mode: TestLoadMode,
+) -> Result(LoadedPackageProgram, String) {
+  let mut loader = new_loader(test_mode)
   if fs.is_dir(input_path) {
     let _ = load_package_dir(mut loader, input_path, True)?
   } else if fs.is_file(input_path) {
@@ -2591,7 +2687,7 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
     }
   }
 
-  let Loader(units, _, _, _, _, _) = loader
+  let Loader(units, _, _, _, _, _, _, scanned_dirs, embed_files) = loader
   let all_externs = ast.ExternDecls(
     all_includes,
     all_links,
@@ -2603,6 +2699,8 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
     LoadedPackageProgram(
       ast.Module(vec.new(), all_consts, all_types, all_functions, all_tests, all_externs),
       units,
+      scanned_dirs,
+      embed_files,
     ),
   )
 }
@@ -2635,6 +2733,8 @@ test "package loader resolves imports visibility embeds and errors" {
       assert(False, "expected package load to succeed")
       LoadedPackageProgram(
         ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty()),
+        vec.new(),
+        vec.new(),
         vec.new(),
       )
     }
@@ -2862,6 +2962,62 @@ test "package loader resolves imports visibility embeds and errors" {
   }
 
   let _ = fs.remove_all(&base)
+}
+
+test "package loader test modes skip test files and record deps" {
+  let pid_s = int.to_string(os.pid())
+  let base = path.join(os.temp_dir(), "elph_pkg_modes_{pid_s}")
+  let _ = fs.remove_all(&base)
+  defer {
+    let _ = fs.remove_all(&base)
+  }
+
+  let root = path.join(&base, "app")
+  let sub = path.join(&root, "sub")
+  let only_t = path.join(&base, "only_tests")
+  assert(result.is_ok(&fs.mkdir_all(&sub)))
+  assert(result.is_ok(&fs.mkdir_all(&only_t)))
+  assert(result.is_ok(&fs.write_file(&path.join(&root, "data.txt"), "payload")))
+  assert(result.is_ok(&fs.write_file(&path.join(&sub, "sub.elph"), "pub fn val() -> Int {{ 42 }}\ntest \"sub inline\" {{ assert_eq(val(), 42) }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&sub, "sub_test.elph"), "fn ??? broken\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&root, "main.elph"), "import \"sub\"\nconst D = embed_str(\"data.txt\")\npub fn main() -> Nil {{ let _ = sub.val() }}\ntest \"root inline\" {{ assert(True) }}\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&root, "root_test.elph"), "fn ??? broken\n")))
+  assert(result.is_ok(&fs.write_file(&path.join(&only_t, "a_test.elph"), "test \"t\" {{ assert(True) }}\n")))
+
+  case load_package_from_path_with_mode(&root, LoadNoTests) {
+    Ok(loaded) -> {
+      assert_eq(vec.len(&loaded.module.tests), 0)
+      assert_eq(vec.len(&loaded.scanned_dirs), 2)
+      assert(!loaded.scanned_dirs[0].include_tests)
+      assert(!loaded.scanned_dirs[1].include_tests)
+      assert_eq(vec.len(&loaded.embed_files), 1)
+    }
+    Err(e) -> assert(False, "LoadNoTests should skip broken test files: {e}")
+  }
+
+  assert(result.is_err(&load_package_from_path_with_mode(&root, LoadRootTests)))
+  assert(result.is_ok(&fs.write_file(&path.join(&root, "root_test.elph"), "test \"root file\" {{ assert(True) }}\n")))
+
+  case load_package_from_path_with_mode(&root, LoadRootTests) {
+    Ok(loaded) -> {
+      assert_eq(vec.len(&loaded.module.tests), 2)
+      assert(loaded.scanned_dirs[0].include_tests)
+      assert(!loaded.scanned_dirs[1].include_tests)
+    }
+    Err(e) -> assert(False, "LoadRootTests should skip sub_test.elph: {e}")
+  }
+
+  assert(result.is_err(&load_package_from_path_with_mode(&root, LoadAllTests)))
+
+  case load_package_from_path_with_mode(&only_t, LoadNoTests) {
+    Ok(_) -> assert(False, "expected test-only dir error")
+    Err(e) -> assert(str.contains(&e, "only `*_test.elph`"))
+  }
+
+  case load_package_from_path_with_mode(&path.join(&root, "root_test.elph"), LoadNoTests) {
+    Ok(loaded) -> assert_eq(vec.len(&loaded.module.tests), 1)
+    Err(e) -> assert(False, "explicit _test.elph file should load tests: {e}")
+  }
 }
 
 test "package loader loads ckw and self-hosted compiler packages" {
