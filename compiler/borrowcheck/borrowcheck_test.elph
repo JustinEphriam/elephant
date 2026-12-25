@@ -460,3 +460,84 @@ test "borrowcheck lifetime-free view returns" {
     "pending `defer`",
   )
 }
+
+test "borrowcheck mutable owned params two-phase borrows and copy field reads with moves" {
+  assert_bc_ok("fn bump(mut x: Int) -> Int {{ x += 1\n  x }}\n")
+  assert_bc_ok("fn push_bang(mut v: Vec(Int)) -> Vec(Int) {{ vec.push(mut v, 1)\n  v }}\n")
+  assert_bc_ok("fn replace_str(mut s: String) -> String {{ s = str.to_string(\"new\")\n  s }}\n")
+  assert_bc_ok("fn take(s: String) -> Int {{ str.len(&s) }}\nfn cond_move(mut s: String, flag: Bool) -> Int {{\n  if flag {{\n    return take(s)\n  }}\n  str.push(mut s, \"!\")\n  str.len(&s)\n}}\n")
+  assert_bc_ok("fn sum_vec(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
+  assert_bc_err(
+    "fn bad(mut s: String) -> StrView {{ str.as_view(&s) }}\n",
+    "cannot return a view borrowing owned parameter `s` from this function",
+  )
+
+  assert_bc_ok("fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([10, 20])\n  vec.push(mut v, vec.len(&v))\n  vec.push(mut v, v[0])\n  let mut m: Map(String, Int) = map.new()\n  map.set(mut m, str.to_string(\"k\"), map.len(&m))\n  let mut s = str.to_string(\"hi\")\n  str.push(mut s, int.to_string(str.len(&s)))\n}}\n")
+  assert_bc_ok("fn pair(a: Int, b: mut Vec(Int)) -> Int {{ vec.push(mut b, a)\n  vec.len(&b) }}\nfn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let _ = pair(v[0], mut v)\n  bump(mut v[vec.len(&v) - 1])\n  let _ = case (mut v, vec.len(&v)) {{\n    (mv, n) -> {{\n      vec.push(mut mv, n)\n      vec.len(mv)\n    }}\n  }}\n}}\n")
+  assert_bc_err(
+    "fn f(a: mut String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, &s)\n}}\n",
+    "cannot borrow `s` as `mut`",
+  )
+  assert_bc_err(
+    "fn f(a: mut String, b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, mut s)\n}}\n",
+    "cannot borrow `s` as `mut` more than once",
+  )
+  assert_bc_err(
+    "fn f(a: mut String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, s)\n}}\n",
+    "cannot borrow `s` as `mut`",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut s = str.to_string(\"abc\")\n  str.push(mut s, str.slice(&s, 0, 2))\n}}\n",
+    "cannot borrow `s`",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  vec.extend_slice(mut v, vec.as_slice(&v))\n}}\n",
+    "cannot borrow `v`",
+  )
+  assert_bc_err(
+    "fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  case vec.pop(mut v) {{\n    Some(x) -> vec.push(mut v, x)\n    None -> {{}}\n  }}\n  vec.push(mut v, option.unwrap_or(vec.pop(mut v), 0))\n}}\n",
+    "cannot mutably borrow `v`",
+  )
+  assert_bc_err(
+    "fn consume(v: Vec(Int)) -> Int {{ vec.len(&v) }}\nfn f(a: mut Vec(Int), b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1])\n  f(mut v, consume(v))\n}}\n",
+    "cannot move `v`",
+  )
+  assert_bc_err(
+    "fn f(a: mut Int, b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  f(mut v[0], {{\n    vec.push(mut v, 3)\n    0\n  }})\n}}\n",
+    "cannot mutably borrow `v`",
+  )
+  assert_bc_err(
+    "fn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  bump(mut v[{{\n    vec.clear(mut v)\n    0\n  }}])\n}}\n",
+    "cannot mutably borrow `v`",
+  )
+
+  assert_bc_ok("type Item {{\n  Item(name: String, span: Int)\n}}\ntype Node {{\n  Leaf\n  Wrap(item: Item, span: Int)\n  Boxed(item: Box(Item), span: Int)\n}}\nfn make_node(item: Item, span: Int) -> Node {{ Wrap(item, span) }}\nfn span_add(a: Int, b: Int) -> Int {{ a + b }}\nfn check_span(sp: Int) -> Result(Int, String) {{ Ok(sp) }}\nfn main() -> Result(Nil, String) {{\n  let s1 = Item(str.to_string(\"a\"), 10)\n  let _n1 = Wrap(s1, s1.span)\n  let s2 = Item(str.to_string(\"b\"), 20)\n  let _t = (s2, s2.span)\n  let s3 = Item(str.to_string(\"c\"), 30)\n  let _n3 = make_node(s3, s3.span)\n  let s4 = Item(str.to_string(\"d\"), 40)\n  let _n4 = Boxed(box.new(s4), s4.span)\n  let s5 = Item(str.to_string(\"e\"), 50)\n  let _n5 = Wrap(s5, span_add(s5.span, 1))\n  let b1 = box.new(Item(str.to_string(\"f\"), 60))\n  let _bt = (b1, b1.span)\n  let s6 = Item(str.to_string(\"g\"), 70)\n  let _n6 = Wrap(s6, check_span(s6.span)?)\n  Ok(Nil)\n}}\n")
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn consume(x: Item) -> Int {{ x.span }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(consume(scrut), scrut.span)\n}}\n",
+    "use of moved value",
+  )
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut)\n}}\n",
+    "use of moved value",
+  )
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut.name)\n}}\n",
+    "cannot move owned field",
+  )
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, b: &Int) -> Int {{ a.span + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, &scrut.span)\n}}\n",
+    "cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
+  )
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, g: fn() -> Int) -> Int {{ a.span + g() }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, fn() {{ scrut.span }})\n}}\n",
+    "cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
+  )
+  assert_bc_err(
+    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _p = (scrut, scrut.span)\n  let _again = scrut.span\n}}\n",
+    "use of moved value",
+  )
+  assert_bc_err(
+    "type P {{\n  P(x: Int, s: String)\n}}\nfn consume(p: P) -> Int {{ p.x }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let p = P(1, str.to_string(\"hi\"))\n  let _ = f(p.x, consume(p))\n}}\n",
+    "cannot move `p`",
+  )
+}

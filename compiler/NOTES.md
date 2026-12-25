@@ -49,3 +49,5 @@
 - **Scoped local `&` aliases** (`let v = &vec[i]`, `let v = &m[&k]`, `let f = &rec.field`)
 - **Zero-copy map access combinators** (`map.with`, `map.with_mut`)
 - **In-place mutable pattern matching** (`case mut x`)
+- **Mutable owned parameters** (`fn f(mut x: T)`, `fn(mut acc, x)`, `Fn(mut x: T) -> R`), keeping `x: mut T` as exclusive borrow
+- **Two-phase borrows & pure `Copy` field reads with moves** (`vec.push(mut v, vec.len(&v))`, `vec.push(mut v, v[0])`, `Node(scrut, scrut.span)`)

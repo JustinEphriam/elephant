@@ -18,8 +18,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Mutable owned parameters** — allow mutating owned function parameters locally without `let mut tmp = param` rebind ceremony (keeping `mut param: T` as exclusive borrow; zero ABI or runtime cost).
-- [ ] **Two-phase borrows & pure `Copy` field reads with moves** — reserve `mut` borrows until call arguments are evaluated (e.g. `vec.push(mut v, vec.len(&v))`) and allow pure `Copy` field reads alongside a moved variable (e.g. `Node(scrut, scrut.span)`) without manual `let tmp = ...` hoisting.
 - [ ] **Local nested `fn` helpers / scoped `let`-bound closures** — allow local helper `fn` declarations (or non-escaping `let`-bound closures) inside function bodies without hoisting one-off helpers to top-level or forcing escaping `Fn(...)` move captures / `mut` calls.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 

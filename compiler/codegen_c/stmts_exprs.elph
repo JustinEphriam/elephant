@@ -1350,6 +1350,7 @@ pub fn emit_expr(
     borrowcheck.CekConstructor(type_name, type_args, variant_idx, _, args) -> {
       let temp_mark = vec.len(&g.active_temps)
       let mut arg_vals: Vec(String) = vec.with_capacity(vec.len(args))
+      let many_args = vec.len(args) > 1
       for a in args {
         let val = emit_expr(mut g, prog, a, drop_flags, ret_sink, mut buf, depth)
         if borrowcheck.expr_diverges(a) {
@@ -1362,6 +1363,16 @@ pub fn emit_expr(
           indent(mut buf, depth)
           str.push(mut buf, "{cty} {tmp} = {val};\n")
           vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.ty)))
+          vec.push(mut arg_vals, tmp)
+        } else if many_args
+          && a.ty != types.TyNil
+          && a.ty != types.TyNever
+          && is_place_like_copy_expr(a)
+        {
+          let tmp = fresh_tmp(mut g)
+          let cty = mono.c_type_name(&a.ty)
+          indent(mut buf, depth)
+          str.push(mut buf, "{cty} {tmp} = {val};\n")
           vec.push(mut arg_vals, tmp)
         } else {
           vec.push(mut arg_vals, val)
@@ -2542,6 +2553,15 @@ pub fn emit_drop_uncalled_closure(
   }
 }
 
+fn is_place_like_copy_expr(expr: &borrowcheck.CheckedExpr) -> Bool {
+  case &expr.kind {
+    borrowcheck.CekVar(_, _, _, _)
+    | borrowcheck.CekFieldAccess(_, _, _, _)
+    | borrowcheck.CekIndex(_, _, _, _, _, _) -> True
+    _ -> False
+  }
+}
+
 pub fn emit_call_args_c(
   g: mut Codegen,
   prog: &mono.MonoProgram,
@@ -2554,6 +2574,7 @@ pub fn emit_call_args_c(
   post_drops: mut Vec(TempDrop),
 ) -> Option(Vec(String)) {
   let mut c_args: Vec(String) = vec.with_capacity(vec.len(args))
+  let many_args = vec.len(args) > 1
   for a in args {
     let carg = case a.pass_mode {
       types.PassMove -> {
@@ -2568,6 +2589,16 @@ pub fn emit_call_args_c(
           indent(mut buf, depth)
           str.push(mut buf, "{cty} {tmp} = {val};\n")
           vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
+          tmp
+        } else if many_args
+          && a.expr.ty != types.TyNil
+          && a.expr.ty != types.TyNever
+          && is_place_like_copy_expr(&a.expr)
+        {
+          let tmp = fresh_tmp(mut g)
+          let cty = mono.c_type_name(&a.expr.ty)
+          indent(mut buf, depth)
+          str.push(mut buf, "{cty} {tmp} = {val};\n")
           tmp
         } else {
           val

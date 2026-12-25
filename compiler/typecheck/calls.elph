@@ -1877,6 +1877,20 @@ pub fn check_closure_expr(
       return Err(span.diag_new("duplicate closure parameter `{params[idx].name}`", params[idx].span))
     }
     map.set(mut seen_names, clone(&params[idx].name), Nil)
+    if params[idx].mutable && exp_mode != ast.ModeOwned {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(
+        span.diag_new(
+          "cannot mark borrowed closure parameter `{params[idx].name}` as `mut`",
+          params[idx].span,
+        ),
+      )
+    }
     case &params[idx].ty {
       Some(te) -> {
         let cp_mode = case params[idx].mode {
@@ -1927,14 +1941,28 @@ pub fn check_closure_expr(
     }
     let pid = fresh_var_id(mut c)
     let pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+    if params[idx].mutable && types.is_second_class(&pty) {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(
+        span.diag_new(
+          "cannot declare mutable second-class parameter `{params[idx].name}`",
+          params[idx].span,
+        ),
+      )
+    }
     insert_binding(
       mut c,
       clone(&params[idx].name),
-      BindingInfo(pid, clone(&pty), exp_mode, exp_mode == ast.ModeMut),
+      BindingInfo(pid, clone(&pty), exp_mode, params[idx].mutable || exp_mode == ast.ModeMut),
     )
     vec.push(
       mut typed_params,
-      types.TypedParam(pid, clone(&params[idx].name), exp_mode, pty, params[idx].span),
+      types.TypedParam(pid, clone(&params[idx].name), exp_mode, params[idx].mutable, pty, params[idx].span),
     )
   }
 
@@ -2203,15 +2231,43 @@ pub fn check_owned_closure_expr(
       }
     }
 
+    if params[idx].mutable && pmode != ast.ModeOwned {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.owned_closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(
+        span.diag_new(
+          "cannot mark borrowed closure parameter `{params[idx].name}` as `mut`",
+          params[idx].span,
+        ),
+      )
+    }
+    if params[idx].mutable && types.is_second_class(&pty) {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.owned_closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(
+        span.diag_new(
+          "cannot declare mutable second-class parameter `{params[idx].name}`",
+          params[idx].span,
+        ),
+      )
+    }
     let pid = fresh_var_id(mut c)
     insert_binding(
       mut c,
       clone(&params[idx].name),
-      BindingInfo(pid, clone(&pty), pmode, pmode == ast.ModeMut),
+      BindingInfo(pid, clone(&pty), pmode, params[idx].mutable || pmode == ast.ModeMut),
     )
     vec.push(
       mut typed_params,
-      types.TypedParam(pid, clone(&params[idx].name), pmode, pty, params[idx].span),
+      types.TypedParam(pid, clone(&params[idx].name), pmode, params[idx].mutable, pty, params[idx].span),
     )
   }
 

@@ -32,8 +32,28 @@ pub fn check_expr_move(
     types.TekCStrLit(s) -> CekCStrLit(clone(s))
     types.TekArrayLit(elem_ty, elems) -> {
       let mut celems: Vec(CheckedExpr) = vec.with_capacity(vec.len(elems))
+      push_copy_readable_frame(mut bc)
+      let mut err_opt: Option(span.Diagnostic) = None
       for e in elems {
-        vec.push(mut celems, check_expr_move(mut bc, env, e)?)
+        case check_expr_move(mut bc, env, e) {
+          Ok(ce) -> {
+            let mut moved_ids: Vec(types.VarId) = vec.new()
+            collect_pure_moved_vars(env, e, mut moved_ids)
+            for mid in moved_ids {
+              mark_copy_readable(mut bc, mid)
+            }
+            vec.push(mut celems, ce)
+          }
+          Err(d) -> {
+            err_opt = Some(d)
+            break
+          }
+        }
+      }
+      pop_copy_readable_frame(mut bc)
+      case err_opt {
+        Some(d) -> return Err(d)
+        None -> {}
       }
       CekArrayLit(clone(elem_ty), celems)
     }
@@ -264,7 +284,7 @@ fn check_place_borrowed_at(
       }
       let mut idx_uses: Vec(AliasUse) = vec.new()
       collect_expr_alias_uses(bc, env, index, mut idx_uses)
-      check_uses_against_seen(AliasCtxExpr, &base_seen, &idx_uses)?
+      check_uses_against_seen_opts(AliasCtxExpr, &base_seen, &idx_uses, mutable)?
       let target_c = check_place_borrowed_at(mut bc, env, target, mutable, path)?
       let idx_c = check_maybe_borrowed_operand(mut bc, env, index, index_borrow)?
       let index_drop_temp = case index_borrow {
@@ -464,6 +484,79 @@ fn check_binary_move(
   ))
 }
 
+fn collect_pure_moved_vars(
+  env: &types.TypeEnv,
+  expr: &types.TypedExpr,
+  out: mut Vec(types.VarId),
+) -> Nil {
+  case &expr.kind {
+    types.TekVar(id, _, _) -> {
+      if !types.is_copy(env, &expr.ty) {
+        vec.push(mut out, id)
+      }
+    }
+    types.TekConstructor(_, _, _, _, args) -> {
+      for a in args {
+        collect_pure_moved_vars(env, a, mut out)
+      }
+    }
+    types.TekArrayLit(_, elems) -> {
+      for e in elems {
+        collect_pure_moved_vars(env, e, mut out)
+      }
+    }
+    types.TekCall(types.CalleeBuiltin(types.BfBoxNew, _), args) -> {
+      if !vec.is_empty(args) {
+        collect_pure_moved_vars(env, &args[0].expr, mut out)
+      }
+    }
+    _ -> {}
+  }
+}
+
+fn pure_field_chain_root_inner(expr: &types.TypedExpr, has_field: Bool) -> Option(types.VarId) {
+  case &expr.kind {
+    types.TekFieldAccess(target, _, _) -> pure_field_chain_root_inner(target, True)
+    types.TekVar(id, _, _) -> {
+      if has_field {
+        Some(id)
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn pure_field_chain_root(expr: &types.TypedExpr) -> Option(types.VarId) {
+  pure_field_chain_root_inner(expr, False)
+}
+
+fn build_pure_field_chain(expr: &types.TypedExpr) -> CheckedExpr {
+  case &expr.kind {
+    types.TekFieldAccess(target, field_idx, field_name) -> {
+      CheckedExpr(
+        CekFieldAccess(
+          box.new(build_pure_field_chain(target)),
+          field_idx,
+          clone(field_name),
+          False,
+        ),
+        clone(&expr.ty),
+        expr.span,
+      )
+    }
+    types.TekVar(id, name, mode) -> {
+      CheckedExpr(
+        CekVar(id, clone(name), mode, False),
+        clone(&expr.ty),
+        expr.span,
+      )
+    }
+    _ -> CheckedExpr(CekNil, clone(&expr.ty), expr.span)
+  }
+}
+
 fn check_constructor_move(
   bc: mut BorrowChecker,
   env: &types.TypeEnv,
@@ -474,8 +567,28 @@ fn check_constructor_move(
   args: &Vec(types.TypedExpr),
 ) -> Result(CheckedExprKind, span.Diagnostic) {
   let mut cargs: Vec(CheckedExpr) = vec.with_capacity(vec.len(args))
+  push_copy_readable_frame(mut bc)
+  let mut err_opt: Option(span.Diagnostic) = None
   for a in args {
-    vec.push(mut cargs, check_expr_move(mut bc, env, a)?)
+    case check_expr_move(mut bc, env, a) {
+      Ok(ca) -> {
+        let mut moved_ids: Vec(types.VarId) = vec.new()
+        collect_pure_moved_vars(env, a, mut moved_ids)
+        for mid in moved_ids {
+          mark_copy_readable(mut bc, mid)
+        }
+        vec.push(mut cargs, ca)
+      }
+      Err(d) -> {
+        err_opt = Some(d)
+        break
+      }
+    }
+  }
+  pop_copy_readable_frame(mut bc)
+  case err_opt {
+    Some(d) -> return Err(d)
+    None -> {}
   }
   Ok(CekConstructor(
     str.to_string(type_name),
@@ -496,6 +609,19 @@ fn check_field_access_move(
 ) -> Result(CheckedExpr, span.Diagnostic) {
   case types.extract_typed_place(expr) {
     Some(types.TypedPlace(root_id, _, _, _)) -> {
+      if types.is_copy(env, &expr.ty)
+        && is_var_moved(bc, root_id)
+        && is_same_expr_copy_readable(bc, root_id)
+      {
+        case pure_field_chain_root(expr) {
+          Some(pr_id) -> {
+            if pr_id == root_id {
+              return Ok(build_pure_field_chain(expr))
+            }
+          }
+          None -> {}
+        }
+      }
       ensure_var_usable(bc, root_id, expr.span)?
       if !types.is_copy(env, &expr.ty) {
         return Err(span.diag_new(
@@ -710,12 +836,20 @@ fn check_and_push_alias(
   name: String,
 ) -> Result(Nil, span.Diagnostic) {
   for prev in &seen {
-    if prev.id == id
-      && (path_starts_with(&path, &prev.path) || path_starts_with(&prev.path, &path))
-      && (kind == UkMut
+    let kind_conflicts = if ctx == AliasCtxCall || ctx == AliasCtxCase {
+      (kind == UkMut && prev.kind != UkCopyMove)
+        || (prev.kind == UkMut && kind != UkCopyMove)
+        || (kind == UkMove && prev.kind == UkRef)
+        || (prev.kind == UkMove && kind == UkRef)
+    } else {
+      kind == UkMut
         || prev.kind == UkMut
         || (kind == UkMove && prev.kind == UkRef)
-        || (prev.kind == UkMove && kind == UkRef))
+        || (prev.kind == UkMove && kind == UkRef)
+    }
+    if prev.id == id
+      && (path_starts_with(&path, &prev.path) || path_starts_with(&prev.path, &path))
+      && kind_conflicts
     {
       return Err(format_alias_diag(ctx, &name, prev.kind, prev.span, kind, sp, False))
     }
@@ -737,14 +871,31 @@ pub fn check_uses_against_seen(
   seen: &Vec(AliasUse),
   uses: &Vec(AliasUse),
 ) -> Result(Nil, span.Diagnostic) {
+  check_uses_against_seen_opts(ctx, seen, uses, False)
+}
+
+pub fn check_uses_against_seen_opts(
+  ctx: AliasCtx,
+  seen: &Vec(AliasUse),
+  uses: &Vec(AliasUse),
+  allow_two_phase: Bool,
+) -> Result(Nil, span.Diagnostic) {
   for u in uses {
     for prev in seen {
+      let kind_conflicts = if allow_two_phase {
+        u.kind == UkMut
+          || (prev.kind == UkMut && u.kind == UkMove)
+          || (u.kind == UkMove && (prev.kind == UkRef || prev.kind == UkCopyMove))
+          || (prev.kind == UkMove && u.kind == UkRef)
+      } else {
+        u.kind == UkMut
+          || prev.kind == UkMut
+          || (u.kind == UkMove && (prev.kind == UkRef || prev.kind == UkCopyMove))
+          || (prev.kind == UkMove && u.kind == UkRef)
+      }
       if prev.id == u.id
         && (path_starts_with(&u.path, &prev.path) || path_starts_with(&prev.path, &u.path))
-        && (u.kind == UkMut
-          || prev.kind == UkMut
-          || (u.kind == UkMove && prev.kind == UkRef)
-          || (prev.kind == UkMove && u.kind == UkRef))
+        && kind_conflicts
       {
         return Err(format_alias_diag(ctx, &u.name, prev.kind, prev.span, u.kind, u.span, True))
       }
@@ -1283,7 +1434,7 @@ fn check_call_aliasing_inner(
         }
       }
     }
-    check_uses_against_seen(AliasCtxCall, &seen, &sub_uses)?
+    check_uses_against_seen_opts(AliasCtxCall, &seen, &sub_uses, True)?
     if handled_closure {
       continue
     }
@@ -1350,37 +1501,59 @@ fn check_call_args_list(
   args: &Vec(types.TypedCallArg),
 ) -> Result(Vec(CheckedCallArg), span.Diagnostic) {
   let mut cargs: Vec(CheckedCallArg) = vec.with_capacity(vec.len(args))
+  push_copy_readable_frame(mut bc)
+  let mut err_opt: Option(span.Diagnostic) = None
   for a in args {
-    let expr_c = case a.pass_mode {
-      types.PassMove | types.PassTempBorrow -> check_expr_move(mut bc, env, &a.expr)?
+    let expr_res = case a.pass_mode {
+      types.PassMove | types.PassTempBorrow -> check_expr_move(mut bc, env, &a.expr)
       types.PassBorrowRef -> {
         if option.is_some(&types.extract_typed_place(&a.expr)) {
-          check_place_borrowed(mut bc, env, &a.expr, False)?
+          check_place_borrowed(mut bc, env, &a.expr, False)
         } else {
-          check_expr_move(mut bc, env, &a.expr)?
+          check_expr_move(mut bc, env, &a.expr)
         }
       }
       types.PassBorrowMut -> {
         if option.is_some(&types.extract_typed_place(&a.expr)) {
-          check_place_borrowed(mut bc, env, &a.expr, True)?
+          check_place_borrowed(mut bc, env, &a.expr, True)
         } else {
-          return Err(span.diag_new("`mut` borrow must target a variable or record field", a.span))
+          Err(span.diag_new("`mut` borrow must target a variable or record field", a.span))
         }
       }
     }
-    let drop_temp = a.pass_mode == types.PassTempBorrow && !types.is_copy(env, &a.expr.ty)
-    vec.push(
-      mut cargs,
-      CheckedCallArg(
-        expr_c,
-        a.pass_mode,
-        a.deref_box,
-        a.view_coercion,
-        a.param_mode,
-        drop_temp,
-        a.span,
-      ),
-    )
+    case expr_res {
+      Ok(expr_c) -> {
+        if a.pass_mode == types.PassMove || a.pass_mode == types.PassTempBorrow {
+          let mut moved_ids: Vec(types.VarId) = vec.new()
+          collect_pure_moved_vars(env, &a.expr, mut moved_ids)
+          for mid in moved_ids {
+            mark_copy_readable(mut bc, mid)
+          }
+        }
+        let drop_temp = a.pass_mode == types.PassTempBorrow && !types.is_copy(env, &a.expr.ty)
+        vec.push(
+          mut cargs,
+          CheckedCallArg(
+            expr_c,
+            a.pass_mode,
+            a.deref_box,
+            a.view_coercion,
+            a.param_mode,
+            drop_temp,
+            a.span,
+          ),
+        )
+      }
+      Err(d) -> {
+        err_opt = Some(d)
+        break
+      }
+    }
+  }
+  pop_copy_readable_frame(mut bc)
+  case err_opt {
+    Some(d) -> return Err(d)
+    None -> {}
   }
   Ok(cargs)
 }
@@ -1584,7 +1757,7 @@ fn check_closure(
       p.id,
       clone(&p.name),
       clone(&p.ty),
-      p.mode == ast.ModeMut,
+      p.mutable || p.mode == ast.ModeMut,
       p.mode,
       p.span,
     )
@@ -1667,7 +1840,7 @@ fn check_owned_closure(
       p.id,
       clone(&p.name),
       clone(&p.ty),
-      p.mode == ast.ModeMut,
+      p.mutable || p.mode == ast.ModeMut,
       p.mode,
       p.span,
     )
@@ -1759,7 +1932,7 @@ fn check_case(
             Some(_) -> collect_place_index_uses(bc, env, ae, mut sub_uses)
             None -> collect_expr_alias_uses(bc, env, ae, mut sub_uses)
           }
-          check_uses_against_seen(AliasCtxCase, &seen, &sub_uses)?
+          check_uses_against_seen_opts(AliasCtxCase, &seen, &sub_uses, True)?
           if types.is_view(&ae.ty) {
             let vsrcs = collect_view_sources(bc, ae)
             for vs in vsrcs {
@@ -2330,7 +2503,7 @@ fn check_if_chain(
                   Some(_) -> collect_place_index_uses(bc, env, ae, mut sub_uses)
                   None -> collect_expr_alias_uses(bc, env, ae, mut sub_uses)
                 }
-                case check_uses_against_seen(AliasCtxCase, &seen, &sub_uses) {
+                case check_uses_against_seen_opts(AliasCtxCase, &seen, &sub_uses, True) {
                   Ok(_) -> {}
                   Err(d) -> {
                     alias_err = Some(d)

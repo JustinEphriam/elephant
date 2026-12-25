@@ -2348,3 +2348,163 @@ test "lifetime-free StrView and Slice function returns" {
   }
   assert_eq(iter_sum, 100)
 }
+
+type ErgItem {
+  ErgItem(name: String, span: Int)
+}
+
+type ErgNode {
+  ErgWrap(item: ErgItem, span: Int)
+  ErgBoxed(item: Box(ErgItem), span: Int)
+  ErgSpanAndCount(span: Int, count: Int)
+}
+
+fn erg_inc_default(mut x: Int = 5) -> Int {
+  x += 10
+  x
+}
+
+fn erg_append_bang(mut s: String) -> String {
+  str.push(mut s, "!")
+  s
+}
+
+fn erg_grow_vec(mut v: Vec(Int), n: Int) -> Vec(Int) {
+  vec.push(mut v, n)
+  v
+}
+
+fn erg_cond_move_param(mut s: String, take_early: Bool) -> Int {
+  if take_early {
+    return str.len(&s) + 100
+  }
+  str.push(mut s, "?")
+  str.len(&s)
+}
+
+fn erg_run_twice(mut f: Fn() -> Int) -> Int {
+  f() + f()
+}
+
+fn erg_pair_push(first: Int, dst: mut Vec(Int)) -> Int {
+  vec.push(mut dst, first)
+  vec.len(&dst)
+}
+
+fn erg_bump_elem(x: mut Int) -> Nil {
+  x += 100
+}
+
+fn erg_consume_boxed_item(b: Box(ErgItem)) -> Int {
+  b.span + str.len(&b.name)
+}
+
+fn erg_check_span(sp: Int, fail: Bool) -> Result(Int, String) {
+  if fail {
+    Err(str.to_string("bad span"))
+  } else {
+    Ok(sp + 1)
+  }
+}
+
+fn erg_build_with_try(name: StrView, sp: Int, fail: Bool) -> Result(ErgNode, String) {
+  let item = ErgItem(str.to_string(name), sp)
+  let n = ErgWrap(item, erg_check_span(item.span, fail)?)
+  Ok(n)
+}
+
+test "mutable owned params two-phase borrows and copy field reads with moves" {
+  assert_eq(erg_inc_default(), 15)
+  assert_eq(erg_inc_default(2), 12)
+  assert_eq(erg_append_bang(str.to_string("hi")), "hi!")
+  let mut gv = erg_grow_vec(vec.from([1, 2]), 3)
+  assert_eq(vec.len(&gv), 3)
+  assert_eq(gv[2], 3)
+  assert_eq(erg_cond_move_param(str.to_string("abc"), True), 103)
+  assert_eq(erg_cond_move_param(str.to_string("abc"), False), 4)
+
+  let mut count = 0
+  let counter = Fn() -> Int {
+    count += 1
+    count
+  }
+  assert_eq(erg_run_twice(counter), 3)
+
+  let nums = vec.from([1, 2, 3, 4])
+  let total = vec.fold(vec.as_slice(&nums), 0, fn(mut acc, x) {
+    acc += x
+    acc
+  })
+  assert_eq(total, 10)
+  let mut inc_fn = Fn(mut x: Int) -> Int {
+    x += 7
+    x
+  }
+  assert_eq(inc_fn(3), 10)
+
+  vec.push(mut gv, vec.len(&gv))
+  assert_eq(gv[3], 3)
+  vec.push(mut gv, gv[0])
+  assert_eq(gv[4], 1)
+  assert_eq(erg_pair_push(gv[1], mut gv), 6)
+  assert_eq(gv[5], 2)
+  erg_bump_elem(mut gv[vec.len(&gv) - 1])
+  assert_eq(gv[5], 102)
+
+  let mut m: Map(String, Int) = map.new()
+  map.set(mut m, str.to_string("a"), map.len(&m))
+  map.set(mut m, str.to_string("b"), map.len(&m))
+  assert_eq(m[&"a"], 0)
+  assert_eq(m[&"b"], 1)
+
+  let mut buf = str.to_string("len=")
+  str.push(mut buf, int.to_string(str.len(&buf)))
+  assert_eq(&buf, "len=4")
+
+  let item1 = ErgItem(str.to_string("alpha"), 42)
+  let n1 = ErgWrap(item1, item1.span)
+  case &n1 {
+    ErgWrap(it, sp) -> {
+      assert_eq(&it.name, "alpha")
+      assert_eq(sp, 42)
+    }
+    _ -> assert(False, "expected ErgWrap")
+  }
+
+  let item2 = ErgItem(str.to_string("beta"), 77)
+  let n2 = ErgBoxed(box.new(item2), item2.span)
+  case &n2 {
+    ErgBoxed(it, sp) -> {
+      assert_eq(&it.name, "beta")
+      assert_eq(sp, 77)
+    }
+    _ -> assert(False, "expected ErgBoxed")
+  }
+
+  let b1 = box.new(ErgItem(str.to_string("gamma"), 9))
+  let bt = (b1, b1.span)
+  assert_eq(&bt.0.name, "gamma")
+  assert_eq(bt.1, 9)
+
+  let b2 = box.new(ErgItem(str.to_string("delta"), 12))
+  let n3 = ErgSpanAndCount(b2.span, erg_consume_boxed_item(b2))
+  case &n3 {
+    ErgSpanAndCount(sp, cnt) -> {
+      assert_eq(sp, 12)
+      assert_eq(cnt, 17)
+    }
+    _ -> assert(False, "expected ErgSpanAndCount")
+  }
+
+  case erg_build_with_try("ok", 10, False) {
+    Ok(ErgWrap(it, sp)) -> {
+      assert_eq(&it.name, "ok")
+      assert_eq(sp, 11)
+    }
+    _ -> assert(False, "expected Ok(ErgWrap)")
+  }
+  case erg_build_with_try("boom", 10, True) {
+    Err(msg) -> assert_eq(&msg, "bad span")
+    Ok(_) -> assert(False, "expected Err")
+  }
+}

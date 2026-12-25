@@ -513,6 +513,14 @@ fn parse_extern_decl(
     let _ = expect(mut p, &lexer.TkLParen, "`(`")?
     let mut params: Vec(ast.Param) = vec.new()
     while !check(&p, &lexer.TkRParen) {
+      if eat(mut p, &lexer.TkMut) {
+        return Err(
+          span.diag_new(
+            "`extern fn` parameters cannot be marked `mut` before the parameter name; use `name: mut Type` for a mutable pointer parameter",
+            prev_span(&p),
+          ),
+        )
+      }
       if is_pattern_param_start(&p) {
         return Err(
           span.diag_new(
@@ -540,7 +548,7 @@ fn parse_extern_decl(
         )
       }
       let pspan = span.span_merge(pstart, ty.span)
-      vec.push(mut params, ast.Param(pname, mode, ty, None, pspan))
+      vec.push(mut params, ast.Param(pname, mode, False, ty, None, pspan))
       if !eat(mut p, &lexer.TkComma) {
         break
       }
@@ -728,7 +736,23 @@ fn parse_fn_def(
   let mut params: Vec(ast.Param) = vec.new()
   let mut extra_stmts: Vec(ast.Stmt) = vec.new()
   while !check(&p, &lexer.TkRParen) {
+    let mut_span = if eat(mut p, &lexer.TkMut) {
+      Some(prev_span(&p))
+    } else {
+      None
+    }
     if is_pattern_param_start(&p) {
+      case mut_span {
+        Some(msp) -> {
+          return Err(
+            span.diag_new(
+              "cannot mark a destructured parameter as `mut`; bind a variable name instead",
+              msp,
+            ),
+          )
+        }
+        None -> {}
+      }
       let pattern = parse_pattern(mut p)?
       let pstart = pattern.span
       let _ = expect(mut p, &lexer.TkColon, "`:`")?
@@ -756,7 +780,7 @@ fn parse_fn_def(
       let pspan = span.span_merge(pstart, ty.span)
       let idx_str = int.to_string(vec.len(&params))
       let synth_name = "__destruct_param_{idx_str}"
-      vec.push(mut params, ast.Param(clone(&synth_name), mode, ty, None, pspan))
+      vec.push(mut params, ast.Param(clone(&synth_name), mode, False, ty, None, pspan))
       let rhs = if mode == ast.ModeRef {
         ast.Expr(
           ast.EkBorrow(False, box.new(ast.Expr(ast.EkVar(synth_name), pspan))),
@@ -767,7 +791,7 @@ fn parse_fn_def(
       }
       vec.push(mut extra_stmts, ast.StmtLetPat(pattern, rhs, pspan))
     } else {
-      let IdentSpan(pname, pstart) = expect_ident(mut p, "parameter name")?
+      let IdentSpan(pname, name_sp) = expect_ident(mut p, "parameter name")?
       let _ = expect(mut p, &lexer.TkColon, "`:`")?
       let mode = if eat(mut p, &lexer.TkAmp) {
         ast.ModeRef
@@ -775,6 +799,27 @@ fn parse_fn_def(
         ast.ModeMut
       } else {
         ast.ModeOwned
+      }
+      case mut_span {
+        Some(msp) -> {
+          if mode == ast.ModeRef {
+            return Err(
+              span.diag_new(
+                "cannot mark a `&` borrow parameter as `mut`; use `{pname}: mut ...` for an exclusive mutable borrow",
+                msp,
+              ),
+            )
+          }
+          if mode == ast.ModeMut {
+            return Err(
+              span.diag_new(
+                "redundant `mut` before parameter `{pname}: mut ...`; use `{pname}: mut ...` for a mutable borrow or `mut {pname}: ...` for a mutable owned parameter",
+                msp,
+              ),
+            )
+          }
+        }
+        None -> {}
       }
       let ty = parse_type_expr(mut p)?
       let mut end_span = ty.span
@@ -785,8 +830,13 @@ fn parse_fn_def(
       } else {
         None
       }
+      let pstart = case mut_span {
+        Some(msp) -> msp
+        None -> name_sp
+      }
+      let is_mut = option.is_some(&mut_span)
       let pspan = span.span_merge(pstart, end_span)
-      vec.push(mut params, ast.Param(pname, mode, ty, default, pspan))
+      vec.push(mut params, ast.Param(pname, mode, is_mut, ty, default, pspan))
     }
     if !eat(mut p, &lexer.TkComma) {
       break
@@ -1986,7 +2036,23 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
   let mut params: Vec(ast.ClosureParam) = vec.new()
   let mut extra_stmts: Vec(ast.Stmt) = vec.new()
   while !check(&p, &lexer.TkRParen) {
+    let mut_span = if eat(mut p, &lexer.TkMut) {
+      Some(prev_span(&p))
+    } else {
+      None
+    }
     if is_pattern_param_start(&p) {
+      case mut_span {
+        Some(msp) -> {
+          return Err(
+            span.diag_new(
+              "cannot mark a destructured closure parameter as `mut`",
+              msp,
+            ),
+          )
+        }
+        None -> {}
+      }
       let pattern = parse_pattern(mut p)?
       let pstart = pattern.span
       let mut mode: Option(ast.ParamMode) = None
@@ -2014,7 +2080,7 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
       let synth_name = "__destruct_param_{idx_str}"
       vec.push(
         mut params,
-        ast.ClosureParam(clone(&synth_name), mode, ty, pspan),
+        ast.ClosureParam(clone(&synth_name), mode, False, ty, pspan),
       )
       let rhs = if mode == Some(ast.ModeRef) {
         ast.Expr(
@@ -2026,10 +2092,10 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
       }
       vec.push(mut extra_stmts, ast.StmtLetPat(pattern, rhs, pspan))
     } else {
-      let IdentSpan(pname, pstart) = expect_ident(mut p, "closure parameter name")?
+      let IdentSpan(pname, name_sp) = expect_ident(mut p, "closure parameter name")?
       let mut mode: Option(ast.ParamMode) = None
       let mut ty: Option(ast.TypeExpr) = None
-      let mut pspan = pstart
+      let mut end_sp = name_sp
       if eat(mut p, &lexer.TkColon) {
         let m = if eat(mut p, &lexer.TkAmp) {
           ast.ModeRef
@@ -2038,12 +2104,39 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
         } else {
           ast.ModeOwned
         }
+        case mut_span {
+          Some(msp) -> {
+            if m == ast.ModeRef {
+              return Err(
+                span.diag_new(
+                  "cannot mark a `&` borrow parameter as `mut`; use `{pname}: mut ...` for an exclusive mutable borrow",
+                  msp,
+                ),
+              )
+            }
+            if m == ast.ModeMut {
+              return Err(
+                span.diag_new(
+                  "redundant `mut` before parameter `{pname}: mut ...`; use `{pname}: mut ...` for a mutable borrow or `mut {pname}: ...` for a mutable owned parameter",
+                  msp,
+                ),
+              )
+            }
+          }
+          None -> {}
+        }
         let t = parse_type_expr(mut p)?
-        pspan = span.span_merge(pstart, t.span)
+        end_sp = t.span
         mode = Some(m)
         ty = Some(t)
       }
-      vec.push(mut params, ast.ClosureParam(pname, mode, ty, pspan))
+      let pstart = case mut_span {
+        Some(msp) -> msp
+        None -> name_sp
+      }
+      let is_mut = option.is_some(&mut_span)
+      let pspan = span.span_merge(pstart, end_sp)
+      vec.push(mut params, ast.ClosureParam(pname, mode, is_mut, ty, pspan))
     }
     if !eat(mut p, &lexer.TkComma) {
       break

@@ -187,10 +187,12 @@ Because a borrow can never outlive the function call, local block, or `case` exp
 fn read_len(v: &Vec(Int)) -> Int { vec.len(v) }       // Shared read borrow
 fn append_one(v: mut Vec(Int)) -> Nil { vec.push(mut v, 1) } // Exclusive mutable borrow
 fn take_all(v: Vec(Int)) -> Int { vec.len(&v) }       // Owned (moves v into function)
+fn grow(mut v: Vec(Int)) -> Vec(Int) { vec.push(mut v, 1); v } // Mutable owned (body-local)
 ```
 At call sites:
 - Pass `&x` (or reborrow a `&T`/`mut T` parameter) for `&T`.
 - Pass `mut x` (or reborrow a `mut T` parameter) for `mut T`.
+- **Mutable owned parameters (`mut x: T`)**: Putting `mut` before the parameter name makes an owned parameter mutable inside the function or closure body (including `fn(mut acc, x)` and `Fn(mut x: T) -> R`), removing `let mut tmp = x` ceremony. Mutability is body-local (zero ABI or runtime change), supports default values (`mut x: Int = 5`), and is disallowed on `&`/`mut` parameters, second-class view/closure parameters (`StrView`, `Slice`, `fn(...)`), destructured parameters, and `extern fn`.
 - Temporary rvalues (e.g., `io.println("hi")` or `io.println(int.to_string(42))`) are automatically materialized, borrowed as `&T`, and dropped right after the call.
 - `&Box(T)` / `mut Box(T)` automatically dereferences when passed where `&T` / `mut T` is expected, and field accesses/assignments (`b.field`, `b.field = val`, `&b.field`, `mut b.field`) automatically dereference through `Box(T)` (including nested `Box(Box(T))`).
 - **Scoped local `&` aliases (`let v = &place`)**: Read-only local aliases (`let v = &vec[i]`, `let v = &m[&k]`, `let r = &rec.field`) freeze the underlying source binding(s) against mutation or moves for the enclosing block, cannot alias a temporary value or declare `let mut`, and propagate provenance if converted into `StrView`/`Slice`.
@@ -199,6 +201,8 @@ At call sites:
 Within a single call expression:
 - A variable may be borrowed as `&x` multiple times simultaneously (`eq(&s, &s)` is valid).
 - A variable borrowed as `mut x` **cannot** appear anywhere else in the same call—neither as another `mut x`, nor as `&x`, nor moved by value.
+- **Two-phase borrows**: When a `mut` borrow is reserved in a call, `case` tuple scrutinee, or `mut v[idx]` place index, non-conflicting read-only `&` sub-expressions and `Copy` reads evaluated before the call activates are allowed (e.g. `vec.push(mut v, vec.len(&v))`, `vec.push(mut v, v[0])`, `map.set(mut m, k, map.len(&m))`, `str.push(mut s, int.to_string(str.len(&s)))`, and `bump(mut v[vec.len(&v) - 1])`). Conflicting `mut` or move sub-expressions (`vec.push(mut v, vec.pop(mut v))`, `f(mut v, consume(v))`), returned views aliasing `mut` (`str.push(mut s, str.slice(&s, 0, 2))`), and bare `&x` arguments alongside `mut x` (`f(mut s, &s)`) remain rejected.
+- **Pure `Copy` field reads with moves**: Within the same call, constructor, tuple, or array argument list, reading a pure `Copy` field chain (`x.span`, `x.a.b`) after a direct value-forwarding move of `x` (via `x`, `box.new(x)`, nested constructors, or arrays) is allowed (e.g. `Node(scrut, scrut.span)`, `(scrut, scrut.span)`, `Node(box.new(scrut), scrut.span)`), while reading fields after arbitrary consuming calls (`f(consume(x), x.span)`), reading Move fields, borrowing `&x.span`, capturing in closures, or reading `x.span` in a later statement remain rejected.
 - An immutable `let` binding or a `&T` parameter cannot be borrowed as `mut`.
 - A Move value cannot be moved out of a `&T` or `mut T` borrow.
 
