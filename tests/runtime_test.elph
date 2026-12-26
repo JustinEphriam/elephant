@@ -3061,3 +3061,85 @@ test "mut in owned destructuring patterns and vec.repeat_with" {
   })
   assert_eq(vec.len(&empty_rw), 0)
 }
+
+type UpdAccount {
+  UpdAccount(owner: String, balance: Int, notes: Vec(String))
+}
+
+type UpdPair(a, b) {
+  UpdPair(first: a, second: b)
+}
+
+type UpdPoint {
+  UpdPoint(x: Int, y: Int)
+}
+
+fn upd_maybe_fail(acc: UpdAccount, fail: Bool) -> Result(UpdAccount, String) {
+  let err_res: Result(Int, String) = if fail { Err("boom") } else { Ok(77) }
+  let next = UpdAccount(
+    ..acc,
+    owner: str.concat(&acc.owner, "_v2"),
+    balance: err_res?,
+  )
+  Ok(next)
+}
+
+fn upd_copy_ref(p: &UpdPoint) -> UpdPoint {
+  UpdPoint(..p, x: 99)
+}
+
+test "owned record update moves untouched drops overridden and handles early return" {
+  let mut notes: Vec(String) = vec.new()
+  vec.push(mut notes, "n1")
+  vec.push(mut notes, "n2")
+  let acc = UpdAccount("alice", 100, notes)
+
+  let acc2 = UpdAccount(
+    ..acc,
+    balance: acc.balance + 50,
+    owner: str.concat(&acc.owner, "!"),
+  )
+  assert_eq(&acc2.owner, &"alice!")
+  assert_eq(acc2.balance, 150)
+  assert_eq(vec.len(&acc2.notes), 2)
+  assert_eq(&acc2.notes[0], &"n1")
+  assert_eq(&acc2.notes[1], &"n2")
+
+  let balance = 250
+  let acc3 = UpdAccount(..acc2, balance:)
+  assert_eq(&acc3.owner, &"alice!")
+  assert_eq(acc3.balance, 250)
+  assert_eq(vec.len(&acc3.notes), 2)
+
+  let acc4 = UpdAccount(..UpdAccount(..acc3, balance: 1), owner: "bob")
+  assert_eq(&acc4.owner, &"bob")
+  assert_eq(acc4.balance, 1)
+  assert_eq(vec.len(&acc4.notes), 2)
+
+  let p1 = UpdPair(42, str.to_string("keep"))
+  let p2 = UpdPair(..p1, first: True)
+  assert(p2.first)
+  assert_eq(&p2.second, &"keep")
+
+  let pt = UpdPoint(1, 2)
+  let pt2 = upd_copy_ref(&pt)
+  assert_eq(pt.x, 1)
+  assert_eq(pt.y, 2)
+  assert_eq(pt2.x, 99)
+  assert_eq(pt2.y, 2)
+
+  let fail_acc = UpdAccount("charlie", 5, vec.from([str.to_string("m")]))
+  case upd_maybe_fail(fail_acc, True) {
+    Ok(_) -> assert(False)
+    Err(msg) -> assert_eq(&msg, &"boom")
+  }
+  let ok_acc = UpdAccount("dana", 5, vec.from([str.to_string("k")]))
+  case upd_maybe_fail(ok_acc, False) {
+    Ok(res) -> {
+      assert_eq(&res.owner, &"dana_v2")
+      assert_eq(res.balance, 77)
+      assert_eq(&res.notes[0], &"k")
+    }
+    Err(_) -> assert(False)
+  }
+}

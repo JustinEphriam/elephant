@@ -3074,3 +3074,270 @@ pub fn check_constructor(
     ),
   )
 }
+
+type RecordUpdateSigInfo {
+  RecordUpdateSigInfo(
+    sig_name: String,
+    type_params: Vec(String),
+    field_names: Vec(Option(String)),
+    fields: Vec(types.Type),
+  )
+}
+
+pub fn check_record_update(
+  c: mut Checker,
+  shared: &SharedCheckEnv,
+  name: &String,
+  base: &ast.Expr,
+  updates: &Vec(ast.ConstructorArg),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  case &base.kind {
+    ast.EkBorrow(_, _) -> {
+      return Err(
+        span.diag_new(
+          "record update `..` requires an owned record, not a borrow; pass an owned value or `clone(&...)` explicitly",
+          base.span,
+        ),
+      )
+    }
+    _ -> {}
+  }
+  let types.CtorTarget(type_name, _) = case map.get_clone(&shared.env.constructors, name) {
+    Some(t) -> t
+    None -> return Err(span.diag_new("unknown constructor `{name}`", sp))
+  }
+  let RecordUpdateSigInfo(sig_name, sig_type_params, vfield_names, vfields) = case map.with(
+    &shared.env.types,
+    &type_name,
+    fn(sig) {
+      if vec.len(&sig.variants) != 1 {
+        return Err(
+          span.diag_new(
+            "record update `..` can only be used on single-variant records, not multi-variant type `{type_name}`",
+            sp,
+          ),
+        )
+      }
+      if types.is_tuple_type_name(&sig.name) {
+        return Err(span.diag_new("record update `..` requires a record with named fields", sp))
+      }
+      for fn_opt in &sig.variants[0].field_names {
+        if option.is_none(fn_opt) {
+          return Err(span.diag_new("record update `..` requires a record with named fields", sp))
+        }
+      }
+      Ok(
+        RecordUpdateSigInfo(
+          clone(&sig.name),
+          clone(&sig.type_params),
+          clone(&sig.variants[0].field_names),
+          clone(&sig.variants[0].fields),
+        ),
+      )
+    },
+  ) {
+    Some(res) -> res?
+    None -> return Err(span.diag_new("unknown type `{type_name}`", sp))
+  }
+
+  let n_fields = vec.len(&vfields)
+  let n_upds = vec.len(updates)
+  let mut field_to_upd: Vec(Option(Int)) = vec.repeat(None, n_fields)
+  let mut upd_to_field: Vec(Int) = vec.with_capacity(n_upds)
+  for u_idx in 0..<n_upds {
+    let ast.LabelInfo(fname, fsp) = case &updates[u_idx].label {
+      Some(li) -> clone(li)
+      None -> {
+        return Err(
+          span.diag_new(
+            "record update fields must be labeled (`field: value`)",
+            updates[u_idx].value.span,
+          ),
+        )
+      }
+    }
+    let mut found_fi = -1
+    for fi in 0..<n_fields {
+      case &vfield_names[fi] {
+        Some(fnm) -> {
+          if str.eq(fnm, &fname) {
+            found_fi = fi
+            break
+          }
+        }
+        None -> {}
+      }
+    }
+    if found_fi < 0 {
+      let mut diag = span.diag_new("record `{name}` has no field `{fname}`", fsp)
+      let mut cands: Vec(String) = vec.new()
+      for fn_opt in &vfield_names {
+        case fn_opt {
+          Some(fnm) -> vec.push(mut cands, clone(fnm))
+          None -> {}
+        }
+      }
+      case span.suggest_closest(&fname, &cands) {
+        Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
+        None -> {}
+      }
+      return Err(diag)
+    }
+    if option.is_some(&field_to_upd[found_fi]) {
+      return Err(span.diag_new("duplicate field `{fname}` in record update `{name}`", fsp))
+    }
+    field_to_upd[found_fi] = Some(u_idx)
+    vec.push(mut upd_to_field, found_fi)
+  }
+
+  let mut base_sub: Map(String, types.Type) = map.new()
+  let mut base_type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig_type_params))
+  let mut res_sub: Map(String, types.Type) = map.new()
+  let mut res_type_args: Vec(types.Type) = vec.with_capacity(vec.len(&sig_type_params))
+  for tp in &sig_type_params {
+    let bfv = unifier_fresh_var_with_origin(
+      mut c.unifier,
+      "unresolved type parameter `{tp}` introduced by record update `{name}`",
+      sp,
+    )
+    map.set(mut base_sub, clone(tp), clone(&bfv))
+    vec.push(mut base_type_args, bfv)
+    let rfv = unifier_fresh_var_with_origin(
+      mut c.unifier,
+      "unresolved type parameter `{tp}` introduced by record update `{name}`",
+      sp,
+    )
+    map.set(mut res_sub, clone(tp), clone(&rfv))
+    vec.push(mut res_type_args, clone(&rfv))
+    vec.push(mut c.no_view_checks, TypeSpanMsgCheck(rfv, sp, "type constructor"))
+  }
+
+  let mut checked_upds: Vec(Option(types.TypedExpr)) = vec.with_capacity(n_upds)
+  let mut val_ids: Vec(types.VarId) = vec.with_capacity(n_upds)
+  for u_idx in 0..<n_upds {
+    let expected = types.substitute_type(&vfields[upd_to_field[u_idx]], &res_sub)
+    let exp_opt: Option(types.Type) = Some(clone(&expected))
+    let ta = check_expr_expected(mut c, shared, &updates[u_idx].value, &exp_opt)?
+    reject_raw_borrow_expr(mut c, shared, &ta)?
+    unifier_unify(mut c.unifier, &expected, &ta.ty, ta.span)?
+    vec.push(mut checked_upds, Some(ta))
+    vec.push(mut val_ids, fresh_var_id(mut c))
+  }
+
+  let base_adt_ty = types.TyAdt(clone(&sig_name), clone(&base_type_args))
+  let res_adt_ty = types.TyAdt(sig_name, clone(&res_type_args))
+  let base_exp_opt: Option(types.Type) = Some(clone(&base_adt_ty))
+  let base_t = check_expr_expected(mut c, shared, base, &base_exp_opt)?
+  reject_raw_borrow_expr(mut c, shared, &base_t)?
+  unifier_unify(mut c.unifier, &base_adt_ty, &base_t.ty, base_t.span)?
+
+  let resolved_base_ty = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &base_t.ty)
+  let mut scrut_mode = ast.ModeOwned
+  let mut scrut_var: Option(types.VarId) = None
+  case types.extract_typed_place(&base_t) {
+    Some(pl) -> {
+      if pl.mode != ast.ModeOwned {
+        if !types.is_copy(&shared.env, &resolved_base_ty) {
+          let diag = span.diag_new(
+            "cannot update borrowed record `{pl.name}`; record update `..` consumes an owned value",
+            base_t.span,
+          )
+          return Err(
+            span.diag_with_help(
+              diag,
+              "use `{name}(..clone({pl.name}), ...)` to update a cloned copy",
+            ),
+          )
+        }
+        scrut_mode = ast.ModeRef
+        scrut_var = Some(pl.id)
+      }
+    }
+    None -> {}
+  }
+
+  let mut stmts: Vec(types.TypedStmt) = vec.with_capacity(n_upds)
+  for u_idx in 0..<n_upds {
+    case option.take(mut checked_upds[u_idx]) {
+      Some(ta) -> {
+        let ta_sp = ta.span
+        let ta_ty = clone(&ta.ty)
+        vec.push(
+          mut stmts,
+          types.TsLet(val_ids[u_idx], "__upd_v{u_idx}", False, False, ta_ty, ta, ta_sp),
+        )
+      }
+      None -> {}
+    }
+  }
+
+  let mut pat_args: Vec(types.TypedPattern) = vec.with_capacity(n_fields)
+  let mut ctor_args: Vec(types.TypedExpr) = vec.with_capacity(n_fields)
+  for fi in 0..<n_fields {
+    let b_fty = types.substitute_type(&vfields[fi], &base_sub)
+    let r_fty = types.substitute_type(&vfields[fi], &res_sub)
+    case field_to_upd[fi] {
+      Some(u_idx) -> {
+        vec.push(mut pat_args, types.TypedPattern(types.TpkWildcard, b_fty, sp))
+        vec.push(
+          mut ctor_args,
+          types.TypedExpr(
+            types.TekVar(val_ids[u_idx], "__upd_v{u_idx}", ast.ModeOwned),
+            r_fty,
+            updates[u_idx].value.span,
+          ),
+        )
+      }
+      None -> {
+        unifier_unify(mut c.unifier, &r_fty, &b_fty, sp)?
+        let fid = fresh_var_id(mut c)
+        let fname = "__upd_f{fi}"
+        vec.push(
+          mut pat_args,
+          types.TypedPattern(
+            types.TpkVar(fid, clone(&fname), ast.ModeOwned, False),
+            clone(&b_fty),
+            sp,
+          ),
+        )
+        vec.push(
+          mut ctor_args,
+          types.TypedExpr(types.TekVar(fid, fname, ast.ModeOwned), r_fty, sp),
+        )
+      }
+    }
+  }
+
+  let pat = types.TypedPattern(
+    types.TpkConstructor(
+      clone(&type_name),
+      base_type_args,
+      0,
+      clone(name),
+      pat_args,
+      scrut_mode != ast.ModeOwned,
+    ),
+    base_adt_ty,
+    sp,
+  )
+  let ctor_expr = types.TypedExpr(
+    types.TekConstructor(type_name, res_type_args, 0, clone(name), ctor_args),
+    clone(&res_adt_ty),
+    sp,
+  )
+  let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+  vec.push(mut arms, types.TypedCaseArm(pat, None, None, ctor_expr, sp))
+  let case_expr = types.TypedExpr(
+    types.TekCase(box.new(base_t), scrut_mode, scrut_var, vec.new(), vec.new(), arms),
+    clone(&res_adt_ty),
+    sp,
+  )
+  Ok(
+    types.TypedExpr(
+      types.TekBlock(types.TypedBlock(stmts, Some(box.new(case_expr)), clone(&res_adt_ty), sp)),
+      res_adt_ty,
+      sp,
+    ),
+  )
+}

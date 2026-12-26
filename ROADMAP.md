@@ -29,7 +29,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Owned record-update syntax (`Type(..rec, field: val)`)** — consuming update for single-variant named records that moves untouched fields out of owned `rec` and drops overridden Move fields with zero runtime overhead (no auto-cloning `..&rec` form, preserving explicit `clone(&...)`).
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
