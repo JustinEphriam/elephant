@@ -45,9 +45,11 @@ pub type VarOrigin {
 pub type Unifier {
   Unifier(
     next_var: Int,
-    bindings: Map(Int, types.Type),
-    int_vars: Map(Int, Nil),
-    float_vars: Map(Int, Nil),
+    bindings: Vec(Option(types.Type)),
+    int_vars: Vec(Bool),
+    float_vars: Vec(Bool),
+    int_var_ids: Vec(Int),
+    float_var_ids: Vec(Int),
     var_origins: Map(Int, VarOrigin),
   )
 }
@@ -62,62 +64,121 @@ pub fn cap_adjective(c: Cap) -> String {
 }
 
 pub fn unifier_new() -> Unifier {
-  Unifier(0, map.new(), map.new(), map.new(), map.new())
+  Unifier(0, vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), map.new())
+}
+
+fn push_fresh_var_slot(u: mut Unifier, is_int: Bool, is_float: Bool) -> Int {
+  let id = u.next_var
+  u.next_var += 1
+  vec.push(mut u.bindings, None)
+  vec.push(mut u.int_vars, is_int)
+  vec.push(mut u.float_vars, is_float)
+  if is_int {
+    vec.push(mut u.int_var_ids, id)
+  }
+  if is_float {
+    vec.push(mut u.float_var_ids, id)
+  }
+  id
+}
+
+fn unifier_is_int_id(u: &Unifier, id: Int) -> Bool {
+  id >= 0 && id < vec.len(&u.int_vars) && u.int_vars[id]
+}
+
+fn unifier_is_float_id(u: &Unifier, id: Int) -> Bool {
+  id >= 0 && id < vec.len(&u.float_vars) && u.float_vars[id]
+}
+
+fn unifier_mark_int_id(u: mut Unifier, id: Int) -> Nil {
+  if id >= 0 && id < vec.len(&u.int_vars) && !u.int_vars[id] {
+    u.int_vars[id] = True
+    vec.push(mut u.int_var_ids, id)
+  }
+}
+
+fn unifier_mark_float_id(u: mut Unifier, id: Int) -> Nil {
+  if id >= 0 && id < vec.len(&u.float_vars) && !u.float_vars[id] {
+    u.float_vars[id] = True
+    vec.push(mut u.float_var_ids, id)
+  }
+}
+
+fn unifier_get_binding_clone(u: &Unifier, id: Int) -> Option(types.Type) {
+  if id >= 0 && id < vec.len(&u.bindings) {
+    case &u.bindings[id] {
+      Some(ty) -> Some(clone(ty))
+      None -> None
+    }
+  } else {
+    None
+  }
+}
+
+fn unifier_set_binding(u: mut Unifier, id: Int, ty: types.Type) -> Nil {
+  if id >= 0 && id < vec.len(&u.bindings) {
+    u.bindings[id] = Some(ty)
+  }
+}
+
+fn is_simple_resolved_type(ty: &types.Type) -> Bool {
+  case types.prim_type_id(ty) {
+    Some(_) -> True
+    None -> {
+      case ty {
+        types.TyAdt(_, args) -> vec.is_empty(args)
+        _ -> False
+      }
+    }
+  }
 }
 
 pub fn unifier_fresh_var(u: mut Unifier) -> types.Type {
-  let id = u.next_var
-  u.next_var += 1
-  types.TyVar(id)
+  types.TyVar(push_fresh_var_slot(mut u, False, False))
 }
 
 pub fn unifier_fresh_var_with_origin(u: mut Unifier, desc: StrView, sp: span.Span) -> types.Type {
-  let id = u.next_var
-  u.next_var += 1
+  let id = push_fresh_var_slot(mut u, False, False)
   map.set(mut u.var_origins, id, VarOrigin(str.to_string(desc), sp))
   types.TyVar(id)
 }
 
 pub fn unifier_fresh_int_var(u: mut Unifier) -> types.Type {
-  let id = u.next_var
-  u.next_var += 1
-  map.set(mut u.int_vars, id, Nil)
-  types.TyVar(id)
+  types.TyVar(push_fresh_var_slot(mut u, True, False))
 }
 
 pub fn unifier_fresh_float_var(u: mut Unifier) -> types.Type {
-  let id = u.next_var
-  u.next_var += 1
-  map.set(mut u.float_vars, id, Nil)
-  types.TyVar(id)
+  types.TyVar(push_fresh_var_slot(mut u, False, True))
 }
 
 pub fn unifier_is_int_var(u: mut Unifier, ty: &types.Type) -> Bool {
   case unifier_resolve(mut u, ty) {
-    types.TyVar(id) -> map.has(&u.int_vars, &id)
+    types.TyVar(id) -> unifier_is_int_id(&u, id)
     _ -> False
   }
 }
 
 pub fn unifier_is_float_var(u: mut Unifier, ty: &types.Type) -> Bool {
   case unifier_resolve(mut u, ty) {
-    types.TyVar(id) -> map.has(&u.float_vars, &id)
+    types.TyVar(id) -> unifier_is_float_id(&u, id)
     _ -> False
   }
 }
 
 pub fn unifier_default_numeric_vars(u: mut Unifier) -> Nil {
-  let int_ids = map.keys(&u.int_vars)
-  for id in &int_ids {
+  let n_int = vec.len(&u.int_var_ids)
+  for i in 0..<n_int {
+    let id = u.int_var_ids[i]
     case unifier_resolve(mut u, &types.TyVar(id)) {
-      types.TyVar(rid) -> map.set(mut u.bindings, rid, types.TyInt)
+      types.TyVar(rid) -> unifier_set_binding(mut u, rid, types.TyInt)
       _ -> {}
     }
   }
-  let float_ids = map.keys(&u.float_vars)
-  for id in &float_ids {
+  let n_float = vec.len(&u.float_var_ids)
+  for i in 0..<n_float {
+    let id = u.float_var_ids[i]
     case unifier_resolve(mut u, &types.TyVar(id)) {
-      types.TyVar(rid) -> map.set(mut u.bindings, rid, types.TyFloat)
+      types.TyVar(rid) -> unifier_set_binding(mut u, rid, types.TyFloat)
       _ -> {}
     }
   }
@@ -132,12 +193,18 @@ fn resolve_fn_params(u: mut Unifier, params: &Vec(types.FnParamType)) -> Vec(typ
 }
 
 pub fn unifier_resolve(u: mut Unifier, ty: &types.Type) -> types.Type {
+  if u.next_var == 0 {
+    return clone(ty)
+  }
   case ty {
     types.TyVar(id) -> {
-      case map.get_clone(&u.bindings, &id) {
+      case unifier_get_binding_clone(&u, id) {
         Some(bound) -> {
+          if is_simple_resolved_type(&bound) {
+            return bound
+          }
           let r = unifier_resolve(mut u, &bound)
-          map.set(mut u.bindings, id, clone(&r))
+          unifier_set_binding(mut u, id, clone(&r))
           r
         }
         None -> types.TyVar(id)
@@ -167,6 +234,9 @@ pub fn unifier_resolve(u: mut Unifier, ty: &types.Type) -> types.Type {
       types.TyOwnedFn(resolve_fn_params(mut u, params), box.new(unifier_resolve(mut u, ret)))
     }
     types.TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        return types.TyAdt(clone(name), vec.new())
+      }
       let mut out: Vec(types.Type) = vec.with_capacity(vec.len(args))
       for a in args {
         vec.push(mut out, unifier_resolve(mut u, a))
@@ -195,14 +265,22 @@ pub fn unifier_resolve_defaulting_numeric_preview(
   u: mut Unifier,
   ty: &types.Type,
 ) -> types.Type {
+  if u.next_var == 0 {
+    return clone(ty)
+  }
   case ty {
     types.TyVar(id) -> {
-      case map.get_clone(&u.bindings, &id) {
-        Some(bound) -> unifier_resolve_defaulting_numeric_preview(mut u, &bound)
+      case unifier_get_binding_clone(&u, id) {
+        Some(bound) -> {
+          if is_simple_resolved_type(&bound) {
+            return bound
+          }
+          unifier_resolve_defaulting_numeric_preview(mut u, &bound)
+        }
         None -> {
-          if map.has(&u.int_vars, &id) {
+          if unifier_is_int_id(&u, id) {
             types.TyInt
-          } else if map.has(&u.float_vars, &id) {
+          } else if unifier_is_float_id(&u, id) {
             types.TyFloat
           } else {
             types.TyVar(id)
@@ -262,6 +340,9 @@ pub fn unifier_resolve_defaulting_numeric_preview(
       )
     }
     types.TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        return types.TyAdt(clone(name), vec.new())
+      }
       let mut out: Vec(types.Type) = vec.with_capacity(vec.len(args))
       for a in args {
         vec.push(mut out, unifier_resolve_defaulting_numeric_preview(mut u, a))
@@ -320,13 +401,13 @@ fn unify_var_left(
     let disp = types.type_display(other)
     return Err(span.diag_new("infinite type detected unifying ?t{x} with {disp}", sp))
   }
-  if map.has(&u.int_vars, &x) && !types.is_int(other) {
+  if unifier_is_int_id(&u, x) && !types.is_int(other) {
     return Err(type_mismatch_diag(&types.TyInt, other, sp))
   }
-  if map.has(&u.float_vars, &x) && !types.is_float(other) {
+  if unifier_is_float_id(&u, x) && !types.is_float(other) {
     return Err(type_mismatch_diag(&types.TyFloat, other, sp))
   }
-  map.set(mut u.bindings, x, clone(other))
+  unifier_set_binding(mut u, x, clone(other))
   Ok(Nil)
 }
 
@@ -340,13 +421,13 @@ fn unify_var_right(
     let disp = types.type_display(other)
     return Err(span.diag_new("infinite type detected unifying {disp} with ?t{y}", sp))
   }
-  if map.has(&u.int_vars, &y) && !types.is_int(other) {
+  if unifier_is_int_id(&u, y) && !types.is_int(other) {
     return Err(type_mismatch_diag(other, &types.TyInt, sp))
   }
-  if map.has(&u.float_vars, &y) && !types.is_float(other) {
+  if unifier_is_float_id(&u, y) && !types.is_float(other) {
     return Err(type_mismatch_diag(other, &types.TyFloat, sp))
   }
-  map.set(mut u.bindings, y, clone(other))
+  unifier_set_binding(mut u, y, clone(other))
   Ok(Nil)
 }
 
@@ -427,17 +508,17 @@ fn unifier_unify_inner(
           if x == y {
             return Ok(Nil)
           }
-          if map.has(&u.int_vars, &x) && map.has(&u.float_vars, &y) {
+          if unifier_is_int_id(&u, x) && unifier_is_float_id(&u, y) {
             return Err(type_mismatch_diag(&types.TyInt, &types.TyFloat, sp))
           }
-          if map.has(&u.float_vars, &x) && map.has(&u.int_vars, &y) {
+          if unifier_is_float_id(&u, x) && unifier_is_int_id(&u, y) {
             return Err(type_mismatch_diag(&types.TyFloat, &types.TyInt, sp))
           }
-          if map.has(&u.int_vars, &x) {
-            map.set(mut u.int_vars, y, Nil)
+          if unifier_is_int_id(&u, x) {
+            unifier_mark_int_id(mut u, y)
           }
-          if map.has(&u.float_vars, &x) {
-            map.set(mut u.float_vars, y, Nil)
+          if unifier_is_float_id(&u, x) {
+            unifier_mark_float_id(mut u, y)
           }
           if !map.has(&u.var_origins, &y) {
             case map.get_clone(&u.var_origins, &x) {
@@ -445,7 +526,7 @@ fn unifier_unify_inner(
               None -> {}
             }
           }
-          map.set(mut u.bindings, x, types.TyVar(y))
+          unifier_set_binding(mut u, x, types.TyVar(y))
           return Ok(Nil)
         }
         _ -> return unify_var_left(mut u, x, &rb, sp)

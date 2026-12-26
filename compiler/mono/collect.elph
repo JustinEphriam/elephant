@@ -63,7 +63,11 @@ fn tuple2_ty(a: types.Type, b: types.Type) -> types.Type {
 }
 
 pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> Nil {
-  if map.has(&st.seen_types, ty) {
+  let tid = types.type_intern(mut st.interner, ty)
+  while vec.len(&st.seen_ids) <= tid.id {
+    vec.push(mut st.seen_ids, False)
+  }
+  if st.seen_ids[tid.id] {
     return Nil
   }
   if option.is_some(&st.depth_error) {
@@ -78,8 +82,8 @@ pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> 
     )
     return Nil
   }
-  map.set(mut st.seen_types, clone(ty), Nil)
-  vec.push(mut st.seen_list, clone(ty))
+  st.seen_ids[tid.id] = True
+  vec.push(mut st.seen_order, tid)
   case ty {
     types.TyVec(inner)
     | types.TySlice(inner)
@@ -1221,41 +1225,63 @@ pub fn collect_from_pattern(
   }
 }
 
+fn grow_bool_vec_c(v: mut Vec(Bool), idx: Int) -> Nil {
+  while vec.len(&v) <= idx {
+    vec.push(mut v, False)
+  }
+}
+
+fn grow_int_vec_c(v: mut Vec(Int), idx: Int) -> Nil {
+  while vec.len(&v) <= idx {
+    vec.push(mut v, 0)
+  }
+}
+
 pub fn topo_sort_value_types(
   tys: &Vec(types.Type),
   env: &types.TypeEnv,
+  interner: mut types.TypeInterner,
 ) -> Vec(types.Type) {
-  let mut all_map: Map(types.Type, Nil) = map.new()
+  let n0 = types.type_interner_len(&interner)
+  let mut in_all: Vec(Bool) = vec.repeat(False, n0)
   for ty in tys {
-    map.set(mut all_map, clone(ty), Nil)
+    let tid = types.type_intern(mut interner, ty)
+    grow_bool_vec_c(mut in_all, tid.id)
+    in_all[tid.id] = True
   }
-  let mut state: Map(types.Type, Int) = map.new()
+  let mut state: Vec(Int) = vec.repeat(0, types.type_interner_len(&interner))
   let mut order: Vec(types.Type) = vec.new()
   for ty in tys {
-    topo_visit(ty, &all_map, env, mut state, mut order)
+    topo_visit(ty, mut interner, &in_all, env, mut state, mut order)
   }
   order
 }
 
 fn topo_visit(
   ty: &types.Type,
-  all_map: &Map(types.Type, Nil),
+  interner: mut types.TypeInterner,
+  in_all: &Vec(Bool),
   env: &types.TypeEnv,
-  state: mut Map(types.Type, Int),
+  state: mut Vec(Int),
   order: mut Vec(types.Type),
 ) -> Nil {
-  let cur_state = case map.get_clone(state, ty) {
-    Some(s) -> s
-    None -> 0
-  }
-  if cur_state != 0 {
+  let tid = types.type_intern(mut interner, ty)
+  grow_int_vec_c(mut state, tid.id)
+  if state[tid.id] != 0 {
     return Nil
   }
-  map.set(mut state, clone(ty), 1)
+  state[tid.id] = 1
   case ty {
     types.TySlice(elem) | types.TyArray(elem, _) -> {
-      if is_value_struct_type(elem) && map.has(all_map, elem) {
-        topo_visit(elem, all_map, env, mut state, mut order)
+      if is_value_struct_type(elem) {
+        case types.type_lookup(&interner, elem) {
+          Some(eid) -> {
+            if eid.id < vec.len(in_all) && in_all[eid.id] {
+              topo_visit(elem, mut interner, in_all, env, mut state, mut order)
+            }
+          }
+          None -> {}
+        }
       }
     }
     types.TyAdt(name, args) -> {
@@ -1271,7 +1297,7 @@ fn topo_visit(
         for v in &sig.variants {
           for f in &v.fields {
             let cf = types.substitute_type(f, &sub)
-            if is_value_struct_type(&cf) && map.has(all_map, &cf) {
+            if is_value_struct_type(&cf) {
               vec.push(mut out, cf)
             }
           }
@@ -1282,11 +1308,18 @@ fn topo_visit(
         None -> vec.new()
       }
       for cf in &deps {
-        topo_visit(cf, all_map, env, mut state, mut order)
+        case types.type_lookup(&interner, cf) {
+          Some(cid) -> {
+            if cid.id < vec.len(in_all) && in_all[cid.id] {
+              topo_visit(cf, mut interner, in_all, env, mut state, mut order)
+            }
+          }
+          None -> {}
+        }
       }
     }
     _ -> {}
   }
-  map.set(mut state, clone(ty), 2)
+  state[tid.id] = 2
   vec.push(mut order, clone(ty))
 }

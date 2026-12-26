@@ -39,29 +39,30 @@ pub const MAP_OP_REMOVE = 16384
 pub const MAP_OP_KEYS = 32768
 pub const MAP_OP_VALUES = 65536
 
+const NH_DEBUG: U32 = 1u32
+const NH_EQ: U32 = 2u32
+const NH_HASH: U32 = 4u32
+const NH_CLONE: U32 = 8u32
+
 pub type NeededHelpers {
   NeededHelpers(
-    debug_types: Map(types.Type, Nil),
-    eq_types: Map(types.Type, Nil),
-    hash_types: Map(types.Type, Nil),
-    clone_types: Map(types.Type, Nil),
-    vec_ops: Map(types.Type, Int),
-    map_ops: Map(types.Type, Int),
+    interner: types.TypeInterner,
+    flags: Vec(U32),
+    vec_ops: Vec(Int),
+    map_ops: Vec(Int),
   )
 }
 
 type NeededBuilder {
   NeededBuilder(
-    debug_types: Map(types.Type, Nil),
-    eq_types: Map(types.Type, Nil),
-    hash_types: Map(types.Type, Nil),
-    clone_types: Map(types.Type, Nil),
-    vec_ops: Map(types.Type, Int),
-    map_ops: Map(types.Type, Int),
-    debug_q: Vec(types.Type),
-    eq_q: Vec(types.Type),
-    hash_q: Vec(types.Type),
-    clone_q: Vec(types.Type),
+    interner: types.TypeInterner,
+    flags: Vec(U32),
+    vec_ops: Vec(Int),
+    map_ops: Vec(Int),
+    debug_q: Vec(types.TypeId),
+    eq_q: Vec(types.TypeId),
+    hash_q: Vec(types.TypeId),
+    clone_q: Vec(types.TypeId),
   )
 }
 
@@ -69,20 +70,33 @@ pub fn has_bit(mask: Int, flag: Int) -> Bool {
   bit.and(mask, flag) != 0
 }
 
+fn has_nh_flag(nh: &NeededHelpers, ty: &types.Type, flag: U32) -> Bool {
+  case types.type_lookup(&nh.interner, ty) {
+    Some(tid) -> {
+      if tid.id >= 0 && tid.id < vec.len(&nh.flags) {
+        bit.and(nh.flags[tid.id], flag) != 0u32
+      } else {
+        False
+      }
+    }
+    None -> False
+  }
+}
+
 pub fn needs_debug(nh: &NeededHelpers, ty: &types.Type) -> Bool {
-  map.has(&nh.debug_types, ty)
+  has_nh_flag(nh, ty, NH_DEBUG)
 }
 
 pub fn needs_eq(nh: &NeededHelpers, ty: &types.Type) -> Bool {
-  map.has(&nh.eq_types, ty)
+  has_nh_flag(nh, ty, NH_EQ)
 }
 
 pub fn needs_hash(nh: &NeededHelpers, ty: &types.Type) -> Bool {
-  map.has(&nh.hash_types, ty)
+  has_nh_flag(nh, ty, NH_HASH)
 }
 
 pub fn needs_clone(nh: &NeededHelpers, ty: &types.Type) -> Bool {
-  map.has(&nh.clone_types, ty)
+  has_nh_flag(nh, ty, NH_CLONE)
 }
 
 pub fn needs_drop(ty: &types.Type) -> Bool {
@@ -97,21 +111,46 @@ pub fn needs_drop(ty: &types.Type) -> Bool {
 }
 
 pub fn vec_op_mask(nh: &NeededHelpers, elem: &types.Type) -> Int {
-  option.unwrap_or(map.get(&nh.vec_ops, elem), 0)
+  case types.type_lookup(&nh.interner, elem) {
+    Some(tid) -> {
+      if tid.id >= 0 && tid.id < vec.len(&nh.vec_ops) {
+        nh.vec_ops[tid.id]
+      } else {
+        0
+      }
+    }
+    None -> 0
+  }
 }
 
 pub fn map_op_mask(nh: &NeededHelpers, map_ty: &types.Type) -> Int {
-  option.unwrap_or(map.get(&nh.map_ops, map_ty), 0)
+  case types.type_lookup(&nh.interner, map_ty) {
+    Some(tid) -> {
+      if tid.id >= 0 && tid.id < vec.len(&nh.map_ops) {
+        nh.map_ops[tid.id]
+      } else {
+        0
+      }
+    }
+    None -> 0
+  }
 }
 
-fn needed_builder_new() -> NeededBuilder {
+fn grow_needed(nb: mut NeededBuilder, idx: Int) -> Nil {
+  while vec.len(&nb.flags) <= idx {
+    vec.push(mut nb.flags, 0u32)
+    vec.push(mut nb.vec_ops, 0)
+    vec.push(mut nb.map_ops, 0)
+  }
+}
+
+fn needed_builder_new(prog: &mono.MonoProgram) -> NeededBuilder {
+  let n = types.type_interner_len(&prog.interner)
   NeededBuilder(
-    map.new(),
-    map.new(),
-    map.new(),
-    map.new(),
-    map.new(),
-    map.new(),
+    clone(&prog.interner),
+    vec.repeat(0u32, n),
+    vec.repeat(0, n),
+    vec.repeat(0, n),
     vec.new(),
     vec.new(),
     vec.new(),
@@ -120,34 +159,38 @@ fn needed_builder_new() -> NeededBuilder {
 }
 
 fn mark_debug(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
-  if !map.has(&nb.debug_types, ty) {
-    let c = clone(ty)
-    map.set(mut nb.debug_types, clone(&c), Nil)
-    vec.push(mut nb.debug_q, c)
+  let tid = types.type_intern(mut nb.interner, ty)
+  grow_needed(mut nb, tid.id)
+  if bit.and(nb.flags[tid.id], NH_DEBUG) == 0u32 {
+    nb.flags[tid.id] = bit.or(nb.flags[tid.id], NH_DEBUG)
+    vec.push(mut nb.debug_q, tid)
   }
 }
 
 fn mark_eq(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
-  if !map.has(&nb.eq_types, ty) {
-    let c = clone(ty)
-    map.set(mut nb.eq_types, clone(&c), Nil)
-    vec.push(mut nb.eq_q, c)
+  let tid = types.type_intern(mut nb.interner, ty)
+  grow_needed(mut nb, tid.id)
+  if bit.and(nb.flags[tid.id], NH_EQ) == 0u32 {
+    nb.flags[tid.id] = bit.or(nb.flags[tid.id], NH_EQ)
+    vec.push(mut nb.eq_q, tid)
   }
 }
 
 fn mark_hash(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
-  if !map.has(&nb.hash_types, ty) {
-    let c = clone(ty)
-    map.set(mut nb.hash_types, clone(&c), Nil)
-    vec.push(mut nb.hash_q, c)
+  let tid = types.type_intern(mut nb.interner, ty)
+  grow_needed(mut nb, tid.id)
+  if bit.and(nb.flags[tid.id], NH_HASH) == 0u32 {
+    nb.flags[tid.id] = bit.or(nb.flags[tid.id], NH_HASH)
+    vec.push(mut nb.hash_q, tid)
   }
 }
 
 fn mark_clone(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
-  if !map.has(&nb.clone_types, ty) {
-    let c = clone(ty)
-    map.set(mut nb.clone_types, clone(&c), Nil)
-    vec.push(mut nb.clone_q, c)
+  let tid = types.type_intern(mut nb.interner, ty)
+  grow_needed(mut nb, tid.id)
+  if bit.and(nb.flags[tid.id], NH_CLONE) == 0u32 {
+    nb.flags[tid.id] = bit.or(nb.flags[tid.id], NH_CLONE)
+    vec.push(mut nb.clone_q, tid)
   }
 }
 
@@ -159,10 +202,12 @@ fn mark_vec_op(nb: mut NeededBuilder, elem: &types.Type, flags: Int) -> Nil {
   if has_bit(full, VEC_OP_APPEND) || has_bit(full, VEC_OP_INSERT) {
     full = bit.or(full, VEC_OP_RESERVE)
   }
-  let prev = option.unwrap_or(map.get(&nb.vec_ops, elem), 0)
+  let tid = types.type_intern(mut nb.interner, elem)
+  grow_needed(mut nb, tid.id)
+  let prev = nb.vec_ops[tid.id]
   let next = bit.or(prev, full)
   if next != prev {
-    map.set(mut nb.vec_ops, clone(elem), next)
+    nb.vec_ops[tid.id] = next
   }
   if has_bit(full, VEC_OP_GET_CLONE) {
     mark_clone(mut nb, elem)
@@ -177,10 +222,12 @@ fn mark_map_op(nb: mut NeededBuilder, map_ty: &types.Type, flags: Int) -> Nil {
   if has_bit(full, MAP_OP_SET) {
     full = bit.or(full, MAP_OP_REHASH)
   }
-  let prev = option.unwrap_or(map.get(&nb.map_ops, map_ty), 0)
+  let tid = types.type_intern(mut nb.interner, map_ty)
+  grow_needed(mut nb, tid.id)
+  let prev = nb.map_ops[tid.id]
   let next = bit.or(prev, full)
   if next != prev {
-    map.set(mut nb.map_ops, clone(map_ty), next)
+    nb.map_ops[tid.id] = next
   }
   case map_ty {
     types.TyMap(k, v) -> {
@@ -730,7 +777,7 @@ fn is_stdlib_vec_elem(ty: &types.Type) -> Bool {
 }
 
 pub fn compute_needed_helpers(prog: &mono.MonoProgram) -> NeededHelpers {
-  let mut nb = needed_builder_new()
+  let mut nb = needed_builder_new(prog)
   for f in &prog.functions {
     walk_block(mut nb, &f.body)
     walk_drops(mut nb, &f.param_end_drops)
@@ -779,27 +826,31 @@ pub fn compute_needed_helpers(prog: &mono.MonoProgram) -> NeededHelpers {
     || c_head < vec.len(&nb.clone_q)
   {
     while d_head < vec.len(&nb.debug_q) {
-      let ty = clone(&nb.debug_q[d_head])
+      let tid = nb.debug_q[d_head]
       d_head += 1
+      let ty = types.type_clone(&nb.interner, tid)
       expand_debug_type(mut nb, &prog.env, &ty)
     }
     while e_head < vec.len(&nb.eq_q) {
-      let ty = clone(&nb.eq_q[e_head])
+      let tid = nb.eq_q[e_head]
       e_head += 1
+      let ty = types.type_clone(&nb.interner, tid)
       expand_eq_type(mut nb, &prog.env, &ty)
     }
     while h_head < vec.len(&nb.hash_q) {
-      let ty = clone(&nb.hash_q[h_head])
+      let tid = nb.hash_q[h_head]
       h_head += 1
+      let ty = types.type_clone(&nb.interner, tid)
       expand_hash_type(mut nb, &prog.env, &ty)
     }
     while c_head < vec.len(&nb.clone_q) {
-      let ty = clone(&nb.clone_q[c_head])
+      let tid = nb.clone_q[c_head]
       c_head += 1
+      let ty = types.type_clone(&nb.interner, tid)
       expand_clone_type(mut nb, &prog.env, &ty)
     }
   }
 
-  let NeededBuilder(debug_types, eq_types, hash_types, clone_types, vec_ops, map_ops, _, _, _, _) = nb
-  NeededHelpers(debug_types, eq_types, hash_types, clone_types, vec_ops, map_ops)
+  let NeededBuilder(interner, flags, vec_ops, map_ops, _, _, _, _) = nb
+  NeededHelpers(interner, flags, vec_ops, map_ops)
 }

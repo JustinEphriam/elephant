@@ -82,6 +82,8 @@ pub type TypeEnv {
     types: Map(String, TypeSig),
     constructors: Map(String, CtorTarget),
     extern_types: Map(String, String),
+    adt_flags: Map(String, U32),
+    interner: TypeInterner,
   )
 }
 
@@ -1098,7 +1100,7 @@ pub fn register_sig(env: mut TypeEnv, sig: TypeSig) -> Nil {
 }
 
 pub fn type_env_new() -> TypeEnv {
-  let mut env = TypeEnv(map.new(), map.new(), map.new())
+  let mut env = TypeEnv(map.new(), map.new(), map.new(), map.new(), type_interner_new())
   let dspan = span.span_default()
 
   let mut opt_tp: Vec(String) = vec.new()
@@ -1155,9 +1157,98 @@ pub fn build_type_sub(type_params: &Vec(String), args: &Vec(Type)) -> Map(String
   sub
 }
 
+fn is_builtin_generic_adt(name: &String) -> Bool {
+  str.eq(name, "Option") || str.eq(name, "Result") || is_tuple_type_name(name)
+}
+
+pub fn finalize_type_env(env: mut TypeEnv) -> Nil {
+  map.clear(mut env.adt_flags)
+  let mut names = map.keys(&env.types)
+  vec.sort_by(mut names, fn(a, b) { str.cmp(a, b) })
+  let mut flags_map: Map(String, U32) = map.new()
+  for name in &names {
+    let is_mono = case map.with(&env.types, name, fn(sig: &TypeSig) -> Bool {
+      vec.is_empty(&sig.type_params)
+    }) {
+      Some(b) -> b
+      None -> False
+    }
+    if !is_mono {
+      continue
+    }
+    let adt_ty = TyAdt(clone(name), vec.new())
+    let mut mask = TF_COMPUTED
+    if is_copy(env, &adt_ty) {
+      mask = bit.or(mask, TF_COPY)
+    }
+    if is_eq_type(env, &adt_ty) {
+      mask = bit.or(mask, TF_EQ)
+    }
+    if is_hashable_type(env, &adt_ty) {
+      mask = bit.or(mask, TF_HASH)
+    }
+    if contains_thread(env, &adt_ty) {
+      mask = bit.or(mask, TF_THREAD)
+    }
+    if contains_arena(env, &adt_ty) {
+      mask = bit.or(mask, TF_ARENA)
+    }
+    if contains_arena_handle(env, &adt_ty) {
+      mask = bit.or(mask, TF_ARENA_HANDLE)
+    }
+    let tid = type_intern(mut env.interner, &adt_ty)
+    type_flags_set(mut env.interner, tid, mask)
+    map.set(mut flags_map, clone(name), mask)
+  }
+  env.adt_flags = flags_map
+}
+
 pub fn is_copy(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Bool) = map.new()
-  is_copy_inner(env, ty, mut visiting, 0)
+  case ty {
+    TyInt
+    | TyI8
+    | TyI16
+    | TyI32
+    | TyU8
+    | TyU16
+    | TyU32
+    | TyU64
+    | TyFloat
+    | TyF32
+    | TyBool
+    | TyNil
+    | TyNever
+    | TyStrView
+    | TySlice(_)
+    | TyHandle(_)
+    | TyArenaRef(_)
+    | TyArenaSlice(_)
+    | TyArenaStr
+    | TyArenaMark
+    | TyRawPtr
+    | TyCStr
+    | TyExtern(_, _)
+    | TyFn(_, _) -> True
+    TyArray(inner, _) -> is_copy(env, inner)
+    TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_COPY)
+          None -> {}
+        }
+      } else if is_builtin_generic_adt(name) {
+        for a in args {
+          if !is_copy(env, a) {
+            return False
+          }
+        }
+        return True
+      }
+      let mut visiting: Map(Type, Bool) = map.new()
+      is_copy_inner(env, ty, mut visiting, 0)
+    }
+    _ -> False
+  }
 }
 
 fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth: Int) -> Bool {
@@ -1188,6 +1279,12 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth:
     | TyFn(_, _) -> True
     TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting, depth)
     TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_COPY)
+          None -> {}
+        }
+      }
       case map.get(&visiting, ty) {
         Some(cached) -> return cached
         None -> {}
@@ -1242,33 +1339,97 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth:
 }
 
 pub fn is_eq_type(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, False, False, mut visiting, 0)
+  supports_structural_fast(env, ty, False, False, False)
 }
 
 pub fn is_eq_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, True, False, mut visiting, 0)
+  supports_structural_fast(env, ty, False, True, False)
 }
 
 pub fn is_eq_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, False, True, True, mut visiting, 0)
+  supports_structural_fast(env, ty, False, True, True)
 }
 
 pub fn is_hashable_type(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, False, False, mut visiting, 0)
+  supports_structural_fast(env, ty, True, False, False)
 }
 
 pub fn is_hashable_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, True, False, mut visiting, 0)
+  supports_structural_fast(env, ty, True, True, False)
 }
 
 pub fn is_hashable_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  supports_structural_inner(env, ty, True, True, True, mut visiting, 0)
+  supports_structural_fast(env, ty, True, True, True)
+}
+
+fn supports_structural_fast(
+  env: &TypeEnv,
+  ty: &Type,
+  require_hash: Bool,
+  allow_params: Bool,
+  allow_vars: Bool,
+) -> Bool {
+  case ty {
+    TyInt
+    | TyI8
+    | TyI16
+    | TyI32
+    | TyU8
+    | TyU16
+    | TyU32
+    | TyU64
+    | TyBool
+    | TyNil
+    | TyNever
+    | TyString
+    | TyHandle(_)
+    | TyArenaRef(_)
+    | TyArenaSlice(_)
+    | TyArenaStr
+    | TyArenaMark
+    | TyRawPtr
+    | TyCStr
+    | TyExtern(_, _) -> True
+    TyFloat | TyF32 | TyStrView -> !require_hash
+    TyParam(_) -> allow_params
+    TyVar(_) -> allow_vars
+    TyArena
+    | TyThread(_)
+    | TyChan(_)
+    | TyMutex(_)
+    | TyWaitGroup
+    | TyFn(_, _)
+    | TyOwnedFn(_, _) -> False
+    TySlice(inner) -> {
+      !require_hash && supports_structural_fast(env, inner, require_hash, allow_params, allow_vars)
+    }
+    TyVec(inner) | TyArray(inner, _) | TyBox(inner) | TyPool(inner) -> {
+      supports_structural_fast(env, inner, require_hash, allow_params, allow_vars)
+    }
+    TyMap(k, v) -> {
+      supports_structural_fast(env, k, require_hash, allow_params, allow_vars)
+        && supports_structural_fast(env, v, require_hash, allow_params, allow_vars)
+    }
+    TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> {
+            return tf_has(mask, if require_hash { TF_HASH } else { TF_EQ })
+          }
+          None -> {}
+        }
+      } else if is_builtin_generic_adt(name) {
+        for a in args {
+          if !supports_structural_fast(env, a, require_hash, allow_params, allow_vars) {
+            return False
+          }
+        }
+        return True
+      }
+      let mut visiting: Map(Type, Nil) = map.new()
+      supports_structural_inner(env, ty, require_hash, allow_params, allow_vars, mut visiting, 0)
+    }
+  }
 }
 
 fn supports_structural_inner(
@@ -1347,6 +1508,14 @@ fn supports_structural_inner(
         )
     }
     TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> {
+            return tf_has(mask, if require_hash { TF_HASH } else { TF_EQ })
+          }
+          None -> {}
+        }
+      }
       if map.has(&visiting, ty) {
         return True
       }
@@ -1411,8 +1580,35 @@ fn supports_structural_inner(
 }
 
 pub fn contains_thread(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  contains_thread_inner(env, ty, mut visiting, 0)
+  case ty {
+    TyThread(_) -> True
+    TyVec(inner)
+    | TySlice(inner)
+    | TyArray(inner, _)
+    | TyBox(inner)
+    | TyPool(inner)
+    | TyMutex(inner)
+    | TyChan(inner) -> contains_thread(env, inner)
+    TyMap(k, v) -> contains_thread(env, k) || contains_thread(env, v)
+    TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_THREAD)
+          None -> {}
+        }
+      } else if is_builtin_generic_adt(name) {
+        for a in args {
+          if contains_thread(env, a) {
+            return True
+          }
+        }
+        return False
+      }
+      let mut visiting: Map(Type, Nil) = map.new()
+      contains_thread_inner(env, ty, mut visiting, 0)
+    }
+    _ -> False
+  }
 }
 
 fn contains_thread_inner(
@@ -1435,6 +1631,12 @@ fn contains_thread_inner(
         || contains_thread_inner(env, v, mut visiting, depth)
     }
     TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_THREAD)
+          None -> {}
+        }
+      }
       if map.has(&visiting, ty) {
         return False
       }
@@ -1494,8 +1696,36 @@ fn contains_thread_inner(
 }
 
 pub fn contains_arena(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  contains_arena_inner(env, ty, mut visiting, 0)
+  case ty {
+    TyArena -> True
+    TyVec(inner)
+    | TySlice(inner)
+    | TyArray(inner, _)
+    | TyBox(inner)
+    | TyPool(inner)
+    | TyMutex(inner)
+    | TyThread(inner)
+    | TyChan(inner) -> contains_arena(env, inner)
+    TyMap(k, v) -> contains_arena(env, k) || contains_arena(env, v)
+    TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_ARENA)
+          None -> {}
+        }
+      } else if is_builtin_generic_adt(name) {
+        for a in args {
+          if contains_arena(env, a) {
+            return True
+          }
+        }
+        return False
+      }
+      let mut visiting: Map(Type, Nil) = map.new()
+      contains_arena_inner(env, ty, mut visiting, 0)
+    }
+    _ -> False
+  }
 }
 
 fn contains_arena_inner(
@@ -1519,6 +1749,12 @@ fn contains_arena_inner(
         || contains_arena_inner(env, v, mut visiting, depth)
     }
     TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_ARENA)
+          None -> {}
+        }
+      }
       if map.has(&visiting, ty) {
         return False
       }
@@ -1578,8 +1814,38 @@ fn contains_arena_inner(
 }
 
 pub fn contains_arena_handle(env: &TypeEnv, ty: &Type) -> Bool {
-  let mut visiting: Map(Type, Nil) = map.new()
-  contains_arena_handle_inner(env, ty, mut visiting, 0)
+  case ty {
+    TyArenaRef(_) | TyArenaSlice(_) | TyArenaStr -> True
+    TyVec(inner)
+    | TySlice(inner)
+    | TyArray(inner, _)
+    | TyBox(inner)
+    | TyPool(inner)
+    | TyHandle(inner)
+    | TyMutex(inner)
+    | TyThread(inner)
+    | TyChan(inner) -> contains_arena_handle(env, inner)
+    TyMap(k, v) -> contains_arena_handle(env, k) || contains_arena_handle(env, v)
+    TyOwnedFn(_, ret) -> contains_arena_handle(env, ret)
+    TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_ARENA_HANDLE)
+          None -> {}
+        }
+      } else if is_builtin_generic_adt(name) {
+        for a in args {
+          if contains_arena_handle(env, a) {
+            return True
+          }
+        }
+        return False
+      }
+      let mut visiting: Map(Type, Nil) = map.new()
+      contains_arena_handle_inner(env, ty, mut visiting, 0)
+    }
+    _ -> False
+  }
 }
 
 fn contains_arena_handle_inner(
@@ -1605,6 +1871,12 @@ fn contains_arena_handle_inner(
     }
     TyOwnedFn(_, ret) -> contains_arena_handle_inner(env, ret, mut visiting, depth)
     TyAdt(name, args) -> {
+      if vec.is_empty(args) {
+        case map.get(&env.adt_flags, name) {
+          Some(mask) -> return tf_has(mask, TF_ARENA_HANDLE)
+          None -> {}
+        }
+      }
       if map.has(&visiting, ty) {
         return False
       }

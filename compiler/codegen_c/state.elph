@@ -35,7 +35,8 @@ pub type Codegen {
   Codegen(
     out: String,
     tmp_counter: Int,
-    value_type_set: Map(types.Type, Nil),
+    value_type_interner: types.TypeInterner,
+    value_type_ids: Vec(Bool),
     active_temps: Vec(TempDrop),
     source_map: SourceLineMap,
     last_line: Option(LastLine),
@@ -102,14 +103,20 @@ pub fn codegen_new(
   units: &Vec(pkg.SourceUnit),
   mode: BuildMode,
 ) -> Codegen {
-  let mut vset: Map(types.Type, Nil) = map.new()
+  let mut vt_interner = clone(&prog.interner)
+  let mut vt_ids: Vec(Bool) = vec.repeat(False, types.type_interner_len(&vt_interner))
   for ty in &prog.value_types {
-    map.set(mut vset, clone(ty), Nil)
+    let tid = types.type_intern(mut vt_interner, ty)
+    while vec.len(&vt_ids) <= tid.id {
+      vec.push(mut vt_ids, False)
+    }
+    vt_ids[tid.id] = True
   }
   Codegen(
     str.with_capacity(65536),
     0,
-    vset,
+    vt_interner,
+    vt_ids,
     vec.new(),
     source_line_map_new(units),
     None,
@@ -205,21 +212,28 @@ pub fn emit_str_blobs(g: &Codegen, out: mut String) -> Nil {
   emit_str_blobs_with_linkage(g, "static ", mut out)
 }
 
+pub fn has_value_type(g: &Codegen, ty: &types.Type) -> Bool {
+  case types.type_lookup(&g.value_type_interner, ty) {
+    Some(tid) -> tid.id >= 0 && tid.id < vec.len(&g.value_type_ids) && g.value_type_ids[tid.id]
+    None -> False
+  }
+}
+
 pub fn has_option(g: &Codegen, inner: &types.Type) -> Bool {
   let mut args: Vec(types.Type) = vec.with_capacity(1)
   vec.push(mut args, clone(inner))
-  map.has(&g.value_type_set, &types.TyAdt("Option", args))
+  has_value_type(g, &types.TyAdt("Option", args))
 }
 
 pub fn has_result(g: &Codegen, ok: &types.Type, err: &types.Type) -> Bool {
   let mut args: Vec(types.Type) = vec.with_capacity(2)
   vec.push(mut args, clone(ok))
   vec.push(mut args, clone(err))
-  map.has(&g.value_type_set, &types.TyAdt("Result", args))
+  has_value_type(g, &types.TyAdt("Result", args))
 }
 
 pub fn has_vec(g: &Codegen, inner: &types.Type) -> Bool {
-  map.has(&g.value_type_set, &types.TyVec(box.new(clone(inner))))
+  has_value_type(g, &types.TyVec(box.new(clone(inner))))
 }
 
 pub fn indent(buf: mut String, depth: Int) -> Nil {
