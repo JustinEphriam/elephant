@@ -1534,6 +1534,10 @@ fn detect_direct_link_env() -> Option(DirectLinkEnv) {
   Some(DirectLinkEnv(linker, crt_dir, dyn_linker))
 }
 
+type NativeObjMiss {
+  NativeObjMiss(tmp_o: String, final_o: String, use_rename: Bool)
+}
+
 fn compile_native_to_binary(
   mp: &mono.MonoProgram,
   units: &Vec(pkg.SourceUnit),
@@ -1544,9 +1548,9 @@ fn compile_native_to_binary(
 ) -> Result(Nil, String) {
   let mut ir_mod = ir.lower_program_with_units(mp, units, mode != codegen_c.BmRelease)?
   let opt_level = if mode == codegen_c.BmRelease { 2 } else { 1 }
-  ir.optimize_module(mut ir_mod, opt_level)
-  ir.verify_module(&ir_mod)?
-  let obj_bytes = codegen_x64.emit_module_elf(&ir_mod)
+  ir.optimize_module_pre_split(mut ir_mod, opt_level)
+  let pkg_units = ir.split_module_by_package(ir_mod)
+  let multi_pkg = vec.len(&pkg_units) > 1
   let rt_archive = ir.ensure_runtime_archive(asan)?
 
   let pid = os.pid()
@@ -1559,15 +1563,81 @@ fn compile_native_to_binary(
     Err(e) -> return Err("failed to create native work dir `{work_dir}`: {e}")
   }
 
-  let o_path = path.join(&work_dir, "prog.o")
-  case fs.write_bytes(&o_path, vec.as_slice(&obj_bytes)) {
-    Ok(_) -> {}
-    Err(e) -> return Err("failed to write object `{o_path}`: {e}")
+  let mut native_dir_opt: Option(String) = None
+  let mut cache_prefix = str.to_string("")
+  case (resolve_cache_dir(), compiler_exe_fingerprint()) {
+    (Some(cdir), Some(exe_fp)) -> {
+      let ndir = path.join(&cdir, "native_obj")
+      if result.is_ok(&fs.mkdir_all(&ndir)) {
+        let asan_s = if asan { "asan" } else { "noasan" }
+        let kind_s = if multi_pkg { "multi" } else { "single" }
+        cache_prefix = "elph-nat-obj-v1|{exe_fp}|{opt_level}|{asan_s}|{kind_s}"
+        native_dir_opt = Some(ndir)
+      }
+    }
+    _ -> {}
+  }
+
+  let mut obj_files: Vec(String) = vec.with_capacity(vec.len(&pkg_units) + 4)
+  let mut miss_units: Vec(ir.PkgIrUnit) = vec.new()
+  let mut miss_meta: Vec(NativeObjMiss) = vec.new()
+
+  let mut u_idx = 0
+  for u in pkg_units {
+    let mut final_o = path.join(&work_dir, "pkg_{u_idx}.o")
+    let mut tmp_o = clone(&final_o)
+    let mut use_rename = False
+    let mut hit = False
+    case &native_dir_opt {
+      Some(ndir) -> {
+        let mut kh = hash128_init()
+        kh = hash128_update(kh, &cache_prefix)
+        kh = hash128_update(kh, "|")
+        kh = hash128_update(kh, &u.pkg_key)
+        kh = hash128_update(kh, "|")
+        kh = hash128_update(kh, &u.hash_key)
+        let full_key = hash128_key(hash128_finalize(kh))
+        final_o = path.join(ndir, "{full_key}.o")
+        tmp_o = path.join(ndir, "{full_key}.o.tmp.{pid}.{u_idx}")
+        use_rename = True
+        hit = fs.exists(&final_o)
+      }
+      None -> {}
+    }
+    vec.push(mut obj_files, clone(&final_o))
+    if !hit {
+      vec.push(mut miss_units, u)
+      vec.push(mut miss_meta, NativeObjMiss(tmp_o, final_o, use_rename))
+    }
+    u_idx += 1
+  }
+
+  if !vec.is_empty(&miss_units) {
+    ir.optimize_pkg_units_parallel(mut miss_units, opt_level)
+    ir.verify_pkg_units_parallel(&miss_units)?
+    let obj_blobs = codegen_x64.emit_pkg_units_elf_parallel(&miss_units, multi_pkg)
+    let nm = vec.len(&miss_meta)
+    for mi in 0..<nm {
+      let meta = &miss_meta[mi]
+      case fs.write_bytes(&meta.tmp_o, vec.as_slice(&obj_blobs[mi])) {
+        Ok(_) -> {}
+        Err(e) -> return Err("failed to write object `{meta.tmp_o}`: {e}")
+      }
+      if meta.use_rename {
+        case fs.rename(&meta.tmp_o, &meta.final_o) {
+          Ok(_) -> {}
+          Err(e) -> {
+            let _ = fs.remove(&meta.tmp_o)
+            if !fs.exists(&meta.final_o) {
+              return Err("failed to store cached object `{meta.final_o}`: {e}")
+            }
+          }
+        }
+      }
+    }
   }
 
   let cc = resolve_cc()
-  let mut obj_files: Vec(String) = vec.new()
-  vec.push(mut obj_files, o_path)
   case compile_native_ffi_shim(&cc, mp, &work_dir, mode, asan, c_opts)? {
     Some(so) -> vec.push(mut obj_files, so)
     None -> {}
@@ -1869,6 +1939,24 @@ fn run_test_cmd(args: &Vec(String)) -> Nil {
   }
 }
 
+fn copy_cached_binary_to(cached_bin: StrView, dest_path: StrView) -> Result(Nil, String) {
+  let tmp_out = "{dest_path}.tmp.{os.pid()}"
+  case fs.copy(cached_bin, &tmp_out) {
+    Ok(_) -> {}
+    Err(e) -> {
+      let _ = fs.remove(&tmp_out)
+      return Err("failed to copy cached binary to `{dest_path}`: {e}")
+    }
+  }
+  case fs.rename(&tmp_out, dest_path) {
+    Ok(_) -> Ok(Nil)
+    Err(e) -> {
+      let _ = fs.remove(&tmp_out)
+      Err("failed to move cached binary to `{dest_path}`: {e}")
+    }
+  }
+}
+
 fn run_build_cmd(args: &Vec(String)) -> Nil {
   let mut input_path: Option(String) = None
   let mut out_path: Option(String) = None
@@ -1954,6 +2042,46 @@ fn run_build_cmd(args: &Vec(String)) -> Nil {
   let target_view = str.as_view(&target_path)
 
   let backend = resolve_backend(backend_opt, mode)
+  let stem = stem_for_path(target_view)
+  let bin_path = case out_path {
+    Some(p) -> p
+    None -> clone(&stem)
+  }
+
+  let use_bin_cache = !emit_c && !emit_ir && !emit_asm
+  let bin_cache_dir_opt = if use_bin_cache {
+    case resolve_cache_dir() {
+      Some(d) -> Some(path.join(&d, "bin_cache"))
+      None -> None
+    }
+  } else {
+    None
+  }
+  let cfg_key_opt = case &bin_cache_dir_opt {
+    Some(_) -> compute_bin_cfg_key("build", target_view, backend, mode, asan, allow_ffi, False, &c_opts)
+    None -> None
+  }
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case try_bin_cache_lookup(bdir, ck) {
+        Some(cached_bin) -> {
+          case copy_cached_binary_to(&cached_bin, &bin_path) {
+            Ok(_) -> {
+              io.println("Built {bin_path}")
+              return Nil
+            }
+            Err(e) -> {
+              io.eprintln("error: {e}")
+              os.exit(1)
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    _ -> {}
+  }
+
   let ml = case monomorphize_path(target_view, allow_ffi) {
     Ok(m) -> m
     Err(err) -> {
@@ -1961,12 +2089,6 @@ fn run_build_cmd(args: &Vec(String)) -> Nil {
       os.exit(1)
       return Nil
     }
-  }
-
-  let stem = stem_for_path(target_view)
-  let bin_path = case out_path {
-    Some(p) -> p
-    None -> clone(&stem)
   }
 
   if emit_ir {
@@ -2046,6 +2168,31 @@ fn run_build_cmd(args: &Vec(String)) -> Nil {
         os.exit(1)
       }
     }
+  }
+
+  case (&bin_cache_dir_opt, &cfg_key_opt) {
+    (Some(bdir), Some(ck)) -> {
+      case build_or_fetch_cached_binary(bdir, ck, &ml, backend, mode, asan, &c_opts) {
+        Ok(Some(cached_bin)) -> {
+          case copy_cached_binary_to(&cached_bin, &bin_path) {
+            Ok(_) -> {
+              io.println("Built {bin_path}")
+              return Nil
+            }
+            Err(e) -> {
+              io.eprintln("error: {e}")
+              os.exit(1)
+            }
+          }
+        }
+        Ok(None) -> {}
+        Err(e) -> {
+          io.eprintln("error: {e}")
+          os.exit(1)
+        }
+      }
+    }
+    _ -> {}
   }
 
   let build_res = if backend == BackendNative {

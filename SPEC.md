@@ -71,7 +71,7 @@ Consequences to keep in mind:
 | `CStr` | `ElCStr` (`const char*`) | `Copy` (NUL-terminated C string pointer; string literals/constants coerce to `CStr`) |
 
 ### 2.2 Built-in Owned Types (Move)
-- `String`: heap-allocated UTF-8/byte buffer with length & capacity.
+- `String`: heap-allocated UTF-8/byte buffer with length & capacity. See §4.6 for `String` vs `StrView` coercion and borrowing rules.
 - `Vec(a)`: growable owned dynamic array of `a`.
 - `Box(a)`: single-owner heap allocation holding `a` (used to break recursive ADT cycles).
 - `Map(k, v)`: owned open-addressed hash map with compiler-derived hashing and equality for any hashable key type (`Int`/`I64`, `I8`–`I32`, `U8`/`Byte`–`U64`, `Bool`, `Nil`, `String`, `Handle(a)`, and structs, ADTs, `[T; N]`, `Vec`, `Box`, `Pool`, or `Map` composed of hashable types; excludes `Float`, `F32`, `StrView`, `Slice`, `Mutex`, `Thread`, `Chan`, `WaitGroup`, and `fn`).
@@ -129,7 +129,7 @@ pub type Tree(a) {
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x` and automatic dereferencing through `Box(T)` such as `boxed.field` or `boxed.field = val`):
 - **Reading `Copy` fields**: Accessing a `Copy` field (`u.age`, `r.origin.x`) copies the field value without moving the parent struct.
-- **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), or destructure the whole record via `case`.
+- **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), destructure the whole owned record with `let User(name:, age:, ..) = u` or `case u`, or—when modifying an owned record inside a function without cloning—accept a mutable owned parameter (`fn birthday(mut u: User) -> User { u.age += 1; u }`) and mutate fields in place.
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
 - **Fixed-size stack arrays (`[T; N]`)**: `[e1, e2, ...]` and `[val; N]` (for `Copy` `val`, with positive `Int` literal or top-level `const` length `N`) allocate fixed-size inline arrays (`for x in &arr` iterates by reference/copy; `Copy` elements, including unsuffixed numeric literals as in `for x in &[1, 2, 3]`, bind `x` by value, so `map.set(mut t, x, 1)` works without a clone).
@@ -230,6 +230,27 @@ fn slice_head(xs: Slice(a), n: Int) -> Slice(a) { if n <= 0 { &[] } else { slice
 - **Callee rules**: Returned views (implicit block tail or explicit `return expr`) may only derive from static literals, `StrView`/`Slice` parameters, or `&`/`mut` parameters. Read-only borrow provenance propagates through `let` aliases, `case &x` / `case opt`, `if let`, `let ... else`, and `for x in &xs` / `for x in xs`. Returning a view that borrows a local variable, an owned non-view parameter (including `Copy` `[T; N]` parameters), a temporary value, or a mutable variable pinned by a pending `defer` is rejected at compile time.
 - **Caller rules**: Calling a view-returning user function rejects temporary arguments (rvalue borrows or coerced temporaries such as `id_view(&str.to_string("hi"))` or `id_slice(&[1, 2])`). The returned view conservatively freezes the **union** of all borrowed and view arguments' provenances at the call site until the view is no longer live.
 - **Boundaries**: Compound types containing views (`Option(StrView)`, `Result(StrView, E)`, `(StrView, Int)`, structs, ADTs, containers, fixed-size arrays), `fn(...)`/`Fn(...)` closures, `spawn`, `extern fn`, `const`, and instantiating generic type parameters with views remain banned.
+
+### 4.6 `String` vs `StrView`
+- **Two types**:
+  - `String` is an owned, heap-allocated Move buffer (`len + cap`) that can be stored in structs, ADTs, containers, tuples, `Option`/`Result`, and returned freely.
+  - `StrView` is a second-class read-only fat-pointer view (`data + len`, zero allocation) that can be passed to calls, bound with immutable `let`, and returned bare from named user functions (§4.5). It cannot be stored in structs/ADTs/containers/tuples/`Option`/`Result`/`const`, bound with `let mut`, passed by `&`/`mut`, or used as a generic type argument.
+- **Coerces directly to a `StrView` parameter without `&`**:
+  1. String literals (`"hi"`, `r"..."`, `embed_str(...)`, `const` string literals) and pure string-literal `if`/`case`/block expressions (zero allocation).
+  2. Immutable `let` bindings initialized directly from a plain string literal (`let s = "hi"; io.println(s)`).
+  3. Existing `StrView` values and parameters.
+  4. Already-borrowed `&String` or `mut String` parameters and `case &x` / `let r = &x` bindings.
+  5. Temporary `String` rvalues (`io.println("a" <> b)`, `io.println(int.to_string(n))`, `io.println("x={n}")`), which are materialized, borrowed for the call, and dropped immediately afterward.
+- **Intentionally requires explicit `&` for a `StrView` parameter** *(so call-site borrows and potential aliasing with `mut` remain visually explicit)*:
+  1. Computed owned `String` locals (`let s = a <> b; io.println(&s)`).
+  2. Owned `String` function parameters (`fn log(s: String) -> Nil { io.println(&s) }`) and owned pattern bindings (`Err(e) -> io.println(&e)`).
+  3. Mutable `let mut` `String` bindings (`let mut s = "hi"; io.println(&s)`).
+  4. Owned `String` record fields and container elements (`io.println(&u.name)`, `io.println(&v[0])`).
+- **Conversions, operators & `Map(String, V)`**:
+  - `String` → `StrView`: `&s` at `StrView` call sites, or `str.as_view(&s)` / `str.view(&s, start, end)` / `str.slice(&s, start, end)`.
+  - `StrView` → `String`: `str.to_string(v)` (allocates an owned copy).
+  - `<>`, `==`/`!=`, `<`/`<=`/`>`/`>=`, and `"{expr}"` string interpolation accept any mix of `String`, `&String`, and `StrView` without moving variables or requiring `&`.
+  - `Map(String, V)` read/lookup/remove operations (`map.has`, `map.get`, `map.get_clone`, `map.remove`, `map.with`, `map.with_mut`, `m[k]`) accept `StrView` and string literals zero-allocation (as well as `&String`), while `map.set` requires an owned `String` key.
 
 ---
 
@@ -375,7 +396,7 @@ Postfix `expr?` propagates errors for `Result(ok, err)` and `Option(a)`:
 - **Second-class Views (`StrView`, `Slice(a)`)**:
   - Contiguous read-only fat-pointer views (`data + len`). Bare `StrView` and `Slice(a)` may be returned from named user functions without `'a` lifetimes (see §4.5); they remain banned inside structs/enums/tuples/`Option`/`Result`/containers/`const`, closures, `spawn`, `extern fn`, `let mut`, `&`/`mut` parameters, generic type arguments, temporaries, or escaping a local source variable.
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
-  - Call-site `&String` / string literal coercion to `StrView`: passing `"lit"`, `&s`, an immutable string-literal binding (`let s = "lit"`), a `&String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement. `let v: StrView = "lit"`, expected `StrView` propagation into `if`/`case`/block branch arms (including `const` string literals), and unannotated `if`/`case` expressions mixing `StrView` arms with string-literal arms are also supported directly (and `if`/`case` expressions of pure string literals passed to `StrView` parameters coerce zero-alloc). Computed `String` bindings (`let s = a <> b`), `let mut` bindings, owned `String` function parameters, and struct fields intentionally still require `&` so call-site borrows and potential aliasing with `mut` remain visually explicit.
+  - Call-site `&String` / string literal coercion to `StrView` *(see §4.6 for the full `String` vs `StrView` rules)*: passing `"lit"`, `&s`, an immutable string-literal binding (`let s = "lit"`), a `&String` / `mut String` parameter, or a temporary `String` to any parameter expecting `StrView` coerces automatically with zero heap allocation and full borrow/aliasing enforcement. `let v: StrView = "lit"`, expected `StrView` propagation into `if`/`case`/block branch arms (including `const` string literals), and unannotated `if`/`case` expressions mixing `StrView` arms with string-literal arms are also supported directly (and `if`/`case` expressions of pure string literals passed to `StrView` parameters coerce zero-alloc). Computed `String` bindings (`let s = a <> b`), `let mut` bindings, owned `String` function parameters, owned pattern bindings, and struct fields/container elements intentionally still require `&` so call-site borrows and potential aliasing with `mut` remain visually explicit.
   - `slice.as_str_view(s: Slice(U8)) -> StrView`: zero-copy, provenance-preserving byte-slice-to-`StrView` cast (freezes the backing buffer while the view is live and cannot escape its owner).
   - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter—or in expected `Slice(a)` return and branch positions (`if`, `if let`, `case`, `return`)—produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
   - `slice.len(s: Slice(a)) -> Int`

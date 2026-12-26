@@ -335,10 +335,157 @@ fn verify_fn(m: &IrModule, f: &IrFn) -> Result(Nil, String) {
 }
 
 pub fn verify_module(m: &IrModule) -> Result(Nil, String) {
-  for f in &m.functions {
-    verify_fn(m, f)?
+  let nf = vec.len(&m.functions)
+  let workers = resolve_ir_workers(nf)
+  if nf < 8 || workers <= 1 {
+    for f in &m.functions {
+      verify_fn(m, f)?
+    }
+    return Ok(Nil)
   }
-  Ok(Nil)
+
+  let next_idx = mutex.new(0)
+  let worker_errs: Vec(Option((Int, String))) = thread.scope {
+    let mut handles: Vec(Thread(Option((Int, String)))) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut first_err: Option((Int, String)) = None
+        while True {
+          let i = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+            let idx = cur
+            if idx < nf {
+              cur += 1
+            }
+            idx
+          })
+          if i >= nf {
+            break
+          }
+          case verify_fn(m, &m.functions[i]) {
+            Ok(_) -> {}
+            Err(e) -> {
+              let take = case &first_err {
+                Some((bi, _)) -> i < bi
+                None -> True
+              }
+              if take {
+                first_err = Some((i, e))
+              }
+            }
+          }
+        }
+        first_err
+      }
+      vec.push(mut handles, h)
+    }
+    let mut res: Vec(Option((Int, String))) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut res, thread.join(h))
+    }
+    res
+  }
+
+  let mut best_err: Option((Int, String)) = None
+  for we in worker_errs {
+    case we {
+      Some((idx, msg)) -> {
+        let take = case &best_err {
+          Some((bi, _)) -> idx < bi
+          None -> True
+        }
+        if take {
+          best_err = Some((idx, msg))
+        }
+      }
+      None -> {}
+    }
+  }
+  case best_err {
+    Some((_, msg)) -> Err(msg)
+    None -> Ok(Nil)
+  }
+}
+
+pub fn verify_pkg_units_parallel(units: &Vec(PkgIrUnit)) -> Result(Nil, String) {
+  let nu = vec.len(units)
+  let mut tasks: Vec((Int, Int)) = vec.new()
+  for ui in 0..<nu {
+    let nf = vec.len(&units[ui].module.functions)
+    for fi in 0..<nf {
+      vec.push(mut tasks, (ui, fi))
+    }
+  }
+  let nt = vec.len(&tasks)
+  let workers = resolve_ir_workers(nt)
+  if nt < 8 || workers <= 1 {
+    for t in &tasks {
+      let (ui, fi) = t
+      verify_fn(&units[ui].module, &units[ui].module.functions[fi])?
+    }
+    return Ok(Nil)
+  }
+
+  let next_idx = mutex.new(0)
+  let worker_errs: Vec(Option((Int, String))) = thread.scope {
+    let mut handles: Vec(Thread(Option((Int, String)))) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut first_err: Option((Int, String)) = None
+        while True {
+          let ti = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+            let idx = cur
+            if idx < nt {
+              cur += 1
+            }
+            idx
+          })
+          if ti >= nt {
+            break
+          }
+          let (ui, fi) = tasks[ti]
+          case verify_fn(&units[ui].module, &units[ui].module.functions[fi]) {
+            Ok(_) -> {}
+            Err(e) -> {
+              let take = case &first_err {
+                Some((bi, _)) -> ti < bi
+                None -> True
+              }
+              if take {
+                first_err = Some((ti, e))
+              }
+            }
+          }
+        }
+        first_err
+      }
+      vec.push(mut handles, h)
+    }
+    let mut res: Vec(Option((Int, String))) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut res, thread.join(h))
+    }
+    res
+  }
+
+  let mut best_err: Option((Int, String)) = None
+  for we in worker_errs {
+    case we {
+      Some((idx, msg)) -> {
+        let take = case &best_err {
+          Some((bi, _)) -> idx < bi
+          None -> True
+        }
+        if take {
+          best_err = Some((idx, msg))
+        }
+      }
+      None -> {}
+    }
+  }
+  case best_err {
+    Some((_, msg)) -> Err(msg)
+    None -> Ok(Nil)
+  }
 }
 
 fn fmt_ir_type(ty: &IrType) -> String {

@@ -4930,28 +4930,224 @@ pub fn lower_program(prog: &mono.MonoProgram, checked: Bool) -> Result(IrModule,
   lower_program_with_units(prog, &empty_units, checked)
 }
 
+type TaggedFn {
+  TaggedFn(f: IrFn, worker_id: Int)
+}
+
+type WorkerLowerOut {
+  WorkerLowerOut(
+    globals: Vec(IrGlobal),
+    helpers: Vec(IrFn),
+    fns: Vec((Int, IrFn)),
+    err: Option((Int, String)),
+  )
+}
+
+fn intern_merged_global(
+  g: &IrGlobal,
+  cstr_dedup: mut Map(String, Int),
+  raw_dedup: mut Map(Vec(U8), Int),
+  merged_globs: mut Vec(IrGlobal),
+) -> GlobalId {
+  if g.nul_terminated {
+    let mut key = str.with_capacity(vec.len(&g.bytes))
+    for b in &g.bytes {
+      str.push_byte(mut key, int(b))
+    }
+    case map.with(&cstr_dedup, &key, fn(id) { id }) {
+      Some(id) -> GlobalId(id)
+      None -> {
+        let nid = vec.len(&merged_globs)
+        vec.push(mut merged_globs, IrGlobal(GlobalId(nid), ".Lglob_{nid}", clone(&g.bytes), True))
+        map.set(mut cstr_dedup, key, nid)
+        GlobalId(nid)
+      }
+    }
+  } else {
+    case map.with(&raw_dedup, &g.bytes, fn(id) { id }) {
+      Some(id) -> GlobalId(id)
+      None -> {
+        let nid = vec.len(&merged_globs)
+        vec.push(mut merged_globs, IrGlobal(GlobalId(nid), ".Lglob_{nid}", clone(&g.bytes), False))
+        map.set(mut raw_dedup, clone(&g.bytes), nid)
+        GlobalId(nid)
+      }
+    }
+  }
+}
+
+fn remap_worker_gid(
+  g: mut GlobalId,
+  src_globs: &Vec(IrGlobal),
+  local_map: mut Vec(Int),
+  cstr_dedup: mut Map(String, Int),
+  raw_dedup: mut Map(Vec(U8), Int),
+  merged_globs: mut Vec(IrGlobal),
+) -> Nil {
+  let old_id = g.id
+  let cached = local_map[old_id]
+  if cached >= 0 {
+    g = GlobalId(cached)
+    return Nil
+  }
+  let ng = intern_merged_global(&src_globs[old_id], mut cstr_dedup, mut raw_dedup, mut merged_globs)
+  local_map[old_id] = ng.id
+  g = ng
+}
+
+fn remap_fn_worker_globals(
+  f: mut IrFn,
+  src_globs: &Vec(IrGlobal),
+  local_map: mut Vec(Int),
+  cstr_dedup: mut Map(String, Int),
+  raw_dedup: mut Map(Vec(U8), Int),
+  merged_globs: mut Vec(IrGlobal),
+) -> Nil {
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      case mut f.blocks[bi].insts[ii].op {
+        OpGlobalAddr(g) -> {
+          remap_worker_gid(mut g, src_globs, mut local_map, mut cstr_dedup, mut raw_dedup, mut merged_globs)
+        }
+        OpPanic(g) -> {
+          remap_worker_gid(mut g, src_globs, mut local_map, mut cstr_dedup, mut raw_dedup, mut merged_globs)
+        }
+        _ -> {}
+      }
+    }
+  }
+}
+
+fn canonicalize_lowered_module(
+  entry_fn: StrView,
+  worker_globals: &Vec(Vec(IrGlobal)),
+  all_helpers: Vec(TaggedFn),
+  user_fns: Vec(TaggedFn),
+  tail_fns: Vec(TaggedFn),
+) -> IrModule {
+  let mut seen_helpers: Map(String, Nil) = map.new()
+  let mut dedup_helpers: Vec(TaggedFn) = vec.new()
+  for tf in all_helpers {
+    if !map.has(&seen_helpers, &tf.f.name) {
+      map.set(mut seen_helpers, clone(&tf.f.name), Nil)
+      vec.push(mut dedup_helpers, tf)
+    }
+  }
+  vec.sort_by(mut dedup_helpers, fn(a, b) {
+    str.cmp(&a.f.name, &b.f.name)
+  })
+
+  let nw = vec.len(worker_globals)
+  let mut local_maps: Vec(Vec(Int)) = vec.with_capacity(nw)
+  for wi in 0..<nw {
+    vec.push(mut local_maps, vec.repeat(-1, vec.len(&worker_globals[wi])))
+  }
+  let mut cstr_dedup: Map(String, Int) = map.new()
+  let mut raw_dedup: Map(Vec(U8), Int) = map.new()
+  let mut merged_globs: Vec(IrGlobal) = vec.new()
+
+  let total = vec.len(&dedup_helpers) + vec.len(&user_fns) + vec.len(&tail_fns)
+  let mut final_fns: Vec(IrFn) = vec.with_capacity(total)
+
+  for tf in dedup_helpers {
+    let TaggedFn(f_in, wid) = tf
+    let mut f = f_in
+    remap_fn_worker_globals(
+      mut f,
+      &worker_globals[wid],
+      mut local_maps[wid],
+      mut cstr_dedup,
+      mut raw_dedup,
+      mut merged_globs,
+    )
+    vec.push(mut final_fns, f)
+  }
+  for tf in user_fns {
+    let TaggedFn(f_in, wid) = tf
+    let mut f = f_in
+    remap_fn_worker_globals(
+      mut f,
+      &worker_globals[wid],
+      mut local_maps[wid],
+      mut cstr_dedup,
+      mut raw_dedup,
+      mut merged_globs,
+    )
+    vec.push(mut final_fns, f)
+  }
+  for tf in tail_fns {
+    let TaggedFn(f_in, wid) = tf
+    let mut f = f_in
+    remap_fn_worker_globals(
+      mut f,
+      &worker_globals[wid],
+      mut local_maps[wid],
+      mut cstr_dedup,
+      mut raw_dedup,
+      mut merged_globs,
+    )
+    vec.push(mut final_fns, f)
+  }
+
+  IrModule(merged_globs, final_fns, str.to_string(entry_fn))
+}
+
+fn lower_tail_items(
+  ctx: mut LowerCtx,
+  prog: &mono.MonoProgram,
+  worker_id: Int,
+) -> Result(Vec(TaggedFn), String) {
+  let mut tail_fns: Vec(TaggedFn) = vec.new()
+  for cl in &prog.closures {
+    let cf = lower_mono_closure(mut ctx, prog, cl)?
+    vec.push(mut tail_fns, TaggedFn(cf, worker_id))
+    case emit_closure_drop_uncalled_fn(mut ctx, prog, cl) {
+      Some(df) -> vec.push(mut tail_fns, TaggedFn(df, worker_id))
+      None -> {}
+    }
+  }
+  for oc in &prog.owned_closures {
+    case emit_owned_closure_drop_env_fn(mut ctx, prog, oc) {
+      Some(df) -> vec.push(mut tail_fns, TaggedFn(df, worker_id))
+      None -> {}
+    }
+    case emit_owned_closure_clone_env_fn(mut ctx, prog, oc) {
+      Some(cf) -> vec.push(mut tail_fns, TaggedFn(cf, worker_id))
+      None -> {}
+    }
+    let ocf = lower_mono_owned_closure(mut ctx, prog, oc)?
+    vec.push(mut tail_fns, TaggedFn(ocf, worker_id))
+  }
+  for sp in &prog.spawns {
+    let spf = lower_mono_spawn(mut ctx, prog, sp)?
+    vec.push(mut tail_fns, TaggedFn(spf, worker_id))
+  }
+  if prog.test_mode {
+    vec.push(mut tail_fns, TaggedFn(build_c_test_main_wrapper(mut ctx, &prog.tests), worker_id))
+  } else {
+    vec.push(mut tail_fns, TaggedFn(build_c_main_wrapper("el_fn_main"), worker_id))
+  }
+  Ok(tail_fns)
+}
+
 pub fn lower_program_with_units(
   prog: &mono.MonoProgram,
   units: &Vec(pkg.SourceUnit),
   checked: Bool,
 ) -> Result(IrModule, String) {
   let mod_entry = if prog.test_mode { "main" } else { "el_fn_main" }
-  let mut ctx = LowerCtx(
-    ir_module_new(&mod_entry),
-    checked,
-    map.new(),
-    map.new(),
-    map.new(),
-    map.new(),
-    build_ir_source_units(units),
-  )
+  let source_units = build_ir_source_units(units)
+  let mut fn_sigs: Map(String, FnSigInfo) = map.new()
   for mf in &prog.functions {
     map.set(
-      mut ctx.fn_sigs,
+      mut fn_sigs,
       clone(&mf.c_name),
       fn_sig_from_params(&mf.c_name, &mf.params, &mf.ret_type, False),
     )
   }
+  let mut extern_sigs: Map(String, FnSigInfo) = map.new()
   for ef in &prog.externs.fns {
     let target_name = if ef.has_include && !is_std_rt_fn(&ef.c_name) {
       "el_ffi_shim__{ef.c_name}"
@@ -4959,56 +5155,177 @@ pub fn lower_program_with_units(
       clone(&ef.c_name)
     }
     map.set(
-      mut ctx.extern_sigs,
+      mut extern_sigs,
       clone(&ef.c_name),
       fn_sig_from_params(&target_name, &ef.params, &ef.ret_type, ef.ret_type == types.TyNil),
     )
   }
 
-  let mut lowered_fns: Vec(IrFn) = vec.with_capacity(
-    vec.len(&prog.functions)
-      + vec.len(&prog.closures) * 2
-      + vec.len(&prog.owned_closures) * 3
-      + vec.len(&prog.spawns)
-      + 1,
-  )
-  for mf in &prog.functions {
-    let lf = lower_mono_fn(mut ctx, prog, mf)?
-    vec.push(mut lowered_fns, lf)
-  }
-  for cl in &prog.closures {
-    let cf = lower_mono_closure(mut ctx, prog, cl)?
-    vec.push(mut lowered_fns, cf)
-    case emit_closure_drop_uncalled_fn(mut ctx, prog, cl) {
-      Some(df) -> vec.push(mut lowered_fns, df)
-      None -> {}
+  let nf = vec.len(&prog.functions)
+  let workers = resolve_ir_workers(nf)
+  if nf < 16 || workers <= 1 {
+    let mut ctx = LowerCtx(
+      ir_module_new(&mod_entry),
+      checked,
+      map.new(),
+      map.new(),
+      fn_sigs,
+      extern_sigs,
+      source_units,
+    )
+    let mut user_fns: Vec(TaggedFn) = vec.with_capacity(nf)
+    for mf in &prog.functions {
+      let lf = lower_mono_fn(mut ctx, prog, mf)?
+      vec.push(mut user_fns, TaggedFn(lf, 0))
     }
-  }
-  for oc in &prog.owned_closures {
-    case emit_owned_closure_drop_env_fn(mut ctx, prog, oc) {
-      Some(df) -> vec.push(mut lowered_fns, df)
-      None -> {}
+    let tail_fns = lower_tail_items(mut ctx, prog, 0)?
+    let LowerCtx(module, _, _, _, _, _, _) = ctx
+    let IrModule(globs, helper_fns, _) = module
+    let mut all_helpers: Vec(TaggedFn) = vec.with_capacity(vec.len(&helper_fns))
+    for hf in helper_fns {
+      vec.push(mut all_helpers, TaggedFn(hf, 0))
     }
-    case emit_owned_closure_clone_env_fn(mut ctx, prog, oc) {
-      Some(cf) -> vec.push(mut lowered_fns, cf)
-      None -> {}
-    }
-    let ocf = lower_mono_owned_closure(mut ctx, prog, oc)?
-    vec.push(mut lowered_fns, ocf)
-  }
-  for sp in &prog.spawns {
-    let spf = lower_mono_spawn(mut ctx, prog, sp)?
-    vec.push(mut lowered_fns, spf)
-  }
-  if prog.test_mode {
-    vec.push(mut lowered_fns, build_c_test_main_wrapper(mut ctx, &prog.tests))
-  } else {
-    vec.push(mut lowered_fns, build_c_main_wrapper("el_fn_main"))
+    let mut worker_globals: Vec(Vec(IrGlobal)) = vec.with_capacity(1)
+    vec.push(mut worker_globals, globs)
+    return Ok(canonicalize_lowered_module(&mod_entry, &worker_globals, all_helpers, user_fns, tail_fns))
   }
 
-  for lf in lowered_fns {
-    vec.push(mut ctx.module.functions, lf)
+  let mut weights: Vec(Int) = vec.with_capacity(nf)
+  let mut order: Vec(Int) = vec.with_capacity(nf)
+  for i in 0..<nf {
+    vec.push(mut weights, vec.len(&prog.functions[i].body.stmts))
+    vec.push(mut order, i)
   }
-  let LowerCtx(module, _, _, _, _, _, _) = ctx
-  Ok(module)
+  vec.sort_by(mut order, fn(a, b) {
+    if weights[a] != weights[b] {
+      if weights[a] > weights[b] { -1 } else { 1 }
+    } else {
+      a - b
+    }
+  })
+
+  let next_idx = mutex.new(0)
+  let (worker_outs, tail_res, tail_ctx) = thread.scope {
+    let mut handles: Vec(Thread(WorkerLowerOut)) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut wctx = LowerCtx(
+          ir_module_new(""),
+          checked,
+          map.new(),
+          map.new(),
+          clone(&fn_sigs),
+          clone(&extern_sigs),
+          clone(&source_units),
+        )
+        let mut done_fns: Vec((Int, IrFn)) = vec.new()
+        let mut first_err: Option((Int, String)) = None
+        while True {
+          let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+            let p = cur
+            if p < nf {
+              cur += 1
+            }
+            p
+          })
+          if pos >= nf {
+            break
+          }
+          let fi = order[pos]
+          case lower_mono_fn(mut wctx, prog, &prog.functions[fi]) {
+            Ok(lf) -> vec.push(mut done_fns, (fi, lf))
+            Err(e) -> {
+              let take = case &first_err {
+                Some((bi, _)) -> fi < bi
+                None -> True
+              }
+              if take {
+                first_err = Some((fi, e))
+              }
+            }
+          }
+        }
+        let LowerCtx(wmod, _, _, _, _, _, _) = wctx
+        let IrModule(wglobs, whelpers, _) = wmod
+        WorkerLowerOut(wglobs, whelpers, done_fns, first_err)
+      }
+      vec.push(mut handles, h)
+    }
+
+    let mut tctx = LowerCtx(
+      ir_module_new(""),
+      checked,
+      map.new(),
+      map.new(),
+      clone(&fn_sigs),
+      clone(&extern_sigs),
+      clone(&source_units),
+    )
+    let tres = lower_tail_items(mut tctx, prog, workers)
+
+    let mut wouts: Vec(WorkerLowerOut) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut wouts, thread.join(h))
+    }
+    (wouts, tres, tctx)
+  }
+
+  let mut best_err: Option((Int, String)) = None
+  for wo in &worker_outs {
+    case &wo.err {
+      Some((fi, msg)) -> {
+        let take = case &best_err {
+          Some((bi, _)) -> fi < bi
+          None -> True
+        }
+        if take {
+          best_err = Some((fi, clone(msg)))
+        }
+      }
+      None -> {}
+    }
+  }
+  case best_err {
+    Some((_, msg)) -> return Err(msg)
+    None -> {}
+  }
+  let tail_fns = tail_res?
+
+  let mut user_slots: Vec(Option(TaggedFn)) = vec.with_capacity(nf)
+  for _ in 0..<nf {
+    vec.push(mut user_slots, None)
+  }
+  let mut worker_globals: Vec(Vec(IrGlobal)) = vec.with_capacity(workers + 1)
+  let mut all_helpers: Vec(TaggedFn) = vec.new()
+
+  let mut wid = 0
+  for wo in worker_outs {
+    let WorkerLowerOut(wglobs, whelpers, done_fns, _) = wo
+    vec.push(mut worker_globals, wglobs)
+    for hf in whelpers {
+      vec.push(mut all_helpers, TaggedFn(hf, wid))
+    }
+    for pair in done_fns {
+      let (fi, lf) = pair
+      user_slots[fi] = Some(TaggedFn(lf, wid))
+    }
+    wid += 1
+  }
+
+  let LowerCtx(tmod, _, _, _, _, _, _) = tail_ctx
+  let IrModule(tglobs, thelpers, _) = tmod
+  vec.push(mut worker_globals, tglobs)
+  for hf in thelpers {
+    vec.push(mut all_helpers, TaggedFn(hf, workers))
+  }
+
+  let mut user_fns: Vec(TaggedFn) = vec.with_capacity(nf)
+  for fi in 0..<nf {
+    case mem.replace(mut user_slots[fi], None) {
+      Some(tf) -> vec.push(mut user_fns, tf)
+      None -> {}
+    }
+  }
+
+  Ok(canonicalize_lowered_module(&mod_entry, &worker_globals, all_helpers, user_fns, tail_fns))
 }

@@ -12,6 +12,10 @@ pub type AbiClass {
   AbiMemory
 }
 
+pub type SizeAlign {
+  SizeAlign(size: Int, align: Int)
+}
+
 pub type VariantLayout {
   VariantLayout(size: Int, align: Int, field_offsets: Vec(Int))
 }
@@ -70,12 +74,15 @@ fn adt_layout(
     return simple_layout(8, 8)
   }
   case map.with(&env.types, name, fn(sig) {
-    let mut sub: Map(String, types.Type) = map.new()
     let tp_len = vec.len(&sig.type_params)
-    let arg_len = vec.len(args)
-    let count = if tp_len < arg_len { tp_len } else { arg_len }
-    for i in 0..<count {
-      map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+    let use_sub = tp_len > 0
+    let mut sub: Map(String, types.Type) = map.new()
+    if use_sub {
+      let arg_len = vec.len(args)
+      let count = if tp_len < arg_len { tp_len } else { arg_len }
+      for i in 0..<count {
+        map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+      }
     }
     let vlen = vec.len(&sig.variants)
     if vlen == 0 {
@@ -92,8 +99,12 @@ fn adt_layout(
       let mut off = 0
       let mut max_align = 1
       for i in 0..<flen {
-        let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
-        let fl = layout_of_inner(env, &cf, depth + 1)
+        let fl = if use_sub {
+          let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
+          layout_of_inner(env, &cf, depth + 1)
+        } else {
+          layout_of_inner(env, &sig.variants[0].fields[i], depth + 1)
+        }
         off = align_up(off, fl.align)
         vec.push(mut offs, off)
         off += fl.size
@@ -131,8 +142,12 @@ fn adt_layout(
         let mut v_off = 0
         let mut v_align = 1
         for fi in 0..<flen {
-          let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-          let fl = layout_of_inner(env, &cf, depth + 1)
+          let fl = if use_sub {
+            let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+            layout_of_inner(env, &cf, depth + 1)
+          } else {
+            layout_of_inner(env, &sig.variants[vi].fields[fi], depth + 1)
+          }
           v_off = align_up(v_off, fl.align)
           vec.push(mut v_offs, v_off)
           v_off += fl.size
@@ -252,16 +267,146 @@ fn layout_of_inner(env: &types.TypeEnv, ty: &types.Type, depth: Int) -> TypeLayo
   }
 }
 
+fn adt_size_align(
+  env: &types.TypeEnv,
+  name: &String,
+  args: &Vec(types.Type),
+  depth: Int,
+) -> SizeAlign {
+  if depth > 64 {
+    return SizeAlign(8, 8)
+  }
+  case map.with(&env.types, name, fn(sig) {
+    let tp_len = vec.len(&sig.type_params)
+    let use_sub = tp_len > 0
+    let mut sub: Map(String, types.Type) = map.new()
+    if use_sub {
+      let arg_len = vec.len(args)
+      let count = if tp_len < arg_len { tp_len } else { arg_len }
+      for i in 0..<count {
+        map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+      }
+    }
+    let vlen = vec.len(&sig.variants)
+    if vlen == 0 {
+      return SizeAlign(1, 1)
+    }
+    if vlen == 1 {
+      let flen = vec.len(&sig.variants[0].fields)
+      if flen == 0 {
+        return SizeAlign(1, 1)
+      }
+      let mut off = 0
+      let mut max_align = 1
+      for i in 0..<flen {
+        let fl = if use_sub {
+          let cf = types.substitute_type(&sig.variants[0].fields[i], &sub)
+          size_align_of_inner(env, &cf, depth + 1)
+        } else {
+          size_align_of_inner(env, &sig.variants[0].fields[i], depth + 1)
+        }
+        off = align_up(off, fl.align)
+        off += fl.size
+        max_align = max_int(max_align, fl.align)
+      }
+      return SizeAlign(align_up(off, max_align), max_align)
+    }
+    let mut has_any = False
+    for v in &sig.variants {
+      if !vec.is_empty(&v.fields) {
+        has_any = True
+        break
+      }
+    }
+    if !has_any {
+      return SizeAlign(4, 4)
+    }
+    let mut u_align = 1
+    let mut max_v_size = 0
+    for vi in 0..<vlen {
+      let flen = vec.len(&sig.variants[vi].fields)
+      if flen > 0 {
+        let mut v_off = 0
+        let mut v_align = 1
+        for fi in 0..<flen {
+          let fl = if use_sub {
+            let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+            size_align_of_inner(env, &cf, depth + 1)
+          } else {
+            size_align_of_inner(env, &sig.variants[vi].fields[fi], depth + 1)
+          }
+          v_off = align_up(v_off, fl.align)
+          v_off += fl.size
+          v_align = max_int(v_align, fl.align)
+        }
+        let v_size = align_up(v_off, v_align)
+        u_align = max_int(u_align, v_align)
+        max_v_size = max_int(max_v_size, v_size)
+      }
+    }
+    let u_size = align_up(max_v_size, u_align)
+    let payload_off = align_up(4, u_align)
+    let total_align = max_int(4, u_align)
+    SizeAlign(align_up(payload_off + u_size, total_align), total_align)
+  }) {
+    Some(sa) -> sa
+    None -> SizeAlign(8, 8)
+  }
+}
+
+fn size_align_of_inner(env: &types.TypeEnv, ty: &types.Type, depth: Int) -> SizeAlign {
+  if depth > 64 {
+    return SizeAlign(8, 8)
+  }
+  case ty {
+    types.TyI8 | types.TyU8 | types.TyBool | types.TyNil | types.TyNever -> SizeAlign(1, 1)
+    types.TyI16 | types.TyU16 -> SizeAlign(2, 2)
+    types.TyI32 | types.TyU32 | types.TyF32 -> SizeAlign(4, 4)
+    types.TyInt
+    | types.TyU64
+    | types.TyFloat
+    | types.TyRawPtr
+    | types.TyCStr
+    | types.TyExtern(_, _)
+    | types.TyBox(_)
+    | types.TyMutex(_)
+    | types.TyThread(_)
+    | types.TyChan(_)
+    | types.TyWaitGroup -> SizeAlign(8, 8)
+    types.TyString | types.TyVec(_) -> SizeAlign(24, 8)
+    types.TyStrView | types.TySlice(_) | types.TyFn(_, _) -> SizeAlign(16, 8)
+    types.TyOwnedFn(_, _) -> SizeAlign(32, 8)
+    types.TyMap(_, _) -> SizeAlign(48, 8)
+    types.TyPool(_) -> SizeAlign(72, 8)
+    types.TyHandle(_) -> SizeAlign(8, 4)
+    types.TyArena -> SizeAlign(152, 8)
+    types.TyArenaRef(_) -> SizeAlign(32, 8)
+    types.TyArenaSlice(_) | types.TyArenaStr -> SizeAlign(40, 8)
+    types.TyArenaMark -> SizeAlign(24, 8)
+    types.TyArray(inner, len) -> {
+      let elem = size_align_of_inner(env, inner, depth + 1)
+      let size = if len <= 0 { 0 } else { elem.size * len }
+      SizeAlign(size, elem.align)
+    }
+    types.TyAdt(name, args) -> adt_size_align(env, name, args, depth)
+    types.TyParam(_) | types.TyVar(_) -> SizeAlign(8, 8)
+  }
+}
+
+pub fn size_align_of(env: &types.TypeEnv, ty: &types.Type) -> SizeAlign {
+  size_align_of_inner(env, ty, 0)
+}
+
 pub fn layout_of(env: &types.TypeEnv, ty: &types.Type) -> TypeLayout {
   layout_of_inner(env, ty, 0)
 }
 
 pub fn size_of(env: &types.TypeEnv, ty: &types.Type) -> Int {
-  layout_of_inner(env, ty, 0).size
+  size_align_of_inner(env, ty, 0).size
 }
 
 pub fn align_of(env: &types.TypeEnv, ty: &types.Type) -> Int {
-  layout_of_inner(env, ty, 0).align
+  size_align_of_inner(env, ty, 0).align
 }
 
 fn merge_reg_class(a: RegClass, b: RegClass) -> RegClass {
@@ -332,33 +477,50 @@ fn classify_into(
     types.TyAdt(name, args) -> {
       let lay = adt_layout(env, name, args, depth)
       let _ = map.with(&env.types, name, fn(sig) {
-        let mut sub: Map(String, types.Type) = map.new()
         let tp_len = vec.len(&sig.type_params)
-        let arg_len = vec.len(args)
-        let count = if tp_len < arg_len { tp_len } else { arg_len }
-        for i in 0..<count {
-          map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+        let use_sub = tp_len > 0
+        let mut sub: Map(String, types.Type) = map.new()
+        if use_sub {
+          let arg_len = vec.len(args)
+          let count = if tp_len < arg_len { tp_len } else { arg_len }
+          for i in 0..<count {
+            map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+          }
         }
         let vlen = vec.len(&sig.variants)
         if vlen == 1 {
           let flen = vec.len(&sig.variants[0].fields)
           for fi in 0..<flen {
-            let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-            classify_into(env, &cf, base_off + lay.field_offsets[fi], mut eb, depth + 1)
+            if use_sub {
+              let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+              classify_into(env, &cf, base_off + lay.field_offsets[fi], mut eb, depth + 1)
+            } else {
+              classify_into(env, &sig.variants[0].fields[fi], base_off + lay.field_offsets[fi], mut eb, depth + 1)
+            }
           }
         } else {
           record_eightbyte(mut eb, base_off, RcInt)
           for vi in 0..<vlen {
             let flen = vec.len(&sig.variants[vi].fields)
             for fi in 0..<flen {
-              let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-              classify_into(
-                env,
-                &cf,
-                base_off + lay.variants[vi].field_offsets[fi],
-                mut eb,
-                depth + 1,
-              )
+              if use_sub {
+                let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+                classify_into(
+                  env,
+                  &cf,
+                  base_off + lay.variants[vi].field_offsets[fi],
+                  mut eb,
+                  depth + 1,
+                )
+              } else {
+                classify_into(
+                  env,
+                  &sig.variants[vi].fields[fi],
+                  base_off + lay.variants[vi].field_offsets[fi],
+                  mut eb,
+                  depth + 1,
+                )
+              }
             }
           }
         }
@@ -369,9 +531,8 @@ fn classify_into(
   }
 }
 
-pub fn abi_classify(env: &types.TypeEnv, ty: &types.Type) -> AbiClass {
-  let lay = layout_of_inner(env, ty, 0)
-  if lay.size > 16 {
+pub fn abi_classify_with_size(env: &types.TypeEnv, ty: &types.Type, size: Int) -> AbiClass {
+  if size > 16 {
     return AbiMemory
   }
   let mut eb: [RegClass; 2] = [RcNone, RcNone]
@@ -379,7 +540,7 @@ pub fn abi_classify(env: &types.TypeEnv, ty: &types.Type) -> AbiClass {
   if eb[0] == RcNone {
     eb[0] = RcInt
   }
-  if lay.size <= 8 {
+  if size <= 8 {
     AbiOneReg(eb[0])
   } else {
     if eb[1] == RcNone {
@@ -387,6 +548,10 @@ pub fn abi_classify(env: &types.TypeEnv, ty: &types.Type) -> AbiClass {
     }
     AbiTwoReg(eb[0], eb[1])
   }
+}
+
+pub fn abi_classify(env: &types.TypeEnv, ty: &types.Type) -> AbiClass {
+  abi_classify_with_size(env, ty, size_align_of_inner(env, ty, 0).size)
 }
 
 pub fn abi_needs_sret(env: &types.TypeEnv, ty: &types.Type) -> Bool {

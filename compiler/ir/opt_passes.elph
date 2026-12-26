@@ -1,3 +1,5 @@
+import "std:os"
+
 fn ir_type_key(ty: &IrType) -> String {
   case ty {
     IrVoid -> str.to_string("v")
@@ -5275,44 +5277,209 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
   compact_fn(mut f)
 }
 
-pub fn optimize_module(m: mut IrModule, opt_level: Int) -> Nil {
-  if opt_level <= 0 {
-    return Nil
+type OptStage {
+  OsLevel1
+  OsPreInline
+  OsPostInline
+  OsLevel2
+}
+
+type OptQueue {
+  OptQueue(items: Vec(Option(IrFn)), order: Vec(Int), next: Int)
+}
+
+pub fn resolve_ir_workers(n_items: Int) -> Int {
+  if n_items <= 1 {
+    return 1
   }
-  let nf = vec.len(&m.functions)
-  if opt_level == 1 {
+  case os.env_get("ELEPHANT_JOBS") {
+    Some(v) -> {
+      case int.parse(str.trim(&v)) {
+        Ok(j) -> {
+          if j > 0 {
+            return int.min(j, n_items)
+          }
+        }
+        Err(_) -> {}
+      }
+    }
+    None -> {}
+  }
+  let logical = int.max(1, thread.cpu_count())
+  let cap = int.min(logical, 16)
+  int.min(cap, n_items)
+}
+
+fn run_opt_stage_fn(f: mut IrFn, stage: OptStage) -> Nil {
+  case stage {
+    OsLevel1 -> optimize_fn_level1(mut f)
+    OsPreInline -> {
+      let _ = cfg_cleanup_fn(mut f)
+      let _ = copy_slot_elide_fn(mut f)
+      run_sroa_fixpoint(mut f)
+      let _ = mem2reg_fn(mut f)
+      let _ = sccp_simplify_fn(mut f)
+      let _ = rodata_slot_elide_fn(mut f)
+      let _ = dce_fn(mut f)
+      let _ = cfg_cleanup_fn(mut f)
+    }
+    OsPostInline -> {
+      let _ = sccp_simplify_fn(mut f)
+      let _ = dce_fn(mut f)
+      let _ = cfg_cleanup_fn(mut f)
+    }
+    OsLevel2 -> optimize_fn_level2(mut f)
+  }
+}
+
+fn parallel_opt_fns(fns: mut Vec(IrFn), stage: OptStage) -> Nil {
+  let nf = vec.len(&fns)
+  let workers = resolve_ir_workers(nf)
+  if nf < 8 || workers <= 1 {
     for i in 0..<nf {
-      optimize_fn_level1(mut m.functions[i])
+      run_opt_stage_fn(mut fns[i], stage)
     }
     return Nil
   }
 
+  let mut weights: Vec(Int) = vec.with_capacity(nf)
+  let mut order: Vec(Int) = vec.with_capacity(nf)
   for i in 0..<nf {
-    let _ = cfg_cleanup_fn(mut m.functions[i])
-    let _ = copy_slot_elide_fn(mut m.functions[i])
-    run_sroa_fixpoint(mut m.functions[i])
-    let _ = mem2reg_fn(mut m.functions[i])
-    let _ = sccp_simplify_fn(mut m.functions[i])
-    let _ = rodata_slot_elide_fn(mut m.functions[i])
-    let _ = dce_fn(mut m.functions[i])
-    let _ = cfg_cleanup_fn(mut m.functions[i])
+    vec.push(mut weights, vec.len(&fns[i].blocks))
+    vec.push(mut order, i)
   }
+  vec.sort_by(mut order, fn(a, b) {
+    if weights[a] != weights[b] {
+      if weights[a] > weights[b] { -1 } else { 1 }
+    } else {
+      a - b
+    }
+  })
+
+  let raw_fns = mem.replace(mut fns, vec.new())
+  let mut opt_items: Vec(Option(IrFn)) = vec.with_capacity(nf)
+  for f in raw_fns {
+    vec.push(mut opt_items, Some(f))
+  }
+  let q = mutex.new(OptQueue(opt_items, order, 0))
+
+  let mut slots: Vec(Option(IrFn)) = vec.with_capacity(nf)
+  for _ in 0..<nf {
+    vec.push(mut slots, None)
+  }
+
+  let all_done: Vec(Vec((Int, IrFn))) = thread.scope {
+    let mut handles: Vec(Thread(Vec((Int, IrFn)))) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut done: Vec((Int, IrFn)) = vec.new()
+        while True {
+          let item_opt = mutex.with(&q, fn(st: mut OptQueue) -> Option((Int, IrFn)) {
+            if st.next >= nf {
+              return None
+            }
+            let idx = st.order[st.next]
+            st.next += 1
+            case mem.replace(mut st.items[idx], None) {
+              Some(f) -> Some((idx, f))
+              None -> None
+            }
+          })
+          case item_opt {
+            Some((idx, f_in)) -> {
+              let mut f = f_in
+              run_opt_stage_fn(mut f, stage)
+              vec.push(mut done, (idx, f))
+            }
+            None -> break
+          }
+        }
+        done
+      }
+      vec.push(mut handles, h)
+    }
+    let mut results: Vec(Vec((Int, IrFn))) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut results, thread.join(h))
+    }
+    results
+  }
+
+  for worker_done in all_done {
+    for pair in worker_done {
+      let (idx, f) = pair
+      slots[idx] = Some(f)
+    }
+  }
+  let mut out: Vec(IrFn) = vec.with_capacity(nf)
+  for i in 0..<nf {
+    case mem.replace(mut slots[i], None) {
+      Some(f) -> vec.push(mut out, f)
+      None -> {}
+    }
+  }
+  fns = out
+}
+
+pub fn optimize_module_pre_split(m: mut IrModule, opt_level: Int) -> Nil {
+  if opt_level <= 1 {
+    return Nil
+  }
+  parallel_opt_fns(mut m.functions, OsPreInline)
   let _ = specialize_fn_ptr_calls(mut m)
   for round in 0..<2 {
     if !inline_small_fns(mut m) {
       break
     }
     if round == 0 {
-      let nfr = vec.len(&m.functions)
-      for i in 0..<nfr {
-        let _ = sccp_simplify_fn(mut m.functions[i])
-        let _ = dce_fn(mut m.functions[i])
-        let _ = cfg_cleanup_fn(mut m.functions[i])
-      }
+      parallel_opt_fns(mut m.functions, OsPostInline)
     }
   }
-  let nf_final = vec.len(&m.functions)
-  for i in 0..<nf_final {
-    optimize_fn_level2(mut m.functions[i])
+}
+
+pub fn optimize_pkg_units_parallel(units: mut Vec(PkgIrUnit), opt_level: Int) -> Nil {
+  if opt_level <= 0 {
+    return Nil
   }
+  let stage = if opt_level == 1 { OsLevel1 } else { OsLevel2 }
+  let nu = vec.len(&units)
+  let mut counts: Vec(Int) = vec.with_capacity(nu)
+  let mut flat_fns: Vec(IrFn) = vec.new()
+  for ui in 0..<nu {
+    let uf = mem.replace(mut units[ui].module.functions, vec.new())
+    vec.push(mut counts, vec.len(&uf))
+    for f in uf {
+      vec.push(mut flat_fns, f)
+    }
+  }
+  parallel_opt_fns(mut flat_fns, stage)
+  let mut raw_slots: Vec(Option(IrFn)) = vec.with_capacity(vec.len(&flat_fns))
+  for f in flat_fns {
+    vec.push(mut raw_slots, Some(f))
+  }
+  let mut cursor = 0
+  for ui in 0..<nu {
+    let cnt = counts[ui]
+    let mut uf: Vec(IrFn) = vec.with_capacity(cnt)
+    for _ in 0..<cnt {
+      case mem.replace(mut raw_slots[cursor], None) {
+        Some(f) -> vec.push(mut uf, f)
+        None -> {}
+      }
+      cursor += 1
+    }
+    units[ui].module.functions = uf
+  }
+}
+
+pub fn optimize_module(m: mut IrModule, opt_level: Int) -> Nil {
+  if opt_level <= 0 {
+    return Nil
+  }
+  if opt_level == 1 {
+    parallel_opt_fns(mut m.functions, OsLevel1)
+    return Nil
+  }
+  optimize_module_pre_split(mut m, opt_level)
+  parallel_opt_fns(mut m.functions, OsLevel2)
 }

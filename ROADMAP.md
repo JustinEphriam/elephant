@@ -6,6 +6,18 @@ Open work only; completed items are in [CHANGELOG.md](CHANGELOG.md).
 
 Items within each section are in priority order.
 
+## Top Priority
+
+- [ ] **`elephant fmt` (`gofmt`-style canonical formatter)** — zero-config, opinionated, idempotent formatter for `.elph` following Go's formatting rules:
+  - single canonical style with zero configuration flags/knobs;
+  - tabs for indentation (also aligns with minimal BPE tokens per line; update `editors/nvim/ftplugin/elephant.lua` when landing) and spaces only where alignment applies;
+  - K&R same-line opening braces (`{` on same line, `} else {`, `} else if ... {`);
+  - canonical spacing around operators, keywords, colons, arrows (`->`), pipes (`|>`), and delimiters, with no trailing whitespace and a single trailing newline;
+  - sorted and grouped `import` blocks (`std:*` first, then local/relative packages);
+  - preserves author line breaks (no forced column-width rewrapping) and normalizes trailing commas on multiline parameter/argument/record/array lists;
+  - supports in-place formatting (`-w`), stdout output, and CI verification (`--check`).
+- [ ] **Per-package incremental frontend cache** — follow-up to parallel lowering, per-package `.o` caching, and `elephant build` `bin_cache` so 1-file edits skip untouched packages during `check` (~1.38s of the remaining 2.10s `--checked` / 2.41s `--release` 1-package-edit rebuild on `compiler/main.elph`) and reach sub-1s incremental rebuilds.
+
 ## 1. Self-Hosted Native Backend (Linux x86_64)
 
 Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_syntax noprefix`) during bootstrap. Keep `--backend=c` (`gcc -O2`) as `--release` and differential test oracle until native `--release` matches or beats it, then retire GCC.
@@ -26,9 +38,7 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 4. Tooling
 
-- [ ] **`elephant fmt`** — canonical formatter for `.elph`.
 - [ ] **LSP server (`elephant lsp`)** — diagnostics, go-to-definition, hover types (Neovim `vim.lsp`).
-- [ ] **Separate per-package compilation** — incremental `.o` caching per package.
 
 ## 5. Performance & Codegen
 
@@ -40,11 +50,11 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 6. Compiler Speed
 
-- [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC)*.
+- [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC; follows per-package incremental lowering / frontend cache)*.
 
 ## Deferred
 
-Async `Poller`, user-defined interfaces, `elephant fmt`, LSP (not scheduled until the language spec and core semantics are nailed down).
+Async `Poller`, user-defined interfaces, LSP (not scheduled until the language spec and core semantics are nailed down).
 
 ## Evidence-gated
 

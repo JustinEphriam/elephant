@@ -2920,3 +2920,44 @@ pub fn main() -> Nil {{
     "2047|",
   )
 }
+
+test "parallel emit_module_elf and STV_HIDDEN pkg units" {
+  let mut m = ir.ir_module_new("el_fn_main")
+  for i in 0..<12 {
+    let mut f = ir.ir_fn_new("el_fn_p1_f{i}", False, ir.IrI64)
+    let b = ir.ir_add_block(mut f, "entry")
+    let v = ir.ir_emit(mut f, b, ir.IrI64, ir.OpConstInt(u64(i + 1)))
+    ir.ir_set_term(mut f, b, ir.TermRet(Some(v)))
+    vec.push(mut m.functions, f)
+  }
+  let mut f_main = ir.ir_fn_new("el_fn_main", True, ir.IrI64)
+  let bm = ir.ir_add_block(mut f_main, "entry")
+  let vm = ir.ir_emit(mut f_main, bm, ir.IrI64, ir.OpConstInt(0u64))
+  ir.ir_set_term(mut f_main, bm, ir.TermRet(Some(vm)))
+  vec.push(mut m.functions, f_main)
+
+  let single_elf = emit_module_elf(&m)
+  assert(vec.len(&single_elf) > 64)
+  assert(single_elf[0] == 0x7Fu8 && single_elf[1] == 69u8 && single_elf[2] == 76u8 && single_elf[3] == 70u8)
+
+  let units = ir.split_module_by_package(m)
+  assert(vec.len(&units) == 2)
+  let blobs = emit_pkg_units_elf_parallel(&units, True)
+  assert(vec.len(&blobs) == 2)
+  for blob in &blobs {
+    assert(vec.len(blob) > 64)
+    assert(blob[0] == 0x7Fu8 && blob[1] == 69u8 && blob[2] == 76u8 && blob[3] == 70u8)
+  }
+  let p1_blob = &blobs[0]
+  let mut found_hidden_global = False
+  let n = vec.len(p1_blob)
+  let mut i = 64
+  while i + 24 <= n {
+    if p1_blob[i + 4] == 0x12u8 && p1_blob[i + 5] == 2u8 && p1_blob[i + 6] == 1u8 && p1_blob[i + 7] == 0u8 {
+      found_hidden_global = True
+      break
+    }
+    i += 1
+  }
+  assert(found_hidden_global, "expected STV_HIDDEN global function symbol in split ELF object")
+}

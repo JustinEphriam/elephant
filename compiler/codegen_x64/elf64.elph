@@ -15,7 +15,7 @@ type ElfRela {
 }
 
 type ElfSym {
-  ElfSym(name_off: Int, info: Int, shndx: Int, value: Int, size: Int)
+  ElfSym(name_off: Int, info: Int, other: Int, shndx: Int, value: Int, size: Int)
 }
 
 pub fn i64_to_u64_bits(x: Int) -> U64 {
@@ -215,33 +215,58 @@ pub fn build_elf64_obj(
   ro_relocs: &Vec(ElfRodataReloc),
   sym_refs: &Vec(ElfTextSymRef),
 ) -> Vec(U8) {
+  build_elf64_obj_ex(text_in, rodata, fns, ro_relocs, sym_refs, False)
+}
+
+pub fn build_elf64_obj_ex(
+  text_in: Vec(U8),
+  rodata: &Vec(U8),
+  fns: &Vec(ElfFnSym),
+  ro_relocs: &Vec(ElfRodataReloc),
+  sym_refs: &Vec(ElfTextSymRef),
+  export_internal_hidden: Bool,
+) -> Vec(U8) {
   let mut text = text_in
   let mut strtab: Vec(U8) = vec.new()
   vec.push(mut strtab, 0u8)
 
   let mut syms: Vec(ElfSym) = vec.new()
-  vec.push(mut syms, ElfSym(0, 0, 0, 0, 0))
-  vec.push(mut syms, ElfSym(0, 3, 1, 0, 0))
-  vec.push(mut syms, ElfSym(0, 3, 3, 0, 0))
+  vec.push(mut syms, ElfSym(0, 0, 0, 0, 0, 0))
+  vec.push(mut syms, ElfSym(0, 3, 0, 1, 0, 0))
+  vec.push(mut syms, ElfSym(0, 3, 0, 3, 0, 0))
 
   let mut local_fn_off: Map(String, Int) = map.new()
   let mut sym_to_idx: Map(String, Int) = map.new()
 
-  for f in fns {
-    if !f.is_exported {
-      let noff = strtab_add(mut strtab, &f.name)
-      vec.push(mut syms, ElfSym(noff, 0x02, 1, f.offset, f.size))
-      map.set(mut local_fn_off, clone(&f.name), f.offset)
+  if !export_internal_hidden {
+    for f in fns {
+      if !f.is_exported {
+        let noff = strtab_add(mut strtab, &f.name)
+        vec.push(mut syms, ElfSym(noff, 0x02, 0, 1, f.offset, f.size))
+        map.set(mut local_fn_off, clone(&f.name), f.offset)
+      }
     }
   }
 
   let first_global_idx = vec.len(&syms)
 
+  if export_internal_hidden {
+    for f in fns {
+      if !f.is_exported {
+        let idx = vec.len(&syms)
+        let noff = strtab_add(mut strtab, &f.name)
+        vec.push(mut syms, ElfSym(noff, 0x12, 2, 1, f.offset, f.size))
+        map.set(mut sym_to_idx, clone(&f.name), idx)
+        map.set(mut local_fn_off, clone(&f.name), f.offset)
+      }
+    }
+  }
+
   for f in fns {
     if f.is_exported {
       let idx = vec.len(&syms)
       let noff = strtab_add(mut strtab, &f.name)
-      vec.push(mut syms, ElfSym(noff, 0x12, 1, f.offset, f.size))
+      vec.push(mut syms, ElfSym(noff, 0x12, 0, 1, f.offset, f.size))
       map.set(mut sym_to_idx, clone(&f.name), idx)
     }
   }
@@ -250,7 +275,7 @@ pub fn build_elf64_obj(
     if option.is_none(&map.get(&local_fn_off, &sr.name)) && option.is_none(&map.get(&sym_to_idx, &sr.name)) {
       let idx = vec.len(&syms)
       let noff = strtab_add(mut strtab, &sr.name)
-      vec.push(mut syms, ElfSym(noff, 0x10, 0, 0, 0))
+      vec.push(mut syms, ElfSym(noff, 0x10, 0, 0, 0, 0))
       map.set(mut sym_to_idx, clone(&sr.name), idx)
     }
   }
@@ -285,7 +310,7 @@ pub fn build_elf64_obj(
   for s in &syms {
     buf_push_u32_le(mut symtab_bytes, s.name_off)
     buf_push_u8(mut symtab_bytes, s.info)
-    buf_push_u8(mut symtab_bytes, 0)
+    buf_push_u8(mut symtab_bytes, s.other)
     buf_push_u16_le(mut symtab_bytes, s.shndx)
     buf_push_i64_le(mut symtab_bytes, s.value)
     buf_push_i64_le(mut symtab_bytes, s.size)

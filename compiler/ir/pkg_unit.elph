@@ -1,0 +1,559 @@
+pub type PkgIrUnit {
+  PkgIrUnit(pkg_key: String, module: IrModule, hash_key: String)
+}
+
+type IrHash128 {
+  IrHash128(lo: U64, hi: U64)
+}
+
+fn ir_rotl64(x: U64, k: Int) -> U64 {
+  bit.or(bit.shl(x, k), bit.shr(x, 64 - k))
+}
+
+fn ir_i64_to_u64(x: Int) -> U64 {
+  if x >= 0 {
+    u64(x)
+  } else {
+    bit.not(u64(-(x + 1)))
+  }
+}
+
+fn ir_h128_init() -> IrHash128 {
+  IrHash128(0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64)
+}
+
+fn ir_h128_mix(lo: U64, hi: U64) -> IrHash128 {
+  let mut a = bit.xor(lo, bit.shr(hi, 17))
+  let mut b = bit.xor(hi, ir_rotl64(a, 29))
+  a = bit.xor(a, bit.shl(b, 13))
+  a = bit.xor(a, bit.shr(a, 7))
+  b = bit.xor(b, ir_rotl64(a, 43))
+  b = bit.xor(b, bit.shr(b, 19))
+  a = bit.xor(a, bit.shl(b, 11))
+  IrHash128(a, b)
+}
+
+fn ir_h128_u64(h: IrHash128, v: U64) -> IrHash128 {
+  let mut lo = bit.wrapping_add(bit.xor(h.lo, v), 0x9E3779B97F4A7C15u64)
+  lo = bit.xor(ir_rotl64(lo, 13), bit.shr(lo, 7))
+  let hi = bit.wrapping_mul(bit.xor(ir_rotl64(h.hi, 19), lo), 0xBF58476D1CE4E5B9u64)
+  IrHash128(lo, hi)
+}
+
+fn ir_h128_int(h: IrHash128, v: Int) -> IrHash128 {
+  ir_h128_u64(h, ir_i64_to_u64(v))
+}
+
+fn ir_h128_bool(h: IrHash128, v: Bool) -> IrHash128 {
+  ir_h128_u64(h, if v { 1u64 } else { 0u64 })
+}
+
+fn ir_h128_str(h: IrHash128, s: StrView) -> IrHash128 {
+  let n = str.len(s)
+  let mut lo = h.lo
+  let mut hi = h.hi
+  for i in 0..<n {
+    lo = bit.xor(lo, u64(s[i] + 1))
+    lo = bit.xor(ir_rotl64(lo, 11), bit.shr(lo, 7))
+    hi = bit.xor(ir_rotl64(hi, 19), lo)
+  }
+  lo = bit.xor(lo, u64(n))
+  hi = bit.xor(hi, ir_rotl64(lo, 31))
+  ir_h128_mix(lo, hi)
+}
+
+fn ir_h128_bytes(h: IrHash128, data: Slice(U8)) -> IrHash128 {
+  let n = slice.len(data)
+  let mut lo = h.lo
+  let mut hi = h.hi
+  for i in 0..<n {
+    lo = bit.xor(lo, u64(data[i]) + 1u64)
+    lo = bit.xor(ir_rotl64(lo, 11), bit.shr(lo, 7))
+    hi = bit.xor(ir_rotl64(hi, 19), lo)
+  }
+  lo = bit.xor(lo, u64(n))
+  hi = bit.xor(hi, ir_rotl64(lo, 31))
+  ir_h128_mix(lo, hi)
+}
+
+fn ir_h128_reg_class(h: IrHash128, rc: RegClass) -> IrHash128 {
+  case rc {
+    RcNone -> ir_h128_int(h, 0)
+    RcInt -> ir_h128_int(h, 1)
+    RcSse -> ir_h128_int(h, 2)
+  }
+}
+
+fn ir_h128_abi(h: IrHash128, abi: &AbiClass) -> IrHash128 {
+  case abi {
+    AbiOneReg(r) -> ir_h128_reg_class(ir_h128_int(h, 1), r)
+    AbiTwoReg(lo, hi) -> ir_h128_reg_class(ir_h128_reg_class(ir_h128_int(h, 2), lo), hi)
+    AbiMemory -> ir_h128_int(h, 3)
+  }
+}
+
+fn ir_h128_type(h: IrHash128, ty: &IrType) -> IrHash128 {
+  case ty {
+    IrVoid -> ir_h128_int(h, 0)
+    IrI8 -> ir_h128_int(h, 1)
+    IrI16 -> ir_h128_int(h, 2)
+    IrI32 -> ir_h128_int(h, 3)
+    IrI64 -> ir_h128_int(h, 4)
+    IrF32 -> ir_h128_int(h, 5)
+    IrF64 -> ir_h128_int(h, 6)
+    IrV2F64 -> ir_h128_int(h, 7)
+    IrPtr -> ir_h128_int(h, 8)
+    IrAgg(sz, al, abi) -> ir_h128_abi(ir_h128_int(ir_h128_int(ir_h128_int(h, 9), sz), al), abi)
+  }
+}
+
+fn ir_h128_cmp_pred(h: IrHash128, p: IrCmpPred) -> IrHash128 {
+  let tag = case p {
+    CmpEq -> 0
+    CmpNe -> 1
+    CmpSlt -> 2
+    CmpSle -> 3
+    CmpSgt -> 4
+    CmpSge -> 5
+    CmpUlt -> 6
+    CmpUle -> 7
+    CmpUgt -> 8
+    CmpUge -> 9
+  }
+  ir_h128_int(h, tag)
+}
+
+fn ir_h128_fcmp_pred(h: IrHash128, p: IrFCmpPred) -> IrHash128 {
+  let tag = case p {
+    FCmpEq -> 0
+    FCmpNe -> 1
+    FCmpLt -> 2
+    FCmpLe -> 3
+    FCmpGt -> 4
+    FCmpGe -> 5
+  }
+  ir_h128_int(h, tag)
+}
+
+fn ir_h128_vals(h_in: IrHash128, vals: &Vec(ValueId)) -> IrHash128 {
+  let mut h = ir_h128_int(h_in, vec.len(vals))
+  for v in vals {
+    h = ir_h128_int(h, v.id)
+  }
+  h
+}
+
+fn ir_h128_types(h_in: IrHash128, tys: &Vec(IrType)) -> IrHash128 {
+  let mut h = ir_h128_int(h_in, vec.len(tys))
+  for t in tys {
+    h = ir_h128_type(h, t)
+  }
+  h
+}
+
+fn ir_h128_slot_opt(h: IrHash128, s: &Option(SlotId)) -> IrHash128 {
+  case s {
+    Some(sid) -> ir_h128_int(ir_h128_int(h, 1), sid.id)
+    None -> ir_h128_int(h, 0)
+  }
+}
+
+fn ir_h128_val_opt(h: IrHash128, v: &Option(ValueId)) -> IrHash128 {
+  case v {
+    Some(vid) -> ir_h128_int(ir_h128_int(h, 1), vid.id)
+    None -> ir_h128_int(h, 0)
+  }
+}
+
+fn ir_h128_op(h: IrHash128, op: &IrOp) -> IrHash128 {
+  case op {
+    OpConstInt(val) -> ir_h128_u64(ir_h128_int(h, 1), val)
+    OpConstFloat(bits) -> ir_h128_u64(ir_h128_int(h, 2), bits)
+    OpConstNull -> ir_h128_int(h, 3)
+    OpSlotAddr(s) -> ir_h128_int(ir_h128_int(h, 4), s.id)
+    OpGlobalAddr(g) -> ir_h128_int(ir_h128_int(h, 5), g.id)
+    OpPtrAdd(b, o) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 6), b.id), o.id)
+    OpPtrAddImm(b, o) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 7), b.id), o)
+    OpLoad(p, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(h, 8), p.id), ty)
+    OpStore(p, v, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(ir_h128_int(h, 9), p.id), v.id), ty)
+    OpMemcpy(d, s, sz) -> ir_h128_int(ir_h128_int(ir_h128_int(ir_h128_int(h, 10), d.id), s.id), sz)
+    OpMemzero(d, sz) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 11), d.id), sz)
+    OpAdd(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 12), l.id), r.id), s), c)
+    OpSub(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 13), l.id), r.id), s), c)
+    OpMul(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 14), l.id), r.id), s), c)
+    OpDiv(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 15), l.id), r.id), s), c)
+    OpRem(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 16), l.id), r.id), s), c)
+    OpNeg(v, c) -> ir_h128_bool(ir_h128_int(ir_h128_int(h, 17), v.id), c)
+    OpBitAnd(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 18), l.id), r.id)
+    OpBitOr(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 19), l.id), r.id)
+    OpBitXor(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 20), l.id), r.id)
+    OpBitNot(v) -> ir_h128_int(ir_h128_int(h, 21), v.id)
+    OpShl(l, r, c) -> ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 22), l.id), r.id), c)
+    OpShr(l, r, s, c) -> ir_h128_bool(ir_h128_bool(ir_h128_int(ir_h128_int(ir_h128_int(h, 23), l.id), r.id), s), c)
+    OpFAdd(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 24), l.id), r.id)
+    OpFSub(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 25), l.id), r.id)
+    OpFMul(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 26), l.id), r.id)
+    OpFDiv(l, r) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 27), l.id), r.id)
+    OpFNeg(v) -> ir_h128_int(ir_h128_int(h, 28), v.id)
+    OpFSqrt(v) -> ir_h128_int(ir_h128_int(h, 29), v.id)
+    OpFAbs(v) -> ir_h128_int(ir_h128_int(h, 30), v.id)
+    OpVecSplat(v) -> ir_h128_int(ir_h128_int(h, 31), v.id)
+    OpVecPack(lo, hi) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 32), lo.id), hi.id)
+    OpVecExtract(v, lane) -> ir_h128_int(ir_h128_int(ir_h128_int(h, 33), v.id), lane)
+    OpICmp(p, l, r, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(ir_h128_cmp_pred(ir_h128_int(h, 34), p), l.id), r.id), ty)
+    OpFCmp(p, l, r, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(ir_h128_fcmp_pred(ir_h128_int(h, 35), p), l.id), r.id), ty)
+    OpSelect(c, tv, fv) -> ir_h128_int(ir_h128_int(ir_h128_int(ir_h128_int(h, 36), c.id), tv.id), fv.id)
+    OpSext(v, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(h, 37), v.id), ty)
+    OpZext(v, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(h, 38), v.id), ty)
+    OpTrunc(v, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(h, 39), v.id), ty)
+    OpIntToFloat(v, ty, s) -> ir_h128_bool(ir_h128_type(ir_h128_int(ir_h128_int(h, 40), v.id), ty), s)
+    OpFloatToInt(v, ty, s) -> ir_h128_bool(ir_h128_type(ir_h128_int(ir_h128_int(h, 41), v.id), ty), s)
+    OpFloatCast(v, ty) -> ir_h128_type(ir_h128_int(ir_h128_int(h, 42), v.id), ty)
+    OpPtrToInt(v) -> ir_h128_int(ir_h128_int(h, 43), v.id)
+    OpIntToPtr(v) -> ir_h128_int(ir_h128_int(h, 44), v.id)
+    OpCall(cname, args, arg_tys, ret_ty, ret_slot) -> {
+      let mut h1 = ir_h128_str(ir_h128_int(h, 45), cname)
+      h1 = ir_h128_vals(h1, args)
+      h1 = ir_h128_types(h1, arg_tys)
+      h1 = ir_h128_type(h1, ret_ty)
+      ir_h128_slot_opt(h1, ret_slot)
+    }
+    OpFnAddr(name) -> ir_h128_str(ir_h128_int(h, 46), name)
+    OpCallIndirect(fp, args, arg_tys, ret_ty, ret_slot) -> {
+      let mut h1 = ir_h128_int(ir_h128_int(h, 47), fp.id)
+      h1 = ir_h128_vals(h1, args)
+      h1 = ir_h128_types(h1, arg_tys)
+      h1 = ir_h128_type(h1, ret_ty)
+      ir_h128_slot_opt(h1, ret_slot)
+    }
+    OpPanic(g) -> ir_h128_int(ir_h128_int(h, 48), g.id)
+  }
+}
+
+fn ir_h128_term(h: IrHash128, term: &IrTerm) -> IrHash128 {
+  case term {
+    TermBr(target, args) -> ir_h128_vals(ir_h128_int(ir_h128_int(h, 1), target.id), args)
+    TermCondBr(cond, tb, targs, eb, eargs) -> {
+      let mut h1 = ir_h128_int(ir_h128_int(h, 2), cond.id)
+      h1 = ir_h128_vals(ir_h128_int(h1, tb.id), targs)
+      ir_h128_vals(ir_h128_int(h1, eb.id), eargs)
+    }
+    TermSwitch(val, val_ty, cases, def_bb) -> {
+      let mut h1 = ir_h128_type(ir_h128_int(ir_h128_int(h, 3), val.id), val_ty)
+      h1 = ir_h128_int(h1, vec.len(cases))
+      for c in cases {
+        h1 = ir_h128_int(ir_h128_int(h1, c.val), c.target.id)
+      }
+      ir_h128_int(h1, def_bb.id)
+    }
+    TermRet(v) -> ir_h128_val_opt(ir_h128_int(h, 4), v)
+    TermUnreachable -> ir_h128_int(h, 5)
+  }
+}
+
+fn ir_h128_fn(h_in: IrHash128, f: &IrFn) -> IrHash128 {
+  let mut h = ir_h128_str(h_in, &f.name)
+  h = ir_h128_bool(h, f.is_exported)
+  h = ir_h128_type(h, &f.ret_ty)
+  h = ir_h128_int(h, f.next_val)
+  h = ir_h128_int(h, vec.len(&f.params))
+  for p in &f.params {
+    h = ir_h128_type(h, &p.ty)
+    h = ir_h128_val_opt(h, &p.val)
+    h = ir_h128_slot_opt(h, &p.slot)
+  }
+  h = ir_h128_int(h, vec.len(&f.slots))
+  for s in &f.slots {
+    h = ir_h128_int(h, s.id.id)
+    h = ir_h128_int(h, s.size)
+    h = ir_h128_int(h, s.align)
+  }
+  h = ir_h128_int(h, vec.len(&f.blocks))
+  for b in &f.blocks {
+    h = ir_h128_int(h, b.id.id)
+    h = ir_h128_int(h, vec.len(&b.params))
+    for bp in &b.params {
+      h = ir_h128_int(h, bp.val.id)
+      h = ir_h128_type(h, &bp.ty)
+    }
+    h = ir_h128_int(h, vec.len(&b.insts))
+    for inst in &b.insts {
+      h = ir_h128_val_opt(h, &inst.dst)
+      h = ir_h128_type(h, &inst.ty)
+      h = ir_h128_op(h, &inst.op)
+    }
+    h = ir_h128_term(h, &b.term)
+  }
+  h
+}
+
+fn ir_h128_finalize(h: IrHash128) -> IrHash128 {
+  let mut cur = h
+  for _ in 0..<4 {
+    cur = ir_h128_mix(cur.lo, cur.hi)
+  }
+  cur
+}
+
+fn ir_h128_hex(h: IrHash128) -> String {
+  let s1 = u64.to_string(h.lo)
+  let s2 = u64.to_string(h.hi)
+  "{s1}_{s2}"
+}
+
+pub fn hash_ir_module(m: &IrModule) -> String {
+  let mut h = ir_h128_init()
+  h = ir_h128_str(h, &m.entry_fn)
+  h = ir_h128_int(h, vec.len(&m.globals))
+  for g in &m.globals {
+    h = ir_h128_int(h, g.id.id)
+    h = ir_h128_bool(h, g.nul_terminated)
+    h = ir_h128_bytes(h, vec.as_slice(&g.bytes))
+  }
+  h = ir_h128_int(h, vec.len(&m.functions))
+  for f in &m.functions {
+    h = ir_h128_fn(h, f)
+  }
+  ir_h128_hex(ir_h128_finalize(h))
+}
+
+fn fn_pkg_bucket(name: StrView) -> String {
+  if str.starts_with(name, "el_fn_p") {
+    let n = str.len(name)
+    let mut i = 7
+    while i < n && name[i] >= '0' && name[i] <= '9' {
+      i += 1
+    }
+    if i > 7 && i < n && name[i] == '_' {
+      return str.to_string(str.view(name, 6, i))
+    }
+  }
+  if str.starts_with(name, "el_ir_") {
+    let n = str.len(name)
+    let mut fh = 2166136261u64
+    for i in 0..<n {
+      fh = bit.xor(fh, u64(name[i]))
+      fh = bit.wrapping_mul(fh, 16777619u64)
+    }
+    let b = int(fh % 4u64)
+    return "ir_helpers_{b}"
+  }
+  if str.starts_with(name, "el_cl_")
+    || str.starts_with(name, "el_ocl_")
+    || str.starts_with(name, "el_spawn_")
+  {
+    return str.to_string("closures")
+  }
+  str.to_string("root")
+}
+
+fn remap_global_id(
+  g: mut GlobalId,
+  all_globals: &Vec(IrGlobal),
+  gmap: mut Map(Int, Int),
+  local_globs: mut Vec(IrGlobal),
+) -> Nil {
+  let old_id = g.id
+  case map.get(&gmap, &old_id) {
+    Some(nid) -> {
+      g = GlobalId(nid)
+    }
+    None -> {
+      let nid = vec.len(&local_globs)
+      let src = &all_globals[old_id]
+      vec.push(
+        mut local_globs,
+        IrGlobal(GlobalId(nid), ".Lglob_{nid}", clone(&src.bytes), src.nul_terminated),
+      )
+      map.set(mut gmap, old_id, nid)
+      g = GlobalId(nid)
+    }
+  }
+}
+
+fn remap_fn_globals(
+  f: mut IrFn,
+  all_globals: &Vec(IrGlobal),
+  gmap: mut Map(Int, Int),
+  local_globs: mut Vec(IrGlobal),
+) -> Nil {
+  let nb = vec.len(&f.blocks)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      case mut f.blocks[bi].insts[ii].op {
+        OpGlobalAddr(g) -> remap_global_id(mut g, all_globals, mut gmap, mut local_globs)
+        OpPanic(g) -> remap_global_id(mut g, all_globals, mut gmap, mut local_globs)
+        _ -> {}
+      }
+    }
+  }
+}
+
+type SplitQueue {
+  SplitQueue(
+    keys: Vec(String),
+    fns_slots: Vec(Option(Vec(IrFn))),
+    order: Vec(Int),
+    next: Int,
+  )
+}
+
+fn build_pkg_unit_from_fns(
+  key: String,
+  mut fns: Vec(IrFn),
+  all_globals: &Vec(IrGlobal),
+  entry_fn: StrView,
+) -> PkgIrUnit {
+  vec.sort_by(mut fns, fn(a, b) {
+    str.cmp(&a.name, &b.name)
+  })
+  let mut gmap: Map(Int, Int) = map.new()
+  let mut local_globs: Vec(IrGlobal) = vec.new()
+  let nf = vec.len(&fns)
+  for fi in 0..<nf {
+    remap_fn_globals(mut fns[fi], all_globals, mut gmap, mut local_globs)
+  }
+  let efn = if str.eq(&key, "root") {
+    str.to_string(entry_fn)
+  } else {
+    str.to_string("")
+  }
+  let sub_mod = IrModule(local_globs, fns, efn)
+  let hkey = hash_ir_module(&sub_mod)
+  PkgIrUnit(key, sub_mod, hkey)
+}
+
+pub fn split_module_by_package(m: IrModule) -> Vec(PkgIrUnit) {
+  let IrModule(all_globals, all_fns, entry_fn) = m
+  let mut bucket_map: Map(String, Int) = map.new()
+  let mut bucket_keys: Vec(String) = vec.new()
+  let mut bucket_fns: Vec(Vec(IrFn)) = vec.new()
+
+  for f in all_fns {
+    let key = fn_pkg_bucket(&f.name)
+    case map.get(&bucket_map, &key) {
+      Some(bidx) -> {
+        vec.push(mut bucket_fns[bidx], f)
+      }
+      None -> {
+        let bidx = vec.len(&bucket_keys)
+        map.set(mut bucket_map, clone(&key), bidx)
+        vec.push(mut bucket_keys, key)
+        let mut nf: Vec(IrFn) = vec.new()
+        vec.push(mut nf, f)
+        vec.push(mut bucket_fns, nf)
+      }
+    }
+  }
+
+  let nb = vec.len(&bucket_keys)
+  let mut order: Vec(Int) = vec.with_capacity(nb)
+  for i in 0..<nb {
+    vec.push(mut order, i)
+  }
+  vec.sort_by(mut order, fn(a, b) {
+    str.cmp(&bucket_keys[a], &bucket_keys[b])
+  })
+
+  let mut raw_slots: Vec(Option(Vec(IrFn))) = vec.with_capacity(nb)
+  for fns in bucket_fns {
+    vec.push(mut raw_slots, Some(fns))
+  }
+
+  let mut sorted_keys: Vec(String) = vec.with_capacity(nb)
+  let mut sorted_fns: Vec(Option(Vec(IrFn))) = vec.with_capacity(nb)
+  let mut weights: Vec(Int) = vec.with_capacity(nb)
+  for bidx in order {
+    vec.push(mut sorted_keys, clone(&bucket_keys[bidx]))
+    let bf = mem.replace(mut raw_slots[bidx], None)
+    let w = case &bf {
+      Some(v) -> vec.len(v)
+      None -> 0
+    }
+    vec.push(mut weights, w)
+    vec.push(mut sorted_fns, bf)
+  }
+
+  let workers = resolve_ir_workers(nb)
+  if nb < 4 || workers <= 1 {
+    let mut units: Vec(PkgIrUnit) = vec.with_capacity(nb)
+    for si in 0..<nb {
+      let key = clone(&sorted_keys[si])
+      let fns = case mem.replace(mut sorted_fns[si], None) {
+        Some(v) -> v
+        None -> vec.new()
+      }
+      vec.push(mut units, build_pkg_unit_from_fns(key, fns, &all_globals, &entry_fn))
+    }
+    return units
+  }
+
+  let mut work_order: Vec(Int) = vec.with_capacity(nb)
+  for i in 0..<nb {
+    vec.push(mut work_order, i)
+  }
+  vec.sort_by(mut work_order, fn(a, b) {
+    if weights[a] != weights[b] {
+      if weights[a] > weights[b] { -1 } else { 1 }
+    } else {
+      a - b
+    }
+  })
+
+  let q = mutex.new(SplitQueue(sorted_keys, sorted_fns, work_order, 0))
+  let all_done: Vec(Vec((Int, PkgIrUnit))) = thread.scope {
+    let mut handles: Vec(Thread(Vec((Int, PkgIrUnit)))) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut done: Vec((Int, PkgIrUnit)) = vec.new()
+        while True {
+          let item = mutex.with(&q, fn(st: mut SplitQueue) -> Option((Int, String, Vec(IrFn))) {
+            if st.next >= nb {
+              return None
+            }
+            let si = st.order[st.next]
+            st.next += 1
+            let key = clone(&st.keys[si])
+            case mem.replace(mut st.fns_slots[si], None) {
+              Some(fns) -> Some((si, key, fns))
+              None -> None
+            }
+          })
+          case item {
+            Some((si, key, fns)) -> {
+              vec.push(mut done, (si, build_pkg_unit_from_fns(key, fns, &all_globals, &entry_fn)))
+            }
+            None -> break
+          }
+        }
+        done
+      }
+      vec.push(mut handles, h)
+    }
+    let mut res: Vec(Vec((Int, PkgIrUnit))) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut res, thread.join(h))
+    }
+    res
+  }
+
+  let mut unit_slots: Vec(Option(PkgIrUnit)) = vec.with_capacity(nb)
+  for _ in 0..<nb {
+    vec.push(mut unit_slots, None)
+  }
+  for wd in all_done {
+    for pair in wd {
+      let (si, u) = pair
+      unit_slots[si] = Some(u)
+    }
+  }
+  let mut units: Vec(PkgIrUnit) = vec.with_capacity(nb)
+  for si in 0..<nb {
+    case mem.replace(mut unit_slots[si], None) {
+      Some(u) -> vec.push(mut units, u)
+      None -> {}
+    }
+  }
+  units
+}

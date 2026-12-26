@@ -1854,3 +1854,70 @@ test "wave 13 tre, mutual-rec inline cap, dead stores, and loop mem promotion" {
     }
   }
 }
+
+test "split_module_by_package global remapping and parallel opt" {
+  let mut m1 = ir_module_new("el_fn_main")
+  let g1 = ir_intern_cstr(mut m1, "p1_str")
+  let g2 = ir_intern_cstr(mut m1, "root_str")
+  let mut f_p1 = ir_fn_new("el_fn_p1_alpha", False, IrPtr)
+  let b1 = ir_add_block(mut f_p1, "entry")
+  let v1 = ir_emit(mut f_p1, b1, IrPtr, OpGlobalAddr(g1))
+  ir_set_term(mut f_p1, b1, TermRet(Some(v1)))
+  let mut f_root = ir_fn_new("el_fn_main", False, IrPtr)
+  let b2 = ir_add_block(mut f_root, "entry")
+  let v2 = ir_emit(mut f_root, b2, IrPtr, OpGlobalAddr(g2))
+  ir_set_term(mut f_root, b2, TermRet(Some(v2)))
+  let mut f_cl = ir_fn_new("el_cl_0", False, IrI64)
+  let b3 = ir_add_block(mut f_cl, "entry")
+  let v3 = ir_emit(mut f_cl, b3, IrI64, OpConstInt(7u64))
+  ir_set_term(mut f_cl, b3, TermRet(Some(v3)))
+  let mut f_ir = ir_fn_new("el_ir_drop__String", False, IrVoid)
+  let b4 = ir_add_block(mut f_ir, "entry")
+  ir_set_term(mut f_ir, b4, TermRet(None))
+  vec.push(mut m1.functions, f_p1)
+  vec.push(mut m1.functions, f_root)
+  vec.push(mut m1.functions, f_cl)
+  vec.push(mut m1.functions, f_ir)
+
+  let mut m2 = ir_module_new("el_fn_main")
+  let g_extra = ir_intern_cstr(mut m2, "extra_before_p1")
+  let g1b = ir_intern_cstr(mut m2, "p1_str")
+  let g2b = ir_intern_cstr(mut m2, "root_str")
+  let mut f_p1b = ir_fn_new("el_fn_p1_alpha", False, IrPtr)
+  let b1b = ir_add_block(mut f_p1b, "entry")
+  let v1b = ir_emit(mut f_p1b, b1b, IrPtr, OpGlobalAddr(g1b))
+  ir_set_term(mut f_p1b, b1b, TermRet(Some(v1b)))
+  let mut f_rootb = ir_fn_new("el_fn_main", False, IrPtr)
+  let b2b = ir_add_block(mut f_rootb, "entry")
+  let _ve = ir_emit(mut f_rootb, b2b, IrPtr, OpGlobalAddr(g_extra))
+  let v2b = ir_emit(mut f_rootb, b2b, IrPtr, OpGlobalAddr(g2b))
+  ir_set_term(mut f_rootb, b2b, TermRet(Some(v2b)))
+  vec.push(mut m2.functions, f_p1b)
+  vec.push(mut m2.functions, f_rootb)
+
+  let mut u1 = split_module_by_package(m1)
+  let u2 = split_module_by_package(m2)
+  assert(vec.len(&u1) == 4, "expected 4 buckets: closures, ir_helpers_*, p1, root")
+  let mut h1_p1 = str.to_string("")
+  let mut h2_p1 = str.to_string("")
+  let mut h1_root = str.to_string("")
+  let mut h2_root = str.to_string("")
+  for u in &u1 {
+    if str.eq(&u.pkg_key, "p1") {
+      h1_p1 = clone(&u.hash_key)
+    } else if str.eq(&u.pkg_key, "root") {
+      h1_root = clone(&u.hash_key)
+    }
+  }
+  for u in &u2 {
+    if str.eq(&u.pkg_key, "p1") {
+      h2_p1 = clone(&u.hash_key)
+    } else if str.eq(&u.pkg_key, "root") {
+      h2_root = clone(&u.hash_key)
+    }
+  }
+  assert(str.eq(&h1_p1, &h2_p1), "unrelated global shifted p1 hash")
+  assert(!str.eq(&h1_root, &h2_root), "root hash should change")
+  optimize_pkg_units_parallel(mut u1, 2)
+  assert(result.is_ok(&verify_pkg_units_parallel(&u1)), "parallel pkg unit verify failed")
+}

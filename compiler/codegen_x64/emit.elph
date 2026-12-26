@@ -22,10 +22,8 @@ type FnFrame {
   )
 }
 
-type EmitCtx {
-  EmitCtx(
-    buf: X64Buf,
-    fn_idx: Int,
+type SharedRo {
+  SharedRo(
     rodata: Vec(U8),
     ro_panic_ovf: Int,
     ro_panic_div0: Int,
@@ -39,13 +37,29 @@ type EmitCtx {
     glob_offs: Vec(Int),
     flt_map: Map(String, Int),
     flts: Vec(FloatLit),
-    fn_syms: Vec(ElfFnSym),
+  )
+}
+
+type FnEmitCtx {
+  FnEmitCtx(
+    buf: X64Buf,
     need_panic_ovf: Bool,
     need_panic_div0: Bool,
     need_panic_shf: Bool,
     lbl_panic_ovf: Int,
     lbl_panic_div0: Int,
     lbl_panic_shf: Int,
+  )
+}
+
+type EmittedFn {
+  EmittedFn(
+    name: String,
+    is_exported: Bool,
+    code: Vec(U8),
+    asm: String,
+    ro_relocs: Vec(ElfRodataReloc),
+    sym_refs: Vec(ElfTextSymRef),
   )
 }
 
@@ -83,7 +97,29 @@ fn ro_push_cstr(ro: mut Vec(U8), s: StrView) -> Int {
   off
 }
 
-fn emit_ctx_new(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
+fn preintern_float(ro: mut SharedRo, is_f32: Bool, bits: U64) -> Nil {
+  let key = "{if is_f32 { "32" } else { "64" }}_{u64_to_hex(bits)}"
+  if map.has(&ro.flt_map, &key) {
+    return Nil
+  }
+  let id = vec.len(&ro.flts)
+  let lbl = if is_f32 { ".Lflt32_{id}" } else { ".Lflt64_{id}" }
+  if is_f32 {
+    buf_align_zero(mut ro.rodata, 4)
+  } else {
+    buf_align_zero(mut ro.rodata, 8)
+  }
+  let ro_off = vec.len(&ro.rodata)
+  if is_f32 {
+    buf_push_u32_le(mut ro.rodata, int(bit.and(bits, 0xFFFFFFFFu64)))
+  } else {
+    buf_push_u64_le(mut ro.rodata, bits)
+  }
+  map.set(mut ro.flt_map, key, id)
+  vec.push(mut ro.flts, FloatLit(lbl, is_f32, bits, ro_off))
+}
+
+fn build_shared_ro(m: &ir.IrModule) -> SharedRo {
   let mut ro: Vec(U8) = vec.new()
   let ro_panic_ovf = ro_push_cstr(mut ro, "integer overflow")
   let ro_panic_div0 = ro_push_cstr(mut ro, "division by zero")
@@ -134,9 +170,7 @@ fn emit_ctx_new(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
     }
   }
 
-  EmitCtx(
-    x64_buf_new(emit_bin),
-    0,
+  let mut shared = SharedRo(
     ro,
     ro_panic_ovf,
     ro_panic_div0,
@@ -150,14 +184,22 @@ fn emit_ctx_new(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
     glob_offs,
     map.new(),
     vec.new(),
-    vec.new(),
-    False,
-    False,
-    False,
-    0,
-    0,
-    0,
   )
+  for f in &m.functions {
+    for b in &f.blocks {
+      for inst in &b.insts {
+        case &inst.op {
+          ir.OpConstFloat(bits) -> {
+            if option.is_some(&inst.dst) {
+              preintern_float(mut shared, inst.ty == ir.IrF32, bits)
+            }
+          }
+          _ -> {}
+        }
+      }
+    }
+  }
+  shared
 }
 
 fn u64_to_hex(v: U64) -> String {
@@ -182,31 +224,14 @@ fn u64_to_hex(v: U64) -> String {
   out
 }
 
-fn intern_float_lit(ctx: mut EmitCtx, is_f32: Bool, bits: U64) -> FloatRef {
+fn lookup_float_lit(ro: &SharedRo, is_f32: Bool, bits: U64) -> FloatRef {
   let key = "{if is_f32 { "32" } else { "64" }}_{u64_to_hex(bits)}"
-  case map.get(&ctx.flt_map, &key) {
+  case map.get(&ro.flt_map, &key) {
     Some(idx) -> {
-      let fl = &ctx.flts[idx]
+      let fl = &ro.flts[idx]
       FloatRef(fl.ro_off, clone(&fl.label))
     }
-    None -> {
-      let id = vec.len(&ctx.flts)
-      let lbl = if is_f32 { ".Lflt32_{id}" } else { ".Lflt64_{id}" }
-      if is_f32 {
-        buf_align_zero(mut ctx.rodata, 4)
-      } else {
-        buf_align_zero(mut ctx.rodata, 8)
-      }
-      let ro_off = vec.len(&ctx.rodata)
-      if is_f32 {
-        buf_push_u32_le(mut ctx.rodata, int(bit.and(bits, 0xFFFFFFFFu64)))
-      } else {
-        buf_push_u64_le(mut ctx.rodata, bits)
-      }
-      map.set(mut ctx.flt_map, key, id)
-      vec.push(mut ctx.flts, FloatLit(clone(&lbl), is_f32, bits, ro_off))
-      FloatRef(ro_off, lbl)
-    }
+    None -> FloatRef(0, str.to_string(".Lflt_missing"))
   }
 }
 
@@ -1766,7 +1791,7 @@ pub fn compute_signed_div_magic_i64(du: U64) -> SignedDivMagic {
 }
 
 fn emit_div_rem(
-  ctx: mut EmitCtx,
+  ctx: mut FnEmitCtx,
   frame: &FnFrame,
   dst: ir.ValueId,
   ty: &ir.IrType,
@@ -1954,7 +1979,7 @@ fn emit_alu_with_rhs(buf: mut X64Buf, op: Int, width: Int, dst: Int, rhs: &RhsOp
 }
 
 fn emit_binary_gp_op(
-  ctx: mut EmitCtx,
+  ctx: mut FnEmitCtx,
   frame: &FnFrame,
   alu_op: Int,
   dv: ir.ValueId,
@@ -2563,7 +2588,13 @@ fn emit_float_bin(
   }
 }
 
-fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &SelCondMode) -> Nil {
+fn emit_inst(
+  ro: &SharedRo,
+  ctx: mut FnEmitCtx,
+  frame: &FnFrame,
+  inst: &ir.IrInst,
+  sel_mode: &SelCondMode,
+) -> Nil {
   case inst.dst {
     Some(dv) -> {
       if dv.id >= 0 && dv.id < vec.len(&frame.alloc.imm_only) && frame.alloc.imm_only[dv.id] {
@@ -2601,7 +2632,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
       case inst.dst {
         Some(dv) -> {
           let is_f32 = inst.ty == ir.IrF32
-          let fref = intern_float_lit(mut ctx, is_f32, bits)
+          let fref = lookup_float_lit(ro, is_f32, bits)
           let dx = case val_xmm_num(frame, dv) {
             Some(x) -> x
             None -> 0
@@ -2659,7 +2690,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
             Some(r) -> r
             None -> REG_RAX
           }
-          let ro_off = ctx.glob_offs[g.id]
+          let ro_off = ro.glob_offs[g.id]
           x64_lea_rip_ro(mut ctx.buf, dr, ro_off, ".Lglob_{g.id}")
           if option.is_none(&val_gp_reg(frame, dv)) {
             emit_store_val(mut ctx.buf, frame, dv, dr, &ir.IrPtr)
@@ -3292,9 +3323,9 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
           }
           emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
           if is_f32 {
-            x64_xorp_xrip_ro(mut ctx.buf, True, dx, ctx.ro_f32_sign, ".Lf32_sign")
+            x64_xorp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_sign, ".Lf32_sign")
           } else {
-            x64_xorp_xrip_ro(mut ctx.buf, False, dx, ctx.ro_f64_sign, ".Lf64_sign")
+            x64_xorp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_sign, ".Lf64_sign")
           }
           if option.is_none(&val_xmm_num(frame, dv)) {
             emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
@@ -3418,9 +3449,9 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
           }
           emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
           if is_f32 {
-            x64_andp_xrip_ro(mut ctx.buf, True, dx, ctx.ro_f32_abs, ".Lf32_abs")
+            x64_andp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_abs, ".Lf32_abs")
           } else {
-            x64_andp_xrip_ro(mut ctx.buf, False, dx, ctx.ro_f64_abs, ".Lf64_abs")
+            x64_andp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_abs, ".Lf64_abs")
           }
           if option.is_none(&val_xmm_num(frame, dv)) {
             emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
@@ -3776,7 +3807,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
             emit_load_fval(mut ctx.buf, frame, v, 0, from_ty)
             let hi_lbl = x64_new_label(mut ctx.buf)
             let dn_lbl = x64_new_label(mut ctx.buf)
-            let lim_off = if is_f32 { ctx.ro_f32_2p63 } else { ctx.ro_f64_2p63 }
+            let lim_off = if is_f32 { ro.ro_f32_2p63 } else { ro.ro_f64_2p63 }
             let lim_lbl = if is_f32 { ".Lf32_2p63" } else { ".Lf64_2p63" }
             x64_ucomi_xrip_ro(mut ctx.buf, is_f32, 0, lim_off, &lim_lbl)
             x64_jcc_lbl(mut ctx.buf, CC_AE, hi_lbl)
@@ -3880,7 +3911,7 @@ fn emit_inst(ctx: mut EmitCtx, frame: &FnFrame, inst: &ir.IrInst, sel_mode: &Sel
       )
     }
     ir.OpPanic(g) -> {
-      let ro_off = ctx.glob_offs[g.id]
+      let ro_off = ro.glob_offs[g.id]
       x64_lea_rip_ro(mut ctx.buf, REG_RDI, ro_off, ".Lglob_{g.id}")
       x64_alu_rr(mut ctx.buf, ALU_XOR, 4, REG_RAX, REG_RAX)
       x64_call_sym(mut ctx.buf, "el_panic")
@@ -4214,17 +4245,17 @@ fn emit_panic_stub(buf: mut X64Buf, lbl_id: Int, ro_off: Int, ro_lbl: StrView) -
   x64_call_sym(mut buf, "el_panic")
 }
 
-fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
-  let fn_idx = ctx.fn_idx
-  ctx.fn_idx += 1
-  ctx.need_panic_ovf = False
-  ctx.need_panic_div0 = False
-  ctx.need_panic_shf = False
-
+fn emit_fn_isolated(ro: &SharedRo, f: &ir.IrFn, fn_idx: Int, emit_bin: Bool) -> EmittedFn {
   let nb = vec.len(&f.blocks)
-  ctx.lbl_panic_ovf = nb
-  ctx.lbl_panic_div0 = nb + 1
-  ctx.lbl_panic_shf = nb + 2
+  let mut ctx = FnEmitCtx(
+    x64_buf_new(emit_bin),
+    False,
+    False,
+    False,
+    nb,
+    nb + 1,
+    nb + 2,
+  )
 
   let frame = build_fn_frame(f, fn_idx)
   x64_begin_fn(mut ctx.buf, ".L_{frame.fn_lbl}", nb + 3)
@@ -4367,7 +4398,7 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
       if !matched_sel {
         active_sel_cond = -1
       }
-      emit_inst(mut ctx, &frame, &b.insts[ii], &sel_mode)
+      emit_inst(ro, mut ctx, &frame, &b.insts[ii], &sel_mode)
     }
     let fused_op = if fused_idx >= 0 {
       Some(clone(&b.insts[fused_idx].op))
@@ -4387,22 +4418,24 @@ fn emit_fn(ctx: mut EmitCtx, f: &ir.IrFn) -> Nil {
   }
 
   if ctx.need_panic_ovf {
-    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_ovf, ctx.ro_panic_ovf, ".Lpanic_ovf")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_ovf, ro.ro_panic_ovf, ".Lpanic_ovf")
   }
   if ctx.need_panic_div0 {
-    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_div0, ctx.ro_panic_div0, ".Lpanic_div0")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_div0, ro.ro_panic_div0, ".Lpanic_div0")
   }
   if ctx.need_panic_shf {
-    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_shf, ctx.ro_panic_shf, ".Lpanic_shf")
+    emit_panic_stub(mut ctx.buf, ctx.lbl_panic_shf, ro.ro_panic_shf, ".Lpanic_shf")
   }
 
   x64_finish_fn_labels(mut ctx.buf)
-  let fn_end = vec.len(&ctx.buf.code)
-  vec.push(mut ctx.fn_syms, ElfFnSym(clone(&f.name), f.is_exported, fn_start, fn_end - fn_start))
+  let _ = fn_start
 
-  if !ctx.buf.emit_bin {
+  if !emit_bin {
     str.push(mut ctx.buf.asm, ".size {f.name}, .-{f.name}\n\n")
   }
+  let FnEmitCtx(buf, _, _, _, _, _, _) = ctx
+  let X64Buf(_, code, asm, ro_relocs, sym_refs, _, _, _, _, _, _) = buf
+  EmittedFn(clone(&f.name), f.is_exported, code, asm, ro_relocs, sym_refs)
 }
 
 fn emit_global_bytes(out: mut String, g: &ir.IrGlobal) -> Nil {
@@ -4429,20 +4462,124 @@ fn emit_global_bytes(out: mut String, g: &ir.IrGlobal) -> Nil {
   str.push(mut out, "\n")
 }
 
-fn emit_module_internal(m: &ir.IrModule, emit_bin: Bool) -> EmitCtx {
-  let mut ctx = emit_ctx_new(m, emit_bin)
-  if !emit_bin {
-    str.push(mut ctx.buf.asm, ".section .text\n")
+fn merge_emitted_fns_elf(
+  ro: &SharedRo,
+  emitted: Vec(EmittedFn),
+  export_internal_hidden: Bool,
+) -> Vec(U8) {
+  let mut code: Vec(U8) = vec.new()
+  let mut fn_syms: Vec(ElfFnSym) = vec.with_capacity(vec.len(&emitted))
+  let mut ro_relocs: Vec(ElfRodataReloc) = vec.new()
+  let mut sym_refs: Vec(ElfTextSymRef) = vec.new()
+  for ef in emitted {
+    let EmittedFn(name, is_exported, fn_code, _, fn_ro_relocs, fn_sym_refs) = ef
+    buf_align_nop(mut code, 16)
+    let fn_start = vec.len(&code)
+    let fn_sz = vec.len(&fn_code)
+    buf_append_bytes(mut code, &fn_code)
+    vec.push(mut fn_syms, ElfFnSym(name, is_exported, fn_start, fn_sz))
+    for rr in fn_ro_relocs {
+      vec.push(mut ro_relocs, ElfRodataReloc(rr.code_off + fn_start, rr.rodata_off))
+    }
+    for sr in fn_sym_refs {
+      let ElfTextSymRef(sr_off, sr_name, sr_is_call) = sr
+      vec.push(mut sym_refs, ElfTextSymRef(sr_off + fn_start, sr_name, sr_is_call))
+    }
   }
-  for f in &m.functions {
-    emit_fn(mut ctx, f)
+  build_elf64_obj_ex(
+    code,
+    &ro.rodata,
+    &fn_syms,
+    &ro_relocs,
+    &sym_refs,
+    export_internal_hidden,
+  )
+}
+
+fn emit_module_fns_parallel(ro: &SharedRo, fns: &Vec(ir.IrFn), emit_bin: Bool) -> Vec(EmittedFn) {
+  let nf = vec.len(fns)
+  let workers = ir.resolve_ir_workers(nf)
+  if nf < 8 || workers <= 1 {
+    let mut out: Vec(EmittedFn) = vec.with_capacity(nf)
+    for i in 0..<nf {
+      vec.push(mut out, emit_fn_isolated(ro, &fns[i], i, emit_bin))
+    }
+    return out
   }
-  ctx
+
+  let mut weights: Vec(Int) = vec.with_capacity(nf)
+  let mut order: Vec(Int) = vec.with_capacity(nf)
+  for i in 0..<nf {
+    vec.push(mut weights, vec.len(&fns[i].blocks))
+    vec.push(mut order, i)
+  }
+  vec.sort_by(mut order, fn(a, b) {
+    if weights[a] != weights[b] {
+      if weights[a] > weights[b] { -1 } else { 1 }
+    } else {
+      a - b
+    }
+  })
+
+  let next = mutex.new(0)
+  let all_done: Vec(Vec((Int, EmittedFn))) = thread.scope {
+    let mut handles: Vec(Thread(Vec((Int, EmittedFn)))) = vec.with_capacity(workers)
+    for _ in 0..<workers {
+      let h = spawn {
+        let mut done: Vec((Int, EmittedFn)) = vec.new()
+        while True {
+          let pos = mutex.with(&next, fn(cur: mut Int) -> Int {
+            let p = cur
+            if p < nf {
+              cur += 1
+            }
+            p
+          })
+          if pos >= nf {
+            break
+          }
+          let idx = order[pos]
+          vec.push(mut done, (idx, emit_fn_isolated(ro, &fns[idx], idx, emit_bin)))
+        }
+        done
+      }
+      vec.push(mut handles, h)
+    }
+    let mut res: Vec(Vec((Int, EmittedFn))) = vec.with_capacity(workers)
+    for h in handles {
+      vec.push(mut res, thread.join(h))
+    }
+    res
+  }
+
+  let mut slots: Vec(Option(EmittedFn)) = vec.with_capacity(nf)
+  for _ in 0..<nf {
+    vec.push(mut slots, None)
+  }
+  for wd in all_done {
+    for pair in wd {
+      let (idx, ef) = pair
+      slots[idx] = Some(ef)
+    }
+  }
+  let mut out: Vec(EmittedFn) = vec.with_capacity(nf)
+  for i in 0..<nf {
+    case mem.replace(mut slots[i], None) {
+      Some(ef) -> vec.push(mut out, ef)
+      None -> {}
+    }
+  }
+  out
 }
 
 pub fn emit_module(m: &ir.IrModule) -> String {
-  let ctx = emit_module_internal(m, False)
-  let mut out = str.with_capacity(16384 + str.len(&ctx.buf.asm))
+  let ro = build_shared_ro(m)
+  let emitted = emit_module_fns_parallel(&ro, &m.functions, False)
+  let mut asm_len = 0
+  for ef in &emitted {
+    asm_len += str.len(&ef.asm)
+  }
+  let mut out = str.with_capacity(16384 + asm_len)
   str.push(mut out, ".intel_syntax noprefix\n")
   str.push(mut out, ".section .rodata\n")
   str.push(mut out, ".Lpanic_ovf:\n    .asciz \"integer overflow\"\n")
@@ -4460,28 +4597,131 @@ pub fn emit_module(m: &ir.IrModule) -> String {
   for g in &m.globals {
     emit_global_bytes(mut out, g)
   }
-  for fl in &ctx.flts {
+  for fl in &ro.flts {
     if fl.is_f32 {
       str.push(mut out, ".align 4\n{fl.label}:\n    .long {u64_to_hex(fl.bits)}\n")
     } else {
       str.push(mut out, ".align 8\n{fl.label}:\n    .quad {u64_to_hex(fl.bits)}\n")
     }
   }
-  str.push(mut out, "\n")
-  str.push(mut out, &ctx.buf.asm)
+  str.push(mut out, "\n.section .text\n")
+  for ef in &emitted {
+    str.push(mut out, &ef.asm)
+  }
   str.push(mut out, ".section .note.GNU-stack,\"\",@progbits\n")
   out
 }
 
+pub fn emit_module_elf_ex(m: &ir.IrModule, export_internal_hidden: Bool) -> Vec(U8) {
+  let ro = build_shared_ro(m)
+  let emitted = emit_module_fns_parallel(&ro, &m.functions, True)
+  merge_emitted_fns_elf(&ro, emitted, export_internal_hidden)
+}
+
 pub fn emit_module_elf(m: &ir.IrModule) -> Vec(U8) {
-  let ctx = emit_module_internal(m, True)
-  let EmitCtx(buf, _, rodata, _, _, _, _, _, _, _, _, _, _, _, _, fn_syms, _, _, _, _, _, _) = ctx
-  let X64Buf(_, code, _, ro_relocs, sym_refs, _, _, _, _, _, _) = buf
-  build_elf64_obj(
-    code,
-    &rodata,
-    &fn_syms,
-    &ro_relocs,
-    &sym_refs,
-  )
+  emit_module_elf_ex(m, False)
+}
+
+pub fn emit_pkg_units_elf_parallel(
+  units: &Vec(ir.PkgIrUnit),
+  export_internal_hidden: Bool,
+) -> Vec(Vec(U8)) {
+  let nu = vec.len(units)
+  let mut shared_ros: Vec(SharedRo) = vec.with_capacity(nu)
+  let mut tasks: Vec((Int, Int)) = vec.new()
+  for ui in 0..<nu {
+    vec.push(mut shared_ros, build_shared_ro(&units[ui].module))
+    let nf = vec.len(&units[ui].module.functions)
+    for fi in 0..<nf {
+      vec.push(mut tasks, (ui, fi))
+    }
+  }
+  let nt = vec.len(&tasks)
+  let workers = ir.resolve_ir_workers(nt)
+
+  let mut unit_slots: Vec(Vec(Option(EmittedFn))) = vec.with_capacity(nu)
+  for ui in 0..<nu {
+    let nf = vec.len(&units[ui].module.functions)
+    let mut us: Vec(Option(EmittedFn)) = vec.with_capacity(nf)
+    for _ in 0..<nf {
+      vec.push(mut us, None)
+    }
+    vec.push(mut unit_slots, us)
+  }
+
+  if nt < 8 || workers <= 1 {
+    for t in &tasks {
+      let (ui, fi) = t
+      let ef = emit_fn_isolated(&shared_ros[ui], &units[ui].module.functions[fi], fi, True)
+      unit_slots[ui][fi] = Some(ef)
+    }
+  } else {
+    let mut weights: Vec(Int) = vec.with_capacity(nt)
+    let mut order: Vec(Int) = vec.with_capacity(nt)
+    for ti in 0..<nt {
+      let (ui, fi) = tasks[ti]
+      vec.push(mut weights, vec.len(&units[ui].module.functions[fi].blocks))
+      vec.push(mut order, ti)
+    }
+    vec.sort_by(mut order, fn(a, b) {
+      if weights[a] != weights[b] {
+        if weights[a] > weights[b] { -1 } else { 1 }
+      } else {
+        a - b
+      }
+    })
+    let next = mutex.new(0)
+    let all_done: Vec(Vec((Int, EmittedFn))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, EmittedFn)))) = vec.with_capacity(workers)
+      for _ in 0..<workers {
+        let h = spawn {
+          let mut done: Vec((Int, EmittedFn)) = vec.new()
+          while True {
+            let pos = mutex.with(&next, fn(cur: mut Int) -> Int {
+              let p = cur
+              if p < nt {
+                cur += 1
+              }
+              p
+            })
+            if pos >= nt {
+              break
+            }
+            let ti = order[pos]
+            let (ui, fi) = tasks[ti]
+            let ef = emit_fn_isolated(&shared_ros[ui], &units[ui].module.functions[fi], fi, True)
+            vec.push(mut done, (ti, ef))
+          }
+          done
+        }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, EmittedFn))) = vec.with_capacity(workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (ti, ef) = pair
+        let (ui, fi) = tasks[ti]
+        unit_slots[ui][fi] = Some(ef)
+      }
+    }
+  }
+
+  let mut out_blobs: Vec(Vec(U8)) = vec.with_capacity(nu)
+  for ui in 0..<nu {
+    let nf = vec.len(&units[ui].module.functions)
+    let mut emitted: Vec(EmittedFn) = vec.with_capacity(nf)
+    for fi in 0..<nf {
+      case mem.replace(mut unit_slots[ui][fi], None) {
+        Some(ef) -> vec.push(mut emitted, ef)
+        None -> {}
+      }
+    }
+    vec.push(mut out_blobs, merge_emitted_fns_elf(&shared_ros[ui], emitted, export_internal_hidden))
+  }
+  out_blobs
 }

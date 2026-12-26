@@ -231,7 +231,7 @@ test "cli negative compile diagnostics" {
     &base,
     "partial_move_field",
     "type Holder {{ Holder(a: String, b: String) }}\nfn take(s: String) -> Nil {{ let _ = s }}\nfn main() -> Nil {{\n  let h = Holder(\"x\", \"y\")\n  take(h.a)\n}}\n",
-    "cannot move owned field",
+    "cannot move owned field `a` out of record; borrow it with `&`, clone with `clone(&...)`, or destructure with `let Type(...) = ...` / `case`",
   )
 
   cli_assert_check_err(
@@ -1960,4 +1960,126 @@ test "cli expr is diagnostics and cross-package pattern matching" {
   vec.push(mut r_args, path.join(&work_dir, "main.elph"))
   let out = cli_exec_elephant(&repo, &r_args)
   assert(out.status == 0, "cross-package is failed:\n{out.stderr}")
+}
+
+test "cli native per-package object cache and parallel determinism" {
+  let repo = cli_repo_base()
+  let elph = path.join(&repo, "elephant")
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_nat_cache_{pid}")
+  let sub_dir = path.join(&work_dir, "sub")
+  let other_dir = path.join(&work_dir, "other")
+  let cache_dir = path.join(&work_dir, "cache")
+  let nat_dir = path.join(&cache_dir, "native_obj")
+  let bin1 = path.join(&work_dir, "app1")
+  let bin2 = path.join(&work_dir, "app2")
+  let bin3 = path.join(&work_dir, "app3")
+  let bin_ser = path.join(&work_dir, "app_ser")
+  let bin_par = path.join(&work_dir, "app_par")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&sub_dir)))
+  assert(result.is_ok(&fs.mkdir_all(&other_dir)))
+  let mut sub_src = str.to_string("pub fn add_bonus(x: Int) -> Int {{ x + 5 }}\npub fn apply_twice(f: Fn(Int) -> Int, x: Int) -> Int {{\n  let mut g = f\n  let y = g(x)\n  g(y)\n}}\n")
+  for i in 0..<8 {
+    str.push(mut sub_src, "pub fn s{i}(x: Int) -> Int {{ x + {i} }}\n")
+  }
+  assert(result.is_ok(&fs.write_file(&path.join(&sub_dir, "sub.elph"), &sub_src)))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&other_dir, "other.elph"),
+    "fn pad(s: String, k: Int) -> String {{\n  if k <= 0 {{ s }} else {{ pad(s, k - 1) }}\n}}\npub fn label() -> String {{\n  let a = pad(str.to_string(\"v\"), 1)\n  let b = pad(str.to_string(\"1\"), 1)\n  let c = pad(str.to_string(\"\"), 1)\n  a <> b <> c\n}}\n",
+  )))
+  let main_path = path.join(&work_dir, "main.elph")
+  assert(result.is_ok(&fs.write_file(
+    &main_path,
+    "import \"std:io\"\nimport \"./sub\"\nimport \"./other\"\npub fn main() -> Nil {{\n  let f = Fn(x: Int) -> Int {{ sub.add_bonus(x) }}\n  let v = sub.apply_twice(f, 10) + sub.s0(1) + sub.s1(1)\n  io.println(\"{{other.label()}}:{{v}}\")\n}}\n",
+  )))
+
+  let run_sh = fn(cmd: StrView) -> os.CmdOutput {
+    let mut args: Vec(String) = vec.new()
+    vec.push(mut args, str.to_string("-c"))
+    vec.push(mut args, str.to_string(cmd))
+    case os.exec_capture("sh", vec.as_slice(&args)) {
+      Ok(r) -> r
+      Err(e) -> {
+        assert(False, "sh failed: {e}")
+        os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+      }
+    }
+  }
+
+  let r1 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' build '{main_path}' --release -o '{bin1}'")
+  assert(r1.status == 0, "cold native pkg build failed:\n{r1.stderr}")
+  let o1 = run_sh("'{bin1}'")
+  assert(o1.status == 0 && str.contains(&o1.stdout, "v1:23"), "unexpected app1 output: {o1.stdout}")
+
+  let list1 = case fs.list_dir(&nat_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir native_obj failed: {e}")
+      vec.new()
+    }
+  }
+  let mut objs1: Map(String, Nil) = map.new()
+  for entry in &list1 {
+    if str.ends_with(entry, ".o") {
+      map.set(mut objs1, clone(entry), Nil)
+    }
+  }
+  assert(map.len(&objs1) >= 3, "expected >=3 cached native .o files, got {map.len(&objs1)}")
+
+  let r2 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' build '{main_path}' --release -o '{bin2}'")
+  assert(r2.status == 0, "warm native pkg build failed:\n{r2.stderr}")
+  let list2 = case fs.list_dir(&nat_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir native_obj warm failed: {e}")
+      vec.new()
+    }
+  }
+  let mut count2 = 0
+  for entry in &list2 {
+    if str.ends_with(entry, ".o") {
+      count2 += 1
+    }
+  }
+  assert(count2 == map.len(&objs1), "warm rebuild added cached objects: {count2} vs {map.len(&objs1)}")
+
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&other_dir, "other.elph"),
+    "fn pad(s: String, k: Int) -> String {{\n  if k <= 0 {{ s }} else {{ pad(s, k - 1) }}\n}}\npub fn label() -> String {{\n  let a = pad(str.to_string(\"v\"), 1)\n  let b = pad(str.to_string(\"2\"), 1)\n  let c = pad(str.to_string(\"\"), 1)\n  a <> b <> c\n}}\n",
+  )))
+  let r3 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' build '{main_path}' --release -o '{bin3}'")
+  assert(r3.status == 0, "incremental native pkg build failed:\n{r3.stderr}")
+  let o3 = run_sh("'{bin3}'")
+  assert(o3.status == 0 && str.contains(&o3.stdout, "v2:23"), "unexpected app3 output: {o3.stdout}")
+
+  let list3 = case fs.list_dir(&nat_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir native_obj inc failed: {e}")
+      vec.new()
+    }
+  }
+  let mut new_objs = 0
+  let mut reused_objs = 0
+  for entry in &list3 {
+    if str.ends_with(entry, ".o") {
+      if map.has(&objs1, entry) {
+        reused_objs += 1
+      } else {
+        new_objs += 1
+      }
+    }
+  }
+  assert(new_objs == 1, "expected exactly 1 invalidated pkg object, got {new_objs}")
+  assert(reused_objs == map.len(&objs1), "expected all prior objects to stay cached")
+
+  let rs = run_sh("ELEPHANT_NO_CACHE=1 ELEPHANT_JOBS=1 '{elph}' build '{main_path}' --release -o '{bin_ser}'")
+  assert(rs.status == 0, "serial native build failed:\n{rs.stderr}")
+  let rp = run_sh("ELEPHANT_NO_CACHE=1 ELEPHANT_JOBS=4 '{elph}' build '{main_path}' --release -o '{bin_par}'")
+  assert(rp.status == 0, "parallel native build failed:\n{rp.stderr}")
+  let cr = run_sh("cmp '{bin_ser}' '{bin_par}'")
+  assert(cr.status == 0, "serial vs parallel binaries differed:\n{cr.stderr}")
 }
