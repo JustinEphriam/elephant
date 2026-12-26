@@ -255,11 +255,11 @@ pub fn collect_from_stmt(
       let nb = collect_from_block(mut st, env, body)
       borrowcheck.CsWhile(nc, nb, sp)
     }
-    borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, body, sp) -> {
+    borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, reversed, body, sp) -> {
       let ns = collect_from_expr(mut st, env, start)
       let ne = collect_from_expr(mut st, env, end)
       let nb = collect_from_block(mut st, env, body)
-      borrowcheck.CsForRange(var_id, var_name, ns, ne, inclusive, nb, sp)
+      borrowcheck.CsForRange(var_id, var_name, ns, ne, inclusive, reversed, nb, sp)
     }
     borrowcheck.CsForVec(
       var_id,
@@ -271,6 +271,7 @@ pub fn collect_from_stmt(
       iter_kind,
       iter_id,
       idx_id,
+      reversed,
       body,
       item_end_drops,
       outer_drops,
@@ -289,6 +290,7 @@ pub fn collect_from_stmt(
         iter_kind,
         iter_id,
         idx_id,
+        reversed,
         nb,
         item_end_drops,
         outer_drops,
@@ -395,6 +397,8 @@ fn collect_from_builtin(
     | types.BfVecLen
     | types.BfVecGet
     | types.BfVecGetClone
+    | types.BfVecGetWith
+    | types.BfVecGetWithMut
     | types.BfVecSet
     | types.BfVecClear
     | types.BfVecReserve
@@ -419,6 +423,12 @@ fn collect_from_builtin(
         }
         if kind == types.BfVecPop || kind == types.BfVecGet || kind == types.BfVecGetClone {
           collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        }
+        if (kind == types.BfVecGetWith || kind == types.BfVecGetWithMut) && talen >= 2 {
+          let b_ty = clone(&type_args[1])
+          collect_type(mut st, env, &opt_ty(clone(&b_ty)))
+          let pmode = if kind == types.BfVecGetWithMut { ast.ModeMut } else { ast.ModeRef }
+          collect_type(mut st, env, &fn1_ty(pmode, clone(&a_ty), b_ty))
         }
         if kind == types.BfVecAsSlice || kind == types.BfVecSlice || kind == types.BfVecExtendSlice {
           collect_type(mut st, env, &types.TySlice(box.new(a_ty)))
@@ -529,12 +539,18 @@ fn collect_from_builtin(
     | types.BfSliceSub
     | types.BfSliceGet
     | types.BfSliceGetClone
+    | types.BfSliceGetWith
     | types.BfSliceToVec -> {
       if talen > 0 {
         let a_ty = clone(&type_args[0])
         collect_type(mut st, env, &types.TySlice(box.new(clone(&a_ty))))
         if kind == types.BfSliceGet || kind == types.BfSliceGetClone {
           collect_type(mut st, env, &opt_ty(clone(&a_ty)))
+        }
+        if kind == types.BfSliceGetWith && talen >= 2 {
+          let b_ty = clone(&type_args[1])
+          collect_type(mut st, env, &opt_ty(clone(&b_ty)))
+          collect_type(mut st, env, &fn1_ty(ast.ModeRef, clone(&a_ty), b_ty))
         }
         if kind == types.BfSliceToVec {
           collect_type(mut st, env, &types.TyVec(box.new(a_ty)))

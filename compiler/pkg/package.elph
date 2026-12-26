@@ -564,12 +564,14 @@ fn expand_embeds_in_stmt(
     }
     ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
-        ast.IterRange(s, e, inc) -> {
+        ast.IterRange(s, e, inc, rev) -> {
           let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
           let ne = expand_embeds_in_expr(e, base_dir, mut embed_files)?
-          ast.IterRange(ns, ne, inc)
+          ast.IterRange(ns, ne, inc, rev)
         }
-        ast.IterCollection(e) -> ast.IterCollection(expand_embeds_in_expr(e, base_dir, mut embed_files)?)
+        ast.IterCollection(e, rev) -> {
+          ast.IterCollection(expand_embeds_in_expr(e, base_dir, mut embed_files)?, rev)
+        }
       }
       let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
       Ok(ast.StmtFor(pat, niter, nb, sp))
@@ -738,6 +740,10 @@ fn expand_embeds_in_expr(
         vec.push(mut out_arms, ast.CaseArm(pat, ng, nb, asp))
       }
       Ok(ast.Expr(ast.EkCase(box.new(ns), out_arms), sp))
+    }
+    ast.EkIs(scrut, pat) -> {
+      let ns = expand_embeds_in_expr(box.unbox(scrut), base_dir, mut embed_files)?
+      Ok(ast.Expr(ast.EkIs(box.new(ns), pat), sp))
     }
     ast.EkIf(cond, then_b, else_b) -> {
       let nc = expand_embeds_in_expr(box.unbox(cond), base_dir, mut embed_files)?
@@ -969,10 +975,10 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
     }
     ast.StmtFor(pat, iter, body, sp) -> {
       let niter = case iter {
-        ast.IterRange(st, en, inc) -> {
-          ast.IterRange(shift_expr(st, off), shift_expr(en, off), inc)
+        ast.IterRange(st, en, inc, rev) -> {
+          ast.IterRange(shift_expr(st, off), shift_expr(en, off), inc, rev)
         }
-        ast.IterCollection(e) -> ast.IterCollection(shift_expr(e, off))
+        ast.IterCollection(e, rev) -> ast.IterCollection(shift_expr(e, off), rev)
       }
       ast.StmtFor(
         shift_pattern(pat, off),
@@ -1075,6 +1081,9 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
         )
       }
       ast.EkCase(box.new(shift_expr(box.unbox(scrut), off)), out_arms)
+    }
+    ast.EkIs(scrut, pat) -> {
+      ast.EkIs(box.new(shift_expr(box.unbox(scrut), off)), shift_pattern(pat, off))
     }
     ast.EkIf(cond, then_b, else_b) -> {
       let ne = case else_b {
@@ -2203,13 +2212,13 @@ fn rewrite_stmt(
     }
     ast.StmtFor(pat, iter, body, sp) -> {
       let riter = case iter {
-        ast.IterRange(s, e, inc) -> {
+        ast.IterRange(s, e, inc, rev) -> {
           let rs = rewrite_expr(loader, imports, mut ctx, s)?
           let re = rewrite_expr(loader, imports, mut ctx, e)?
-          ast.IterRange(rs, re, inc)
+          ast.IterRange(rs, re, inc, rev)
         }
-        ast.IterCollection(e) -> {
-          ast.IterCollection(rewrite_expr(loader, imports, mut ctx, e)?)
+        ast.IterCollection(e, rev) -> {
+          ast.IterCollection(rewrite_expr(loader, imports, mut ctx, e)?, rev)
         }
       }
       push_scope(mut ctx)
@@ -2480,6 +2489,13 @@ fn rewrite_expr(
         vec.push(mut rarms, ast.CaseArm(rpat, rguard, rbody, arm.span))
       }
       ast.EkCase(box.new(rscrut), rarms)
+    }
+    ast.EkIs(scrut, pat) -> {
+      let rscrut = rewrite_expr(loader, imports, mut ctx, scrut)?
+      push_scope(mut ctx)
+      let rpat = rewrite_pattern(loader, imports, mut ctx, pat)?
+      pop_scope(mut ctx)
+      ast.EkIs(box.new(rscrut), rpat)
     }
     ast.EkIf(cond, then_b, else_b) -> {
       let rc = rewrite_expr(loader, imports, mut ctx, cond)?

@@ -222,6 +222,12 @@ fn emit_builtin_a(
       let vn = vec_c_name(&type_args[0])
       c_call_all("{vn}_get_clone", c_args)
     }
+    types.BfVecGetWith -> {
+      emit_vec_get_with(mut g, &type_args[0], &type_args[1], False, args, c_args, mut buf, depth)
+    }
+    types.BfVecGetWithMut -> {
+      emit_vec_get_with(mut g, &type_args[0], &type_args[1], True, args, c_args, mut buf, depth)
+    }
     types.BfVecSet -> {
       let vn = vec_c_name(&type_args[0])
       c_call_all("{vn}_set", c_args)
@@ -300,6 +306,9 @@ fn emit_builtin_a(
     types.BfSliceGet -> c_call_2("{slice_c_name(&type_args[0])}_get", &c_args[0], &c_args[1])
     types.BfSliceGetClone -> {
       c_call_2("{slice_c_name(&type_args[0])}_get_clone", &c_args[0], &c_args[1])
+    }
+    types.BfSliceGetWith -> {
+      emit_slice_get_with(mut g, &type_args[0], &type_args[1], args, c_args, mut buf, depth)
     }
     types.BfSliceToVec -> c_call_1("{slice_c_name(&type_args[0])}_to_vec", &c_args[0])
     types.BfSliceAsStrView -> {
@@ -417,6 +426,108 @@ fn emit_builtin_a(
       )
     }
   }
+}
+
+fn emit_vec_get_with(
+  g: mut Codegen,
+  elem_ty: &types.Type,
+  ret_ty: &types.Type,
+  is_mut: Bool,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let vname = vec_c_name(elem_ty)
+  let pmode = if is_mut { ast.ModeMut } else { ast.ModeRef }
+  let fname = fn1_c_name(pmode, elem_ty, ret_ty)
+  let rname = mono.c_type_name(ret_ty)
+  let opt_name = opt_c_name(ret_ty)
+  let vp = fresh_tmp(mut g)
+  let ip = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  if is_mut {
+    str.push(mut buf, "{vname}* {vp} = ")
+  } else {
+    str.push(mut buf, "const {vname}* {vp} = ")
+  }
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "int64_t {ip} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[2])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {res};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({ip} >= 0 && (size_t){ip} < {vp}->len) {{\n")
+  let inner_res = fresh_tmp(mut g)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{rname} {inner_res} = {fp}.call({fp}.env, &{vp}->data[{ip}]);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {inner_res} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[2], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  res
+}
+
+fn emit_slice_get_with(
+  g: mut Codegen,
+  elem_ty: &types.Type,
+  ret_ty: &types.Type,
+  args: &Vec(borrowcheck.CheckedCallArg),
+  c_args: &Vec(String),
+  buf: mut String,
+  depth: Int,
+) -> String {
+  let sname = slice_c_name(elem_ty)
+  let fname = fn1_c_name(ast.ModeRef, elem_ty, ret_ty)
+  let rname = mono.c_type_name(ret_ty)
+  let opt_name = opt_c_name(ret_ty)
+  let sp = fresh_tmp(mut g)
+  let ip = fresh_tmp(mut g)
+  let fp = fresh_tmp(mut g)
+  let res = fresh_tmp(mut g)
+  indent(mut buf, depth)
+  str.push(mut buf, "{sname} {sp} = ")
+  str.push(mut buf, &c_args[0])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "int64_t {ip} = ")
+  str.push(mut buf, &c_args[1])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{fname} {fp} = ")
+  str.push(mut buf, &c_args[2])
+  str.push(mut buf, ";\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "{opt_name} {res};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "if ({ip} >= 0 && {ip} < {sp}.len) {{\n")
+  let inner_res = fresh_tmp(mut g)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{rname} {inner_res} = {fp}.call({fp}.env, &{sp}.data[{ip}]);\n")
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 0, .data = {{ .v0 = {{ .f0 = {inner_res} }} }} }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}} else {{\n")
+  emit_drop_uncalled_closure(&args[2], &fp, mut buf, depth + 1)
+  indent(mut buf, depth + 1)
+  str.push(mut buf, "{res} = ({opt_name}){{ .tag = 1 }};\n")
+  indent(mut buf, depth)
+  str.push(mut buf, "}}\n")
+  res
 }
 
 fn emit_vec_extend_slice(

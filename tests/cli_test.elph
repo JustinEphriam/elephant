@@ -1918,3 +1918,46 @@ test "cli whole-binary cache accelerates and invalidates run and test" {
   assert(r_nc.status == 0, "nocache run failed:\n{r_nc.stderr}")
   assert(!fs.exists(&path.join(&nocache_dir, "bin_cache")))
 }
+
+test "cli expr is diagnostics and cross-package pattern matching" {
+  let repo = cli_repo_base()
+  cli_assert_check_err(
+    &repo,
+    "is_bind_var",
+    "pub fn main() -> Nil {{\n  let o: Option(Int) = Some(1)\n  let _ = o is Some(x)\n}}\n",
+    "cannot bind variable `x`",
+  )
+  cli_assert_check_err(
+    &repo,
+    "is_bind_nested",
+    "type P {{ P(a: Int, b: Int) }}\npub fn main() -> Nil {{\n  let p = P(1, 2)\n  let _ = p is P(_, y)\n}}\n",
+    "cannot bind variable `y`",
+  )
+  cli_assert_check_err(
+    &repo,
+    "is_mut_borrow",
+    "pub fn main() -> Nil {{\n  let mut o: Option(Int) = Some(1)\n  let _ = mut o is Some(_)\n}}\n",
+    "cannot mutably borrow scrutinee in `is` expression",
+  )
+
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_is_pkg_{pid}")
+  let sub_dir = path.join(&work_dir, "sub")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&sub_dir)))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&sub_dir, "sub.elph"),
+    "pub type Op {{ OpA(n: Int)\n OpB }}\npub fn make_a(n: Int) -> Op {{ OpA(n) }}\n",
+  )))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&work_dir, "main.elph"),
+    "import \"./sub\"\npub fn main() -> Nil {{\n  let op = sub.make_a(7)\n  assert(op is sub.OpA(7))\n  assert(!(op is sub.OpB))\n}}\n",
+  )))
+  let mut r_args: Vec(String) = vec.new()
+  vec.push(mut r_args, str.to_string("run"))
+  vec.push(mut r_args, path.join(&work_dir, "main.elph"))
+  let out = cli_exec_elephant(&repo, &r_args)
+  assert(out.status == 0, "cross-package is failed:\n{out.stderr}")
+}

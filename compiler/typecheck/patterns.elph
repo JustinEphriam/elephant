@@ -347,6 +347,153 @@ pub fn check_case_expected(
   )
 }
 
+fn find_pattern_var(pat: &types.TypedPattern) -> Option((String, span.Span)) {
+  case &pat.kind {
+    types.TpkVar(_, name, _) -> Some((clone(name), pat.span))
+    types.TpkConstructor(_, _, _, _, args, _) -> {
+      for a in args {
+        case find_pattern_var(a) {
+          Some(found) -> return Some(found)
+          None -> {}
+        }
+      }
+      None
+    }
+    types.TpkOr(alts) -> {
+      for alt in alts {
+        case find_pattern_var(alt) {
+          Some(found) -> return Some(found)
+          None -> {}
+        }
+      }
+      None
+    }
+    _ -> None
+  }
+}
+
+fn check_is_scrutinee_single(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+) -> Result((types.TypedExpr, Option(types.VarId)), span.Diagnostic) {
+  case &scrutinee.kind {
+    ast.EkBorrow(mutable, inner) -> {
+      if mutable {
+        return Err(
+          span.diag_new(
+            "cannot mutably borrow scrutinee in `is` expression",
+            scrutinee.span,
+          ),
+        )
+      }
+      let inner_t = check_expr(mut c, inner)?
+      let vid = case types.extract_typed_place(&inner_t) {
+        Some(pl) -> Some(pl.id)
+        None -> None
+      }
+      Ok((inner_t, vid))
+    }
+    _ -> {
+      let s = check_expr(mut c, scrutinee)?
+      let vid = case types.extract_typed_place(&s) {
+        Some(pl) -> Some(pl.id)
+        None -> None
+      }
+      Ok((s, vid))
+    }
+  }
+}
+
+pub fn check_is_expr(
+  c: mut Checker,
+  scrutinee: &ast.Expr,
+  pat: &ast.Pattern,
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let (scrut_t, scrut_var, tup_modes, tup_vars) = case &scrutinee.kind {
+    ast.EkConstructor(None, name, ctor_args) -> {
+      if types.is_tuple_type_name(name) && !vec.is_empty(ctor_args) {
+        let n = vec.len(ctor_args)
+        let mut elem_exprs: Vec(types.TypedExpr) = vec.with_capacity(n)
+        let mut elem_tys: Vec(types.Type) = vec.with_capacity(n)
+        let mut elem_modes: Vec(ast.ParamMode) = vec.with_capacity(n)
+        let mut elem_vars: Vec(Option(types.VarId)) = vec.with_capacity(n)
+        for a in ctor_args {
+          let (et, ev) = check_is_scrutinee_single(mut c, &a.value)?
+          vec.push(mut elem_tys, clone(&et.ty))
+          vec.push(mut elem_exprs, et)
+          vec.push(mut elem_modes, ast.ModeRef)
+          vec.push(mut elem_vars, ev)
+        }
+        let tup_ty = types.TyAdt(clone(name), clone(&elem_tys))
+        let st = types.TypedExpr(
+          types.TekConstructor(clone(name), elem_tys, 0, clone(name), elem_exprs),
+          tup_ty,
+          scrutinee.span,
+        )
+        (st, None, elem_modes, elem_vars)
+      } else {
+        let (st, sv) = check_is_scrutinee_single(mut c, scrutinee)?
+        (st, sv, vec.new(), vec.new())
+      }
+    }
+    _ -> {
+      let (st, sv) = check_is_scrutinee_single(mut c, scrutinee)?
+      (st, sv, vec.new(), vec.new())
+    }
+  }
+  push_scope(mut c)
+  let pat_res = check_pattern_with_tuple_modes(
+    mut c,
+    pat,
+    &scrut_t.ty,
+    ast.ModeRef,
+    &tup_modes,
+  )
+  pop_scope(mut c)
+  let typed_pat = pat_res?
+  case find_pattern_var(&typed_pat) {
+    Some((vname, vsp)) -> {
+      return Err(
+        span.diag_new(
+          "pattern in `is` expression cannot bind variable `{vname}`; use `_` to ignore or `if let` to bind",
+          vsp,
+        ),
+      )
+    }
+    None -> {}
+  }
+  let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(2)
+  vec.push(
+    mut typed_arms,
+    types.TypedCaseArm(
+      typed_pat,
+      None,
+      None,
+      types.TypedExpr(types.TekBool(True), types.TyBool, sp),
+      sp,
+    ),
+  )
+  vec.push(
+    mut typed_arms,
+    types.TypedCaseArm(
+      types.TypedPattern(types.TpkWildcard, clone(&scrut_t.ty), sp),
+      None,
+      None,
+      types.TypedExpr(types.TekBool(False), types.TyBool, sp),
+      sp,
+    ),
+  )
+  let final_ty = if typed_expr_diverges(&scrut_t) { types.TyNever } else { types.TyBool }
+  Ok(
+    types.TypedExpr(
+      types.TekCase(box.new(scrut_t), ast.ModeRef, scrut_var, tup_modes, tup_vars, typed_arms),
+      final_ty,
+      sp,
+    ),
+  )
+}
+
 fn extract_pat_int(pat: &types.TypedPattern) -> Option(ast.SignedInt) {
   case &pat.kind {
     types.TpkInt(v) -> Some(v)

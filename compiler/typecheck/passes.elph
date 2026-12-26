@@ -134,13 +134,13 @@ pub fn resolve_stmt(
       let rbody = resolve_block(mut c, body)?
       Ok(types.TsWhile(rcond, rbody, sp))
     }
-    types.TsForRange(var_id, var_name, start, end, inclusive, body, sp) -> {
+    types.TsForRange(var_id, var_name, start, end, inclusive, reversed, body, sp) -> {
       let rstart = resolve_expr(mut c, start)?
       let rend = resolve_expr(mut c, end)?
       let rbody = resolve_block(mut c, body)?
-      Ok(types.TsForRange(var_id, var_name, rstart, rend, inclusive, rbody, sp))
+      Ok(types.TsForRange(var_id, var_name, rstart, rend, inclusive, reversed, rbody, sp))
     }
-    types.TsForVec(var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, body, sp) -> {
+    types.TsForVec(var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, reversed, body, sp) -> {
       let riter = resolve_expr(mut c, iter)?
       let relem = resolve_ty_strict(mut c, &elem_ty, sp)?
       let mut rbody = resolve_block(mut c, body)?
@@ -161,6 +161,7 @@ pub fn resolve_stmt(
           borrowed,
           iter_kind,
           iter_var,
+          reversed,
           rbody,
           sp,
         ),
@@ -754,18 +755,19 @@ pub fn fix_owned_modes_in_block(
           sp,
         )
       }
-      types.TsForRange(vid, vname, start, end, inc, body, sp) -> {
+      types.TsForRange(vid, vname, start, end, inc, rev, body, sp) -> {
         types.TsForRange(
           vid,
           vname,
           fix_owned_modes_in_expr(start, to_owned),
           fix_owned_modes_in_expr(end, to_owned),
           inc,
+          rev,
           fix_owned_modes_in_block(body, to_owned),
           sp,
         )
       }
-      types.TsForVec(vid, vname, vmode, ety, iter, borrowed, ikind, ivar, body, sp) -> {
+      types.TsForVec(vid, vname, vmode, ety, iter, borrowed, ikind, ivar, rev, body, sp) -> {
         types.TsForVec(
           vid,
           vname,
@@ -775,6 +777,7 @@ pub fn fix_owned_modes_in_block(
           borrowed,
           ikind,
           ivar,
+          rev,
           fix_owned_modes_in_block(body, to_owned),
           sp,
         )
@@ -1023,11 +1026,11 @@ pub fn collect_moved_vars_in_block(
       }
       ast.StmtFor(pat, iter, body, _) -> {
         case iter {
-          ast.IterRange(start, end, _) -> {
+          ast.IterRange(start, end, _, _) -> {
             collect_moved_vars_in_expr(start, &shadowed, False, mut out)
             collect_moved_vars_in_expr(end, &shadowed, False, mut out)
           }
-          ast.IterCollection(col) -> {
+          ast.IterCollection(col, _) -> {
             let c_moves = !is_borrow_ast_expr(col)
             collect_moved_vars_in_expr(col, &shadowed, c_moves, mut out)
           }
@@ -1114,6 +1117,9 @@ pub fn collect_moved_vars_in_expr(
         }
         collect_moved_vars_in_expr(&arm.body, &inner_shadowed, in_value_pos, mut out)
       }
+    }
+    ast.EkIs(scrutinee, _) -> {
+      collect_moved_vars_in_expr(scrutinee, shadowed, False, mut out)
     }
     ast.EkIf(cond, then_b, else_b) -> {
       collect_moved_vars_in_expr(cond, shadowed, False, mut out)
@@ -1224,11 +1230,11 @@ pub fn collect_mutated_vars_in_block(
       }
       ast.StmtFor(pat, iter, body, _) -> {
         case iter {
-          ast.IterRange(start, end, _) -> {
+          ast.IterRange(start, end, _, _) -> {
             collect_mutated_vars_in_expr(start, &shadowed, mut out)
             collect_mutated_vars_in_expr(end, &shadowed, mut out)
           }
-          ast.IterCollection(col) -> collect_mutated_vars_in_expr(col, &shadowed, mut out)
+          ast.IterCollection(col, _) -> collect_mutated_vars_in_expr(col, &shadowed, mut out)
         }
         let mut inner_shadowed = clone(&shadowed)
         collect_pattern_bound_names(pat, mut inner_shadowed)
@@ -1343,6 +1349,9 @@ pub fn collect_mutated_vars_in_expr(
         }
         collect_mutated_vars_in_expr(&arm.body, &inner_shadowed, mut out)
       }
+    }
+    ast.EkIs(scrutinee, _) -> {
+      collect_mutated_vars_in_expr(scrutinee, shadowed, mut out)
     }
     ast.EkIf(cond, then_b, else_b) -> {
       collect_mutated_vars_in_expr(cond, shadowed, mut out)
@@ -1604,10 +1613,10 @@ fn typed_stmt_has_unscoped_break(stmt: &types.TypedStmt) -> Bool {
       False
     }
     types.TsWhile(cond, _, _) -> typed_expr_has_unscoped_break(cond)
-    types.TsForRange(_, _, start, end, _, _, _) -> {
+    types.TsForRange(_, _, start, end, _, _, _, _) -> {
       typed_expr_has_unscoped_break(start) || typed_expr_has_unscoped_break(end)
     }
-    types.TsForVec(_, _, _, _, iter, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
+    types.TsForVec(_, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
     types.TsDefer(_, _) -> False
   }
 }
@@ -1654,10 +1663,10 @@ pub fn typed_stmt_diverges(stmt: &types.TypedStmt) -> Bool {
       typed_expr_diverges(cond)
         || (typed_expr_is_true_lit(cond) && !typed_block_has_unscoped_break(body))
     }
-    types.TsForRange(_, _, start, end, _, _, _) -> {
+    types.TsForRange(_, _, start, end, _, _, _, _) -> {
       typed_expr_diverges(start) || typed_expr_diverges(end)
     }
-    types.TsForVec(_, _, _, _, iter, _, _, _, _, _) -> typed_expr_diverges(iter)
+    types.TsForVec(_, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_diverges(iter)
     types.TsDefer(_, _) -> False
   }
 }

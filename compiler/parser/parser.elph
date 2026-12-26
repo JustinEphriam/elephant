@@ -1328,12 +1328,13 @@ fn parse_for_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
   let pattern = parse_pattern(mut p)?
   let _ = expect(mut p, &lexer.TkIn, "`in`")?
   let first = parse_expr(mut p, 0)?
-  let iter = if eat(mut p, &lexer.TkDotDotLt) {
+  let is_range_lt = eat(mut p, &lexer.TkDotDotLt)
+  let mut iter = if is_range_lt {
     let end_expr = parse_expr(mut p, 0)?
-    ast.IterRange(first, end_expr, False)
+    ast.IterRange(first, end_expr, False, False)
   } else if eat(mut p, &lexer.TkDotDotEq) {
     let end_expr = parse_expr(mut p, 0)?
-    ast.IterRange(first, end_expr, True)
+    ast.IterRange(first, end_expr, True, False)
   } else if check(&p, &lexer.TkDotDot) {
     return Err(
       span.diag_new(
@@ -1342,7 +1343,14 @@ fn parse_for_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
       ),
     )
   } else {
-    ast.IterCollection(first)
+    ast.IterCollection(first, False)
+  }
+  if peek_is_ident_named(&p, "rev") && peek_next_is(&p, &lexer.TkLBrace) {
+    let _ = advance(mut p)
+    iter = case iter {
+      ast.IterRange(s, e, inc, _) -> ast.IterRange(s, e, inc, True)
+      ast.IterCollection(e, _) -> ast.IterCollection(e, True)
+    }
   }
   let body = parse_block(mut p)?
   let full_span = span.span_merge(start, body.span)
@@ -1362,6 +1370,13 @@ fn infix_bp(tok: &lexer.Token) -> Option(BpPair) {
     lexer.TkOrOr -> Some(BpPair(3, 4))
     lexer.TkAndAnd -> Some(BpPair(5, 6))
     lexer.TkEqEq | lexer.TkNotEq -> Some(BpPair(7, 8))
+    lexer.TkIdent(name) -> {
+      if !tok.newline_before && str.eq(name, "is") {
+        Some(BpPair(7, 8))
+      } else {
+        None
+      }
+    }
     lexer.TkLt | lexer.TkLtEq | lexer.TkGt | lexer.TkGtEq -> Some(BpPair(9, 10))
     lexer.TkConcat -> Some(BpPair(19, 20))
     lexer.TkPlus -> Some(BpPair(21, 22))
@@ -1442,6 +1457,18 @@ fn parse_expr_from_lhs(
           )
         }
       }
+      continue
+    }
+
+    let is_pat_op = case &p.tokens[idx].kind {
+      lexer.TkIdent(name) -> str.eq(name, "is")
+      _ -> False
+    }
+    if is_pat_op {
+      let _ = advance(mut p)
+      let pat = parse_pattern(mut p)?
+      let full_span = span.span_merge(lhs.span, pat.span)
+      lhs = ast.Expr(ast.EkIs(box.new(lhs), pat), full_span)
       continue
     }
 

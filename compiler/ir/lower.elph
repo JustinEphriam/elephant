@@ -745,7 +745,7 @@ fn lower_stmt(
         Ok(False)
       }
     }
-    borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, body, _) -> {
+    borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, reversed, body, _) -> {
       let s_lv = lower_expr(mut ctx, prog, mut fl, mut f, mut cur_bb, start)?
       case &s_lv {
         LvNever -> return Ok(True)
@@ -761,7 +761,6 @@ fn lower_stmt(
 
       let var_slot = ir_add_slot(mut f, var_name, 8, 8)
       let vp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(var_slot))
-      ir_emit_void(mut f, cur_bb, OpStore(vp, s_val, IrI64))
       map.set(mut fl.vars, var_id.id, VarLoc(var_slot, types.TyInt, IrI64, False))
 
       let entry_pred = if inclusive { CmpSle } else { CmpSlt }
@@ -769,7 +768,21 @@ fn lower_stmt(
       let body_bb = ir_add_block(mut f, "for_body")
       let step_bb = ir_add_block(mut f, "for_step")
       let exit_bb = ir_add_block(mut f, "for_exit")
-      ir_set_term(mut f, cur_bb, TermCondBr(enter_cond, body_bb, vec.new(), exit_bb, vec.new()))
+      if reversed {
+        let init_bb = ir_add_block(mut f, "for_rinit")
+        ir_set_term(mut f, cur_bb, TermCondBr(enter_cond, init_bb, vec.new(), exit_bb, vec.new()))
+        let init_v = if inclusive {
+          e_val
+        } else {
+          let one_i = ir_emit(mut f, init_bb, IrI64, OpConstInt(1u64))
+          ir_emit(mut f, init_bb, IrI64, OpSub(e_val, one_i, True, False))
+        }
+        ir_emit_void(mut f, init_bb, OpStore(vp, init_v, IrI64))
+        ir_set_term(mut f, init_bb, TermBr(body_bb, vec.new()))
+      } else {
+        ir_emit_void(mut f, cur_bb, OpStore(vp, s_val, IrI64))
+        ir_set_term(mut f, cur_bb, TermCondBr(enter_cond, body_bb, vec.new(), exit_bb, vec.new()))
+      }
 
       vec.push(mut fl.loops, LoopTarget(exit_bb, step_bb, 0))
       let mut b_bb = body_bb
@@ -782,7 +795,14 @@ fn lower_stmt(
 
       let cur_v = ir_emit(mut f, step_bb, IrI64, OpLoad(vp, IrI64))
       let one = ir_emit(mut f, step_bb, IrI64, OpConstInt(1u64))
-      if inclusive {
+      if reversed {
+        let can_cont = ir_emit(mut f, step_bb, IrI8, OpICmp(CmpSgt, cur_v, s_val, IrI64))
+        let dec_bb = ir_add_block(mut f, "for_dec")
+        ir_set_term(mut f, step_bb, TermCondBr(can_cont, dec_bb, vec.new(), exit_bb, vec.new()))
+        let next_v = ir_emit(mut f, dec_bb, IrI64, OpSub(cur_v, one, True, False))
+        ir_emit_void(mut f, dec_bb, OpStore(vp, next_v, IrI64))
+        ir_set_term(mut f, dec_bb, TermBr(body_bb, vec.new()))
+      } else if inclusive {
         let can_cont = ir_emit(mut f, step_bb, IrI8, OpICmp(CmpSlt, cur_v, e_val, IrI64))
         let inc_bb = ir_add_block(mut f, "for_inc")
         ir_set_term(mut f, step_bb, TermCondBr(can_cont, inc_bb, vec.new(), exit_bb, vec.new()))
@@ -809,6 +829,7 @@ fn lower_stmt(
       iter_kind,
       iter_id,
       idx_id,
+      reversed,
       body,
       item_end_drops,
       outer_drops,
@@ -871,23 +892,44 @@ fn lower_stmt(
 
         let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
         let mut init_a: Vec(ValueId) = vec.with_capacity(1)
-        vec.push(mut init_a, zero)
+        vec.push(mut init_a, if reversed { len_val } else { zero })
         ir_set_term(mut f, cur_bb, TermBr(hdr_bb, init_a))
 
-        let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, idx_v, len_val, IrI64))
-        if is_pool {
-          let pool_chk_bb = ir_add_block(mut f, "forv_pchk")
-          ir_set_term(mut f, hdr_bb, TermCondBr(cond, pool_chk_bb, vec.new(), exit_bb, vec.new()))
-          let op = ir_emit(mut f, pool_chk_bb, IrPtr, OpPtrAdd(occ_ptr, idx_v))
-          let ov = ir_emit(mut f, pool_chk_bb, IrI8, OpLoad(op, IrI8))
-          let z8 = ir_emit(mut f, pool_chk_bb, IrI8, OpConstInt(0u64))
-          let is_occ = ir_emit(mut f, pool_chk_bb, IrI8, OpICmp(CmpNe, ov, z8, IrI8))
-          ir_set_term(mut f, pool_chk_bb, TermCondBr(is_occ, body_bb, vec.new(), step_bb, vec.new()))
+        let elem_idx = if reversed {
+          let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSgt, idx_v, zero, IrI64))
+          let dec_bb = ir_add_block(mut f, "forv_dec")
+          ir_set_term(mut f, hdr_bb, TermCondBr(cond, dec_bb, vec.new(), exit_bb, vec.new()))
+          let one_d = ir_emit(mut f, dec_bb, IrI64, OpConstInt(1u64))
+          let dec_v = ir_emit(mut f, dec_bb, IrI64, OpSub(idx_v, one_d, True, False))
+          if is_pool {
+            let pool_chk_bb = ir_add_block(mut f, "forv_pchk")
+            ir_set_term(mut f, dec_bb, TermBr(pool_chk_bb, vec.new()))
+            let op = ir_emit(mut f, pool_chk_bb, IrPtr, OpPtrAdd(occ_ptr, dec_v))
+            let ov = ir_emit(mut f, pool_chk_bb, IrI8, OpLoad(op, IrI8))
+            let z8 = ir_emit(mut f, pool_chk_bb, IrI8, OpConstInt(0u64))
+            let is_occ = ir_emit(mut f, pool_chk_bb, IrI8, OpICmp(CmpNe, ov, z8, IrI8))
+            ir_set_term(mut f, pool_chk_bb, TermCondBr(is_occ, body_bb, vec.new(), step_bb, vec.new()))
+          } else {
+            ir_set_term(mut f, dec_bb, TermBr(body_bb, vec.new()))
+          }
+          dec_v
         } else {
-          ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
+          let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, idx_v, len_val, IrI64))
+          if is_pool {
+            let pool_chk_bb = ir_add_block(mut f, "forv_pchk")
+            ir_set_term(mut f, hdr_bb, TermCondBr(cond, pool_chk_bb, vec.new(), exit_bb, vec.new()))
+            let op = ir_emit(mut f, pool_chk_bb, IrPtr, OpPtrAdd(occ_ptr, idx_v))
+            let ov = ir_emit(mut f, pool_chk_bb, IrI8, OpLoad(op, IrI8))
+            let z8 = ir_emit(mut f, pool_chk_bb, IrI8, OpConstInt(0u64))
+            let is_occ = ir_emit(mut f, pool_chk_bb, IrI8, OpICmp(CmpNe, ov, z8, IrI8))
+            ir_set_term(mut f, pool_chk_bb, TermCondBr(is_occ, body_bb, vec.new(), step_bb, vec.new()))
+          } else {
+            ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
+          }
+          idx_v
         }
 
-        let off = ir_emit(mut f, body_bb, IrI64, OpMul(idx_v, stride, True, False))
+        let off = ir_emit(mut f, body_bb, IrI64, OpMul(elem_idx, stride, True, False))
         let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_ptr, off))
         if var_mode == ast.ModeRef {
           bind_ptr_var(&prog.env, mut fl, mut f, body_bb, var_id, var_name, elem_ty, ep)
@@ -905,8 +947,12 @@ fn lower_stmt(
           _ -> ir_set_term(mut f, b_bb, TermBr(step_bb, vec.new()))
         }
 
-        let one = ir_emit(mut f, step_bb, IrI64, OpConstInt(1u64))
-        let next_idx = ir_emit(mut f, step_bb, IrI64, OpAdd(idx_v, one, True, False))
+        let next_idx = if reversed {
+          elem_idx
+        } else {
+          let one = ir_emit(mut f, step_bb, IrI64, OpConstInt(1u64))
+          ir_emit(mut f, step_bb, IrI64, OpAdd(idx_v, one, True, False))
+        }
         let mut na: Vec(ValueId) = vec.with_capacity(1)
         vec.push(mut na, next_idx)
         ir_set_term(mut f, step_bb, TermBr(hdr_bb, na))
@@ -947,17 +993,30 @@ fn lower_stmt(
         let exit_bb = ir_add_block(mut f, "forov_exit")
         ir_set_term(mut f, cur_bb, TermBr(hdr_bb, vec.new()))
 
-        let cur_idx = ir_emit(mut f, hdr_bb, IrI64, OpLoad(idx_ptr, IrI64))
-        let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, cur_idx, len_v, IrI64))
-        ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
+        if reversed {
+          let cur_len = ir_emit(mut f, hdr_bb, IrI64, OpLoad(len_p, IrI64))
+          let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSgt, cur_len, zero, IrI64))
+          ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
+          let one = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
+          let new_len = ir_emit(mut f, body_bb, IrI64, OpSub(cur_len, one, True, False))
+          ir_emit_void(mut f, body_bb, OpStore(len_p, new_len, IrI64))
+          let off = ir_emit(mut f, body_bb, IrI64, OpMul(new_len, stride, True, False))
+          let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
+          let elv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, ep, elem_ty)
+          bind_owned_var(&prog.env, mut fl, mut f, body_bb, var_id, var_name, elem_ty, &elv, True)
+        } else {
+          let cur_idx = ir_emit(mut f, hdr_bb, IrI64, OpLoad(idx_ptr, IrI64))
+          let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, cur_idx, len_v, IrI64))
+          ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
 
-        let off = ir_emit(mut f, body_bb, IrI64, OpMul(cur_idx, stride, True, False))
-        let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
-        let elv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, ep, elem_ty)
-        bind_owned_var(&prog.env, mut fl, mut f, body_bb, var_id, var_name, elem_ty, &elv, True)
-        let one = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
-        let next_idx = ir_emit(mut f, body_bb, IrI64, OpAdd(cur_idx, one, True, False))
-        ir_emit_void(mut f, body_bb, OpStore(idx_ptr, next_idx, IrI64))
+          let off = ir_emit(mut f, body_bb, IrI64, OpMul(cur_idx, stride, True, False))
+          let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
+          let elv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, ep, elem_ty)
+          bind_owned_var(&prog.env, mut fl, mut f, body_bb, var_id, var_name, elem_ty, &elv, True)
+          let one = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
+          let next_idx = ir_emit(mut f, body_bb, IrI64, OpAdd(cur_idx, one, True, False))
+          ir_emit_void(mut f, body_bb, OpStore(idx_ptr, next_idx, IrI64))
+        }
 
         vec.push(mut fl.loops, LoopTarget(exit_bb, step_bb, 0))
         let mut b_bb = body_bb
@@ -2298,6 +2357,59 @@ fn lower_builtin_call(
       let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
       let v = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpEq, len_v, zero, IrI64))
       Ok(LvScalar(v, IrI8))
+    }
+    types.BfVecGetWith | types.BfVecGetWithMut | types.BfSliceGetWith -> {
+      let sp = if kind == types.BfSliceGetWith {
+        lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
+      } else {
+        lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
+      }
+      let idx_v = lv_to_scalar(mut f, cur_bb, &arg_lvs[1])
+      let fp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[2], &args[2].expr.ty)
+      let len_p = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sp, 8))
+      let len_v = ir_emit(mut f, cur_bb, IrI64, OpLoad(len_p, IrI64))
+      let in_bounds = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpUlt, idx_v, len_v, IrI64))
+
+      let lay = layout_of(&prog.env, ret_ty)
+      let out_sl = ir_add_slot(mut f, "gw_out", lay.size, lay.align)
+      let out_p = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(out_sl))
+      ir_emit_void(mut f, cur_bb, OpMemzero(out_p, lay.size))
+
+      let hit_bb = ir_add_block(mut f, "gw_hit")
+      let miss_bb = ir_add_block(mut f, "gw_miss")
+      let done_bb = ir_add_block(mut f, "gw_done")
+      ir_set_term(mut f, cur_bb, TermCondBr(in_bounds, hit_bb, vec.new(), miss_bb, vec.new()))
+
+      let data_p = ir_emit(mut f, hit_bb, IrPtr, OpLoad(sp, IrPtr))
+      let esz = size_of(&prog.env, &type_args[0])
+      let stride = ir_emit(mut f, hit_bb, IrI64, OpConstInt(u64(esz)))
+      let off = ir_emit(mut f, hit_bb, IrI64, OpMul(idx_v, stride, True, False))
+      let ep = ir_emit(mut f, hit_bb, IrPtr, OpPtrAdd(data_p, off))
+      let pmode = if kind == types.BfVecGetWithMut { ast.ModeMut } else { ast.ModeRef }
+      let inner_r = emit_call_fn_val(
+        &prog.env,
+        mut f,
+        hit_bb,
+        fp,
+        &vec.from([pmode]),
+        &vec.from([clone(&type_args[0])]),
+        &vec.from([LvScalar(ep, IrPtr)]),
+        &type_args[1],
+      )
+      let z32 = ir_emit(mut f, hit_bb, IrI32, OpConstInt(0u64))
+      ir_emit_void(mut f, hit_bb, OpStore(out_p, z32, IrI32))
+      let pay_p = ir_emit(mut f, hit_bb, IrPtr, OpPtrAddImm(out_p, lay.variants[0].field_offsets[0]))
+      store_lv_to_ptr(&prog.env, mut f, hit_bb, pay_p, &inner_r, &type_args[1])
+      ir_set_term(mut f, hit_bb, TermBr(done_bb, vec.new()))
+
+      emit_drop_uncalled_closure_ir(mut f, miss_bb, &args[2], fp)
+      let o32 = ir_emit(mut f, miss_bb, IrI32, OpConstInt(1u64))
+      ir_emit_void(mut f, miss_bb, OpStore(out_p, o32, IrI32))
+      ir_set_term(mut f, miss_bb, TermBr(done_bb, vec.new()))
+
+      cur_bb = done_bb
+      let rp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(out_sl))
+      Ok(LvAggSlot(out_sl, rp, ir_type_of(&prog.env, ret_ty)))
     }
     types.BfVecGet | types.BfVecGetClone -> {
       let vp = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
