@@ -5,125 +5,126 @@ import "std:path"
 const CHUNK_SIZE = 64
 
 pub type WorkItem {
-  WalkDir(String)
-  ScanFiles(dir: String, names: Vec(String))
+	WalkDir(String)
+	ScanFiles(dir: String, names: Vec(String))
 }
 
 pub fn is_c_file(path: StrView) -> Bool {
-  let len = str.len(path)
-  let slash_idx = option.unwrap_or(str.rfind_byte(path, '/'), -1)
-  let Some(dot_idx) = str.rfind_byte(path, '.') else { return False }
-  if dot_idx <= slash_idx {
-    return False
-  }
-  let ext_len = len - dot_idx
-  case ext_len {
-    2 -> case char.to_lower(path[dot_idx + 1]) {
-      'c' | 'h' -> True
-      _ -> False
-    }
-    3 -> {
-      let c1 = char.to_lower(path[dot_idx + 1])
-      let c2 = char.to_lower(path[dot_idx + 2])
-      c1 == 'c' && c2 == 'c'
-    }
-    4 -> case (
-      char.to_lower(path[dot_idx + 1]),
-      char.to_lower(path[dot_idx + 2]),
-      char.to_lower(path[dot_idx + 3]),
-    ) {
-      ('c' | 'h', 'p', 'p') | ('c' | 'h', 'x', 'x') | ('c' | 'h', '+', '+') -> True
-      _ -> False
-    }
-    _ -> False
-  }
+	let len = str.len(path)
+	let slash_idx = option.unwrap_or(str.rfind_byte(path, '/'), -1)
+	let Some(dot_idx) = str.rfind_byte(path, '.') else { return False }
+	if dot_idx <= slash_idx {
+		return False
+	}
+	let ext_len = len - dot_idx
+	case ext_len {
+		2 -> case char.to_lower(path[dot_idx + 1]) {
+			'c' | 'h' -> True
+			_ -> False
+		}
+		3 -> {
+			let c1 = char.to_lower(path[dot_idx + 1])
+			let c2 = char.to_lower(path[dot_idx + 2])
+			c1 == 'c' && c2 == 'c'
+		}
+		4 -> case (
+			char.to_lower(path[dot_idx + 1]),
+			char.to_lower(path[dot_idx + 2]),
+			char.to_lower(path[dot_idx + 3]),
+		) {
+			('c' | 'h', 'p', 'p') | ('c' | 'h', 'x', 'x') | ('c' | 'h', '+', '+') -> True
+			_ -> False
+		}
+		_ -> False
+	}
 }
 
 pub fn join_path_into(dir: StrView, name: StrView, out: mut String) -> Nil {
-  str.clear(mut out)
-  let dir_len = str.len(dir)
-  str.push(mut out, dir)
-  if dir_len == 0 || dir[dir_len - 1] != '/' {
-    str.push_byte(mut out, '/')
-  }
-  str.push(mut out, name)
+	str.clear(mut out)
+	let dir_len = str.len(dir)
+	str.push(mut out, dir)
+	if dir_len == 0 || dir[dir_len - 1] != '/' {
+		str.push_byte(mut out, '/')
+	}
+	str.push(mut out, name)
 }
 
 pub fn run_worker(
-  work: &Chan(WorkItem),
-  work_wg: &WaitGroup,
-  walk_err: &Mutex(Option(String)),
-  tables: &Tables,
+	work: &Chan(WorkItem),
+	work_wg: &WaitGroup,
+	walk_err: &Mutex(Option(String)),
+	tables: &Tables,
 ) -> WorkerResult {
-  let mut local = new_worker_result()
-  let mut path_buf = str.with_capacity(512)
+	let mut local = new_worker_result()
+	let mut path_buf = str.with_capacity(512)
 
-  while let Some(item) = chan.recv(work) {
-    defer wg.done(work_wg)
-    case item {
-      WalkDir(root_dir) -> {
-        let mut cur_opt = Some(root_dir)
-        while let Some(cur_dir) = option.take(mut cur_opt) {
-          let mut has_next = False
-          let mut inline_count = 0
-          let mut overflow: Vec(String) = vec.new()
-          case fs.read_dir(&cur_dir) {
-            Ok(entries) -> {
-              for ent in entries {
-                let fs.DirEntry(name:, is_dir:) = ent
-                if is_dir {
-                  let sub = path.join(&cur_dir, &name)
-                  if !has_next {
-                    cur_opt = Some(sub)
-                    has_next = True
-                  } else {
-                    wg.add(work_wg, 1)
-                    let _ = chan.send(work, WalkDir(sub))
-                  }
-                } else if is_c_file(&name) {
-                  if inline_count < CHUNK_SIZE {
-                    inline_count += 1
-                    local.files_found += 1
-                    join_path_into(&cur_dir, &name, mut path_buf)
-                    if analyze_file(&path_buf, tables, mut local.parse) {
-                      local.files_processed += 1
-                    }
-                  } else {
-                    vec.push(mut overflow, name)
-                    if vec.len(&overflow) >= CHUNK_SIZE {
-                      let batch = mem.replace(mut overflow, vec.with_capacity(CHUNK_SIZE))
-                      wg.add(work_wg, 1)
-                      let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: batch))
-                    }
-                  }
-                }
-              }
-              if !vec.is_empty(&overflow) {
-                wg.add(work_wg, 1)
-                let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: overflow))
-              }
-            }
-            Err(e) -> {
-              mutex.with(walk_err, fn(slot) {
-                if option.is_none(slot) {
-                  slot = Some(e)
-                }
-              })
-            }
-          }
-        }
-      }
-      ScanFiles(dir:, names:) -> {
-        for name in &names {
-          local.files_found += 1
-          join_path_into(&dir, name, mut path_buf)
-          if analyze_file(&path_buf, tables, mut local.parse) {
-            local.files_processed += 1
-          }
-        }
-      }
-    }
-  }
+	while let Some(item) = chan.recv(work) {
+		defer wg.done(work_wg)
+		case item {
+			WalkDir(root_dir) -> {
+				let mut cur_opt = Some(root_dir)
+				while let Some(cur_dir) = option.take(mut cur_opt) {
+					let mut has_next = False
+					let mut inline_count = 0
+					let mut overflow: Vec(String) = vec.new()
+					case fs.read_dir(&cur_dir) {
+						Ok(entries) -> {
+							for ent in entries {
+								let fs.DirEntry(name:, is_dir:) = ent
+								if is_dir {
+									let sub = path.join(&cur_dir, &name)
+									if !has_next {
+										cur_opt = Some(sub)
+										has_next = True
+									} else {
+										wg.add(work_wg, 1)
+										let _ = chan.send(work, WalkDir(sub))
+									}
+								} else if is_c_file(&name) {
+									if inline_count < CHUNK_SIZE {
+										inline_count += 1
+										local.files_found += 1
+										join_path_into(&cur_dir, &name, mut path_buf)
+										if analyze_file(&path_buf, tables, mut local.parse) {
+											local.files_processed += 1
+										}
+									} else {
+										vec.push(mut overflow, name)
+										if vec.len(&overflow) >= CHUNK_SIZE {
+											let batch = mem.replace(mut overflow, vec.with_capacity(CHUNK_SIZE))
+											wg.add(work_wg, 1)
+											let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: batch))
+										}
+									}
+								}
+							}
+							if !vec.is_empty(&overflow) {
+								wg.add(work_wg, 1)
+								let _ = chan.send(work, ScanFiles(dir: clone(&cur_dir), names: overflow))
+							}
+						}
+						Err(e) -> {
+							mutex.with(walk_err, fn(slot) {
+									if option.is_none(slot) {
+										slot = Some(e)
+									}
+								},
+							)
+						}
+					}
+				}
+			}
+			ScanFiles(dir:, names:) -> {
+				for name in &names {
+					local.files_found += 1
+					join_path_into(&dir, name, mut path_buf)
+					if analyze_file(&path_buf, tables, mut local.parse) {
+						local.files_processed += 1
+					}
+				}
+			}
+		}
+	}
 
-  local
+	local
 }

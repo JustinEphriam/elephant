@@ -1,1601 +1,1607 @@
-import "../span"
 import "../ast"
+import "../span"
 import "../types"
 
 fn check_thread_elem_list(
-  c: mut Checker, shared: &SharedCheckEnv,
-  checks: Vec(TypeSpanCheck),
-  container: StrView,
+	c: mut Checker, shared: &SharedCheckEnv,
+	checks: Vec(TypeSpanCheck),
+	container: StrView,
 ) -> Nil {
-  let reason = "`{container}` element"
-  for item in checks {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new("`{container}` cannot hold values of type `{disp}` containing `Thread`", sp),
-      )
-      continue
-    }
-    note_cap_reqs(mut c, &resolved, CapNoThread, sp, &reason)
-  }
+	let reason = "`{container}` element"
+	for item in checks {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if types.contains_thread(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new("`{container}` cannot hold values of type `{disp}` containing `Thread`", sp),
+			)
+			continue
+		}
+		note_cap_reqs(mut c, &resolved, CapNoThread, sp, &reason)
+	}
 }
 
 pub fn typecheck_module(module: &ast.Module) -> Result(types.TypedModule, span.Diagnostic) {
-  case typecheck_module_all(module) {
-    Ok(tm) -> Ok(tm)
-    Err(ds) -> Err(clone(&ds[0]))
-  }
+	case typecheck_module_all(module) {
+		Ok(tm) -> Ok(tm)
+		Err(ds) -> Err(clone(&ds[0]))
+	}
 }
 
 fn push_extern_forbidden_diag(
-  top_errors: mut Vec(span.Diagnostic),
-  kind: StrView,
-  sp: span.Span,
+	top_errors: mut Vec(span.Diagnostic),
+	kind: StrView,
+	sp: span.Span,
 ) -> Nil {
-  let diag = span.diag_new("`extern {kind}` is not allowed without `--allow-ffi`", sp)
-  vec.push(
-    mut top_errors,
-    span.diag_with_help(
-      diag,
-      "re-run with `--allow-ffi` to enable C FFI declarations in user packages",
-    ),
-  )
+	let diag = span.diag_new("`extern {kind}` is not allowed without `--allow-ffi`", sp)
+	vec.push(
+		mut top_errors,
+		span.diag_with_help(
+			diag,
+			"re-run with `--allow-ffi` to enable C FFI declarations in user packages",
+		),
+	)
 }
 
 pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
-  let empty_trusted: Vec(span.Span) = vec.new()
-  typecheck_module_all_with_ffi(module, True, &empty_trusted)
+	let empty_trusted: Vec(span.Span) = vec.new()
+	typecheck_module_all_with_ffi(module, True, &empty_trusted)
 }
 
 type WorkerFnRes {
-  WorkerFnRes(
-    tf: Option(types.TypedFn),
-    hoisted: Vec(types.TypedFn),
-    local_sigs: Vec((String, FnSig)),
-    cap_reqs: Vec((CapKey, Vec(CapReq))),
-    call_edges: Vec(CallEdge),
-    errors: Vec(span.Diagnostic),
-  )
+	WorkerFnRes(
+		tf: Option(types.TypedFn),
+		hoisted: Vec(types.TypedFn),
+		local_sigs: Vec((String, FnSig)),
+		cap_reqs: Vec((CapKey, Vec(CapReq))),
+		call_edges: Vec(CallEdge),
+		errors: Vec(span.Diagnostic),
+	)
 }
 
 fn check_one_top_fn(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> WorkerFnRes {
-  c.next_var_id = 1
-  c.next_local_fn_id = 0
-  vec.clear(mut c.local_fn_scopes)
-  map.clear(mut c.outer_unaccessible_vars)
-  vec.clear(mut c.hoisted_fns)
-  map.clear(mut c.cap_reqs)
-  vec.clear(mut c.call_edges)
-  vec.clear(mut c.errors)
+	c.next_var_id = 1
+	c.next_local_fn_id = 0
+	vec.clear(mut c.local_fn_scopes)
+	map.clear(mut c.outer_unaccessible_vars)
+	vec.clear(mut c.hoisted_fns)
+	map.clear(mut c.cap_reqs)
+	vec.clear(mut c.call_edges)
+	vec.clear(mut c.errors)
 
-  let tf_opt = case check_function(mut c, shared, f) {
-    Ok(tf) -> {
-      if vec.is_empty(&c.errors) {
-        Some(tf)
-      } else {
-        None
-      }
-    }
-    Err(d) -> {
-      record_error(mut c, d)
-      None
-    }
-  }
+	let tf_opt = case check_function(mut c, shared, f) {
+		Ok(tf) -> {
+			if vec.is_empty(&c.errors) {
+				Some(tf)
+			} else {
+				None
+			}
+		}
+		Err(d) -> {
+			record_error(mut c, d)
+			None
+		}
+	}
 
-  let hoisted = mem.replace(mut c.hoisted_fns, vec.new())
-  let mut local_sigs: Vec((String, FnSig)) = vec.new()
-  for hf in &hoisted {
-    case map.remove(mut c.local_fns, &hf.name) {
-      Some(hsig) -> vec.push(mut local_sigs, (clone(&hf.name), hsig))
-      None -> {}
-    }
-  }
-  let cr_keys = map.keys(&c.cap_reqs)
-  let mut cap_reqs: Vec((CapKey, Vec(CapReq))) = vec.with_capacity(vec.len(&cr_keys))
-  for k in cr_keys {
-    case map.remove(mut c.cap_reqs, &k) {
-      Some(rs) -> vec.push(mut cap_reqs, (k, rs))
-      None -> {}
-    }
-  }
-  let call_edges = mem.replace(mut c.call_edges, vec.new())
-  let errors = mem.replace(mut c.errors, vec.new())
-  WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors)
+	let hoisted = mem.replace(mut c.hoisted_fns, vec.new())
+	let mut local_sigs: Vec((String, FnSig)) = vec.new()
+	for hf in &hoisted {
+		case map.remove(mut c.local_fns, &hf.name) {
+			Some(hsig) -> vec.push(mut local_sigs, (clone(&hf.name), hsig))
+			None -> {}
+		}
+	}
+	let cr_keys = map.keys(&c.cap_reqs)
+	let mut cap_reqs: Vec((CapKey, Vec(CapReq))) = vec.with_capacity(vec.len(&cr_keys))
+	for k in cr_keys {
+		case map.remove(mut c.cap_reqs, &k) {
+			Some(rs) -> vec.push(mut cap_reqs, (k, rs))
+			None -> {}
+		}
+	}
+	let call_edges = mem.replace(mut c.call_edges, vec.new())
+	let errors = mem.replace(mut c.errors, vec.new())
+	WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors)
 }
 
 fn merge_worker_fn_res(
-  c: mut Checker, shared: mut SharedCheckEnv,
-  res: WorkerFnRes,
-  typed_fns: mut Vec(types.TypedFn),
-  all_hoisted: mut Vec(types.TypedFn),
-  collected_cap_reqs: mut Map(CapKey, Vec(CapReq)),
-  collected_call_edges: mut Vec(CallEdge),
-  collected_errors: mut Vec(span.Diagnostic),
+	c: mut Checker, shared: mut SharedCheckEnv,
+	res: WorkerFnRes,
+	typed_fns: mut Vec(types.TypedFn),
+	all_hoisted: mut Vec(types.TypedFn),
+	collected_cap_reqs: mut Map(CapKey, Vec(CapReq)),
+	collected_call_edges: mut Vec(CallEdge),
+	collected_errors: mut Vec(span.Diagnostic),
 ) -> Nil {
-  let WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors) = res
-  case tf_opt {
-    Some(tf) -> vec.push(mut typed_fns, tf)
-    None -> {}
-  }
-  for hf in hoisted {
-    vec.push(mut all_hoisted, hf)
-  }
-  for ls in local_sigs {
-    let (lname, lsig) = ls
-    map.set(mut shared.fns, lname, lsig)
-  }
-  for cr in cap_reqs {
-    let (ck, reqs) = cr
-    let mut existing = case map.get_clone(&collected_cap_reqs, &ck) {
-      Some(ex) -> ex
-      None -> vec.new()
-    }
-    let mut changed = False
-    for r in reqs {
-      if push_cap_req_unique(mut existing, r) {
-        changed = True
-      }
-    }
-    if changed {
-      map.set(mut collected_cap_reqs, ck, existing)
-    }
-  }
-  for edge in call_edges {
-    vec.push(mut collected_call_edges, edge)
-  }
-  for d in errors {
-    let mut dup = False
-    for existing in &collected_errors {
-      if existing.span == d.span && str.eq(&existing.message, &d.message) {
-        dup = True
-        break
-      }
-    }
-    if !dup {
-      vec.push(mut collected_errors, d)
-    }
-  }
+	let WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors) = res
+	case tf_opt {
+		Some(tf) -> vec.push(mut typed_fns, tf)
+		None -> {}
+	}
+	for hf in hoisted {
+		vec.push(mut all_hoisted, hf)
+	}
+	for ls in local_sigs {
+		let (lname, lsig) = ls
+		map.set(mut shared.fns, lname, lsig)
+	}
+	for cr in cap_reqs {
+		let (ck, reqs) = cr
+		let mut existing = case map.get_clone(&collected_cap_reqs, &ck) {
+			Some(ex) -> ex
+			None -> vec.new()
+		}
+		let mut changed = False
+		for r in reqs {
+			if push_cap_req_unique(mut existing, r) {
+				changed = True
+			}
+		}
+		if changed {
+			map.set(mut collected_cap_reqs, ck, existing)
+		}
+	}
+	for edge in call_edges {
+		vec.push(mut collected_call_edges, edge)
+	}
+	for d in errors {
+		let mut dup = False
+		for existing in &collected_errors {
+			if existing.span == d.span && str.eq(&existing.message, &d.message) {
+				dup = True
+				break
+			}
+		}
+		if !dup {
+			vec.push(mut collected_errors, d)
+		}
+	}
 }
 
 pub fn typecheck_module_check_only_cached(
-  module: &ast.Module,
-  allow_ffi: Bool,
-  trusted_ffi_ranges: &Vec(span.Span),
-  cache_cfg: &FeCheckCacheCfg,
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
+	cache_cfg: &FeCheckCacheCfg,
 ) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
-  let opt = Some(clone(cache_cfg))
-  typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)
+	let opt = Some(clone(cache_cfg))
+	typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)
 }
 
 pub fn typecheck_module_all_with_ffi(
-  module: &ast.Module,
-  allow_ffi: Bool,
-  trusted_ffi_ranges: &Vec(span.Span),
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
 ) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
-  let opt: Option(FeCheckCacheCfg) = None
-  let res = typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)?
-  let FeCheckCacheResult(tm, _) = res
-  Ok(tm)
+	let opt: Option(FeCheckCacheCfg) = None
+	let res = typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)?
+	let FeCheckCacheResult(tm, _) = res
+	Ok(tm)
 }
 
 fn typecheck_module_internal(
-  module: &ast.Module,
-  allow_ffi: Bool,
-  trusted_ffi_ranges: &Vec(span.Span),
-  cache_opt: &Option(FeCheckCacheCfg),
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
+	cache_opt: &Option(FeCheckCacheCfg),
 ) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
-  let mut env = types.type_env_new()
-  let mut top_errors: Vec(span.Diagnostic) = vec.new()
+	let mut env = types.type_env_new()
+	let mut top_errors: Vec(span.Diagnostic) = vec.new()
 
-  if !allow_ffi {
-    for inc in &module.externs.includes {
-      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, inc.span) {
-        push_extern_forbidden_diag(mut top_errors, "include", inc.span)
-      }
-    }
-    for lnk in &module.externs.links {
-      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, lnk.span) {
-        push_extern_forbidden_diag(mut top_errors, "link", lnk.span)
-      }
-    }
-    for es in &module.externs.sources {
-      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, es.span) {
-        push_extern_forbidden_diag(mut top_errors, "source", es.span)
-      }
-    }
-    for et in &module.externs.types {
-      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, et.span) {
-        push_extern_forbidden_diag(mut top_errors, "type", et.span)
-      }
-    }
-    for ef in &module.externs.fns {
-      if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, ef.span) {
-        push_extern_forbidden_diag(mut top_errors, "fn", ef.span)
-      }
-    }
-  }
+	if !allow_ffi {
+		for inc in &module.externs.includes {
+			if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, inc.span) {
+				push_extern_forbidden_diag(mut top_errors, "include", inc.span)
+			}
+		}
+		for lnk in &module.externs.links {
+			if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, lnk.span) {
+				push_extern_forbidden_diag(mut top_errors, "link", lnk.span)
+			}
+		}
+		for es in &module.externs.sources {
+			if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, es.span) {
+				push_extern_forbidden_diag(mut top_errors, "source", es.span)
+			}
+		}
+		for et in &module.externs.types {
+			if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, et.span) {
+				push_extern_forbidden_diag(mut top_errors, "type", et.span)
+			}
+		}
+		for ef in &module.externs.fns {
+			if !is_ffi_allowed_at(allow_ffi, trusted_ffi_ranges, ef.span) {
+				push_extern_forbidden_diag(mut top_errors, "fn", ef.span)
+			}
+		}
+	}
 
-  for td in &module.types {
-    if map.has(&env.types, &td.name)
-      || map.has(&env.extern_types, &td.name)
-      || is_reserved_type_name(&td.name)
-    {
-      vec.push(mut top_errors, span.diag_new("type `{td.name}` is already defined", td.span))
-      continue
-    }
-    let mut seen_params: Map(String, Nil) = map.new()
-    let mut dup_tp = False
-    for p in &td.type_params {
-      if map.has(&seen_params, p) {
-        vec.push(
-          mut top_errors,
-          span.diag_new("duplicate type parameter `{p}` in type `{td.name}`", td.span),
-        )
-        dup_tp = True
-      } else {
-        map.set(mut seen_params, clone(p), Nil)
-      }
-    }
-    if dup_tp {
-      continue
-    }
-    map.set(
-      mut env.types,
-      clone(&td.name),
-      types.TypeSig(clone(&td.name), clone(&td.type_params), vec.new(), td.span),
-    )
-  }
+	for td in &module.types {
+		if map.has(&env.types, &td.name)
+			|| map.has(&env.extern_types, &td.name)
+			|| is_reserved_type_name(&td.name)
+		{
+			vec.push(mut top_errors, span.diag_new("type `{td.name}` is already defined", td.span))
+			continue
+		}
+		let mut seen_params: Map(String, Nil) = map.new()
+		let mut dup_tp = False
+		for p in &td.type_params {
+			if map.has(&seen_params, p) {
+				vec.push(
+					mut top_errors,
+					span.diag_new("duplicate type parameter `{p}` in type `{td.name}`", td.span),
+				)
+				dup_tp = True
+			} else {
+				map.set(mut seen_params, clone(p), Nil)
+			}
+		}
+		if dup_tp {
+			continue
+		}
+		map.set(
+			mut env.types,
+			clone(&td.name),
+			types.TypeSig(clone(&td.name), clone(&td.type_params), vec.new(), td.span),
+		)
+	}
 
-  let mut extern_type_infos: Vec(types.ExternTypeInfo) = vec.with_capacity(vec.len(&module.externs.types))
-  for et in &module.externs.types {
-    if map.has(&env.types, &et.name)
-      || map.has(&env.extern_types, &et.name)
-      || is_reserved_type_name(&et.name)
-    {
-      vec.push(mut top_errors, span.diag_new("type `{et.name}` is already defined", et.span))
-      continue
-    }
-    map.set(mut env.extern_types, clone(&et.name), clone(&et.c_name))
-    vec.push(
-      mut extern_type_infos,
-      types.ExternTypeInfo(clone(&et.name), clone(&et.c_name), et.span),
-    )
-  }
+	let mut extern_type_infos: Vec(types.ExternTypeInfo) = vec.with_capacity(vec.len(&module.externs.types))
+	for et in &module.externs.types {
+		if map.has(&env.types, &et.name)
+			|| map.has(&env.extern_types, &et.name)
+			|| is_reserved_type_name(&et.name)
+		{
+			vec.push(mut top_errors, span.diag_new("type `{et.name}` is already defined", et.span))
+			continue
+		}
+		map.set(mut env.extern_types, clone(&et.name), clone(&et.c_name))
+		vec.push(
+			mut extern_type_infos,
+			types.ExternTypeInfo(clone(&et.name), clone(&et.c_name), et.span),
+		)
+	}
 
-  for td in &module.types {
-    for v in &td.variants {
-      if map.has(&env.constructors, &v.name) {
-        vec.push(mut top_errors, span.diag_new("constructor `{v.name}` is already defined", v.span))
-        continue
-      }
-      map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), 0))
-    }
-  }
+	for td in &module.types {
+		for v in &td.variants {
+			if map.has(&env.constructors, &v.name) {
+				vec.push(mut top_errors, span.diag_new("constructor `{v.name}` is already defined", v.span))
+				continue
+			}
+			map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), 0))
+		}
+	}
 
-  let mut fns: Map(String, FnSig) = map.new()
-  register_builtins(mut fns)
+	let mut fns: Map(String, FnSig) = map.new()
+	register_builtins(mut fns)
 
-  let mut const_idx: Map(String, Int) = map.new()
-  let n_consts = vec.len(&module.consts)
-  for idx in 0..<n_consts {
-    if map.has(&const_idx, &module.consts[idx].name)
-      || map.has(&env.constructors, &module.consts[idx].name)
-      || map.has(&env.extern_types, &module.consts[idx].name)
-      || map.has(&fns, &module.consts[idx].name)
-      || is_reserved_type_name(&module.consts[idx].name)
-    {
-      vec.push(
-        mut top_errors,
-        span.diag_new(
-          "constant `{module.consts[idx].name}` collides with an existing definition",
-          module.consts[idx].span,
-        ),
-      )
-      continue
-    }
-    map.set(mut const_idx, clone(&module.consts[idx].name), idx)
-  }
+	let mut const_idx: Map(String, Int) = map.new()
+	let n_consts = vec.len(&module.consts)
+	for idx in 0..<n_consts {
+		if map.has(&const_idx, &module.consts[idx].name)
+			|| map.has(&env.constructors, &module.consts[idx].name)
+			|| map.has(&env.extern_types, &module.consts[idx].name)
+			|| map.has(&fns, &module.consts[idx].name)
+			|| is_reserved_type_name(&module.consts[idx].name)
+		{
+			vec.push(
+				mut top_errors,
+				span.diag_new(
+					"constant `{module.consts[idx].name}` collides with an existing definition",
+					module.consts[idx].span,
+				),
+			)
+			continue
+		}
+		map.set(mut const_idx, clone(&module.consts[idx].name), idx)
+	}
 
-  let mut consts: Map(String, ConstEntry) = map.new()
-  let mut visiting_consts: Map(String, Nil) = map.new()
-  for cdef in &module.consts {
-    if !map.has(&const_idx, &cdef.name) {
-      continue
-    }
-    case eval_const_by_name(
-      &cdef.name,
-      &module.consts,
-      &const_idx,
-      &env,
-      mut visiting_consts,
-      mut consts,
-    ) {
-      Ok(_) -> {}
-      Err(d) -> vec.push(mut top_errors, d)
-    }
-  }
+	let mut consts: Map(String, ConstEntry) = map.new()
+	let mut visiting_consts: Map(String, Nil) = map.new()
+	for cdef in &module.consts {
+		if !map.has(&const_idx, &cdef.name) {
+			continue
+		}
+		case eval_const_by_name(
+			&cdef.name,
+			&module.consts,
+			&const_idx,
+			&env,
+			mut visiting_consts,
+			mut consts,
+		) {
+			Ok(_) -> {}
+			Err(d) -> vec.push(mut top_errors, d)
+		}
+	}
 
-  for td in &module.types {
-    if !map.has(&env.types, &td.name) {
-      continue
-    }
-    let mut param_set: Map(String, Nil) = map.new()
-    for p in &td.type_params {
-      map.set(mut param_set, clone(p), Nil)
-    }
-    let mut variants: Vec(types.VariantSig) = vec.with_capacity(vec.len(&td.variants))
-    let mut td_ok = True
-    for v in &td.variants {
-      let mut field_names: Vec(Option(String)) = vec.with_capacity(vec.len(&v.fields))
-      let mut fields: Vec(types.Type) = vec.with_capacity(vec.len(&v.fields))
-      let mut seen_fields: Map(String, Nil) = map.new()
-      for f in &v.fields {
-        case &f.name {
-          Some(fnm) -> {
-            if map.has(&seen_fields, fnm) {
-              vec.push(
-                mut top_errors,
-                span.diag_new("duplicate field `{fnm}` in variant `{v.name}`", f.span),
-              )
-              td_ok = False
-              continue
-            }
-            map.set(mut seen_fields, clone(fnm), Nil)
-          }
-          None -> {}
-        }
-        case resolve_type_expr(&f.ty, &env, &consts, &param_set) {
-          Ok(field_ty) -> {
-            if types.contains_view(&field_ty) {
-              let disp = types.type_display(&field_ty)
-              vec.push(
-                mut top_errors,
-                span.diag_new("view type `{disp}` cannot be stored in a type field", f.span),
-              )
-              td_ok = False
-              continue
-            }
-            vec.push(mut field_names, clone(&f.name))
-            vec.push(mut fields, field_ty)
-          }
-          Err(d) -> {
-            vec.push(mut top_errors, d)
-            td_ok = False
-          }
-        }
-      }
-      if td_ok {
-        let vidx = vec.len(&variants)
-        map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), vidx))
-        vec.push(
-          mut variants,
-          types.VariantSig(clone(&v.name), field_names, fields, v.span),
-        )
-      }
-    }
-    if td_ok {
-      let _ = map.with_mut(mut env.types, &td.name, fn(sig) {
-        sig.variants = clone(&variants)
-        Nil
-      })
-    }
-  }
+	for td in &module.types {
+		if !map.has(&env.types, &td.name) {
+			continue
+		}
+		let mut param_set: Map(String, Nil) = map.new()
+		for p in &td.type_params {
+			map.set(mut param_set, clone(p), Nil)
+		}
+		let mut variants: Vec(types.VariantSig) = vec.with_capacity(vec.len(&td.variants))
+		let mut td_ok = True
+		for v in &td.variants {
+			let mut field_names: Vec(Option(String)) = vec.with_capacity(vec.len(&v.fields))
+			let mut fields: Vec(types.Type) = vec.with_capacity(vec.len(&v.fields))
+			let mut seen_fields: Map(String, Nil) = map.new()
+			for f in &v.fields {
+				case &f.name {
+					Some(fnm) -> {
+						if map.has(&seen_fields, fnm) {
+							vec.push(
+								mut top_errors,
+								span.diag_new("duplicate field `{fnm}` in variant `{v.name}`", f.span),
+							)
+							td_ok = False
+							continue
+						}
+						map.set(mut seen_fields, clone(fnm), Nil)
+					}
+					None -> {}
+				}
+				case resolve_type_expr(&f.ty, &env, &consts, &param_set) {
+					Ok(field_ty) -> {
+						if types.contains_view(&field_ty) {
+							let disp = types.type_display(&field_ty)
+							vec.push(
+								mut top_errors,
+								span.diag_new("view type `{disp}` cannot be stored in a type field", f.span),
+							)
+							td_ok = False
+							continue
+						}
+						vec.push(mut field_names, clone(&f.name))
+						vec.push(mut fields, field_ty)
+					}
+					Err(d) -> {
+						vec.push(mut top_errors, d)
+						td_ok = False
+					}
+				}
+			}
+			if td_ok {
+				let vidx = vec.len(&variants)
+				map.set(mut env.constructors, clone(&v.name), types.CtorTarget(clone(&td.name), vidx))
+				vec.push(
+					mut variants,
+					types.VariantSig(clone(&v.name), field_names, fields, v.span),
+				)
+			}
+		}
+		if td_ok {
+			let _ = map.with_mut(mut env.types, &td.name, fn(sig) {
+					sig.variants = clone(&variants)
+					Nil
+				},
+			)
+		}
+	}
 
-  case types.check_no_direct_cycles(&env) {
-    Ok(_) -> {}
-    Err(d) -> {
-      vec.push(mut top_errors, d)
-      return Err(top_errors)
-    }
-  }
-  types.finalize_type_env(mut env)
+	case types.check_no_direct_cycles(&env) {
+		Ok(_) -> {}
+		Err(d) -> {
+			vec.push(mut top_errors, d)
+			return Err(top_errors)
+		}
+	}
+	types.finalize_type_env(mut env)
 
-  for td in &module.types {
-    case map.with(&env.types, &td.name, fn(sig) {
-      let mut errs: Vec(span.Diagnostic) = vec.new()
-      for v in &sig.variants {
-        for f in &v.fields {
-          case check_no_chan_of_thread(f, &env, v.span) {
-            Ok(_) -> {}
-            Err(d) -> vec.push(mut errs, d)
-          }
-          case check_type_map_keys(f, &env, v.span) {
-            Ok(_) -> {}
-            Err(d) -> vec.push(mut errs, d)
-          }
-        }
-      }
-      errs
-    }) {
-      Some(errs) -> {
-        for d in errs {
-          vec.push(mut top_errors, d)
-        }
-      }
-      None -> {}
-    }
-  }
+	for td in &module.types {
+		case map.with(&env.types, &td.name, fn(sig) {
+				let mut errs: Vec(span.Diagnostic) = vec.new()
+				for v in &sig.variants {
+					for f in &v.fields {
+						case check_no_chan_of_thread(f, &env, v.span) {
+							Ok(_) -> {}
+							Err(d) -> vec.push(mut errs, d)
+						}
+						case check_type_map_keys(f, &env, v.span) {
+							Ok(_) -> {}
+							Err(d) -> vec.push(mut errs, d)
+						}
+					}
+				}
+				errs
+			},
+		) {
+			Some(errs) -> {
+				for d in errs {
+					vec.push(mut top_errors, d)
+				}
+			}
+			None -> {}
+		}
+	}
 
-  let n_fns = vec.len(&module.functions)
-  let mut fn_ok: Vec(Bool) = vec.repeat(True, n_fns)
-  for idx in 0..<n_fns {
-    let f = &module.functions[idx]
-    if map.has(&fns, &f.name) {
-      vec.push(mut top_errors, span.diag_new("function `{f.name}` is already defined", f.span))
-      fn_ok[idx] = False
-      continue
-    }
-    let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&env, &consts, f, mut top_errors)
-    case sig_opt {
-      Some(sig) -> map.set(mut fns, clone(&f.name), sig)
-      None -> {}
-    }
-    fn_ok[idx] = sig_clean
-  }
+	let n_fns = vec.len(&module.functions)
+	let mut fn_ok: Vec(Bool) = vec.repeat(True, n_fns)
+	for idx in 0..<n_fns {
+		let f = &module.functions[idx]
+		if map.has(&fns, &f.name) {
+			vec.push(mut top_errors, span.diag_new("function `{f.name}` is already defined", f.span))
+			fn_ok[idx] = False
+			continue
+		}
+		let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&env, &consts, f, mut top_errors)
+		case sig_opt {
+			Some(sig) -> map.set(mut fns, clone(&f.name), sig)
+			None -> {}
+		}
+		fn_ok[idx] = sig_clean
+	}
 
-  let mut extern_fn_infos: Vec(types.ExternFnInfo) = vec.with_capacity(vec.len(&module.externs.fns))
-  let empty_tp: Map(String, Nil) = map.new()
-  for ef in &module.externs.fns {
-    if map.has(&fns, &ef.name) {
-      vec.push(mut top_errors, span.diag_new("function `{ef.name}` is already defined", ef.span))
-      continue
-    }
-    let mut ef_tp: Vec(String) = vec.new()
-    let mut ef_tp_set: Map(String, Nil) = map.new()
-    for p in &ef.params {
-      collect_type_params(&p.ty, mut ef_tp, mut ef_tp_set)
-    }
-    case &ef.ret_type {
-      Some(ret) -> collect_type_params(ret, mut ef_tp, mut ef_tp_set)
-      None -> {}
-    }
-    if !vec.is_empty(&ef_tp) {
-      vec.push(
-        mut top_errors,
-        span.diag_new(
-          "generic type parameters are not supported in `extern fn` `{ef.name}`",
-          ef.span,
-        ),
-      )
-      continue
-    }
-    let mut ef_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&ef.params))
-    let mut ef_typed_params: Vec(types.TypedParam) = vec.with_capacity(vec.len(&ef.params))
-    let mut ef_pnames: Vec(String) = vec.with_capacity(vec.len(&ef.params))
-    let mut ef_pdefaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&ef.params))
-    let mut seen_pnames: Map(String, Nil) = map.new()
-    let mut ef_ok = True
-    let n_ef_p = vec.len(&ef.params)
-    for idx in 0..<n_ef_p {
-      let p = &ef.params[idx]
-      if map.has(&seen_pnames, &p.name) {
-        vec.push(mut top_errors, span.diag_new("duplicate parameter `{p.name}`", p.span))
-        ef_ok = False
-        continue
-      }
-      map.set(mut seen_pnames, clone(&p.name), Nil)
-      case resolve_type_expr(&p.ty, &env, &consts, &empty_tp) {
-        Ok(ty) -> {
-          if !types.is_ffi_value(&ty) {
-            let disp = types.type_display(&ty)
-            vec.push(
-              mut top_errors,
-              span.diag_new(
-                "unsupported FFI parameter type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, or an `extern type`",
-                p.span,
-              ),
-            )
-            ef_ok = False
-            continue
-          }
-          vec.push(mut ef_params, types.FnParamType(p.mode, clone(&ty)))
-          vec.push(
-            mut ef_typed_params,
-            types.TypedParam(types.VarId(idx + 1), clone(&p.name), p.mode, False, ty, p.span),
-          )
-          vec.push(mut ef_pnames, clone(&p.name))
-          vec.push(mut ef_pdefaults, None)
-        }
-        Err(d) -> {
-          vec.push(mut top_errors, d)
-          ef_ok = False
-        }
-      }
-    }
-    let ret_type = case &ef.ret_type {
-      Some(rt) -> {
-        case resolve_type_expr(rt, &env, &consts, &empty_tp) {
-          Ok(ty) -> {
-            if !types.is_ffi_value(&ty) && ty != types.TyNil && ty != types.TyNever {
-              let disp = types.type_display(&ty)
-              vec.push(
-                mut top_errors,
-                span.diag_new(
-                  "unsupported FFI return type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, an `extern type`, `Nil`, or `Never`",
-                  rt.span,
-                ),
-              )
-              ef_ok = False
-            }
-            ty
-          }
-          Err(d) -> {
-            vec.push(mut top_errors, d)
-            ef_ok = False
-            types.TyNil
-          }
-        }
-      }
-      None -> types.TyNil
-    }
-    if ef_ok {
-      map.set(
-        mut fns,
-        clone(&ef.name),
-        FnSig(
-          vec.new(),
-          ef_pnames,
-          ef_params,
-          ef_pdefaults,
-          clone(&ret_type),
-          None,
-          None,
-          Some(clone(&ef.c_name)),
-        ),
-      )
-      vec.push(
-        mut extern_fn_infos,
-        types.ExternFnInfo(
-          clone(&ef.name),
-          clone(&ef.c_name),
-          ef_typed_params,
-          ret_type,
-          ef.has_include,
-          ef.span,
-        ),
-      )
-    }
-  }
+	let mut extern_fn_infos: Vec(types.ExternFnInfo) = vec.with_capacity(vec.len(&module.externs.fns))
+	let empty_tp: Map(String, Nil) = map.new()
+	for ef in &module.externs.fns {
+		if map.has(&fns, &ef.name) {
+			vec.push(mut top_errors, span.diag_new("function `{ef.name}` is already defined", ef.span))
+			continue
+		}
+		let mut ef_tp: Vec(String) = vec.new()
+		let mut ef_tp_set: Map(String, Nil) = map.new()
+		for p in &ef.params {
+			collect_type_params(&p.ty, mut ef_tp, mut ef_tp_set)
+		}
+		case &ef.ret_type {
+			Some(ret) -> collect_type_params(ret, mut ef_tp, mut ef_tp_set)
+			None -> {}
+		}
+		if !vec.is_empty(&ef_tp) {
+			vec.push(
+				mut top_errors,
+				span.diag_new(
+					"generic type parameters are not supported in `extern fn` `{ef.name}`",
+					ef.span,
+				),
+			)
+			continue
+		}
+		let mut ef_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&ef.params))
+		let mut ef_typed_params: Vec(types.TypedParam) = vec.with_capacity(vec.len(&ef.params))
+		let mut ef_pnames: Vec(String) = vec.with_capacity(vec.len(&ef.params))
+		let mut ef_pdefaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&ef.params))
+		let mut seen_pnames: Map(String, Nil) = map.new()
+		let mut ef_ok = True
+		let n_ef_p = vec.len(&ef.params)
+		for idx in 0..<n_ef_p {
+			let p = &ef.params[idx]
+			if map.has(&seen_pnames, &p.name) {
+				vec.push(mut top_errors, span.diag_new("duplicate parameter `{p.name}`", p.span))
+				ef_ok = False
+				continue
+			}
+			map.set(mut seen_pnames, clone(&p.name), Nil)
+			case resolve_type_expr(&p.ty, &env, &consts, &empty_tp) {
+				Ok(ty) -> {
+					if !types.is_ffi_value(&ty) {
+						let disp = types.type_display(&ty)
+						vec.push(
+							mut top_errors,
+							span.diag_new(
+								"unsupported FFI parameter type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, or an `extern type`",
+								p.span,
+							),
+						)
+						ef_ok = False
+						continue
+					}
+					vec.push(mut ef_params, types.FnParamType(p.mode, clone(&ty)))
+					vec.push(
+						mut ef_typed_params,
+						types.TypedParam(types.VarId(idx + 1), clone(&p.name), p.mode, False, ty, p.span),
+					)
+					vec.push(mut ef_pnames, clone(&p.name))
+					vec.push(mut ef_pdefaults, None)
+				}
+				Err(d) -> {
+					vec.push(mut top_errors, d)
+					ef_ok = False
+				}
+			}
+		}
+		let ret_type = case &ef.ret_type {
+			Some(rt) -> {
+				case resolve_type_expr(rt, &env, &consts, &empty_tp) {
+					Ok(ty) -> {
+						if !types.is_ffi_value(&ty) && ty != types.TyNil && ty != types.TyNever {
+							let disp = types.type_display(&ty)
+							vec.push(
+								mut top_errors,
+								span.diag_new(
+									"unsupported FFI return type `{disp}` in `extern fn` `{ef.name}`; use primitives, `RawPtr`, `CStr`, an `extern type`, `Nil`, or `Never`",
+									rt.span,
+								),
+							)
+							ef_ok = False
+						}
+						ty
+					}
+					Err(d) -> {
+						vec.push(mut top_errors, d)
+						ef_ok = False
+						types.TyNil
+					}
+				}
+			}
+			None -> types.TyNil
+		}
+		if ef_ok {
+			map.set(
+				mut fns,
+				clone(&ef.name),
+				FnSig(
+					vec.new(),
+					ef_pnames,
+					ef_params,
+					ef_pdefaults,
+					clone(&ret_type),
+					None,
+					None,
+					Some(clone(&ef.c_name)),
+				),
+			)
+			vec.push(
+				mut extern_fn_infos,
+				types.ExternFnInfo(
+					clone(&ef.name),
+					clone(&ef.c_name),
+					ef_typed_params,
+					ret_type,
+					ef.has_include,
+					ef.span,
+				),
+			)
+		}
+	}
 
-  let mut shared = SharedCheckEnv(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
-  let mut c = checker_new()
-  for d in top_errors {
-    record_error(mut c, d)
-  }
+	let mut shared = SharedCheckEnv(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
+	let mut c = checker_new()
+	for d in top_errors {
+		record_error(mut c, d)
+	}
 
-  let mut skip_pkgs: Map(Int, Nil) = map.new()
-  let mut pending_ok_files: Vec(String) = vec.new()
-  case cache_opt {
-    Some(cfg) -> {
-      if vec.is_empty(&c.errors) && vec.is_empty(&module.tests) {
-        let mut generic_pkgs: Map(Int, Nil) = map.new()
-        for idx in 0..<n_fns {
-          if fn_ok[idx] {
-            let is_gen = case map.with(&shared.fns, &module.functions[idx].name, fn(sig) {
-              !vec.is_empty(&sig.type_params)
-            }) {
-              Some(b) -> b
-              None -> False
-            }
-            if is_gen {
-              map.set(mut generic_pkgs, fn_name_pkg_id(&module.functions[idx].name), Nil)
-            }
-          }
-        }
-        let ghash = compute_global_dep_hash(
-          &cfg.exe_fp,
-          allow_ffi,
-          &cfg.embeds_hash,
-          &shared.env,
-          &shared.fns,
-          &shared.consts,
-          &extern_type_infos,
-          &extern_fn_infos,
-          &generic_pkgs,
-          &cfg.pkg_src_hashes,
-        )
-        let mut pids = map.keys(&cfg.pkg_src_hashes)
-        vec.sort_by(mut pids, fn(a, b) { a - b })
-        for pid in &pids {
-          if !map.has(&generic_pkgs, pid) {
-            case map.with(&cfg.pkg_src_hashes, pid, fn(sh) {
-              compute_pkg_check_key(&ghash, pid, sh)
-            }) {
-              Some(pkey) -> {
-                let ok_p = fe_ok_path(cfg, &pkey)
-                if fe_ok_exists(&ok_p) {
-                  map.set(mut skip_pkgs, pid, Nil)
-                } else {
-                  vec.push(mut pending_ok_files, ok_p)
-                }
-              }
-              None -> {}
-            }
-          }
-        }
-      }
-    }
-    None -> {}
-  }
+	let mut skip_pkgs: Map(Int, Nil) = map.new()
+	let mut pending_ok_files: Vec(String) = vec.new()
+	case cache_opt {
+		Some(cfg) -> {
+			if vec.is_empty(&c.errors) && vec.is_empty(&module.tests) {
+				let mut generic_pkgs: Map(Int, Nil) = map.new()
+				for idx in 0..<n_fns {
+					if fn_ok[idx] {
+						let is_gen = case map.with(&shared.fns, &module.functions[idx].name, fn(sig) {
+								!vec.is_empty(&sig.type_params)
+							},
+						) {
+							Some(b) -> b
+							None -> False
+						}
+						if is_gen {
+							map.set(mut generic_pkgs, fn_name_pkg_id(&module.functions[idx].name), Nil)
+						}
+					}
+				}
+				let ghash = compute_global_dep_hash(
+					&cfg.exe_fp,
+					allow_ffi,
+					&cfg.embeds_hash,
+					&shared.env,
+					&shared.fns,
+					&shared.consts,
+					&extern_type_infos,
+					&extern_fn_infos,
+					&generic_pkgs,
+					&cfg.pkg_src_hashes,
+				)
+				let mut pids = map.keys(&cfg.pkg_src_hashes)
+				vec.sort_by(mut pids, fn(a, b) { a - b })
+				for pid in &pids {
+					if !map.has(&generic_pkgs, pid) {
+						case map.with(&cfg.pkg_src_hashes, pid, fn(sh) {
+								compute_pkg_check_key(&ghash, pid, sh)
+							},
+						) {
+							Some(pkey) -> {
+								let ok_p = fe_ok_path(cfg, &pkey)
+								if fe_ok_exists(&ok_p) {
+									map.set(mut skip_pkgs, pid, Nil)
+								} else {
+									vec.push(mut pending_ok_files, ok_p)
+								}
+							}
+							None -> {}
+						}
+					}
+				}
+			}
+		}
+		None -> {}
+	}
 
-  let mut active_indices: Vec(Int) = vec.with_capacity(n_fns)
-  for idx in 0..<n_fns {
-    if !fn_ok[idx] {
-      continue
-    }
-    if map.has(&skip_pkgs, &fn_name_pkg_id(&module.functions[idx].name)) {
-      continue
-    }
-    vec.push(mut active_indices, idx)
-  }
+	let mut active_indices: Vec(Int) = vec.with_capacity(n_fns)
+	for idx in 0..<n_fns {
+		if !fn_ok[idx] {
+			continue
+		}
+		if map.has(&skip_pkgs, &fn_name_pkg_id(&module.functions[idx].name)) {
+			continue
+		}
+		vec.push(mut active_indices, idx)
+	}
 
-  let mut collected_cap_reqs: Map(CapKey, Vec(CapReq)) = mem.replace(mut c.cap_reqs, map.new())
-  let mut collected_call_edges: Vec(CallEdge) = mem.replace(mut c.call_edges, vec.new())
-  let mut collected_errors: Vec(span.Diagnostic) = mem.replace(mut c.errors, vec.new())
-  let na = vec.len(&active_indices)
-  let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(na)
-  let mut all_hoisted: Vec(types.TypedFn) = vec.new()
-  let tc_workers = resolve_tc_workers(na)
+	let mut collected_cap_reqs: Map(CapKey, Vec(CapReq)) = mem.replace(mut c.cap_reqs, map.new())
+	let mut collected_call_edges: Vec(CallEdge) = mem.replace(mut c.call_edges, vec.new())
+	let mut collected_errors: Vec(span.Diagnostic) = mem.replace(mut c.errors, vec.new())
+	let na = vec.len(&active_indices)
+	let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(na)
+	let mut all_hoisted: Vec(types.TypedFn) = vec.new()
+	let tc_workers = resolve_tc_workers(na)
 
-  if na < 16 || tc_workers <= 1 {
-    for k in 0..<na {
-      let idx = active_indices[k]
-      let res = check_one_top_fn(mut c, &shared, &module.functions[idx])
-      merge_worker_fn_res(
-        mut c,
-        mut shared,
-        res,
-        mut typed_fns,
-        mut all_hoisted,
-        mut collected_cap_reqs,
-        mut collected_call_edges,
-        mut collected_errors,
-      )
-    }
-  } else {
-    let mut weights: Vec(Int) = vec.with_capacity(na)
-    let mut work_order: Vec(Int) = vec.with_capacity(na)
-    for k in 0..<na {
-      vec.push(mut weights, vec.len(&module.functions[active_indices[k]].body.stmts))
-      vec.push(mut work_order, k)
-    }
-    vec.sort_by(mut work_order, fn(a, b) {
-      if weights[a] != weights[b] {
-        if weights[a] > weights[b] { -1 } else { 1 }
-      } else {
-        a - b
-      }
-    })
-    let next_idx = mutex.new(0)
-    let all_done: Vec(Vec((Int, WorkerFnRes))) = thread.scope {
-      let mut handles: Vec(Thread(Vec((Int, WorkerFnRes)))) = vec.with_capacity(tc_workers)
-      for _ in 0..<tc_workers {
-        let h = spawn {
-          let mut wc = checker_new()
-          let mut done: Vec((Int, WorkerFnRes)) = vec.new()
-          while True {
-            let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
-              let p = cur
-              if p < na {
-                cur += 1
-              }
-              p
-            })
-            if pos >= na {
-              break
-            }
-            let k = work_order[pos]
-            let idx = active_indices[k]
-            vec.push(mut done, (k, check_one_top_fn(mut wc, &shared, &module.functions[idx])))
-          }
-          done
-        }
-        vec.push(mut handles, h)
-      }
-      let mut res: Vec(Vec((Int, WorkerFnRes))) = vec.with_capacity(tc_workers)
-      for h in handles {
-        vec.push(mut res, thread.join(h))
-      }
-      res
-    }
-    let mut res_slots: Vec(Option(WorkerFnRes)) = vec.with_capacity(na)
-    for _ in 0..<na {
-      vec.push(mut res_slots, None)
-    }
-    for wd in all_done {
-      for pair in wd {
-        let (k, r) = pair
-        res_slots[k] = Some(r)
-      }
-    }
-    for k in 0..<na {
-      case mem.replace(mut res_slots[k], None) {
-        Some(r) -> {
-          merge_worker_fn_res(
-            mut c,
-            mut shared,
-            r,
-            mut typed_fns,
-            mut all_hoisted,
-            mut collected_cap_reqs,
-            mut collected_call_edges,
-            mut collected_errors,
-          )
-        }
-        None -> {}
-      }
-    }
-  }
-  c.cap_reqs = collected_cap_reqs
-  c.call_edges = collected_call_edges
-  c.errors = collected_errors
+	if na < 16 || tc_workers <= 1 {
+		for k in 0..<na {
+			let idx = active_indices[k]
+			let res = check_one_top_fn(mut c, &shared, &module.functions[idx])
+			merge_worker_fn_res(
+				mut c,
+				mut shared,
+				res,
+				mut typed_fns,
+				mut all_hoisted,
+				mut collected_cap_reqs,
+				mut collected_call_edges,
+				mut collected_errors,
+			)
+		}
+	} else {
+		let mut weights: Vec(Int) = vec.with_capacity(na)
+		let mut work_order: Vec(Int) = vec.with_capacity(na)
+		for k in 0..<na {
+			vec.push(mut weights, vec.len(&module.functions[active_indices[k]].body.stmts))
+			vec.push(mut work_order, k)
+		}
+		vec.sort_by(mut work_order, fn(a, b) {
+				if weights[a] != weights[b] {
+					if weights[a] > weights[b] { -1 } else { 1 }
+				} else {
+					a - b
+				}
+			},
+		)
+		let next_idx = mutex.new(0)
+		let all_done: Vec(Vec((Int, WorkerFnRes))) = thread.scope {
+			let mut handles: Vec(Thread(Vec((Int, WorkerFnRes)))) = vec.with_capacity(tc_workers)
+			for _ in 0..<tc_workers {
+				let h = spawn {
+					let mut wc = checker_new()
+					let mut done: Vec((Int, WorkerFnRes)) = vec.new()
+					while True {
+						let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+								let p = cur
+								if p < na {
+									cur += 1
+								}
+								p
+							},
+						)
+						if pos >= na {
+							break
+						}
+						let k = work_order[pos]
+						let idx = active_indices[k]
+						vec.push(mut done, (k, check_one_top_fn(mut wc, &shared, &module.functions[idx])))
+					}
+					done
+				}
+				vec.push(mut handles, h)
+			}
+			let mut res: Vec(Vec((Int, WorkerFnRes))) = vec.with_capacity(tc_workers)
+			for h in handles {
+				vec.push(mut res, thread.join(h))
+			}
+			res
+		}
+		let mut res_slots: Vec(Option(WorkerFnRes)) = vec.with_capacity(na)
+		for _ in 0..<na {
+			vec.push(mut res_slots, None)
+		}
+		for wd in all_done {
+			for pair in wd {
+				let (k, r) = pair
+				res_slots[k] = Some(r)
+			}
+		}
+		for k in 0..<na {
+			case mem.replace(mut res_slots[k], None) {
+				Some(r) -> {
+					merge_worker_fn_res(
+						mut c,
+						mut shared,
+						r,
+						mut typed_fns,
+						mut all_hoisted,
+						mut collected_cap_reqs,
+						mut collected_call_edges,
+						mut collected_errors,
+					)
+				}
+				None -> {}
+			}
+		}
+	}
+	c.cap_reqs = collected_cap_reqs
+	c.call_edges = collected_call_edges
+	c.errors = collected_errors
 
-  let n_tests = vec.len(&module.tests)
-  let mut typed_tests: Vec(types.TypedTest) = vec.with_capacity(n_tests)
-  for idx in 0..<n_tests {
-    let syn_fn = ast.FnDef(
-      False,
-      "__el_test_{idx}",
-      vec.new(),
-      None,
-      clone(&module.tests[idx].body),
-      module.tests[idx].span,
-    )
-    let syn_sig = FnSig(vec.new(), vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None)
-    c.next_var_id = 1
-    c.next_local_fn_id = 0
-    vec.clear(mut c.local_fn_scopes)
-    map.clear(mut c.outer_unaccessible_vars)
-    let err_before = vec.len(&c.errors)
-    case check_fn_with_sig(mut c, &shared, &syn_fn, syn_sig) {
-      Ok(typed) -> {
-        if vec.len(&c.errors) == err_before {
-          vec.push(
-            mut typed_tests,
-            types.TypedTest(clone(&module.tests[idx].name), module.tests[idx].is_root, typed),
-          )
-        }
-      }
-      Err(d) -> record_error(mut c, d)
-    }
-  }
+	let n_tests = vec.len(&module.tests)
+	let mut typed_tests: Vec(types.TypedTest) = vec.with_capacity(n_tests)
+	for idx in 0..<n_tests {
+		let syn_fn = ast.FnDef(
+			False,
+			"__el_test_{idx}",
+			vec.new(),
+			None,
+			clone(&module.tests[idx].body),
+			module.tests[idx].span,
+		)
+		let syn_sig = FnSig(vec.new(), vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None)
+		c.next_var_id = 1
+		c.next_local_fn_id = 0
+		vec.clear(mut c.local_fn_scopes)
+		map.clear(mut c.outer_unaccessible_vars)
+		let err_before = vec.len(&c.errors)
+		case check_fn_with_sig(mut c, &shared, &syn_fn, syn_sig) {
+			Ok(typed) -> {
+				if vec.len(&c.errors) == err_before {
+					vec.push(
+						mut typed_tests,
+						types.TypedTest(clone(&module.tests[idx].name), module.tests[idx].is_root, typed),
+					)
+				}
+			}
+			Err(d) -> record_error(mut c, d)
+		}
+	}
 
-  let extra_hoisted = mem.replace(mut c.hoisted_fns, vec.new())
-  for hf in extra_hoisted {
-    vec.push(mut all_hoisted, hf)
-  }
-  for hf in all_hoisted {
-    vec.push(mut typed_fns, hf)
-  }
+	let extra_hoisted = mem.replace(mut c.hoisted_fns, vec.new())
+	for hf in extra_hoisted {
+		vec.push(mut all_hoisted, hf)
+	}
+	for hf in all_hoisted {
+		vec.push(mut typed_fns, hf)
+	}
 
-  check_capabilities_all(mut c, &shared)
+	check_capabilities_all(mut c, &shared)
 
-  let SharedCheckEnv(final_env, _, _, _, _) = shared
-  let final_errors = mem.replace(mut c.errors, vec.new())
-  if !vec.is_empty(&final_errors) {
-    return Err(final_errors)
-  }
-  let extern_info = types.ExternInfo(
-    clone(&module.externs.includes),
-    clone(&module.externs.links),
-    clone(&module.externs.sources),
-    extern_type_infos,
-    extern_fn_infos,
-  )
-  Ok(
-    FeCheckCacheResult(
-      types.TypedModule(final_env, typed_fns, typed_tests, extern_info),
-      pending_ok_files,
-    ),
-  )
+	let SharedCheckEnv(final_env, _, _, _, _) = shared
+	let final_errors = mem.replace(mut c.errors, vec.new())
+	if !vec.is_empty(&final_errors) {
+		return Err(final_errors)
+	}
+	let extern_info = types.ExternInfo(
+		clone(&module.externs.includes),
+		clone(&module.externs.links),
+		clone(&module.externs.sources),
+		extern_type_infos,
+		extern_fn_infos,
+	)
+	Ok(
+		FeCheckCacheResult(
+			types.TypedModule(final_env, typed_fns, typed_tests, extern_info),
+			pending_ok_files,
+		),
+	)
 }
 
 pub type BuiltFnSig {
-  BuiltFnSig(sig: Option(FnSig), sig_clean: Bool)
+	BuiltFnSig(sig: Option(FnSig), sig_clean: Bool)
 }
 
 type LocalFnEntry {
-  LocalFnEntry(stmt_idx: Int, mangled: String, sig_clean: Bool)
+	LocalFnEntry(stmt_idx: Int, mangled: String, sig_clean: Bool)
 }
 
 type SavedFnState {
-  SavedFnState(
-    unifier: Unifier,
-    scopes: Vec(Map(String, BindingInfo)),
-    current_ret_type: types.Type,
-    copy_checks: Vec(TypeSpanMsgCheck),
-    map_key_checks: Vec(TypeSpanCheck),
-    eq_checks: Vec(TypeSpanCheck),
-    clone_checks: Vec(TypeSpanCheck),
-    current_fn: String,
-    pending_calls: Vec(PendingCall),
-    chan_elem_checks: Vec(TypeSpanCheck),
-    mutex_elem_checks: Vec(TypeSpanCheck),
-    arena_elem_checks: Vec(TypeSpanCheck),
-    scope_escape_checks: Vec(TypeSpanMsgCheck),
-    no_view_checks: Vec(TypeSpanMsgCheck),
-    int_lit_checks: Vec(IntLitCheck),
-    int_op_checks: Vec(TypeSpanMsgCheck),
-    num_op_checks: Vec(TypeSpanMsgCheck),
-    neg_checks: Vec(TypeSpanCheck),
-    num_cast_checks: Vec(TypeSpanCheck),
-    loop_depth: Int,
-    in_defer: Bool,
-    thread_scope_depth: Option(Int),
-    spawn_frames: Vec(SpawnFrame),
-    closure_frames: Vec(ClosureFrame),
-    owned_closure_frames: Vec(OwnedClosureFrame),
-    non_clonable_fn_vars: Map(Int, Nil),
-    allow_once_closure_move: Bool,
-    str_lit_vars: Map(Int, Nil),
-    current_type_params: Map(String, Nil),
-    no_chan_thread_checks: Vec(TypeSpanCheck),
-    c_ptr_checks: Vec(TypeSpanMsgCheck),
-    ffi_value_checks: Vec(TypeSpanMsgCheck),
-    outer_unaccessible_vars: Map(String, Nil),
-  )
+	SavedFnState(
+		unifier: Unifier,
+		scopes: Vec(Map(String, BindingInfo)),
+		current_ret_type: types.Type,
+		copy_checks: Vec(TypeSpanMsgCheck),
+		map_key_checks: Vec(TypeSpanCheck),
+		eq_checks: Vec(TypeSpanCheck),
+		clone_checks: Vec(TypeSpanCheck),
+		current_fn: String,
+		pending_calls: Vec(PendingCall),
+		chan_elem_checks: Vec(TypeSpanCheck),
+		mutex_elem_checks: Vec(TypeSpanCheck),
+		arena_elem_checks: Vec(TypeSpanCheck),
+		scope_escape_checks: Vec(TypeSpanMsgCheck),
+		no_view_checks: Vec(TypeSpanMsgCheck),
+		int_lit_checks: Vec(IntLitCheck),
+		int_op_checks: Vec(TypeSpanMsgCheck),
+		num_op_checks: Vec(TypeSpanMsgCheck),
+		neg_checks: Vec(TypeSpanCheck),
+		num_cast_checks: Vec(TypeSpanCheck),
+		loop_depth: Int,
+		in_defer: Bool,
+		thread_scope_depth: Option(Int),
+		spawn_frames: Vec(SpawnFrame),
+		closure_frames: Vec(ClosureFrame),
+		owned_closure_frames: Vec(OwnedClosureFrame),
+		non_clonable_fn_vars: Map(Int, Nil),
+		allow_once_closure_move: Bool,
+		str_lit_vars: Map(Int, Nil),
+		current_type_params: Map(String, Nil),
+		no_chan_thread_checks: Vec(TypeSpanCheck),
+		c_ptr_checks: Vec(TypeSpanMsgCheck),
+		ffi_value_checks: Vec(TypeSpanMsgCheck),
+		outer_unaccessible_vars: Map(String, Nil),
+	)
 }
 
 fn save_fn_state(c: mut Checker) -> SavedFnState {
-  SavedFnState(
-    mem.replace(mut c.unifier, unifier_new()),
-    mem.replace(mut c.scopes, vec.new()),
-    mem.replace(mut c.current_ret_type, types.TyNil),
-    mem.replace(mut c.copy_checks, vec.new()),
-    mem.replace(mut c.map_key_checks, vec.new()),
-    mem.replace(mut c.eq_checks, vec.new()),
-    mem.replace(mut c.clone_checks, vec.new()),
-    mem.replace(mut c.current_fn, ""),
-    mem.replace(mut c.pending_calls, vec.new()),
-    mem.replace(mut c.chan_elem_checks, vec.new()),
-    mem.replace(mut c.mutex_elem_checks, vec.new()),
-    mem.replace(mut c.arena_elem_checks, vec.new()),
-    mem.replace(mut c.scope_escape_checks, vec.new()),
-    mem.replace(mut c.no_view_checks, vec.new()),
-    mem.replace(mut c.int_lit_checks, vec.new()),
-    mem.replace(mut c.int_op_checks, vec.new()),
-    mem.replace(mut c.num_op_checks, vec.new()),
-    mem.replace(mut c.neg_checks, vec.new()),
-    mem.replace(mut c.num_cast_checks, vec.new()),
-    c.loop_depth,
-    c.in_defer,
-    c.thread_scope_depth,
-    mem.replace(mut c.spawn_frames, vec.new()),
-    mem.replace(mut c.closure_frames, vec.new()),
-    mem.replace(mut c.owned_closure_frames, vec.new()),
-    mem.replace(mut c.non_clonable_fn_vars, map.new()),
-    c.allow_once_closure_move,
-    mem.replace(mut c.str_lit_vars, map.new()),
-    mem.replace(mut c.current_type_params, map.new()),
-    mem.replace(mut c.no_chan_thread_checks, vec.new()),
-    mem.replace(mut c.c_ptr_checks, vec.new()),
-    mem.replace(mut c.ffi_value_checks, vec.new()),
-    mem.replace(mut c.outer_unaccessible_vars, map.new()),
-  )
+	SavedFnState(
+		mem.replace(mut c.unifier, unifier_new()),
+		mem.replace(mut c.scopes, vec.new()),
+		mem.replace(mut c.current_ret_type, types.TyNil),
+		mem.replace(mut c.copy_checks, vec.new()),
+		mem.replace(mut c.map_key_checks, vec.new()),
+		mem.replace(mut c.eq_checks, vec.new()),
+		mem.replace(mut c.clone_checks, vec.new()),
+		mem.replace(mut c.current_fn, ""),
+		mem.replace(mut c.pending_calls, vec.new()),
+		mem.replace(mut c.chan_elem_checks, vec.new()),
+		mem.replace(mut c.mutex_elem_checks, vec.new()),
+		mem.replace(mut c.arena_elem_checks, vec.new()),
+		mem.replace(mut c.scope_escape_checks, vec.new()),
+		mem.replace(mut c.no_view_checks, vec.new()),
+		mem.replace(mut c.int_lit_checks, vec.new()),
+		mem.replace(mut c.int_op_checks, vec.new()),
+		mem.replace(mut c.num_op_checks, vec.new()),
+		mem.replace(mut c.neg_checks, vec.new()),
+		mem.replace(mut c.num_cast_checks, vec.new()),
+		c.loop_depth,
+		c.in_defer,
+		c.thread_scope_depth,
+		mem.replace(mut c.spawn_frames, vec.new()),
+		mem.replace(mut c.closure_frames, vec.new()),
+		mem.replace(mut c.owned_closure_frames, vec.new()),
+		mem.replace(mut c.non_clonable_fn_vars, map.new()),
+		c.allow_once_closure_move,
+		mem.replace(mut c.str_lit_vars, map.new()),
+		mem.replace(mut c.current_type_params, map.new()),
+		mem.replace(mut c.no_chan_thread_checks, vec.new()),
+		mem.replace(mut c.c_ptr_checks, vec.new()),
+		mem.replace(mut c.ffi_value_checks, vec.new()),
+		mem.replace(mut c.outer_unaccessible_vars, map.new()),
+	)
 }
 
 fn restore_fn_state(c: mut Checker, saved: SavedFnState) -> Nil {
-  let SavedFnState(
-    unifier,
-    scopes,
-    current_ret_type,
-    copy_checks,
-    map_key_checks,
-    eq_checks,
-    clone_checks,
-    current_fn,
-    pending_calls,
-    chan_elem_checks,
-    mutex_elem_checks,
-    arena_elem_checks,
-    scope_escape_checks,
-    no_view_checks,
-    int_lit_checks,
-    int_op_checks,
-    num_op_checks,
-    neg_checks,
-    num_cast_checks,
-    loop_depth,
-    in_defer,
-    thread_scope_depth,
-    spawn_frames,
-    closure_frames,
-    owned_closure_frames,
-    non_clonable_fn_vars,
-    allow_once_closure_move,
-    str_lit_vars,
-    current_type_params,
-    no_chan_thread_checks,
-    c_ptr_checks,
-    ffi_value_checks,
-    outer_unaccessible_vars,
-  ) = saved
-  c.unifier = unifier
-  c.scopes = scopes
-  c.current_ret_type = current_ret_type
-  c.copy_checks = copy_checks
-  c.map_key_checks = map_key_checks
-  c.eq_checks = eq_checks
-  c.clone_checks = clone_checks
-  c.current_fn = current_fn
-  c.pending_calls = pending_calls
-  c.chan_elem_checks = chan_elem_checks
-  c.mutex_elem_checks = mutex_elem_checks
-  c.arena_elem_checks = arena_elem_checks
-  c.scope_escape_checks = scope_escape_checks
-  c.no_view_checks = no_view_checks
-  c.int_lit_checks = int_lit_checks
-  c.int_op_checks = int_op_checks
-  c.num_op_checks = num_op_checks
-  c.neg_checks = neg_checks
-  c.num_cast_checks = num_cast_checks
-  c.loop_depth = loop_depth
-  c.in_defer = in_defer
-  c.thread_scope_depth = thread_scope_depth
-  c.spawn_frames = spawn_frames
-  c.closure_frames = closure_frames
-  c.owned_closure_frames = owned_closure_frames
-  c.non_clonable_fn_vars = non_clonable_fn_vars
-  c.allow_once_closure_move = allow_once_closure_move
-  c.str_lit_vars = str_lit_vars
-  c.current_type_params = current_type_params
-  c.no_chan_thread_checks = no_chan_thread_checks
-  c.c_ptr_checks = c_ptr_checks
-  c.ffi_value_checks = ffi_value_checks
-  c.outer_unaccessible_vars = outer_unaccessible_vars
+	let SavedFnState(
+		unifier,
+		scopes,
+		current_ret_type,
+		copy_checks,
+		map_key_checks,
+		eq_checks,
+		clone_checks,
+		current_fn,
+		pending_calls,
+		chan_elem_checks,
+		mutex_elem_checks,
+		arena_elem_checks,
+		scope_escape_checks,
+		no_view_checks,
+		int_lit_checks,
+		int_op_checks,
+		num_op_checks,
+		neg_checks,
+		num_cast_checks,
+		loop_depth,
+		in_defer,
+		thread_scope_depth,
+		spawn_frames,
+		closure_frames,
+		owned_closure_frames,
+		non_clonable_fn_vars,
+		allow_once_closure_move,
+		str_lit_vars,
+		current_type_params,
+		no_chan_thread_checks,
+		c_ptr_checks,
+		ffi_value_checks,
+		outer_unaccessible_vars,
+	) = saved
+	c.unifier = unifier
+	c.scopes = scopes
+	c.current_ret_type = current_ret_type
+	c.copy_checks = copy_checks
+	c.map_key_checks = map_key_checks
+	c.eq_checks = eq_checks
+	c.clone_checks = clone_checks
+	c.current_fn = current_fn
+	c.pending_calls = pending_calls
+	c.chan_elem_checks = chan_elem_checks
+	c.mutex_elem_checks = mutex_elem_checks
+	c.arena_elem_checks = arena_elem_checks
+	c.scope_escape_checks = scope_escape_checks
+	c.no_view_checks = no_view_checks
+	c.int_lit_checks = int_lit_checks
+	c.int_op_checks = int_op_checks
+	c.num_op_checks = num_op_checks
+	c.neg_checks = neg_checks
+	c.num_cast_checks = num_cast_checks
+	c.loop_depth = loop_depth
+	c.in_defer = in_defer
+	c.thread_scope_depth = thread_scope_depth
+	c.spawn_frames = spawn_frames
+	c.closure_frames = closure_frames
+	c.owned_closure_frames = owned_closure_frames
+	c.non_clonable_fn_vars = non_clonable_fn_vars
+	c.allow_once_closure_move = allow_once_closure_move
+	c.str_lit_vars = str_lit_vars
+	c.current_type_params = current_type_params
+	c.no_chan_thread_checks = no_chan_thread_checks
+	c.c_ptr_checks = c_ptr_checks
+	c.ffi_value_checks = ffi_value_checks
+	c.outer_unaccessible_vars = outer_unaccessible_vars
 }
 
 pub fn build_fn_sig(
-  env: &types.TypeEnv,
-  consts: &Map(String, ConstEntry),
-  f: &ast.FnDef,
-  errors: mut Vec(span.Diagnostic),
+	env: &types.TypeEnv,
+	consts: &Map(String, ConstEntry),
+	f: &ast.FnDef,
+	errors: mut Vec(span.Diagnostic),
 ) -> BuiltFnSig {
-  let mut type_params: Vec(String) = vec.new()
-  let mut type_param_set: Map(String, Nil) = map.new()
-  for p in &f.params {
-    collect_type_params(&p.ty, mut type_params, mut type_param_set)
-  }
-  case &f.ret_type {
-    Some(ret) -> collect_type_params(ret, mut type_params, mut type_param_set)
-    None -> {}
-  }
+	let mut type_params: Vec(String) = vec.new()
+	let mut type_param_set: Map(String, Nil) = map.new()
+	for p in &f.params {
+		collect_type_params(&p.ty, mut type_params, mut type_param_set)
+	}
+	case &f.ret_type {
+		Some(ret) -> collect_type_params(ret, mut type_params, mut type_param_set)
+		None -> {}
+	}
 
-  let mut params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&f.params))
-  let mut param_names: Vec(String) = vec.with_capacity(vec.len(&f.params))
-  let mut param_defaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&f.params))
-  let mut seen_default = False
-  let mut types_resolved = True
-  let mut sig_clean = True
-  for p in &f.params {
-    let ty = case resolve_type_expr(&p.ty, env, consts, &type_param_set) {
-      Ok(t) -> t
-      Err(d) -> {
-        vec.push(mut errors, d)
-        types_resolved = False
-        sig_clean = False
-        types.TyNever
-      }
-    }
-    if types_resolved && p.mode != ast.ModeOwned && types.is_second_class(&ty) {
-      let disp = types.type_display(&ty)
-      vec.push(
-        mut errors,
-        span.diag_new(
-          "second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
-          p.span,
-        ),
-      )
-      sig_clean = False
-    }
-    if types_resolved && p.mutable && types.is_second_class(&ty) {
-      vec.push(
-        mut errors,
-        span.diag_new(
-          "cannot declare mutable second-class parameter `{p.name}`; views (`StrView`, `Slice`) and borrowed closures cannot be `mut`",
-          p.span,
-        ),
-      )
-      sig_clean = False
-    }
-    case check_no_chan_of_thread(&ty, env, p.span) {
-      Ok(_) -> {}
-      Err(d) -> {
-        vec.push(mut errors, d)
-        sig_clean = False
-      }
-    }
-    if option.is_some(&p.default) {
-      if p.mode == ast.ModeMut {
-        vec.push(
-          mut errors,
-          span.diag_new("mutable `mut` parameter `{p.name}` cannot have a default value", p.span),
-        )
-        sig_clean = False
-      }
-      seen_default = True
-    } else if seen_default {
-      vec.push(
-        mut errors,
-        span.diag_new(
-          "required parameter `{p.name}` cannot follow a parameter with a default value",
-          p.span,
-        ),
-      )
-      sig_clean = False
-    }
-    vec.push(mut params, types.FnParamType(p.mode, ty))
-    vec.push(mut param_names, clone(&p.name))
-    vec.push(mut param_defaults, clone(&p.default))
-  }
-  let ret_type = case &f.ret_type {
-    Some(rt) -> {
-      case resolve_type_expr(rt, env, consts, &type_param_set) {
-        Ok(ty) -> {
-          if types.contains_view(&ty) && !types.is_view(&ty) {
-            let disp = types.type_display(&ty)
-            vec.push(
-              mut errors,
-              span.diag_new(
-                "cannot return second-class view type `{disp}` from a function",
-                rt.span,
-              ),
-            )
-            sig_clean = False
-          }
-          case check_no_chan_of_thread(&ty, env, rt.span) {
-            Ok(_) -> {}
-            Err(d) -> {
-              vec.push(mut errors, d)
-              sig_clean = False
-            }
-          }
-          ty
-        }
-        Err(d) -> {
-          vec.push(mut errors, d)
-          types_resolved = False
-          sig_clean = False
-          types.TyNever
-        }
-      }
-    }
-    None -> types.TyNil
-  }
-  let sig_opt = if types_resolved {
-    Some(FnSig(type_params, param_names, params, param_defaults, ret_type, None, None, None))
-  } else {
-    None
-  }
-  BuiltFnSig(sig_opt, sig_clean)
+	let mut params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&f.params))
+	let mut param_names: Vec(String) = vec.with_capacity(vec.len(&f.params))
+	let mut param_defaults: Vec(Option(ast.Expr)) = vec.with_capacity(vec.len(&f.params))
+	let mut seen_default = False
+	let mut types_resolved = True
+	let mut sig_clean = True
+	for p in &f.params {
+		let ty = case resolve_type_expr(&p.ty, env, consts, &type_param_set) {
+			Ok(t) -> t
+			Err(d) -> {
+				vec.push(mut errors, d)
+				types_resolved = False
+				sig_clean = False
+				types.TyNever
+			}
+		}
+		if types_resolved && p.mode != ast.ModeOwned && types.is_second_class(&ty) {
+			let disp = types.type_display(&ty)
+			vec.push(
+				mut errors,
+				span.diag_new(
+					"second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
+					p.span,
+				),
+			)
+			sig_clean = False
+		}
+		if types_resolved && p.mutable && types.is_second_class(&ty) {
+			vec.push(
+				mut errors,
+				span.diag_new(
+					"cannot declare mutable second-class parameter `{p.name}`; views (`StrView`, `Slice`) and borrowed closures cannot be `mut`",
+					p.span,
+				),
+			)
+			sig_clean = False
+		}
+		case check_no_chan_of_thread(&ty, env, p.span) {
+			Ok(_) -> {}
+			Err(d) -> {
+				vec.push(mut errors, d)
+				sig_clean = False
+			}
+		}
+		if option.is_some(&p.default) {
+			if p.mode == ast.ModeMut {
+				vec.push(
+					mut errors,
+					span.diag_new("mutable `mut` parameter `{p.name}` cannot have a default value", p.span),
+				)
+				sig_clean = False
+			}
+			seen_default = True
+		} else if seen_default {
+			vec.push(
+				mut errors,
+				span.diag_new(
+					"required parameter `{p.name}` cannot follow a parameter with a default value",
+					p.span,
+				),
+			)
+			sig_clean = False
+		}
+		vec.push(mut params, types.FnParamType(p.mode, ty))
+		vec.push(mut param_names, clone(&p.name))
+		vec.push(mut param_defaults, clone(&p.default))
+	}
+	let ret_type = case &f.ret_type {
+		Some(rt) -> {
+			case resolve_type_expr(rt, env, consts, &type_param_set) {
+				Ok(ty) -> {
+					if types.contains_view(&ty) && !types.is_view(&ty) {
+						let disp = types.type_display(&ty)
+						vec.push(
+							mut errors,
+							span.diag_new(
+								"cannot return second-class view type `{disp}` from a function",
+								rt.span,
+							),
+						)
+						sig_clean = False
+					}
+					case check_no_chan_of_thread(&ty, env, rt.span) {
+						Ok(_) -> {}
+						Err(d) -> {
+							vec.push(mut errors, d)
+							sig_clean = False
+						}
+					}
+					ty
+				}
+				Err(d) -> {
+					vec.push(mut errors, d)
+					types_resolved = False
+					sig_clean = False
+					types.TyNever
+				}
+			}
+		}
+		None -> types.TyNil
+	}
+	let sig_opt = if types_resolved {
+		Some(FnSig(type_params, param_names, params, param_defaults, ret_type, None, None, None))
+	} else {
+		None
+	}
+	BuiltFnSig(sig_opt, sig_clean)
 }
 
 pub fn check_local_fns_in_block(c: mut Checker, shared: &SharedCheckEnv, stmts: &Vec(ast.Stmt)) -> Nil {
-  let n_stmts = vec.len(stmts)
-  let mut entries: Vec(LocalFnEntry) = vec.new()
-  let scope_depth = vec.len(&c.scopes)
-  let lfn_idx = vec.len(&c.local_fn_scopes) - 1
-  for idx in 0..<n_stmts {
-    case &stmts[idx] {
-      ast.StmtFn(f) -> {
-        if lfn_idx >= 0 && map.has(&c.local_fn_scopes[lfn_idx], &f.name) {
-          record_error(
-            mut c,
-            span.diag_new("local function `{f.name}` is already defined in this block", f.span),
-          )
-          continue
-        }
-        let lid = c.next_local_fn_id
-        c.next_local_fn_id += 1
-        let mangled = "{c.current_fn}__local_{lid}_{f.name}"
-        let mut sig_errs: Vec(span.Diagnostic) = vec.new()
-        let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&shared.env, &shared.consts, f, mut sig_errs)
-        for d in sig_errs {
-          record_error(mut c, d)
-        }
-        case sig_opt {
-          Some(sig) -> {
-            map.set(mut c.local_fns, clone(&mangled), sig)
-            if lfn_idx >= 0 {
-              map.set(
-                mut c.local_fn_scopes[lfn_idx],
-                clone(&f.name),
-                LocalFnBinding(clone(&mangled), scope_depth),
-              )
-            }
-            vec.push(mut entries, LocalFnEntry(idx, mangled, sig_clean))
-          }
-          None -> {}
-        }
-      }
-      _ -> {}
-    }
-  }
-  if vec.is_empty(&entries) {
-    return Nil
-  }
-  let mut new_outer_vars = clone(&c.outer_unaccessible_vars)
-  for sc in &c.scopes {
-    let ks = map.keys(sc)
-    for k in ks {
-      map.set(mut new_outer_vars, k, Nil)
-    }
-  }
-  for s in stmts {
-    case s {
-      ast.StmtLet(name, _, _, _, _) -> {
-        map.set(mut new_outer_vars, clone(name), Nil)
-      }
-      ast.StmtLetPat(pat, _, _) | ast.StmtLetElse(pat, _, _, _) -> {
-        collect_pattern_bound_names(pat, mut new_outer_vars)
-      }
-      _ -> {}
-    }
-  }
-  for ent in entries {
-    let LocalFnEntry(stmt_idx, mangled, sig_clean) = ent
-    if !sig_clean {
-      continue
-    }
-    case &stmts[stmt_idx] {
-      ast.StmtFn(f) -> {
-        let saved = save_fn_state(mut c)
-        c.outer_unaccessible_vars = clone(&new_outer_vars)
-        let mangled_fn = ast.FnDef(
-          False,
-          mangled,
-          clone(&f.params),
-          clone(&f.ret_type),
-          clone(&f.body),
-          f.span,
-        )
-        let err_before = vec.len(&c.errors)
-        case check_function(mut c, shared, &mangled_fn) {
-          Ok(tf) -> {
-            if vec.len(&c.errors) == err_before {
-              vec.push(mut c.hoisted_fns, tf)
-            }
-          }
-          Err(d) -> record_error(mut c, d)
-        }
-        restore_fn_state(mut c, saved)
-      }
-      _ -> {}
-    }
-  }
+	let n_stmts = vec.len(stmts)
+	let mut entries: Vec(LocalFnEntry) = vec.new()
+	let scope_depth = vec.len(&c.scopes)
+	let lfn_idx = vec.len(&c.local_fn_scopes) - 1
+	for idx in 0..<n_stmts {
+		case &stmts[idx] {
+			ast.StmtFn(f) -> {
+				if lfn_idx >= 0 && map.has(&c.local_fn_scopes[lfn_idx], &f.name) {
+					record_error(
+						mut c,
+						span.diag_new("local function `{f.name}` is already defined in this block", f.span),
+					)
+					continue
+				}
+				let lid = c.next_local_fn_id
+				c.next_local_fn_id += 1
+				let mangled = "{c.current_fn}__local_{lid}_{f.name}"
+				let mut sig_errs: Vec(span.Diagnostic) = vec.new()
+				let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&shared.env, &shared.consts, f, mut sig_errs)
+				for d in sig_errs {
+					record_error(mut c, d)
+				}
+				case sig_opt {
+					Some(sig) -> {
+						map.set(mut c.local_fns, clone(&mangled), sig)
+						if lfn_idx >= 0 {
+							map.set(
+								mut c.local_fn_scopes[lfn_idx],
+								clone(&f.name),
+								LocalFnBinding(clone(&mangled), scope_depth),
+							)
+						}
+						vec.push(mut entries, LocalFnEntry(idx, mangled, sig_clean))
+					}
+					None -> {}
+				}
+			}
+			_ -> {}
+		}
+	}
+	if vec.is_empty(&entries) {
+		return Nil
+	}
+	let mut new_outer_vars = clone(&c.outer_unaccessible_vars)
+	for sc in &c.scopes {
+		let ks = map.keys(sc)
+		for k in ks {
+			map.set(mut new_outer_vars, k, Nil)
+		}
+	}
+	for s in stmts {
+		case s {
+			ast.StmtLet(name, _, _, _, _) -> {
+				map.set(mut new_outer_vars, clone(name), Nil)
+			}
+			ast.StmtLetPat(pat, _, _) | ast.StmtLetElse(pat, _, _, _) -> {
+				collect_pattern_bound_names(pat, mut new_outer_vars)
+			}
+			_ -> {}
+		}
+	}
+	for ent in entries {
+		let LocalFnEntry(stmt_idx, mangled, sig_clean) = ent
+		if !sig_clean {
+			continue
+		}
+		case &stmts[stmt_idx] {
+			ast.StmtFn(f) -> {
+				let saved = save_fn_state(mut c)
+				c.outer_unaccessible_vars = clone(&new_outer_vars)
+				let mangled_fn = ast.FnDef(
+					False,
+					mangled,
+					clone(&f.params),
+					clone(&f.ret_type),
+					clone(&f.body),
+					f.span,
+				)
+				let err_before = vec.len(&c.errors)
+				case check_function(mut c, shared, &mangled_fn) {
+					Ok(tf) -> {
+						if vec.len(&c.errors) == err_before {
+							vec.push(mut c.hoisted_fns, tf)
+						}
+					}
+					Err(d) -> record_error(mut c, d)
+				}
+				restore_fn_state(mut c, saved)
+			}
+			_ -> {}
+		}
+	}
 }
 
 pub fn check_function(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> Result(types.TypedFn, span.Diagnostic) {
-  let sig = case lookup_fn_sig(&c, shared, &f.name) {
-    Some(s) -> s
-    None -> return Err(span.diag_new("unknown function `{f.name}`", f.span))
-  }
-  check_fn_with_sig(mut c, shared, f, sig)
+	let sig = case lookup_fn_sig(&c, shared, &f.name) {
+		Some(s) -> s
+		None -> return Err(span.diag_new("unknown function `{f.name}`", f.span))
+	}
+	check_fn_with_sig(mut c, shared, f, sig)
 }
 
 pub fn check_fn_with_sig(
-  c: mut Checker, shared: &SharedCheckEnv,
-  f: &ast.FnDef,
-  sig: FnSig,
+	c: mut Checker, shared: &SharedCheckEnv,
+	f: &ast.FnDef,
+	sig: FnSig,
 ) -> Result(types.TypedFn, span.Diagnostic) {
-  let fn_err_start = vec.len(&c.errors)
-  c.unifier = unifier_new()
-  vec.clear(mut c.scopes)
-  vec.clear(mut c.copy_checks)
-  vec.clear(mut c.map_key_checks)
-  vec.clear(mut c.eq_checks)
-  vec.clear(mut c.clone_checks)
-  vec.clear(mut c.pending_calls)
-  c.current_fn = clone(&f.name)
-  vec.clear(mut c.chan_elem_checks)
-  vec.clear(mut c.mutex_elem_checks)
-  vec.clear(mut c.arena_elem_checks)
-  vec.clear(mut c.no_chan_thread_checks)
-  vec.clear(mut c.scope_escape_checks)
-  vec.clear(mut c.no_view_checks)
-  vec.clear(mut c.int_lit_checks)
-  vec.clear(mut c.int_op_checks)
-  vec.clear(mut c.num_op_checks)
-  vec.clear(mut c.neg_checks)
-  vec.clear(mut c.num_cast_checks)
-  vec.clear(mut c.c_ptr_checks)
-  vec.clear(mut c.ffi_value_checks)
-  c.loop_depth = 0
-  c.thread_scope_depth = None
-  vec.clear(mut c.spawn_frames)
-  vec.clear(mut c.closure_frames)
-  vec.clear(mut c.owned_closure_frames)
-  map.clear(mut c.non_clonable_fn_vars)
-  c.allow_once_closure_move = False
-  map.clear(mut c.str_lit_vars)
-  map.clear(mut c.current_type_params)
-  for tp in &sig.type_params {
-    map.set(mut c.current_type_params, clone(tp), Nil)
-  }
+	let fn_err_start = vec.len(&c.errors)
+	c.unifier = unifier_new()
+	vec.clear(mut c.scopes)
+	vec.clear(mut c.copy_checks)
+	vec.clear(mut c.map_key_checks)
+	vec.clear(mut c.eq_checks)
+	vec.clear(mut c.clone_checks)
+	vec.clear(mut c.pending_calls)
+	c.current_fn = clone(&f.name)
+	vec.clear(mut c.chan_elem_checks)
+	vec.clear(mut c.mutex_elem_checks)
+	vec.clear(mut c.arena_elem_checks)
+	vec.clear(mut c.no_chan_thread_checks)
+	vec.clear(mut c.scope_escape_checks)
+	vec.clear(mut c.no_view_checks)
+	vec.clear(mut c.int_lit_checks)
+	vec.clear(mut c.int_op_checks)
+	vec.clear(mut c.num_op_checks)
+	vec.clear(mut c.neg_checks)
+	vec.clear(mut c.num_cast_checks)
+	vec.clear(mut c.c_ptr_checks)
+	vec.clear(mut c.ffi_value_checks)
+	c.loop_depth = 0
+	c.thread_scope_depth = None
+	vec.clear(mut c.spawn_frames)
+	vec.clear(mut c.closure_frames)
+	vec.clear(mut c.owned_closure_frames)
+	map.clear(mut c.non_clonable_fn_vars)
+	c.allow_once_closure_move = False
+	map.clear(mut c.str_lit_vars)
+	map.clear(mut c.current_type_params)
+	for tp in &sig.type_params {
+		map.set(mut c.current_type_params, clone(tp), Nil)
+	}
 
-  c.current_ret_type = clone(&sig.ret_type)
-  push_scope(mut c)
+	c.current_ret_type = clone(&sig.ret_type)
+	push_scope(mut c)
 
-  let n_params = vec.len(&f.params)
-  for idx in 0..<n_params {
-    case &f.params[idx].default {
-      Some(def) -> {
-        let saved_scopes = mem.replace(mut c.scopes, vec.new())
-        push_scope(mut c)
-        let res = check_call_arg(mut c, shared, def, sig.params[idx].mode, &sig.params[idx].ty)
-        c.scopes = saved_scopes
-        case res {
-          Ok(_) -> {}
-          Err(d) -> record_error(mut c, d)
-        }
-      }
-      None -> {}
-    }
-  }
+	let n_params = vec.len(&f.params)
+	for idx in 0..<n_params {
+		case &f.params[idx].default {
+			Some(def) -> {
+				let saved_scopes = mem.replace(mut c.scopes, vec.new())
+				push_scope(mut c)
+				let res = check_call_arg(mut c, shared, def, sig.params[idx].mode, &sig.params[idx].ty)
+				c.scopes = saved_scopes
+				case res {
+					Ok(_) -> {}
+					Err(d) -> record_error(mut c, d)
+				}
+			}
+			None -> {}
+		}
+	}
 
-  let mut typed_params: Vec(types.TypedParam) = vec.with_capacity(n_params)
-  let mut param_names: Map(String, Nil) = map.new()
-  for idx in 0..<n_params {
-    if map.has(&param_names, &f.params[idx].name) {
-      record_error(
-        mut c,
-        span.diag_new("duplicate parameter `{f.params[idx].name}`", f.params[idx].span),
-      )
-      continue
-    }
-    map.set(mut param_names, clone(&f.params[idx].name), Nil)
-    let id = fresh_var_id(mut c)
-    let pmode = sig.params[idx].mode
-    let pmut = f.params[idx].mutable
-    let pty = clone(&sig.params[idx].ty)
-    insert_binding(
-      mut c,
-      clone(&f.params[idx].name),
-      BindingInfo(id, clone(&pty), pmode, pmut || pmode == ast.ModeMut),
-    )
-    vec.push(
-      mut typed_params,
-      types.TypedParam(id, clone(&f.params[idx].name), pmode, pmut, pty, f.params[idx].span),
-    )
-  }
+	let mut typed_params: Vec(types.TypedParam) = vec.with_capacity(n_params)
+	let mut param_names: Map(String, Nil) = map.new()
+	for idx in 0..<n_params {
+		if map.has(&param_names, &f.params[idx].name) {
+			record_error(
+				mut c,
+				span.diag_new("duplicate parameter `{f.params[idx].name}`", f.params[idx].span),
+			)
+			continue
+		}
+		map.set(mut param_names, clone(&f.params[idx].name), Nil)
+		let id = fresh_var_id(mut c)
+		let pmode = sig.params[idx].mode
+		let pmut = f.params[idx].mutable
+		let pty = clone(&sig.params[idx].ty)
+		insert_binding(
+			mut c,
+			clone(&f.params[idx].name),
+			BindingInfo(id, clone(&pty), pmode, pmut || pmode == ast.ModeMut),
+		)
+		vec.push(
+			mut typed_params,
+			types.TypedParam(id, clone(&f.params[idx].name), pmode, pmut, pty, f.params[idx].span),
+		)
+	}
 
-  let expected_ret: Option(types.Type) = Some(clone(&sig.ret_type))
-  let body_res = check_block(mut c, shared, &f.body, &expected_ret)
-  pop_scope(mut c)
-  let body_failed = case &body_res {
-    Ok(_) -> False
-    Err(_) -> True
-  }
-  case &body_res {
-    Ok(_) -> {}
-    Err(d) -> record_error(mut c, clone(d))
-  }
-  let had_body_err = body_failed || vec.len(&c.errors) > fn_err_start
+	let expected_ret: Option(types.Type) = Some(clone(&sig.ret_type))
+	let body_res = check_block(mut c, shared, &f.body, &expected_ret)
+	pop_scope(mut c)
+	let body_failed = case &body_res {
+		Ok(_) -> False
+		Err(_) -> True
+	}
+	case &body_res {
+		Ok(_) -> {}
+		Err(d) -> record_error(mut c, clone(d))
+	}
+	let had_body_err = body_failed || vec.len(&c.errors) > fn_err_start
 
-  unifier_default_numeric_vars(mut c.unifier)
+	unifier_default_numeric_vars(mut c.unifier)
 
-  let int_lits = mem.replace(mut c.int_lit_checks, vec.new())
-  for item in int_lits {
-    let IntLitCheck(ty, val, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if resolved != types.TyNever {
-      case check_int_range(&resolved, val, sp) {
-        Ok(_) -> {}
-        Err(d) -> record_error(mut c, d)
-      }
-    }
-  }
+	let int_lits = mem.replace(mut c.int_lit_checks, vec.new())
+	for item in int_lits {
+		let IntLitCheck(ty, val, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if resolved != types.TyNever {
+			case check_int_range(&resolved, val, sp) {
+				Ok(_) -> {}
+				Err(d) -> record_error(mut c, d)
+			}
+		}
+	}
 
-  let int_ops = mem.replace(mut c.int_op_checks, vec.new())
-  for item in int_ops {
-    let TypeSpanMsgCheck(ty, sp, op) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if !types.is_int(&resolved) && resolved != types.TyNever {
-      let disp = types.type_display(&resolved)
-      record_error(mut c, span.diag_new("`{op}` requires an integer type, found `{disp}`", sp))
-    }
-  }
+	let int_ops = mem.replace(mut c.int_op_checks, vec.new())
+	for item in int_ops {
+		let TypeSpanMsgCheck(ty, sp, op) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if !types.is_int(&resolved) && resolved != types.TyNever {
+			let disp = types.type_display(&resolved)
+			record_error(mut c, span.diag_new("`{op}` requires an integer type, found `{disp}`", sp))
+		}
+	}
 
-  let num_ops = mem.replace(mut c.num_op_checks, vec.new())
-  for item in num_ops {
-    let TypeSpanMsgCheck(ty, sp, op) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if !types.is_numeric(&resolved) && resolved != types.TyNever {
-      let disp = types.type_display(&resolved)
-      record_error(mut c, span.diag_new("`{op}` requires a numeric type, found `{disp}`", sp))
-    }
-  }
+	let num_ops = mem.replace(mut c.num_op_checks, vec.new())
+	for item in num_ops {
+		let TypeSpanMsgCheck(ty, sp, op) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if !types.is_numeric(&resolved) && resolved != types.TyNever {
+			let disp = types.type_display(&resolved)
+			record_error(mut c, span.diag_new("`{op}` requires a numeric type, found `{disp}`", sp))
+		}
+	}
 
-  let negs = mem.replace(mut c.neg_checks, vec.new())
-  for item in negs {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if !types.is_signed_int(&resolved)
-      && !types.is_float(&resolved)
-      && resolved != types.TyNever
-    {
-      let disp = types.type_display(&resolved)
-      record_error(mut c, span.diag_new("cannot negate value of type `{disp}`", sp))
-    }
-  }
+	let negs = mem.replace(mut c.neg_checks, vec.new())
+	for item in negs {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if !types.is_signed_int(&resolved)
+			&& !types.is_float(&resolved)
+			&& resolved != types.TyNever
+		{
+			let disp = types.type_display(&resolved)
+			record_error(mut c, span.diag_new("cannot negate value of type `{disp}`", sp))
+		}
+	}
 
-  let num_casts = mem.replace(mut c.num_cast_checks, vec.new())
-  for item in num_casts {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if !types.is_numeric(&resolved) && resolved != types.TyNever {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new("numeric conversion requires a numeric argument, found `{disp}`", sp),
-      )
-    }
-  }
+	let num_casts = mem.replace(mut c.num_cast_checks, vec.new())
+	for item in num_casts {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if !types.is_numeric(&resolved) && resolved != types.TyNever {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new("numeric conversion requires a numeric argument, found `{disp}`", sp),
+			)
+		}
+	}
 
-  let copy_chks = mem.replace(mut c.copy_checks, vec.new())
-  for item in copy_chks {
-    let TypeSpanMsgCheck(ty, sp, fn_name) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    case &resolved {
-      types.TyVar(_) -> {
-        if had_body_err {
-          continue
-        }
-        let disp = types.type_display_inferred(&resolved)
-        let diag = cannot_infer_diag(
-          &c,
-          "cannot infer element type here (inferred `{disp}`); add a type annotation",
-          &resolved,
-          sp,
-          "give the container or binding an explicit element type, e.g. `Vec(Int)`",
-        )
-        record_error(mut c, diag)
-        continue
-      }
-      _ -> {}
-    }
-    if !types.is_copy(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new(
-          "`{fn_name}` requires a Copy value type, but `{disp}` is an owned Move type; use `get_clone` instead",
-          sp,
-        ),
-      )
-    }
-  }
+	let copy_chks = mem.replace(mut c.copy_checks, vec.new())
+	for item in copy_chks {
+		let TypeSpanMsgCheck(ty, sp, fn_name) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		case &resolved {
+			types.TyVar(_) -> {
+				if had_body_err {
+					continue
+				}
+				let disp = types.type_display_inferred(&resolved)
+				let diag = cannot_infer_diag(
+					&c,
+					"cannot infer element type here (inferred `{disp}`); add a type annotation",
+					&resolved,
+					sp,
+					"give the container or binding an explicit element type, e.g. `Vec(Int)`",
+				)
+				record_error(mut c, diag)
+				continue
+			}
+			_ -> {}
+		}
+		if !types.is_copy(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new(
+					"`{fn_name}` requires a Copy value type, but `{disp}` is an owned Move type; use `get_clone` instead",
+					sp,
+				),
+			)
+		}
+	}
 
-  let map_keys = mem.replace(mut c.map_key_checks, vec.new())
-  for item in map_keys {
-    let TypeSpanCheck(kty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &kty)
-    if contains_unresolved_var(&resolved) {
-      if had_body_err {
-        continue
-      }
-      let disp = types.type_display_inferred(&resolved)
-      let diag = cannot_infer_diag(
-        &c,
-        "cannot infer `Map` key type here (inferred `{disp}`); add a type annotation",
-        &resolved,
-        sp,
-        "specify the `Map` key type, e.g. `let m: Map(String, Int) = map.new()`",
-      )
-      record_error(mut c, diag)
-      continue
-    }
-    if !types.is_hashable_type_allowing_params(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      let diag = span.diag_new("`Map` key type `{disp}` is not hashable", sp)
-      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapHash)))
-      continue
-    }
-    note_cap_reqs(mut c, &resolved, CapHash, sp, "`Map` key")
-  }
+	let map_keys = mem.replace(mut c.map_key_checks, vec.new())
+	for item in map_keys {
+		let TypeSpanCheck(kty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &kty)
+		if contains_unresolved_var(&resolved) {
+			if had_body_err {
+				continue
+			}
+			let disp = types.type_display_inferred(&resolved)
+			let diag = cannot_infer_diag(
+				&c,
+				"cannot infer `Map` key type here (inferred `{disp}`); add a type annotation",
+				&resolved,
+				sp,
+				"specify the `Map` key type, e.g. `let m: Map(String, Int) = map.new()`",
+			)
+			record_error(mut c, diag)
+			continue
+		}
+		if !types.is_hashable_type_allowing_params(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			let diag = span.diag_new("`Map` key type `{disp}` is not hashable", sp)
+			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapHash)))
+			continue
+		}
+		note_cap_reqs(mut c, &resolved, CapHash, sp, "`Map` key")
+	}
 
-  let eq_chks = mem.replace(mut c.eq_checks, vec.new())
-  for item in eq_chks {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if contains_unresolved_var(&resolved) {
-      if had_body_err {
-        continue
-      }
-      let disp = types.type_display_inferred(&resolved)
-      let diag = cannot_infer_diag(
-        &c,
-        "cannot infer type for `==` / `!=` here (inferred `{disp}`); add a type annotation",
-        &resolved,
-        sp,
-        "annotate one of the compared values with a concrete type",
-      )
-      record_error(mut c, diag)
-      continue
-    }
-    if !types.is_eq_type_allowing_params(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      let diag = span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp)
-      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapEq)))
-      continue
-    }
-    note_cap_reqs(mut c, &resolved, CapEq, sp, "`==` / `!=`")
-  }
+	let eq_chks = mem.replace(mut c.eq_checks, vec.new())
+	for item in eq_chks {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if contains_unresolved_var(&resolved) {
+			if had_body_err {
+				continue
+			}
+			let disp = types.type_display_inferred(&resolved)
+			let diag = cannot_infer_diag(
+				&c,
+				"cannot infer type for `==` / `!=` here (inferred `{disp}`); add a type annotation",
+				&resolved,
+				sp,
+				"annotate one of the compared values with a concrete type",
+			)
+			record_error(mut c, diag)
+			continue
+		}
+		if !types.is_eq_type_allowing_params(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			let diag = span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp)
+			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapEq)))
+			continue
+		}
+		note_cap_reqs(mut c, &resolved, CapEq, sp, "`==` / `!=`")
+	}
 
-  let clone_chks = mem.replace(mut c.clone_checks, vec.new())
-  for item in clone_chks {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      let diag = span.diag_new(
-        "cannot `clone` value of type `{disp}` containing `Thread`; threads represent unique join handles",
-        sp,
-      )
-      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
-      continue
-    }
-    if types.contains_arena(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      let diag = span.diag_new(
-        "cannot `clone` value of type `{disp}` containing `Arena`; arenas represent unique allocation regions",
-        sp,
-      )
-      record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
-      continue
-    }
-    note_cap_reqs(mut c, &resolved, CapClone, sp, "`clone`")
-  }
+	let clone_chks = mem.replace(mut c.clone_checks, vec.new())
+	for item in clone_chks {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if types.contains_thread(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			let diag = span.diag_new(
+				"cannot `clone` value of type `{disp}` containing `Thread`; threads represent unique join handles",
+				sp,
+			)
+			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+			continue
+		}
+		if types.contains_arena(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			let diag = span.diag_new(
+				"cannot `clone` value of type `{disp}` containing `Arena`; arenas represent unique allocation regions",
+				sp,
+			)
+			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
+			continue
+		}
+		note_cap_reqs(mut c, &resolved, CapClone, sp, "`clone`")
+	}
 
-  let pending = mem.replace(mut c.pending_calls, vec.new())
+	let pending = mem.replace(mut c.pending_calls, vec.new())
 
-  let chan_chks = mem.replace(mut c.chan_elem_checks, vec.new())
-  check_thread_elem_list(mut c, shared, chan_chks, "Chan")
-  let mutex_chks = mem.replace(mut c.mutex_elem_checks, vec.new())
-  check_thread_elem_list(mut c, shared, mutex_chks, "Mutex")
-  let arena_chks = mem.replace(mut c.arena_elem_checks, vec.new())
-  check_thread_elem_list(mut c, shared, arena_chks, "Arena")
+	let chan_chks = mem.replace(mut c.chan_elem_checks, vec.new())
+	check_thread_elem_list(mut c, shared, chan_chks, "Chan")
+	let mutex_chks = mem.replace(mut c.mutex_elem_checks, vec.new())
+	check_thread_elem_list(mut c, shared, mutex_chks, "Mutex")
+	let arena_chks = mem.replace(mut c.arena_elem_checks, vec.new())
+	check_thread_elem_list(mut c, shared, arena_chks, "Arena")
 
-  let nct_chks = mem.replace(mut c.no_chan_thread_checks, vec.new())
-  for item in nct_chks {
-    let TypeSpanCheck(ty, sp) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    case check_no_chan_of_thread(&resolved, &shared.env, sp) {
-      Ok(_) -> {}
-      Err(d) -> record_error(mut c, d)
-    }
-  }
+	let nct_chks = mem.replace(mut c.no_chan_thread_checks, vec.new())
+	for item in nct_chks {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		case check_no_chan_of_thread(&resolved, &shared.env, sp) {
+			Ok(_) -> {}
+			Err(d) -> record_error(mut c, d)
+		}
+	}
 
-  let escape_chks = mem.replace(mut c.scope_escape_checks, vec.new())
-  for item in escape_chks {
-    let TypeSpanMsgCheck(ty, sp, label) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&shared.env, &resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new(
-          "{label} of type `{disp}` cannot contain `Thread` and escape `thread.scope`",
-          sp,
-        ),
-      )
-    }
-  }
+	let escape_chks = mem.replace(mut c.scope_escape_checks, vec.new())
+	for item in escape_chks {
+		let TypeSpanMsgCheck(ty, sp, label) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if types.contains_thread(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new(
+					"{label} of type `{disp}` cannot contain `Thread` and escape `thread.scope`",
+					sp,
+				),
+			)
+		}
+	}
 
-  let view_chks = mem.replace(mut c.no_view_checks, vec.new())
-  for item in view_chks {
-    let TypeSpanMsgCheck(ty, sp, label) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_view(&resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new("second-class view type `{disp}` cannot instantiate `{label}`", sp),
-      )
-    }
-  }
+	let view_chks = mem.replace(mut c.no_view_checks, vec.new())
+	for item in view_chks {
+		let TypeSpanMsgCheck(ty, sp, label) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if types.contains_view(&resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new("second-class view type `{disp}` cannot instantiate `{label}`", sp),
+			)
+		}
+	}
 
-  let c_ptr_chks = mem.replace(mut c.c_ptr_checks, vec.new())
-  for item in c_ptr_chks {
-    let TypeSpanMsgCheck(ty, sp, label) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if contains_unresolved_var(&resolved) {
-      if had_body_err {
-        continue
-      }
-      let disp = types.type_display_inferred(&resolved)
-      let diag = cannot_infer_diag(
-        &c,
-        "cannot infer pointer type for `{label}` (inferred `{disp}`); add a type annotation",
-        &resolved,
-        sp,
-        "annotate the result or variable with `RawPtr`, `CStr`, or an `extern type`",
-      )
-      record_error(mut c, diag)
-      continue
-    }
-    if !types.is_c_ptr(&resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new(
-          "`{label}` expects a C pointer type (`RawPtr`, `CStr`, or an `extern type`), found `{disp}`",
-          sp,
-        ),
-      )
-    }
-  }
+	let c_ptr_chks = mem.replace(mut c.c_ptr_checks, vec.new())
+	for item in c_ptr_chks {
+		let TypeSpanMsgCheck(ty, sp, label) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if contains_unresolved_var(&resolved) {
+			if had_body_err {
+				continue
+			}
+			let disp = types.type_display_inferred(&resolved)
+			let diag = cannot_infer_diag(
+				&c,
+				"cannot infer pointer type for `{label}` (inferred `{disp}`); add a type annotation",
+				&resolved,
+				sp,
+				"annotate the result or variable with `RawPtr`, `CStr`, or an `extern type`",
+			)
+			record_error(mut c, diag)
+			continue
+		}
+		if !types.is_c_ptr(&resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new(
+					"`{label}` expects a C pointer type (`RawPtr`, `CStr`, or an `extern type`), found `{disp}`",
+					sp,
+				),
+			)
+		}
+	}
 
-  let ffi_val_chks = mem.replace(mut c.ffi_value_checks, vec.new())
-  for item in ffi_val_chks {
-    let TypeSpanMsgCheck(ty, sp, label) = item
-    let resolved = unifier_resolve(mut c.unifier, &ty)
-    if contains_unresolved_var(&resolved) {
-      if had_body_err {
-        continue
-      }
-      let disp = types.type_display_inferred(&resolved)
-      let diag = cannot_infer_diag(
-        &c,
-        "cannot infer value type for `{label}` (inferred `{disp}`); add a type annotation",
-        &resolved,
-        sp,
-        "annotate the result or variable with a concrete FFI value type",
-      )
-      record_error(mut c, diag)
-      continue
-    }
-    if !types.is_ffi_value(&resolved) {
-      let disp = types.type_display(&resolved)
-      record_error(
-        mut c,
-        span.diag_new(
-          "`{label}` requires a C FFI value type (number, `Bool`, `RawPtr`, `CStr`, or `extern type`), found `{disp}`",
-          sp,
-        ),
-      )
-    }
-  }
+	let ffi_val_chks = mem.replace(mut c.ffi_value_checks, vec.new())
+	for item in ffi_val_chks {
+		let TypeSpanMsgCheck(ty, sp, label) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if contains_unresolved_var(&resolved) {
+			if had_body_err {
+				continue
+			}
+			let disp = types.type_display_inferred(&resolved)
+			let diag = cannot_infer_diag(
+				&c,
+				"cannot infer value type for `{label}` (inferred `{disp}`); add a type annotation",
+				&resolved,
+				sp,
+				"annotate the result or variable with a concrete FFI value type",
+			)
+			record_error(mut c, diag)
+			continue
+		}
+		if !types.is_ffi_value(&resolved) {
+			let disp = types.type_display(&resolved)
+			record_error(
+				mut c,
+				span.diag_new(
+					"`{label}` requires a C FFI value type (number, `Bool`, `RawPtr`, `CStr`, or `extern type`), found `{disp}`",
+					sp,
+				),
+			)
+		}
+	}
 
-  let FnSig(sig_tp, _, _, _, sig_ret, _, _, _) = sig
-  if vec.len(&c.errors) != fn_err_start {
-    return Ok(
-      types.TypedFn(
-        f.is_pub,
-        clone(&f.name),
-        sig_tp,
-        typed_params,
-        sig_ret,
-        types.TypedBlock(vec.new(), None, types.TyNil, f.span),
-        f.span,
-      ),
-    )
-  }
+	let FnSig(sig_tp, _, _, _, sig_ret, _, _, _) = sig
+	if vec.len(&c.errors) != fn_err_start {
+		return Ok(
+			types.TypedFn(
+				f.is_pub,
+				clone(&f.name),
+				sig_tp,
+				typed_params,
+				sig_ret,
+				types.TypedBlock(vec.new(), None, types.TyNil, f.span),
+				f.span,
+			),
+		)
+	}
 
-  for pc in pending {
-    let PendingCall(callee, inst, sp) = pc
-    let mut rinst: Vec(types.Type) = vec.with_capacity(vec.len(&inst))
-    for t in &inst {
-      vec.push(mut rinst, unifier_resolve(mut c.unifier, t))
-    }
-    vec.push(mut c.call_edges, CallEdge(clone(&f.name), callee, rinst, sp))
-  }
+	for pc in pending {
+		let PendingCall(callee, inst, sp) = pc
+		let mut rinst: Vec(types.Type) = vec.with_capacity(vec.len(&inst))
+		for t in &inst {
+			vec.push(mut rinst, unifier_resolve(mut c.unifier, t))
+		}
+		vec.push(mut c.call_edges, CallEdge(clone(&f.name), callee, rinst, sp))
+	}
 
-  let body = body_res?
-  let resolved_body = resolve_block(mut c, shared, body)?
+	let body = body_res?
+	let resolved_body = resolve_block(mut c, shared, body)?
 
-  Ok(
-    types.TypedFn(
-      f.is_pub,
-      clone(&f.name),
-      sig_tp,
-      typed_params,
-      sig_ret,
-      resolved_body,
-      f.span,
-    ),
-  )
+	Ok(
+		types.TypedFn(
+			f.is_pub,
+			clone(&f.name),
+			sig_tp,
+			typed_params,
+			sig_ret,
+			resolved_body,
+			f.span,
+		),
+	)
 }

@@ -5,88 +5,88 @@ import "std:os"
 import "std:time"
 
 pub fn main() -> Nil {
-  let start = time.instant_now()
-  let tables = init_tables()
+	let start = time.instant_now()
+	let tables = init_tables()
 
-  let args = os.args()
-  if vec.len(&args) < 2 {
-    if vec.len(&args) > 0 {
-      io.println("Usage: {args[0]} <file_or_directory>")
-    } else {
-      io.println("Usage: ckw <file_or_directory>")
-    }
-    io.println("Analyzes C keyword frequencies in source files")
-    os.exit(1)
-  }
+	let args = os.args()
+	if vec.len(&args) < 2 {
+		if vec.len(&args) > 0 {
+			io.println("Usage: {args[0]} <file_or_directory>")
+		} else {
+			io.println("Usage: ckw <file_or_directory>")
+		}
+		io.println("Analyzes C keyword frequencies in source files")
+		os.exit(1)
+	}
 
-  let target: StrView = str.as_view(&args[1])
+	let target: StrView = str.as_view(&args[1])
 
-  if !fs.exists(target) {
-    io.eprintln("Error: Cannot access {target}")
-    os.exit(1)
-  }
+	if !fs.exists(target) {
+		io.eprintln("Error: Cannot access {target}")
+		os.exit(1)
+	}
 
-  let is_directory = fs.is_dir(target)
-  if !is_directory && !is_c_file(target) {
-    io.eprintln("Error: {target} is not a C source file")
-    os.exit(1)
-  }
+	let is_directory = fs.is_dir(target)
+	if !is_directory && !is_c_file(target) {
+		io.eprintln("Error: {target} is not a C source file")
+		os.exit(1)
+	}
 
-  let cores = thread.cpu_count()
-  let workers = if is_directory { cores } else { 1 }
+	let cores = thread.cpu_count()
+	let workers = if is_directory { cores } else { 1 }
 
-  let totals = if !is_directory {
-    let mut single = new_worker_result()
-    single.files_found = 1
-    if analyze_file(target, &tables, mut single.parse) {
-      single.files_processed = 1
-    }
-    single
-  } else {
-    let work: Chan(WorkItem) = chan.unbounded()
-    let walk_err: Mutex(Option(String)) = mutex.new(None)
-    let work_wg = wg.new()
+	let totals = if !is_directory {
+		let mut single = new_worker_result()
+		single.files_found = 1
+		if analyze_file(target, &tables, mut single.parse) {
+			single.files_processed = 1
+		}
+		single
+	} else {
+		let work: Chan(WorkItem) = chan.unbounded()
+		let walk_err: Mutex(Option(String)) = mutex.new(None)
+		let work_wg = wg.new()
 
-    wg.add(&work_wg, 1)
-    let _ = chan.send(&work, WalkDir(str.to_string(target)))
+		wg.add(&work_wg, 1)
+		let _ = chan.send(&work, WalkDir(str.to_string(target)))
 
-    let merged = thread.scope {
-      let mut handles = vec.with_capacity(workers)
-      for _ in 0..<workers {
-        let h = spawn {
-          run_worker(&work, &work_wg, &walk_err, &tables)
-        }
-        vec.push(mut handles, h)
-      }
+		let merged = thread.scope {
+			let mut handles = vec.with_capacity(workers)
+			for _ in 0..<workers {
+				let h = spawn {
+					run_worker(&work, &work_wg, &walk_err, &tables)
+				}
+				vec.push(mut handles, h)
+			}
 
-      wg.wait(&work_wg)
-      chan.close(&work)
+			wg.wait(&work_wg)
+			chan.close(&work)
 
-      let mut acc = new_worker_result()
-      for h in handles {
-        let w = thread.join(h)
-        merge_worker_result(mut acc, &w)
-      }
-      acc
-    }
+			let mut acc = new_worker_result()
+			for h in handles {
+				let w = thread.join(h)
+				merge_worker_result(mut acc, &w)
+			}
+			acc
+		}
 
-    case mutex.replace(&walk_err, None) {
-      Some(e) -> {
-        io.eprintln("Error walking directory: {e}")
-        os.exit(1)
-      }
-      None -> Nil
-    }
+		case mutex.replace(&walk_err, None) {
+			Some(e) -> {
+				io.eprintln("Error walking directory: {e}")
+				os.exit(1)
+			}
+			None -> Nil
+		}
 
-    merged
-  }
+		merged
+	}
 
-  if totals.files_found == 0 {
-    io.println("No C source files found")
-    os.exit(1)
-  }
+	if totals.files_found == 0 {
+		io.println("No C source files found")
+		os.exit(1)
+	}
 
-  let processing_time = time.elapsed_secs(&start)
-  io.println("Processed {fmt.int_commas(int(totals.files_found))} files with {workers} worker threads (CPU cores: {cores})...")
-  print_results(&totals, &tables, processing_time)
+	let processing_time = time.elapsed_secs(&start)
+	io.println("Processed {fmt.int_commas(int(totals.files_found))} files with {workers} worker threads (CPU cores: {cores})...")
+	print_results(&totals, &tables, processing_time)
 }

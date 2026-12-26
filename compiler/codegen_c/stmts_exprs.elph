@@ -1,3454 +1,3454 @@
-import "../span"
 import "../ast"
-import "../types"
 import "../borrowcheck"
 import "../mono"
+import "../span"
+import "../types"
 
 pub fn truncate_temps(g: mut Codegen, mark: Int) -> Nil {
-  while vec.len(&g.active_temps) > mark {
-    let _ = vec.pop(mut g.active_temps)
-  }
+	while vec.len(&g.active_temps) > mark {
+		let _ = vec.pop(mut g.active_temps)
+	}
 }
 
 fn emit_one_temp_drop(
-  prog: &mono.MonoProgram,
-  td: &TempDrop,
-  buf: mut String,
-  depth: Int,
+	prog: &mono.MonoProgram,
+	td: &TempDrop,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  let d = c_drop_stmt(prog, &td.ty, "&{td.name}")
-  if str.len(&d) > 0 {
-    indent(mut buf, depth)
-    str.push(mut buf, "{d};\n")
-  }
+	let d = c_drop_stmt(prog, &td.ty, "&{td.name}")
+	if str.len(&d) > 0 {
+		indent(mut buf, depth)
+		str.push(mut buf, "{d};\n")
+	}
 }
 
 pub fn emit_temp_drops(
-  prog: &mono.MonoProgram,
-  drops: &Vec(TempDrop),
-  rev: Bool,
-  buf: mut String,
-  depth: Int,
+	prog: &mono.MonoProgram,
+	drops: &Vec(TempDrop),
+	rev: Bool,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  let n = vec.len(drops)
-  if rev {
-    let mut i = n
-    while i > 0 {
-      i -= 1
-      emit_one_temp_drop(prog, &drops[i], mut buf, depth)
-    }
-  } else {
-    for i in 0..<n {
-      emit_one_temp_drop(prog, &drops[i], mut buf, depth)
-    }
-  }
+	let n = vec.len(drops)
+	if rev {
+		let mut i = n
+		while i > 0 {
+			i -= 1
+			emit_one_temp_drop(prog, &drops[i], mut buf, depth)
+		}
+	} else {
+		for i in 0..<n {
+			emit_one_temp_drop(prog, &drops[i], mut buf, depth)
+		}
+	}
 }
 
 pub fn emit_active_temp_drops(
-  g: &Codegen,
-  prog: &mono.MonoProgram,
-  buf: mut String,
-  depth: Int,
+	g: &Codegen,
+	prog: &mono.MonoProgram,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  emit_temp_drops(prog, &g.active_temps, True, mut buf, depth)
+	emit_temp_drops(prog, &g.active_temps, True, mut buf, depth)
 }
 
 pub fn emit_ret_value(ret_sink: StrView, val_expr: StrView, buf: mut String, depth: Int) -> Nil {
-  indent(mut buf, depth)
-  if str.len(ret_sink) > 0 {
-    str.push(mut buf, "{ret_sink} = {val_expr};\n")
-    indent(mut buf, depth)
-    str.push(mut buf, "return NULL;\n")
-  } else {
-    str.push(mut buf, "return {val_expr};\n")
-  }
+	indent(mut buf, depth)
+	if str.len(ret_sink) > 0 {
+		str.push(mut buf, "{ret_sink} = {val_expr};\n")
+		indent(mut buf, depth)
+		str.push(mut buf, "return NULL;\n")
+	} else {
+		str.push(mut buf, "return {val_expr};\n")
+	}
 }
 
 fn expr_is_copy(prog: &mono.MonoProgram, e: &borrowcheck.CheckedExpr) -> Bool {
-  types.is_copy(&prog.env, &e.ty)
+	types.is_copy(&prog.env, &e.ty)
 }
 
 fn expr_c_type(e: &borrowcheck.CheckedExpr) -> String {
-  mono.c_type_name(&e.ty)
+	mono.c_type_name(&e.ty)
 }
 
 fn expr_c_drop(prog: &mono.MonoProgram, e: &borrowcheck.CheckedExpr, ptr: StrView) -> String {
-  c_drop_stmt(prog, &e.ty, ptr)
+	c_drop_stmt(prog, &e.ty, ptr)
 }
 
 fn expr_span(e: &borrowcheck.CheckedExpr) -> span.Span {
-  e.span
+	e.span
 }
 
 fn expr_box_depth(e: &borrowcheck.CheckedExpr) -> Int {
-  types.unwrap_box_depth(&e.ty)
+	types.unwrap_box_depth(&e.ty)
 }
 
 fn emit_single_drop(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  d: &borrowcheck.DropTarget,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	d: &borrowcheck.DropTarget,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  case &d.kind {
-    borrowcheck.DkVar -> {
-      if types.is_copy(&prog.env, &d.ty) {
-        return Nil
-      }
-      let stmt = c_drop_stmt(prog, &d.ty, "&v_{d.id.id}")
-      if str.len(&stmt) == 0 {
-        return Nil
-      }
-      indent(mut buf, depth)
-      if map.has(drop_flags, &d.id.id) {
-        str.push(mut buf, "if (!v_{d.id.id}__moved) {{ {stmt}; }}\n")
-      } else {
-        str.push(mut buf, "{stmt};\n")
-      }
-    }
-    borrowcheck.DkOwnedVecSlice(idx_id, elem_ty) -> {
-      if types.is_copy(&prog.env, &d.ty) {
-        return Nil
-      }
-      let elem_drop = if types.is_copy(&prog.env, elem_ty) {
-        ""
-      } else {
-        c_drop_stmt(prog, elem_ty, "&v_{d.id.id}.data[__el_k]")
-      }
-      indent(mut buf, depth)
-      let vid = d.id.id
-      if str.len(&elem_drop) == 0 {
-        str.push(
-          mut buf,
-          "free(v_{vid}.data); v_{vid}.data = NULL; v_{vid}.len = 0; v_{vid}.cap = 0;\n",
-        )
-      } else {
-        str.push(
-          mut buf,
-          "{{ for (size_t __el_k = v_{idx_id.id}; __el_k < v_{vid}.len; __el_k++) {{ {elem_drop}; }} free(v_{vid}.data); v_{vid}.data = NULL; v_{vid}.len = 0; v_{vid}.cap = 0; }}\n",
-        )
-      }
-    }
-    borrowcheck.DkDefer(expr, drop_result) -> {
-      indent(mut buf, depth)
-      str.push(mut buf, "{{\n")
-      let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth + 1)
-      if !borrowcheck.expr_diverges(expr) {
-        let is_cp = expr_is_copy(prog, expr)
-        let should_drop = (drop_result || !is_cp) && !is_cp
-        if should_drop {
-          let tmp = fresh_tmp(mut g)
-          let cty = expr_c_type(expr)
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "{cty} {tmp} = {val};\n")
-          let dstmt = expr_c_drop(prog, expr, "&{tmp}")
-          if str.len(&dstmt) > 0 {
-            indent(mut buf, depth + 1)
-            str.push(mut buf, "{dstmt};\n")
-          }
-        } else {
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "(void)({val});\n")
-        }
-      }
-      indent(mut buf, depth)
-      str.push(mut buf, "}}\n")
-    }
-  }
+	case &d.kind {
+		borrowcheck.DkVar -> {
+			if types.is_copy(&prog.env, &d.ty) {
+				return Nil
+			}
+			let stmt = c_drop_stmt(prog, &d.ty, "&v_{d.id.id}")
+			if str.len(&stmt) == 0 {
+				return Nil
+			}
+			indent(mut buf, depth)
+			if map.has(drop_flags, &d.id.id) {
+				str.push(mut buf, "if (!v_{d.id.id}__moved) {{ {stmt}; }}\n")
+			} else {
+				str.push(mut buf, "{stmt};\n")
+			}
+		}
+		borrowcheck.DkOwnedVecSlice(idx_id, elem_ty) -> {
+			if types.is_copy(&prog.env, &d.ty) {
+				return Nil
+			}
+			let elem_drop = if types.is_copy(&prog.env, elem_ty) {
+				""
+			} else {
+				c_drop_stmt(prog, elem_ty, "&v_{d.id.id}.data[__el_k]")
+			}
+			indent(mut buf, depth)
+			let vid = d.id.id
+			if str.len(&elem_drop) == 0 {
+				str.push(
+					mut buf,
+					"free(v_{vid}.data); v_{vid}.data = NULL; v_{vid}.len = 0; v_{vid}.cap = 0;\n",
+				)
+			} else {
+				str.push(
+					mut buf,
+					"{{ for (size_t __el_k = v_{idx_id.id}; __el_k < v_{vid}.len; __el_k++) {{ {elem_drop}; }} free(v_{vid}.data); v_{vid}.data = NULL; v_{vid}.len = 0; v_{vid}.cap = 0; }}\n",
+				)
+			}
+		}
+		borrowcheck.DkDefer(expr, drop_result) -> {
+			indent(mut buf, depth)
+			str.push(mut buf, "{{\n")
+			let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth + 1)
+			if !borrowcheck.expr_diverges(expr) {
+				let is_cp = expr_is_copy(prog, expr)
+				let should_drop = (drop_result || !is_cp) && !is_cp
+				if should_drop {
+					let tmp = fresh_tmp(mut g)
+					let cty = expr_c_type(expr)
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "{cty} {tmp} = {val};\n")
+					let dstmt = expr_c_drop(prog, expr, "&{tmp}")
+					if str.len(&dstmt) > 0 {
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "{dstmt};\n")
+					}
+				} else {
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "(void)({val});\n")
+				}
+			}
+			indent(mut buf, depth)
+			str.push(mut buf, "}}\n")
+		}
+	}
 }
 
 pub fn emit_drops(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  drops: &Vec(borrowcheck.DropTarget),
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	drops: &Vec(borrowcheck.DropTarget),
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  for d in drops {
-    emit_single_drop(mut g, prog, d, drop_flags, ret_sink, mut buf, depth)
-  }
+	for d in drops {
+		emit_single_drop(mut g, prog, d, drop_flags, ret_sink, mut buf, depth)
+	}
 }
 
 fn int_op_suffix(ty: &types.Type) -> String {
-  case ty {
-    types.TyI8 -> "i8"
-    types.TyI16 -> "i16"
-    types.TyI32 -> "i32"
-    types.TyInt -> "i64"
-    types.TyU8 -> "u8"
-    types.TyU16 -> "u16"
-    types.TyU32 -> "u32"
-    types.TyU64 -> "u64"
-    _ -> "i64"
-  }
+	case ty {
+		types.TyI8 -> "i8"
+		types.TyI16 -> "i16"
+		types.TyI32 -> "i32"
+		types.TyInt -> "i64"
+		types.TyU8 -> "u8"
+		types.TyU16 -> "u16"
+		types.TyU32 -> "u32"
+		types.TyU64 -> "u64"
+		_ -> "i64"
+	}
 }
 
 fn signed_neg_val(v: ast.SignedInt) -> ast.SignedInt {
-  if v.mag == 0u64 {
-    ast.signed_pos(0u64)
-  } else {
-    ast.SignedInt(!v.neg, v.mag)
-  }
+	if v.mag == 0u64 {
+		ast.signed_pos(0u64)
+	} else {
+		ast.SignedInt(!v.neg, v.mag)
+	}
 }
 
 fn signed_checked_add(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
-  if a.mag == 0u64 {
-    return Some(b)
-  }
-  if b.mag == 0u64 {
-    return Some(a)
-  }
-  if a.neg == b.neg {
-    let limit = 18446744073709551615u64 - b.mag
-    if a.mag > limit {
-      None
-    } else {
-      Some(ast.SignedInt(a.neg, a.mag + b.mag))
-    }
-  } else if a.mag == b.mag {
-    Some(ast.signed_pos(0u64))
-  } else if a.mag > b.mag {
-    Some(ast.SignedInt(a.neg, a.mag - b.mag))
-  } else {
-    Some(ast.SignedInt(b.neg, b.mag - a.mag))
-  }
+	if a.mag == 0u64 {
+		return Some(b)
+	}
+	if b.mag == 0u64 {
+		return Some(a)
+	}
+	if a.neg == b.neg {
+		let limit = 18446744073709551615u64 - b.mag
+		if a.mag > limit {
+			None
+		} else {
+			Some(ast.SignedInt(a.neg, a.mag + b.mag))
+		}
+	} else if a.mag == b.mag {
+		Some(ast.signed_pos(0u64))
+	} else if a.mag > b.mag {
+		Some(ast.SignedInt(a.neg, a.mag - b.mag))
+	} else {
+		Some(ast.SignedInt(b.neg, b.mag - a.mag))
+	}
 }
 
 fn signed_checked_sub(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
-  signed_checked_add(a, signed_neg_val(b))
+	signed_checked_add(a, signed_neg_val(b))
 }
 
 fn signed_checked_mul(a: ast.SignedInt, b: ast.SignedInt) -> Option(ast.SignedInt) {
-  if a.mag == 0u64 || b.mag == 0u64 {
-    return Some(ast.signed_pos(0u64))
-  }
-  if a.mag > 18446744073709551615u64 / b.mag {
-    None
-  } else {
-    Some(ast.SignedInt(a.neg != b.neg, a.mag * b.mag))
-  }
+	if a.mag == 0u64 || b.mag == 0u64 {
+		return Some(ast.signed_pos(0u64))
+	}
+	if a.mag > 18446744073709551615u64 / b.mag {
+		None
+	} else {
+		Some(ast.SignedInt(a.neg != b.neg, a.mag * b.mag))
+	}
 }
 
 fn signed_min(a: ast.SignedInt, b: ast.SignedInt) -> ast.SignedInt {
-  if types.signed_cmp(a, b) <= 0 { a } else { b }
+	if types.signed_cmp(a, b) <= 0 { a } else { b }
 }
 
 fn signed_max(a: ast.SignedInt, b: ast.SignedInt) -> ast.SignedInt {
-  if types.signed_cmp(a, b) >= 0 { a } else { b }
+	if types.signed_cmp(a, b) >= 0 { a } else { b }
 }
 
 fn range_in_bounds(lo: ast.SignedInt, hi: ast.SignedInt, b: types.IntBounds) -> Bool {
-  types.signed_cmp(lo, b.lo) >= 0 && types.signed_cmp(hi, b.hi) <= 0
+	types.signed_cmp(lo, b.lo) >= 0 && types.signed_cmp(hi, b.hi) <= 0
 }
 
 pub fn expr_int_range(g: &Codegen, expr: &borrowcheck.CheckedExpr) -> Option(IntRange) {
-  case &expr.kind {
-    borrowcheck.CekInt(v) -> Some(IntRange(v, v))
-    borrowcheck.CekVar(id, _, _, _) -> map.get_clone(&g.proven_ranges, &id.id)
-    borrowcheck.CekUnary(ast.UnNeg, inner) -> {
-      let r = expr_int_range(g, inner)?
-      let nlo = signed_neg_val(r.hi)
-      let nhi = signed_neg_val(r.lo)
-      let tb = types.int_range(&expr.ty)?
-      if range_in_bounds(nlo, nhi, tb) {
-        Some(IntRange(nlo, nhi))
-      } else {
-        None
-      }
-    }
-    borrowcheck.CekBinary(op, lhs, rhs, _, _, _, _) -> {
-      if !types.is_int(&expr.ty) {
-        return None
-      }
-      let lr = expr_int_range(g, lhs)?
-      let rr = expr_int_range(g, rhs)?
-      let res = case op {
-        ast.BinAdd -> {
-          let lo = signed_checked_add(lr.lo, rr.lo)?
-          let hi = signed_checked_add(lr.hi, rr.hi)?
-          IntRange(lo, hi)
-        }
-        ast.BinSub -> {
-          let lo = signed_checked_sub(lr.lo, rr.hi)?
-          let hi = signed_checked_sub(lr.hi, rr.lo)?
-          IntRange(lo, hi)
-        }
-        ast.BinMul -> {
-          let p1 = signed_checked_mul(lr.lo, rr.lo)?
-          let p2 = signed_checked_mul(lr.lo, rr.hi)?
-          let p3 = signed_checked_mul(lr.hi, rr.lo)?
-          let p4 = signed_checked_mul(lr.hi, rr.hi)?
-          let lo = signed_min(signed_min(p1, p2), signed_min(p3, p4))
-          let hi = signed_max(signed_max(p1, p2), signed_max(p3, p4))
-          IntRange(lo, hi)
-        }
-        _ -> return None
-      }
-      let tb = types.int_range(&expr.ty)?
-      if range_in_bounds(res.lo, res.hi, tb) {
-        Some(res)
-      } else {
-        None
-      }
-    }
-    _ -> None
-  }
+	case &expr.kind {
+		borrowcheck.CekInt(v) -> Some(IntRange(v, v))
+		borrowcheck.CekVar(id, _, _, _) -> map.get_clone(&g.proven_ranges, &id.id)
+		borrowcheck.CekUnary(ast.UnNeg, inner) -> {
+			let r = expr_int_range(g, inner)?
+			let nlo = signed_neg_val(r.hi)
+			let nhi = signed_neg_val(r.lo)
+			let tb = types.int_range(&expr.ty)?
+			if range_in_bounds(nlo, nhi, tb) {
+				Some(IntRange(nlo, nhi))
+			} else {
+				None
+			}
+		}
+		borrowcheck.CekBinary(op, lhs, rhs, _, _, _, _) -> {
+			if !types.is_int(&expr.ty) {
+				return None
+			}
+			let lr = expr_int_range(g, lhs)?
+			let rr = expr_int_range(g, rhs)?
+			let res = case op {
+				ast.BinAdd -> {
+					let lo = signed_checked_add(lr.lo, rr.lo)?
+					let hi = signed_checked_add(lr.hi, rr.hi)?
+					IntRange(lo, hi)
+				}
+				ast.BinSub -> {
+					let lo = signed_checked_sub(lr.lo, rr.hi)?
+					let hi = signed_checked_sub(lr.hi, rr.lo)?
+					IntRange(lo, hi)
+				}
+				ast.BinMul -> {
+					let p1 = signed_checked_mul(lr.lo, rr.lo)?
+					let p2 = signed_checked_mul(lr.lo, rr.hi)?
+					let p3 = signed_checked_mul(lr.hi, rr.lo)?
+					let p4 = signed_checked_mul(lr.hi, rr.hi)?
+					let lo = signed_min(signed_min(p1, p2), signed_min(p3, p4))
+					let hi = signed_max(signed_max(p1, p2), signed_max(p3, p4))
+					IntRange(lo, hi)
+				}
+				_ -> return None
+			}
+			let tb = types.int_range(&expr.ty)?
+			if range_in_bounds(res.lo, res.hi, tb) {
+				Some(res)
+			} else {
+				None
+			}
+		}
+		_ -> None
+	}
 }
 
 fn is_arith_provably_safe(
-  g: &Codegen,
-  op: ast.BinaryOp,
-  lhs: &borrowcheck.CheckedExpr,
-  rhs: &borrowcheck.CheckedExpr,
-  res_ty: &types.Type,
+	g: &Codegen,
+	op: ast.BinaryOp,
+	lhs: &borrowcheck.CheckedExpr,
+	rhs: &borrowcheck.CheckedExpr,
+	res_ty: &types.Type,
 ) -> Bool {
-  if g.mode != BmRelease || !types.is_int(res_ty) {
-    return False
-  }
-  let tb = case types.int_range(res_ty) {
-    Some(b) -> b
-    None -> return False
-  }
-  let lr = case expr_int_range(g, lhs) {
-    Some(r) -> r
-    None -> return False
-  }
-  let rr = case expr_int_range(g, rhs) {
-    Some(r) -> r
-    None -> return False
-  }
-  case op {
-    ast.BinAdd -> {
-      case signed_checked_add(lr.lo, rr.lo) {
-        Some(lo) -> {
-          case signed_checked_add(lr.hi, rr.hi) {
-            Some(hi) -> range_in_bounds(lo, hi, tb)
-            None -> False
-          }
-        }
-        None -> False
-      }
-    }
-    ast.BinSub -> {
-      case signed_checked_sub(lr.lo, rr.hi) {
-        Some(lo) -> {
-          case signed_checked_sub(lr.hi, rr.lo) {
-            Some(hi) -> range_in_bounds(lo, hi, tb)
-            None -> False
-          }
-        }
-        None -> False
-      }
-    }
-    ast.BinMul -> {
-      let p1 = case signed_checked_mul(lr.lo, rr.lo) {
-        Some(v) -> v
-        None -> return False
-      }
-      let p2 = case signed_checked_mul(lr.lo, rr.hi) {
-        Some(v) -> v
-        None -> return False
-      }
-      let p3 = case signed_checked_mul(lr.hi, rr.lo) {
-        Some(v) -> v
-        None -> return False
-      }
-      let p4 = case signed_checked_mul(lr.hi, rr.hi) {
-        Some(v) -> v
-        None -> return False
-      }
-      let lo = signed_min(signed_min(p1, p2), signed_min(p3, p4))
-      let hi = signed_max(signed_max(p1, p2), signed_max(p3, p4))
-      range_in_bounds(lo, hi, tb)
-    }
-    ast.BinDiv | ast.BinMod -> {
-      let zero = ast.signed_pos(0u64)
-      let neg1 = ast.signed_neg(1u64)
-      let no_zero = types.signed_cmp(rr.lo, zero) > 0 || types.signed_cmp(rr.hi, zero) < 0
-      let min_neg1 = types.is_signed_int(res_ty)
-        && types.signed_cmp(lr.lo, tb.lo) <= 0
-        && types.signed_cmp(rr.lo, neg1) <= 0
-        && types.signed_cmp(rr.hi, neg1) >= 0
-      no_zero && !min_neg1
-    }
-    _ -> False
-  }
+	if g.mode != BmRelease || !types.is_int(res_ty) {
+		return False
+	}
+	let tb = case types.int_range(res_ty) {
+		Some(b) -> b
+		None -> return False
+	}
+	let lr = case expr_int_range(g, lhs) {
+		Some(r) -> r
+		None -> return False
+	}
+	let rr = case expr_int_range(g, rhs) {
+		Some(r) -> r
+		None -> return False
+	}
+	case op {
+		ast.BinAdd -> {
+			case signed_checked_add(lr.lo, rr.lo) {
+				Some(lo) -> {
+					case signed_checked_add(lr.hi, rr.hi) {
+						Some(hi) -> range_in_bounds(lo, hi, tb)
+						None -> False
+					}
+				}
+				None -> False
+			}
+		}
+		ast.BinSub -> {
+			case signed_checked_sub(lr.lo, rr.hi) {
+				Some(lo) -> {
+					case signed_checked_sub(lr.hi, rr.lo) {
+						Some(hi) -> range_in_bounds(lo, hi, tb)
+						None -> False
+					}
+				}
+				None -> False
+			}
+		}
+		ast.BinMul -> {
+			let p1 = case signed_checked_mul(lr.lo, rr.lo) {
+				Some(v) -> v
+				None -> return False
+			}
+			let p2 = case signed_checked_mul(lr.lo, rr.hi) {
+				Some(v) -> v
+				None -> return False
+			}
+			let p3 = case signed_checked_mul(lr.hi, rr.lo) {
+				Some(v) -> v
+				None -> return False
+			}
+			let p4 = case signed_checked_mul(lr.hi, rr.hi) {
+				Some(v) -> v
+				None -> return False
+			}
+			let lo = signed_min(signed_min(p1, p2), signed_min(p3, p4))
+			let hi = signed_max(signed_max(p1, p2), signed_max(p3, p4))
+			range_in_bounds(lo, hi, tb)
+		}
+		ast.BinDiv | ast.BinMod -> {
+			let zero = ast.signed_pos(0u64)
+			let neg1 = ast.signed_neg(1u64)
+			let no_zero = types.signed_cmp(rr.lo, zero) > 0 || types.signed_cmp(rr.hi, zero) < 0
+			let min_neg1 = types.is_signed_int(res_ty)
+				&& types.signed_cmp(lr.lo, tb.lo) <= 0
+				&& types.signed_cmp(rr.lo, neg1) <= 0
+				&& types.signed_cmp(rr.hi, neg1) >= 0
+			no_zero && !min_neg1
+		}
+		_ -> False
+	}
 }
 
 fn is_neg_provably_safe(
-  g: &Codegen,
-  inner: &borrowcheck.CheckedExpr,
-  res_ty: &types.Type,
+	g: &Codegen,
+	inner: &borrowcheck.CheckedExpr,
+	res_ty: &types.Type,
 ) -> Bool {
-  if g.mode != BmRelease || !types.is_signed_int(res_ty) {
-    return False
-  }
-  let tb = case types.int_range(res_ty) {
-    Some(b) -> b
-    None -> return False
-  }
-  case expr_int_range(g, inner) {
-    Some(r) -> types.signed_cmp(r.lo, tb.lo) > 0
-    None -> False
-  }
+	if g.mode != BmRelease || !types.is_signed_int(res_ty) {
+		return False
+	}
+	let tb = case types.int_range(res_ty) {
+		Some(b) -> b
+		None -> return False
+	}
+	case expr_int_range(g, inner) {
+		Some(r) -> types.signed_cmp(r.lo, tb.lo) > 0
+		None -> False
+	}
 }
 
 pub fn is_index_provably_in_bounds(
-  g: &Codegen,
-  target: &borrowcheck.CheckedExpr,
-  index: &borrowcheck.CheckedExpr,
-  kind: types.IndexKind,
+	g: &Codegen,
+	target: &borrowcheck.CheckedExpr,
+	index: &borrowcheck.CheckedExpr,
+	kind: types.IndexKind,
 ) -> Bool {
-  if g.mode != BmRelease {
-    return False
-  }
-  case kind {
-    types.IdxArray(n) -> {
-      case expr_int_range(g, index) {
-        Some(r) -> {
-          let zero = ast.signed_pos(0u64)
-          let upper = ast.signed_pos(u64(n))
-          types.signed_cmp(r.lo, zero) >= 0 && types.signed_cmp(r.hi, upper) < 0
-        }
-        None -> False
-      }
-    }
-    types.IdxVec | types.IdxSlice | types.IdxStringByte | types.IdxStrViewByte -> {
-      case &target.kind {
-        borrowcheck.CekVar(cont_id, _, _, _) -> {
-          case &index.kind {
-            borrowcheck.CekVar(idx_id, _, _, _) -> {
-              case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
-                Some(bound_id) -> bound_id.id == cont_id.id
-                None -> False
-              }
-            }
-            _ -> False
-          }
-        }
-        _ -> False
-      }
-    }
-    types.IdxMap | types.IdxArena | types.IdxPool -> False
-  }
+	if g.mode != BmRelease {
+		return False
+	}
+	case kind {
+		types.IdxArray(n) -> {
+			case expr_int_range(g, index) {
+				Some(r) -> {
+					let zero = ast.signed_pos(0u64)
+					let upper = ast.signed_pos(u64(n))
+					types.signed_cmp(r.lo, zero) >= 0 && types.signed_cmp(r.hi, upper) < 0
+				}
+				None -> False
+			}
+		}
+		types.IdxVec | types.IdxSlice | types.IdxStringByte | types.IdxStrViewByte -> {
+			case &target.kind {
+				borrowcheck.CekVar(cont_id, _, _, _) -> {
+					case &index.kind {
+						borrowcheck.CekVar(idx_id, _, _, _) -> {
+							case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
+								Some(bound_id) -> bound_id.id == cont_id.id
+								None -> False
+							}
+						}
+						_ -> False
+					}
+				}
+				_ -> False
+			}
+		}
+		types.IdxMap | types.IdxArena | types.IdxPool -> False
+	}
 }
 
 pub fn invalidate_len_vars_for_container(g: mut Codegen, cont_id: types.VarId) -> Nil {
-  let keys = map.keys(&g.proven_len_vars)
-  for k in &keys {
-    case map.get_clone(&g.proven_len_vars, k) {
-      Some(cid) -> {
-        if cid.id == cont_id.id {
-          let _ = map.remove(mut g.proven_len_vars, k)
-        }
-      }
-      None -> {}
-    }
-  }
+	let keys = map.keys(&g.proven_len_vars)
+	for k in &keys {
+		case map.get_clone(&g.proven_len_vars, k) {
+			Some(cid) -> {
+				if cid.id == cont_id.id {
+					let _ = map.remove(mut g.proven_len_vars, k)
+				}
+			}
+			None -> {}
+		}
+	}
 }
 
 pub fn intersect_len_vars(dst: mut Map(Int, types.VarId), other: &Map(Int, types.VarId)) -> Nil {
-  let keys = map.keys(&dst)
-  for k in &keys {
-    let keep = case map.get_clone(&dst, k) {
-      Some(a) -> {
-        case map.get_clone(other, k) {
-          Some(b) -> a.id == b.id
-          None -> False
-        }
-      }
-      None -> False
-    }
-    if !keep {
-      let _ = map.remove(mut dst, k)
-    }
-  }
+	let keys = map.keys(&dst)
+	for k in &keys {
+		let keep = case map.get_clone(&dst, k) {
+			Some(a) -> {
+				case map.get_clone(other, k) {
+					Some(b) -> a.id == b.id
+					None -> False
+				}
+			}
+			None -> False
+		}
+		if !keep {
+			let _ = map.remove(mut dst, k)
+		}
+	}
 }
 
 pub fn expr_is_indexed_place(expr: &borrowcheck.CheckedExpr) -> Bool {
-  case &expr.kind {
-    borrowcheck.CekIndex(_, _, _, _, _, _) -> True
-    borrowcheck.CekFieldAccess(target, _, _, _) -> expr_is_indexed_place(target)
-    _ -> False
-  }
+	case &expr.kind {
+		borrowcheck.CekIndex(_, _, _, _, _, _) -> True
+		borrowcheck.CekFieldAccess(target, _, _, _) -> expr_is_indexed_place(target)
+		_ -> False
+	}
 }
 
 fn expr_len_container(g: &Codegen, expr: &borrowcheck.CheckedExpr) -> Option(types.VarId) {
-  case &expr.kind {
-    borrowcheck.CekCall(callee, args) -> {
-      let is_len_fn = case callee {
-        types.CalleeBuiltin(types.BfVecLen | types.BfSliceLen | types.BfStrLen, _) -> True
-        _ -> False
-      }
-      if is_len_fn && vec.len(args) > 0 {
-        case &args[0].expr.kind {
-          borrowcheck.CekVar(cont_id, _, _, _) -> Some(cont_id)
-          _ -> None
-        }
-      } else {
-        None
-      }
-    }
-    borrowcheck.CekVar(var_id, _, _, _) -> map.get_clone(&g.proven_len_vars, &var_id.id)
-    _ -> None
-  }
+	case &expr.kind {
+		borrowcheck.CekCall(callee, args) -> {
+			let is_len_fn = case callee {
+				types.CalleeBuiltin(types.BfVecLen | types.BfSliceLen | types.BfStrLen, _) -> True
+				_ -> False
+			}
+			if is_len_fn && vec.len(args) > 0 {
+				case &args[0].expr.kind {
+					borrowcheck.CekVar(cont_id, _, _, _) -> Some(cont_id)
+					_ -> None
+				}
+			} else {
+				None
+			}
+		}
+		borrowcheck.CekVar(var_id, _, _, _) -> map.get_clone(&g.proven_len_vars, &var_id.id)
+		_ -> None
+	}
 }
 
 fn expr_is_provably_non_negative(g: &Codegen, expr: &borrowcheck.CheckedExpr) -> Bool {
-  case &expr.kind {
-    borrowcheck.CekInt(v) -> types.signed_cmp(v, ast.signed_pos(0u64)) >= 0
-    borrowcheck.CekVar(id, _, _, _) -> {
-      if map.has(&g.proven_len_bounds, &id.id) || map.has(&g.proven_len_vars, &id.id) {
-        return True
-      }
-      case expr_int_range(g, expr) {
-        Some(r) -> types.signed_cmp(r.lo, ast.signed_pos(0u64)) >= 0
-        None -> False
-      }
-    }
-    borrowcheck.CekCall(types.CalleeBuiltin(types.BfVecLen | types.BfSliceLen | types.BfStrLen, _), _) -> True
-    borrowcheck.CekBinary(ast.BinAdd, lhs, rhs, _, _, _, _) -> {
-      expr_is_provably_non_negative(g, lhs) && expr_is_provably_non_negative(g, rhs)
-    }
-    _ -> {
-      case expr_int_range(g, expr) {
-        Some(r) -> types.signed_cmp(r.lo, ast.signed_pos(0u64)) >= 0
-        None -> False
-      }
-    }
-  }
+	case &expr.kind {
+		borrowcheck.CekInt(v) -> types.signed_cmp(v, ast.signed_pos(0u64)) >= 0
+		borrowcheck.CekVar(id, _, _, _) -> {
+			if map.has(&g.proven_len_bounds, &id.id) || map.has(&g.proven_len_vars, &id.id) {
+				return True
+			}
+			case expr_int_range(g, expr) {
+				Some(r) -> types.signed_cmp(r.lo, ast.signed_pos(0u64)) >= 0
+				None -> False
+			}
+		}
+		borrowcheck.CekCall(types.CalleeBuiltin(types.BfVecLen | types.BfSliceLen | types.BfStrLen, _), _) -> True
+		borrowcheck.CekBinary(ast.BinAdd, lhs, rhs, _, _, _, _) -> {
+			expr_is_provably_non_negative(g, lhs) && expr_is_provably_non_negative(g, rhs)
+		}
+		_ -> {
+			case expr_int_range(g, expr) {
+				Some(r) -> types.signed_cmp(r.lo, ast.signed_pos(0u64)) >= 0
+				None -> False
+			}
+		}
+	}
 }
 
 fn invalidate_len_vars_for_stmt(g: mut Codegen, stmt: &borrowcheck.CheckedStmt) -> Nil {
-  let keys = map.keys(&g.proven_len_vars)
-  for k in &keys {
-    case map.get_clone(&g.proven_len_vars, k) {
-      Some(cont_id) -> {
-        if stmt_may_resize_var(stmt, cont_id) {
-          let _ = map.remove(mut g.proven_len_vars, k)
-        }
-      }
-      None -> {}
-    }
-  }
+	let keys = map.keys(&g.proven_len_vars)
+	for k in &keys {
+		case map.get_clone(&g.proven_len_vars, k) {
+			Some(cont_id) -> {
+				if stmt_may_resize_var(stmt, cont_id) {
+					let _ = map.remove(mut g.proven_len_vars, k)
+				}
+			}
+			None -> {}
+		}
+	}
 }
 
 fn is_assign_step_provably_in_bounds(
-  g: &Codegen,
-  target_id: types.VarId,
-  si: Int,
-  index: &borrowcheck.CheckedExpr,
-  kind: types.IndexKind,
+	g: &Codegen,
+	target_id: types.VarId,
+	si: Int,
+	index: &borrowcheck.CheckedExpr,
+	kind: types.IndexKind,
 ) -> Bool {
-  if g.mode != BmRelease {
-    return False
-  }
-  case kind {
-    types.IdxArray(n) -> {
-      case expr_int_range(g, index) {
-        Some(r) -> {
-          let zero = ast.signed_pos(0u64)
-          let upper = ast.signed_pos(u64(n))
-          types.signed_cmp(r.lo, zero) >= 0 && types.signed_cmp(r.hi, upper) < 0
-        }
-        None -> False
-      }
-    }
-    types.IdxVec -> {
-      if si != 0 {
-        return False
-      }
-      case &index.kind {
-        borrowcheck.CekVar(idx_id, _, _, _) -> {
-          case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
-            Some(bound_id) -> bound_id.id == target_id.id
-            None -> False
-          }
-        }
-        _ -> False
-      }
-    }
-    _ -> False
-  }
+	if g.mode != BmRelease {
+		return False
+	}
+	case kind {
+		types.IdxArray(n) -> {
+			case expr_int_range(g, index) {
+				Some(r) -> {
+					let zero = ast.signed_pos(0u64)
+					let upper = ast.signed_pos(u64(n))
+					types.signed_cmp(r.lo, zero) >= 0 && types.signed_cmp(r.hi, upper) < 0
+				}
+				None -> False
+			}
+		}
+		types.IdxVec -> {
+			if si != 0 {
+				return False
+			}
+			case &index.kind {
+				borrowcheck.CekVar(idx_id, _, _, _) -> {
+					case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
+						Some(bound_id) -> bound_id.id == target_id.id
+						None -> False
+					}
+				}
+				_ -> False
+			}
+		}
+		_ -> False
+	}
 }
 
 pub fn emit_block_contents(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  block: &borrowcheck.CheckedBlock,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	block: &borrowcheck.CheckedBlock,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let saved_ranges = clone(&g.proven_ranges)
-  let mut saved_len_vars = clone(&g.proven_len_vars)
-  let mut diverged = False
-  for s in &block.stmts {
-    if emit_stmt(mut g, prog, s, drop_flags, ret_sink, mut buf, depth) {
-      diverged = True
-    }
-  }
-  let res_var = fresh_tmp(mut g)
-  let bcty = mono.c_type_name(&block.ty)
-  if diverged {
-    intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
-    g.proven_ranges = saved_ranges
-    g.proven_len_vars = saved_len_vars
-    indent(mut buf, depth)
-    str.push(mut buf, "{bcty} {res_var} = {{0}};\n")
-    return res_var
-  }
-  let out = case &block.tail {
-    Some(tail) -> {
-      emit_line_directive(mut g, expr_span(tail), mut buf)
-      let val = emit_expr(mut g, prog, tail, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(tail) {
-        "el_nil()"
-      } else {
-        indent(mut buf, depth)
-        str.push(mut buf, "{bcty} {res_var} = {val};\n")
-        emit_drops(mut g, prog, &block.end_drops, drop_flags, ret_sink, mut buf, depth)
-        res_var
-      }
-    }
-    None -> {
-      emit_drops(mut g, prog, &block.end_drops, drop_flags, ret_sink, mut buf, depth)
-      "el_nil()"
-    }
-  }
-  intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
-  g.proven_ranges = saved_ranges
-  g.proven_len_vars = saved_len_vars
-  out
+	let saved_ranges = clone(&g.proven_ranges)
+	let mut saved_len_vars = clone(&g.proven_len_vars)
+	let mut diverged = False
+	for s in &block.stmts {
+		if emit_stmt(mut g, prog, s, drop_flags, ret_sink, mut buf, depth) {
+			diverged = True
+		}
+	}
+	let res_var = fresh_tmp(mut g)
+	let bcty = mono.c_type_name(&block.ty)
+	if diverged {
+		intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
+		g.proven_ranges = saved_ranges
+		g.proven_len_vars = saved_len_vars
+		indent(mut buf, depth)
+		str.push(mut buf, "{bcty} {res_var} = {{0}};\n")
+		return res_var
+	}
+	let out = case &block.tail {
+		Some(tail) -> {
+			emit_line_directive(mut g, expr_span(tail), mut buf)
+			let val = emit_expr(mut g, prog, tail, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(tail) {
+				"el_nil()"
+			} else {
+				indent(mut buf, depth)
+				str.push(mut buf, "{bcty} {res_var} = {val};\n")
+				emit_drops(mut g, prog, &block.end_drops, drop_flags, ret_sink, mut buf, depth)
+				res_var
+			}
+		}
+		None -> {
+			emit_drops(mut g, prog, &block.end_drops, drop_flags, ret_sink, mut buf, depth)
+			"el_nil()"
+		}
+	}
+	intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
+	g.proven_ranges = saved_ranges
+	g.proven_len_vars = saved_len_vars
+	out
 }
 
 pub fn emit_stmt(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  stmt: &borrowcheck.CheckedStmt,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	stmt: &borrowcheck.CheckedStmt,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> Bool {
-  let stmt_span = case stmt {
-    borrowcheck.CsLet(_, _, _, _, _, _, sp) -> sp
-    borrowcheck.CsAssign(_, _, _, _, _, _, _, _, sp) -> sp
-    borrowcheck.CsWhile(_, _, sp) -> sp
-    borrowcheck.CsForRange(_, _, _, _, _, _, _, sp) -> sp
-    borrowcheck.CsForVec(_, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
-    borrowcheck.CsExpr(e, _) -> e.span
-  }
-  emit_line_directive(mut g, stmt_span, mut buf)
-  case stmt {
-    borrowcheck.CsLet(id, _, mutable, is_ref, ty, value, _) -> {
-      let cty = mono.c_type_name(ty)
-      if is_ref {
-        let temp_mark = vec.len(&g.active_temps)
-        let mut post_drops: Vec(TempDrop) = vec.new()
-        let mut diverged = False
-        case emit_place_ptr(
-          mut g,
-          prog,
-          value,
-          False,
-          drop_flags,
-          ret_sink,
-          mut buf,
-          depth,
-          mut post_drops,
-          mut diverged,
-        ) {
-          Some(ptr) -> {
-            truncate_temps(mut g, temp_mark)
-            indent(mut buf, depth)
-            str.push(mut buf, "const {cty}* v_{id.id} = {ptr};\n")
-            emit_temp_drops(prog, &post_drops, False, mut buf, depth)
-            return False
-          }
-          None -> {
-            truncate_temps(mut g, temp_mark)
-            indent(mut buf, depth)
-            str.push(mut buf, "const {cty}* v_{id.id} = NULL;\n")
-            return diverged
-          }
-        }
-      }
-      let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(value) {
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} v_{id.id} = {{0}};\n")
-        if map.has(drop_flags, &id.id) {
-          indent(mut buf, depth)
-          str.push(mut buf, "bool v_{id.id}__moved = false;\n")
-        }
-        return True
-      }
-      if !mutable && types.is_int(ty) {
-        case expr_int_range(g, value) {
-          Some(r) -> map.set(mut g.proven_ranges, id.id, r)
-          None -> {}
-        }
-        case expr_len_container(g, value) {
-          Some(cont_id) -> map.set(mut g.proven_len_vars, id.id, cont_id)
-          None -> {}
-        }
-      }
-      indent(mut buf, depth)
-      str.push(mut buf, "{cty} v_{id.id} = {val};\n")
-      if map.has(drop_flags, &id.id) {
-        indent(mut buf, depth)
-        str.push(mut buf, "bool v_{id.id}__moved = false;\n")
-      }
-      False
-    }
-    borrowcheck.CsAssign(
-      target_id,
-      _,
-      root_mode,
-      steps,
-      value,
-      pre_drop,
-      pre_drop_field,
-      map_assign,
-      _,
-    ) -> {
-      let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(value) {
-        return True
-      }
-      let tmp = fresh_tmp(mut g)
-      let vcty = mono.c_type_name(&value.ty)
-      indent(mut buf, depth)
-      str.push(mut buf, "{vcty} {tmp} = {val};\n")
+	let stmt_span = case stmt {
+		borrowcheck.CsLet(_, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsAssign(_, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsWhile(_, _, sp) -> sp
+		borrowcheck.CsForRange(_, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsForVec(_, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsExpr(e, _) -> e.span
+	}
+	emit_line_directive(mut g, stmt_span, mut buf)
+	case stmt {
+		borrowcheck.CsLet(id, _, mutable, is_ref, ty, value, _) -> {
+			let cty = mono.c_type_name(ty)
+			if is_ref {
+				let temp_mark = vec.len(&g.active_temps)
+				let mut post_drops: Vec(TempDrop) = vec.new()
+				let mut diverged = False
+				case emit_place_ptr(
+					mut g,
+					prog,
+					value,
+					False,
+					drop_flags,
+					ret_sink,
+					mut buf,
+					depth,
+					mut post_drops,
+					mut diverged,
+				) {
+					Some(ptr) -> {
+						truncate_temps(mut g, temp_mark)
+						indent(mut buf, depth)
+						str.push(mut buf, "const {cty}* v_{id.id} = {ptr};\n")
+						emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+						return False
+					}
+					None -> {
+						truncate_temps(mut g, temp_mark)
+						indent(mut buf, depth)
+						str.push(mut buf, "const {cty}* v_{id.id} = NULL;\n")
+						return diverged
+					}
+				}
+			}
+			let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(value) {
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} v_{id.id} = {{0}};\n")
+				if map.has(drop_flags, &id.id) {
+					indent(mut buf, depth)
+					str.push(mut buf, "bool v_{id.id}__moved = false;\n")
+				}
+				return True
+			}
+			if !mutable && types.is_int(ty) {
+				case expr_int_range(g, value) {
+					Some(r) -> map.set(mut g.proven_ranges, id.id, r)
+					None -> {}
+				}
+				case expr_len_container(g, value) {
+					Some(cont_id) -> map.set(mut g.proven_len_vars, id.id, cont_id)
+					None -> {}
+				}
+			}
+			indent(mut buf, depth)
+			str.push(mut buf, "{cty} v_{id.id} = {val};\n")
+			if map.has(drop_flags, &id.id) {
+				indent(mut buf, depth)
+				str.push(mut buf, "bool v_{id.id}__moved = false;\n")
+			}
+			False
+		}
+		borrowcheck.CsAssign(
+			target_id,
+			_,
+			root_mode,
+			steps,
+			value,
+			pre_drop,
+			pre_drop_field,
+			map_assign,
+			_,
+		) -> {
+			let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(value) {
+				return True
+			}
+			let tmp = fresh_tmp(mut g)
+			let vcty = mono.c_type_name(&value.ty)
+			indent(mut buf, depth)
+			str.push(mut buf, "{vcty} {tmp} = {val};\n")
 
-      if vec.is_empty(steps) {
-        let target_val = if root_mode == ast.ModeOwned {
-          "v_{target_id.id}"
-        } else {
-          "(*v_{target_id.id})"
-        }
-        let target_ptr = if root_mode != ast.ModeOwned {
-          "v_{target_id.id}"
-        } else {
-          "&v_{target_id.id}"
-        }
-        case pre_drop {
-          Some(d) -> emit_single_drop(mut g, prog, d, drop_flags, ret_sink, mut buf, depth)
-          None -> {}
-        }
-        case pre_drop_field {
-          Some(fty) -> {
-            let dstmt = c_drop_stmt(prog, fty, &target_ptr)
-            if str.len(&dstmt) > 0 {
-              indent(mut buf, depth)
-              str.push(mut buf, "{dstmt};\n")
-            }
-          }
-          None -> {}
-        }
-        indent(mut buf, depth)
-        str.push(mut buf, "{target_val} = {tmp};\n")
-        invalidate_len_vars_for_container(mut g, target_id)
-        if root_mode == ast.ModeOwned && map.has(drop_flags, &target_id.id) {
-          indent(mut buf, depth)
-          str.push(mut buf, "v_{target_id.id}__moved = false;\n")
-        }
-        return False
-      }
+			if vec.is_empty(steps) {
+				let target_val = if root_mode == ast.ModeOwned {
+					"v_{target_id.id}"
+				} else {
+					"(*v_{target_id.id})"
+				}
+				let target_ptr = if root_mode != ast.ModeOwned {
+					"v_{target_id.id}"
+				} else {
+					"&v_{target_id.id}"
+				}
+				case pre_drop {
+					Some(d) -> emit_single_drop(mut g, prog, d, drop_flags, ret_sink, mut buf, depth)
+					None -> {}
+				}
+				case pre_drop_field {
+					Some(fty) -> {
+						let dstmt = c_drop_stmt(prog, fty, &target_ptr)
+						if str.len(&dstmt) > 0 {
+							indent(mut buf, depth)
+							str.push(mut buf, "{dstmt};\n")
+						}
+					}
+					None -> {}
+				}
+				indent(mut buf, depth)
+				str.push(mut buf, "{target_val} = {tmp};\n")
+				invalidate_len_vars_for_container(mut g, target_id)
+				if root_mode == ast.ModeOwned && map.has(drop_flags, &target_id.id) {
+					indent(mut buf, depth)
+					str.push(mut buf, "v_{target_id.id}__moved = false;\n")
+				}
+				return False
+			}
 
-      let temp_mark = vec.len(&g.active_temps)
-      if !types.is_copy(&prog.env, &value.ty) {
-        vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&value.ty)))
-      }
-      let mut post_drops: Vec(TempDrop) = vec.new()
-      let mut cur_ptr = if root_mode == ast.ModeOwned {
-        "&v_{target_id.id}"
-      } else {
-        "v_{target_id.id}"
-      }
-      let nsteps = vec.len(steps)
-      let step_end = if map_assign { nsteps - 1 } else { nsteps }
-      for si in 0..<step_end {
-        case &steps[si] {
-          borrowcheck.CpsField(field_idx, _, _, box_derefs) -> {
-            for _ in 0..<box_derefs {
-              cur_ptr = "(*({cur_ptr}))"
-            }
-            cur_ptr = "(&(({cur_ptr})->f{field_idx}))"
-          }
-          borrowcheck.CpsIndex(
-            index,
-            index_borrow,
-            index_drop_temp,
-            kind,
-            container_ty,
-            _,
-          ) -> {
-            let idx_arg = if kind == types.IdxMap {
-              let kptr = emit_map_key_operand(
-                mut g,
-                prog,
-                index,
-                index_borrow,
-                index_drop_temp,
-                drop_flags,
-                ret_sink,
-                mut buf,
-                depth,
-                mut post_drops,
-              )
-              if borrowcheck.expr_diverges(index) {
-                truncate_temps(mut g, temp_mark)
-                return True
-              }
-              if index_drop_temp && !expr_is_copy(prog, index) {
-                let np = vec.len(&post_drops)
-                if np > 0 {
-                  vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
-                }
-              }
-              kptr
-            } else {
-              let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
-              if borrowcheck.expr_diverges(index) {
-                truncate_temps(mut g, temp_mark)
-                return True
-              }
-              iv
-            }
-            if is_assign_step_provably_in_bounds(g, target_id, si, index, kind) {
-              cur_ptr = "(&(({cur_ptr})->data[{idx_arg}]))"
-            } else {
-              let fn_prefix = if kind == types.IdxArena {
-                expr_c_type(index)
-              } else {
-                mono.c_type_name(container_ty)
-              }
-              cur_ptr = "{fn_prefix}_ptr_mut({cur_ptr}, {idx_arg})"
-            }
-          }
-        }
-      }
+			let temp_mark = vec.len(&g.active_temps)
+			if !types.is_copy(&prog.env, &value.ty) {
+				vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&value.ty)))
+			}
+			let mut post_drops: Vec(TempDrop) = vec.new()
+			let mut cur_ptr = if root_mode == ast.ModeOwned {
+				"&v_{target_id.id}"
+			} else {
+				"v_{target_id.id}"
+			}
+			let nsteps = vec.len(steps)
+			let step_end = if map_assign { nsteps - 1 } else { nsteps }
+			for si in 0..<step_end {
+				case &steps[si] {
+					borrowcheck.CpsField(field_idx, _, _, box_derefs) -> {
+						for _ in 0..<box_derefs {
+							cur_ptr = "(*({cur_ptr}))"
+						}
+						cur_ptr = "(&(({cur_ptr})->f{field_idx}))"
+					}
+					borrowcheck.CpsIndex(
+						index,
+						index_borrow,
+						index_drop_temp,
+						kind,
+						container_ty,
+						_,
+					) -> {
+						let idx_arg = if kind == types.IdxMap {
+							let kptr = emit_map_key_operand(
+								mut g,
+								prog,
+								index,
+								index_borrow,
+								index_drop_temp,
+								drop_flags,
+								ret_sink,
+								mut buf,
+								depth,
+								mut post_drops,
+							)
+							if borrowcheck.expr_diverges(index) {
+								truncate_temps(mut g, temp_mark)
+								return True
+							}
+							if index_drop_temp && !expr_is_copy(prog, index) {
+								let np = vec.len(&post_drops)
+								if np > 0 {
+									vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+								}
+							}
+							kptr
+						} else {
+							let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
+							if borrowcheck.expr_diverges(index) {
+								truncate_temps(mut g, temp_mark)
+								return True
+							}
+							iv
+						}
+						if is_assign_step_provably_in_bounds(g, target_id, si, index, kind) {
+							cur_ptr = "(&(({cur_ptr})->data[{idx_arg}]))"
+						} else {
+							let fn_prefix = if kind == types.IdxArena {
+								expr_c_type(index)
+							} else {
+								mono.c_type_name(container_ty)
+							}
+							cur_ptr = "{fn_prefix}_ptr_mut({cur_ptr}, {idx_arg})"
+						}
+					}
+				}
+			}
 
-      if map_assign {
-        case &steps[nsteps - 1] {
-          borrowcheck.CpsIndex(index, index_borrow, index_drop_temp, _, container_ty, _) -> {
-            case container_ty {
-              types.TyMap(k_ty, _) -> {
-                let key_ptr = emit_map_key_operand(
-                  mut g,
-                  prog,
-                  index,
-                  index_borrow,
-                  index_drop_temp,
-                  drop_flags,
-                  ret_sink,
-                  mut buf,
-                  depth,
-                  mut post_drops,
-                )
-                truncate_temps(mut g, temp_mark)
-                if borrowcheck.expr_diverges(index) {
-                  return True
-                }
-                let owned_key = c_clone_expr(prog, k_ty, &key_ptr)
-                let mc = mono.c_type_name(container_ty)
-                indent(mut buf, depth)
-                str.push(mut buf, "{mc}_set({cur_ptr}, {owned_key}, {tmp});\n")
-              }
-              _ -> {
-                truncate_temps(mut g, temp_mark)
-              }
-            }
-          }
-          borrowcheck.CpsField(_, _, _, _) -> {
-            truncate_temps(mut g, temp_mark)
-          }
-        }
-      } else {
-        truncate_temps(mut g, temp_mark)
-        let slot_ptr = fresh_tmp(mut g)
-        indent(mut buf, depth)
-        str.push(mut buf, "{vcty}* {slot_ptr} = {cur_ptr};\n")
-        case pre_drop_field {
-          Some(fty) -> {
-            let dstmt = c_drop_stmt(prog, fty, &slot_ptr)
-            if str.len(&dstmt) > 0 {
-              indent(mut buf, depth)
-              str.push(mut buf, "{dstmt};\n")
-            }
-          }
-          None -> {}
-        }
-        indent(mut buf, depth)
-        str.push(mut buf, "*{slot_ptr} = {tmp};\n")
-      }
+			if map_assign {
+				case &steps[nsteps - 1] {
+					borrowcheck.CpsIndex(index, index_borrow, index_drop_temp, _, container_ty, _) -> {
+						case container_ty {
+							types.TyMap(k_ty, _) -> {
+								let key_ptr = emit_map_key_operand(
+									mut g,
+									prog,
+									index,
+									index_borrow,
+									index_drop_temp,
+									drop_flags,
+									ret_sink,
+									mut buf,
+									depth,
+									mut post_drops,
+								)
+								truncate_temps(mut g, temp_mark)
+								if borrowcheck.expr_diverges(index) {
+									return True
+								}
+								let owned_key = c_clone_expr(prog, k_ty, &key_ptr)
+								let mc = mono.c_type_name(container_ty)
+								indent(mut buf, depth)
+								str.push(mut buf, "{mc}_set({cur_ptr}, {owned_key}, {tmp});\n")
+							}
+							_ -> {
+								truncate_temps(mut g, temp_mark)
+							}
+						}
+					}
+					borrowcheck.CpsField(_, _, _, _) -> {
+						truncate_temps(mut g, temp_mark)
+					}
+				}
+			} else {
+				truncate_temps(mut g, temp_mark)
+				let slot_ptr = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "{vcty}* {slot_ptr} = {cur_ptr};\n")
+				case pre_drop_field {
+					Some(fty) -> {
+						let dstmt = c_drop_stmt(prog, fty, &slot_ptr)
+						if str.len(&dstmt) > 0 {
+							indent(mut buf, depth)
+							str.push(mut buf, "{dstmt};\n")
+						}
+					}
+					None -> {}
+				}
+				indent(mut buf, depth)
+				str.push(mut buf, "*{slot_ptr} = {tmp};\n")
+			}
 
-      emit_temp_drops(prog, &post_drops, False, mut buf, depth)
-      False
-    }
-    borrowcheck.CsWhile(cond, body, _) -> {
-      invalidate_len_vars_for_stmt(mut g, stmt)
-      indent(mut buf, depth)
-      str.push(mut buf, "while (1) {{\n")
-      let cval = emit_expr(mut g, prog, cond, drop_flags, ret_sink, mut buf, depth + 1)
-      if !borrowcheck.expr_diverges(cond) {
-        indent(mut buf, depth + 1)
-        str.push(mut buf, "if (!({cval})) break;\n")
-        let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
-      }
-      indent(mut buf, depth)
-      str.push(mut buf, "}}\n")
-      borrowcheck.stmt_diverges(stmt)
-    }
-    borrowcheck.CsForRange(var_id, _, start, end, inclusive, reversed, body, _) -> {
-      invalidate_len_vars_for_stmt(mut g, stmt)
-      let sval = emit_expr(mut g, prog, start, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(start) {
-        return True
-      }
-      let stmp = fresh_tmp(mut g)
-      indent(mut buf, depth)
-      str.push(mut buf, "int64_t {stmp} = {sval};\n")
-      let eval = emit_expr(mut g, prog, end, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(end) {
-        return True
-      }
-      let etmp = fresh_tmp(mut g)
-      indent(mut buf, depth)
-      str.push(mut buf, "int64_t {etmp} = {eval};\n")
-      let vid = var_id.id
-      if reversed {
-        if inclusive {
-          let gotmp = fresh_tmp(mut g)
-          indent(mut buf, depth)
-          str.push(mut buf, "bool {gotmp} = ({stmp} <= {etmp});\n")
-          indent(mut buf, depth)
-          str.push(
-            mut buf,
-            "for (int64_t v_{vid} = {etmp}; {gotmp}; {gotmp} = (v_{vid} > {stmp}), v_{vid} = {gotmp} ? (v_{vid} - 1) : v_{vid}) {{\n",
-          )
-        } else {
-          let gotmp = fresh_tmp(mut g)
-          indent(mut buf, depth)
-          str.push(mut buf, "bool {gotmp} = ({stmp} < {etmp});\n")
-          indent(mut buf, depth)
-          str.push(
-            mut buf,
-            "for (int64_t v_{vid} = {gotmp} ? ({etmp} - 1) : 0; {gotmp}; {gotmp} = (v_{vid} > {stmp}), v_{vid} = {gotmp} ? (v_{vid} - 1) : v_{vid}) {{\n",
-          )
-        }
-      } else if inclusive {
-        let gotmp = fresh_tmp(mut g)
-        indent(mut buf, depth)
-        str.push(mut buf, "bool {gotmp} = ({stmp} <= {etmp});\n")
-        indent(mut buf, depth)
-        str.push(
-          mut buf,
-          "for (int64_t v_{vid} = {stmp}; {gotmp}; {gotmp} = (v_{vid} < {etmp}), v_{vid} = {gotmp} ? (v_{vid} + 1) : v_{vid}) {{\n",
-        )
-      } else {
-        indent(mut buf, depth)
-        str.push(mut buf, "for (int64_t v_{vid} = {stmp}; v_{vid} < {etmp}; v_{vid}++) {{\n")
-      }
-      let saved_ranges = clone(&g.proven_ranges)
-      let saved_len_bounds = clone(&g.proven_len_bounds)
-      case expr_int_range(g, start) {
-        Some(sr) -> {
-          case expr_int_range(g, end) {
-            Some(er) -> {
-              let hi_opt = if inclusive {
-                Some(er.hi)
-              } else {
-                signed_checked_sub(er.hi, ast.signed_pos(1u64))
-              }
-              case hi_opt {
-                Some(hi) -> {
-                  let lo = signed_min(signed_min(sr.lo, sr.hi), er.lo)
-                  if types.signed_cmp(sr.lo, hi) <= 0 {
-                    map.set(mut g.proven_ranges, vid, IntRange(signed_max(sr.lo, lo), hi))
-                  }
-                }
-                None -> {}
-              }
-            }
-            None -> {}
-          }
-        }
-        None -> {}
-      }
-      if !inclusive && expr_is_provably_non_negative(g, start) {
-        case expr_len_container(g, end) {
-          Some(cont_id) -> {
-            if !block_may_resize_var(body, cont_id) {
-              map.set(mut g.proven_len_bounds, vid, cont_id)
-            }
-          }
-          None -> {}
-        }
-      }
-      let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
-      g.proven_ranges = saved_ranges
-      g.proven_len_bounds = saved_len_bounds
-      indent(mut buf, depth)
-      str.push(mut buf, "}}\n")
-      False
-    }
-    borrowcheck.CsForVec(
-      var_id,
-      _,
-      var_mode,
-      elem_ty,
-      iter,
-      borrowed,
-      iter_kind,
-      iter_id,
-      idx_id,
-      reversed,
-      body,
-      item_end_drops,
-      outer_drops,
-      _,
-    ) -> {
-      invalidate_len_vars_for_stmt(mut g, stmt)
-      let elem_cty = mono.c_type_name(elem_ty)
-      let it_cty = mono.c_type_name(&iter.ty)
-      let vid = var_id.id
-      if borrowed {
-        let mut place_drops: Vec(TempDrop) = vec.new()
-        let vec_ptr = case iter_id {
-          Some(tid) -> {
-            let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
-            if borrowcheck.expr_diverges(iter) {
-              return True
-            }
-            indent(mut buf, depth)
-            str.push(mut buf, "{it_cty} v_{tid.id} = {ival};\n")
-            "&v_{tid.id}"
-          }
-          None -> {
-            let mut diverged = False
-            let ptr = case emit_place_ptr(
-              mut g,
-              prog,
-              iter,
-              False,
-              drop_flags,
-              ret_sink,
-              mut buf,
-              depth,
-              mut place_drops,
-              mut diverged,
-            ) {
-              Some(p) -> p
-              None -> return True
-            }
-            if diverged {
-              return True
-            }
-            ptr
-          }
-        }
-        let vp = fresh_tmp(mut g)
-        let iv = fresh_tmp(mut g)
-        indent(mut buf, depth)
-        str.push(mut buf, "const {it_cty}* {vp} = {vec_ptr};\n")
-        emit_temp_drops(prog, &place_drops, False, mut buf, depth)
-        indent(mut buf, depth)
-        case iter_kind {
-          types.ForArray(alen) -> {
-            if reversed {
-              str.push(mut buf, "for (size_t {iv} = {alen}; {iv}-- > 0; ) {{\n")
-            } else {
-              str.push(mut buf, "for (size_t {iv} = 0; {iv} < {alen}; {iv}++) {{\n")
-            }
-          }
-          types.ForSlice -> {
-            if reversed {
-              str.push(mut buf, "for (int64_t {iv} = {vp}->len; {iv}-- > 0; ) {{\n")
-            } else {
-              str.push(mut buf, "for (int64_t {iv} = 0; {iv} < {vp}->len; {iv}++) {{\n")
-            }
-          }
-          types.ForVec -> {
-            if reversed {
-              str.push(mut buf, "for (size_t {iv} = {vp}->len; {iv}-- > 0; ) {{\n")
-            } else {
-              str.push(mut buf, "for (size_t {iv} = 0; {iv} < {vp}->len; {iv}++) {{\n")
-            }
-          }
-          types.ForPool -> {
-            if reversed {
-              str.push(mut buf, "for (size_t {iv} = {vp}->slot_len; {iv}-- > 0; ) {{\n")
-            } else {
-              str.push(mut buf, "for (size_t {iv} = 0; {iv} < {vp}->slot_len; {iv}++) {{\n")
-            }
-            indent(mut buf, depth + 1)
-            str.push(mut buf, "if (!{vp}->occupied[{iv}]) continue;\n")
-          }
-        }
-        indent(mut buf, depth + 1)
-        if var_mode == ast.ModeRef {
-          str.push(mut buf, "const {elem_cty}* v_{vid} = &{vp}->data[{iv}];\n")
-        } else {
-          str.push(mut buf, "{elem_cty} v_{vid} = {vp}->data[{iv}];\n")
-        }
-        let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
-        indent(mut buf, depth)
-        str.push(mut buf, "}}\n")
-        emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
-      } else {
-        let it_id = case iter_id {
-          Some(i) -> i.id
-          None -> 0
-        }
-        let ix_id = case idx_id {
-          Some(i) -> i.id
-          None -> 0
-        }
-        let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
-        if borrowcheck.expr_diverges(iter) {
-          return True
-        }
-        indent(mut buf, depth)
-        str.push(mut buf, "{it_cty} v_{it_id} = {ival};\n")
-        indent(mut buf, depth)
-        str.push(mut buf, "size_t v_{ix_id} = 0;\n")
-        indent(mut buf, depth)
-        if reversed {
-          str.push(mut buf, "while (v_{it_id}.len > 0) {{\n")
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "v_{it_id}.len--;\n")
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{it_id}.len];\n")
-          if map.has(drop_flags, &vid) {
-            indent(mut buf, depth + 1)
-            str.push(mut buf, "bool v_{vid}__moved = false;\n")
-          }
-        } else {
-          str.push(mut buf, "while (v_{ix_id} < v_{it_id}.len) {{\n")
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{ix_id}];\n")
-          if map.has(drop_flags, &vid) {
-            indent(mut buf, depth + 1)
-            str.push(mut buf, "bool v_{vid}__moved = false;\n")
-          }
-          indent(mut buf, depth + 1)
-          str.push(mut buf, "v_{ix_id}++;\n")
-        }
-        let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
-        if !borrowcheck.block_diverges(body) {
-          emit_drops(mut g, prog, item_end_drops, drop_flags, ret_sink, mut buf, depth + 1)
-        }
-        indent(mut buf, depth)
-        str.push(mut buf, "}}\n")
-        emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
-      }
-      False
-    }
-    borrowcheck.CsExpr(expr, drop_result) -> {
-      let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(expr) {
-        return True
-      }
-      if drop_result && !types.is_copy(&prog.env, &expr.ty) {
-        let tmp = fresh_tmp(mut g)
-        let cty = mono.c_type_name(&expr.ty)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} {tmp} = {val};\n")
-        let dstmt = c_drop_stmt(prog, &expr.ty, "&{tmp}")
-        if str.len(&dstmt) > 0 {
-          indent(mut buf, depth)
-          str.push(mut buf, "{dstmt};\n")
-        }
-      } else {
-        indent(mut buf, depth)
-        str.push(mut buf, "(void)({val});\n")
-      }
-      False
-    }
-  }
+			emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+			False
+		}
+		borrowcheck.CsWhile(cond, body, _) -> {
+			invalidate_len_vars_for_stmt(mut g, stmt)
+			indent(mut buf, depth)
+			str.push(mut buf, "while (1) {{\n")
+			let cval = emit_expr(mut g, prog, cond, drop_flags, ret_sink, mut buf, depth + 1)
+			if !borrowcheck.expr_diverges(cond) {
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "if (!({cval})) break;\n")
+				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+			}
+			indent(mut buf, depth)
+			str.push(mut buf, "}}\n")
+			borrowcheck.stmt_diverges(stmt)
+		}
+		borrowcheck.CsForRange(var_id, _, start, end, inclusive, reversed, body, _) -> {
+			invalidate_len_vars_for_stmt(mut g, stmt)
+			let sval = emit_expr(mut g, prog, start, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(start) {
+				return True
+			}
+			let stmp = fresh_tmp(mut g)
+			indent(mut buf, depth)
+			str.push(mut buf, "int64_t {stmp} = {sval};\n")
+			let eval = emit_expr(mut g, prog, end, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(end) {
+				return True
+			}
+			let etmp = fresh_tmp(mut g)
+			indent(mut buf, depth)
+			str.push(mut buf, "int64_t {etmp} = {eval};\n")
+			let vid = var_id.id
+			if reversed {
+				if inclusive {
+					let gotmp = fresh_tmp(mut g)
+					indent(mut buf, depth)
+					str.push(mut buf, "bool {gotmp} = ({stmp} <= {etmp});\n")
+					indent(mut buf, depth)
+					str.push(
+						mut buf,
+						"for (int64_t v_{vid} = {etmp}; {gotmp}; {gotmp} = (v_{vid} > {stmp}), v_{vid} = {gotmp} ? (v_{vid} - 1) : v_{vid}) {{\n",
+					)
+				} else {
+					let gotmp = fresh_tmp(mut g)
+					indent(mut buf, depth)
+					str.push(mut buf, "bool {gotmp} = ({stmp} < {etmp});\n")
+					indent(mut buf, depth)
+					str.push(
+						mut buf,
+						"for (int64_t v_{vid} = {gotmp} ? ({etmp} - 1) : 0; {gotmp}; {gotmp} = (v_{vid} > {stmp}), v_{vid} = {gotmp} ? (v_{vid} - 1) : v_{vid}) {{\n",
+					)
+				}
+			} else if inclusive {
+				let gotmp = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "bool {gotmp} = ({stmp} <= {etmp});\n")
+				indent(mut buf, depth)
+				str.push(
+					mut buf,
+					"for (int64_t v_{vid} = {stmp}; {gotmp}; {gotmp} = (v_{vid} < {etmp}), v_{vid} = {gotmp} ? (v_{vid} + 1) : v_{vid}) {{\n",
+				)
+			} else {
+				indent(mut buf, depth)
+				str.push(mut buf, "for (int64_t v_{vid} = {stmp}; v_{vid} < {etmp}; v_{vid}++) {{\n")
+			}
+			let saved_ranges = clone(&g.proven_ranges)
+			let saved_len_bounds = clone(&g.proven_len_bounds)
+			case expr_int_range(g, start) {
+				Some(sr) -> {
+					case expr_int_range(g, end) {
+						Some(er) -> {
+							let hi_opt = if inclusive {
+								Some(er.hi)
+							} else {
+								signed_checked_sub(er.hi, ast.signed_pos(1u64))
+							}
+							case hi_opt {
+								Some(hi) -> {
+									let lo = signed_min(signed_min(sr.lo, sr.hi), er.lo)
+									if types.signed_cmp(sr.lo, hi) <= 0 {
+										map.set(mut g.proven_ranges, vid, IntRange(signed_max(sr.lo, lo), hi))
+									}
+								}
+								None -> {}
+							}
+						}
+						None -> {}
+					}
+				}
+				None -> {}
+			}
+			if !inclusive && expr_is_provably_non_negative(g, start) {
+				case expr_len_container(g, end) {
+					Some(cont_id) -> {
+						if !block_may_resize_var(body, cont_id) {
+							map.set(mut g.proven_len_bounds, vid, cont_id)
+						}
+					}
+					None -> {}
+				}
+			}
+			let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+			g.proven_ranges = saved_ranges
+			g.proven_len_bounds = saved_len_bounds
+			indent(mut buf, depth)
+			str.push(mut buf, "}}\n")
+			False
+		}
+		borrowcheck.CsForVec(
+			var_id,
+			_,
+			var_mode,
+			elem_ty,
+			iter,
+			borrowed,
+			iter_kind,
+			iter_id,
+			idx_id,
+			reversed,
+			body,
+			item_end_drops,
+			outer_drops,
+			_,
+		) -> {
+			invalidate_len_vars_for_stmt(mut g, stmt)
+			let elem_cty = mono.c_type_name(elem_ty)
+			let it_cty = mono.c_type_name(&iter.ty)
+			let vid = var_id.id
+			if borrowed {
+				let mut place_drops: Vec(TempDrop) = vec.new()
+				let vec_ptr = case iter_id {
+					Some(tid) -> {
+						let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
+						if borrowcheck.expr_diverges(iter) {
+							return True
+						}
+						indent(mut buf, depth)
+						str.push(mut buf, "{it_cty} v_{tid.id} = {ival};\n")
+						"&v_{tid.id}"
+					}
+					None -> {
+						let mut diverged = False
+						let ptr = case emit_place_ptr(
+							mut g,
+							prog,
+							iter,
+							False,
+							drop_flags,
+							ret_sink,
+							mut buf,
+							depth,
+							mut place_drops,
+							mut diverged,
+						) {
+							Some(p) -> p
+							None -> return True
+						}
+						if diverged {
+							return True
+						}
+						ptr
+					}
+				}
+				let vp = fresh_tmp(mut g)
+				let iv = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "const {it_cty}* {vp} = {vec_ptr};\n")
+				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+				indent(mut buf, depth)
+				case iter_kind {
+					types.ForArray(alen) -> {
+						if reversed {
+							str.push(mut buf, "for (size_t {iv} = {alen}; {iv}-- > 0; ) {{\n")
+						} else {
+							str.push(mut buf, "for (size_t {iv} = 0; {iv} < {alen}; {iv}++) {{\n")
+						}
+					}
+					types.ForSlice -> {
+						if reversed {
+							str.push(mut buf, "for (int64_t {iv} = {vp}->len; {iv}-- > 0; ) {{\n")
+						} else {
+							str.push(mut buf, "for (int64_t {iv} = 0; {iv} < {vp}->len; {iv}++) {{\n")
+						}
+					}
+					types.ForVec -> {
+						if reversed {
+							str.push(mut buf, "for (size_t {iv} = {vp}->len; {iv}-- > 0; ) {{\n")
+						} else {
+							str.push(mut buf, "for (size_t {iv} = 0; {iv} < {vp}->len; {iv}++) {{\n")
+						}
+					}
+					types.ForPool -> {
+						if reversed {
+							str.push(mut buf, "for (size_t {iv} = {vp}->slot_len; {iv}-- > 0; ) {{\n")
+						} else {
+							str.push(mut buf, "for (size_t {iv} = 0; {iv} < {vp}->slot_len; {iv}++) {{\n")
+						}
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "if (!{vp}->occupied[{iv}]) continue;\n")
+					}
+				}
+				indent(mut buf, depth + 1)
+				if var_mode == ast.ModeRef {
+					str.push(mut buf, "const {elem_cty}* v_{vid} = &{vp}->data[{iv}];\n")
+				} else {
+					str.push(mut buf, "{elem_cty} v_{vid} = {vp}->data[{iv}];\n")
+				}
+				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				indent(mut buf, depth)
+				str.push(mut buf, "}}\n")
+				emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
+			} else {
+				let it_id = case iter_id {
+					Some(i) -> i.id
+					None -> 0
+				}
+				let ix_id = case idx_id {
+					Some(i) -> i.id
+					None -> 0
+				}
+				let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(iter) {
+					return True
+				}
+				indent(mut buf, depth)
+				str.push(mut buf, "{it_cty} v_{it_id} = {ival};\n")
+				indent(mut buf, depth)
+				str.push(mut buf, "size_t v_{ix_id} = 0;\n")
+				indent(mut buf, depth)
+				if reversed {
+					str.push(mut buf, "while (v_{it_id}.len > 0) {{\n")
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "v_{it_id}.len--;\n")
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{it_id}.len];\n")
+					if map.has(drop_flags, &vid) {
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "bool v_{vid}__moved = false;\n")
+					}
+				} else {
+					str.push(mut buf, "while (v_{ix_id} < v_{it_id}.len) {{\n")
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{ix_id}];\n")
+					if map.has(drop_flags, &vid) {
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "bool v_{vid}__moved = false;\n")
+					}
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "v_{ix_id}++;\n")
+				}
+				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				if !borrowcheck.block_diverges(body) {
+					emit_drops(mut g, prog, item_end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+				}
+				indent(mut buf, depth)
+				str.push(mut buf, "}}\n")
+				emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
+			}
+			False
+		}
+		borrowcheck.CsExpr(expr, drop_result) -> {
+			let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(expr) {
+				return True
+			}
+			if drop_result && !types.is_copy(&prog.env, &expr.ty) {
+				let tmp = fresh_tmp(mut g)
+				let cty = mono.c_type_name(&expr.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} {tmp} = {val};\n")
+				let dstmt = c_drop_stmt(prog, &expr.ty, "&{tmp}")
+				if str.len(&dstmt) > 0 {
+					indent(mut buf, depth)
+					str.push(mut buf, "{dstmt};\n")
+				}
+			} else {
+				indent(mut buf, depth)
+				str.push(mut buf, "(void)({val});\n")
+			}
+			False
+		}
+	}
 }
 
 pub fn emit_int_literal(v: ast.SignedInt, ty: &types.Type) -> String {
-  let s = types.signed_to_string(v)
-  case ty {
-    types.TyI8 -> "((int8_t)({s}))"
-    types.TyI16 -> "((int16_t)({s}))"
-    types.TyI32 -> {
-      if v.neg && v.mag == 2147483648u64 {
-        "((int32_t)(-2147483647 - 1))"
-      } else {
-        "((int32_t)({s}))"
-      }
-    }
-    types.TyU8 -> "((uint8_t){s}U)"
-    types.TyU16 -> "((uint16_t){s}U)"
-    types.TyU32 -> "((uint32_t){s}UL)"
-    types.TyU64 -> "((uint64_t){s}ULL)"
-    _ -> {
-      if v.neg && v.mag == 9223372036854775808u64 {
-        "(-9223372036854775807LL - 1)"
-      } else {
-        "((int64_t){s}LL)"
-      }
-    }
-  }
+	let s = types.signed_to_string(v)
+	case ty {
+		types.TyI8 -> "((int8_t)({s}))"
+		types.TyI16 -> "((int16_t)({s}))"
+		types.TyI32 -> {
+			if v.neg && v.mag == 2147483648u64 {
+				"((int32_t)(-2147483647 - 1))"
+			} else {
+				"((int32_t)({s}))"
+			}
+		}
+		types.TyU8 -> "((uint8_t){s}U)"
+		types.TyU16 -> "((uint16_t){s}U)"
+		types.TyU32 -> "((uint32_t){s}UL)"
+		types.TyU64 -> "((uint64_t){s}ULL)"
+		_ -> {
+			if v.neg && v.mag == 9223372036854775808u64 {
+				"(-9223372036854775807LL - 1)"
+			} else {
+				"((int64_t){s}LL)"
+			}
+		}
+	}
 }
 
 pub fn emit_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  case &expr.kind {
-    borrowcheck.CekInt(v) -> emit_int_literal(v, &expr.ty)
-    borrowcheck.CekFloat(v) -> {
-      let s = format_float_lit(v)
-      if expr.ty == types.TyF32 {
-        "((float){s})"
-      } else {
-        "((double){s})"
-      }
-    }
-    borrowcheck.CekBool(v) -> if v { "true" } else { "false" }
-    borrowcheck.CekNil -> "el_nil()"
-    borrowcheck.CekString(s) -> {
-      if str.len(s) > 256 || str_has_zero_byte(s) {
-        let blob = intern_str_blob(mut g, s)
-        let n = str.len(s)
-        "el_string_from_bytes((const char*){blob}, (size_t){n})"
-      } else {
-        let lit = c_string_literal(s)
-        "el_string_from_cstr({lit})"
-      }
-    }
-    borrowcheck.CekStrViewLit(s) -> {
-      if str.len(s) > 256 || str_has_zero_byte(s) {
-        let blob = intern_str_blob(mut g, s)
-        let n = str.len(s)
-        "((ElStrView){{ .data = (const char*){blob}, .len = (int64_t){n} }})"
-      } else {
-        let lit = c_string_literal(s)
-        let n = str.len(s)
-        "((ElStrView){{ .data = {lit}, .len = (int64_t){n} }})"
-      }
-    }
-    borrowcheck.CekCStrLit(s) -> {
-      if str.len(s) > 256 || str_has_zero_byte(s) {
-        let blob = intern_str_blob(mut g, s)
-        "((ElCStr){blob})"
-      } else {
-        let lit = c_string_literal(s)
-        "((ElCStr){lit})"
-      }
-    }
-    borrowcheck.CekVar(id, _, mode, moves_var) -> {
-      if moves_var {
-        invalidate_len_vars_for_container(mut g, id)
-      }
-      if mode != ast.ModeOwned {
-        "(*v_{id.id})"
-      } else if moves_var && map.has(drop_flags, &id.id) {
-        let tmp = fresh_tmp(mut g)
-        let cty = mono.c_type_name(&expr.ty)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} {tmp} = v_{id.id};\n")
-        indent(mut buf, depth)
-        str.push(mut buf, "v_{id.id}__moved = true;\n")
-        tmp
-      } else {
-        "v_{id.id}"
-      }
-    }
-    borrowcheck.CekUnary(op, inner) -> {
-      let iv = emit_expr(mut g, prog, inner, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(inner) {
-        return "el_nil()"
-      }
-      case op {
-        ast.UnNeg -> {
-          if types.is_signed_int(&expr.ty) && !is_neg_provably_safe(g, inner, &expr.ty) {
-            let sfx = int_op_suffix(&expr.ty)
-            "el_neg_{sfx}({iv})"
-          } else {
-            let cty = mono.c_type_name(&expr.ty)
-            "(({cty})(-({iv})))"
-          }
-        }
-        ast.UnNot -> "(!({iv}))"
-      }
-    }
-    borrowcheck.CekTry(inner, kind, ret_type, early_drops) -> {
-      let val = emit_expr(mut g, prog, inner, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(inner) {
-        return "el_nil()"
-      }
-      let tmp = fresh_tmp(mut g)
-      let ok_tmp = fresh_tmp(mut g)
-      let icty = expr_c_type(inner)
-      indent(mut buf, depth)
-      str.push(mut buf, "{icty} {tmp} = {val};\n")
-      indent(mut buf, depth)
-      str.push(mut buf, "if ({tmp}.tag != 0) {{\n")
-      let ret_tmp = fresh_tmp(mut g)
-      let rcty = mono.c_type_name(ret_type)
-      indent(mut buf, depth + 1)
-      str.push(mut buf, "{rcty} {ret_tmp} = {{0}};\n")
-      indent(mut buf, depth + 1)
-      str.push(mut buf, "{ret_tmp}.tag = 1;\n")
-      if kind == types.TryResult {
-        indent(mut buf, depth + 1)
-        str.push(mut buf, "{ret_tmp}.data.v1.f0 = {tmp}.data.v1.f0;\n")
-      }
-      emit_active_temp_drops(g, prog, mut buf, depth + 1)
-      emit_drops(mut g, prog, early_drops, drop_flags, ret_sink, mut buf, depth + 1)
-      emit_ret_value(ret_sink, &ret_tmp, mut buf, depth + 1)
-      indent(mut buf, depth)
-      str.push(mut buf, "}}\n")
-      let ecty = mono.c_type_name(&expr.ty)
-      indent(mut buf, depth)
-      str.push(mut buf, "{ecty} {ok_tmp} = {tmp}.data.v0.f0;\n")
-      ok_tmp
-    }
-    borrowcheck.CekBinary(
-      op,
-      lhs,
-      rhs,
-      lhs_borrow,
-      rhs_borrow,
-      lhs_drop_temp,
-      rhs_drop_temp,
-    ) -> {
-      emit_binary_expr(
-        mut g,
-        prog,
-        expr,
-        op,
-        lhs,
-        rhs,
-        lhs_borrow,
-        rhs_borrow,
-        lhs_drop_temp,
-        rhs_drop_temp,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-    }
-    borrowcheck.CekCall(callee, args) -> {
-      let res = emit_call(mut g, prog, callee, args, &expr.ty, expr.span, drop_flags, ret_sink, mut buf, depth)
-      case callee {
-        types.CalleeClosureVar(_, _, _) -> map.clear(mut g.proven_len_vars)
-        _ -> {
-          for a in args {
-            if a.pass_mode == types.PassBorrowMut && !expr_is_indexed_place(&a.expr) {
-              case checked_expr_root_var(&a.expr) {
-                Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
-                None -> {}
-              }
-            }
-          }
-        }
-      }
-      res
-    }
-    borrowcheck.CekOwnedClosureCall(callee, is_place, drop_temp_callee, args) -> {
-      let res = emit_owned_closure_call(
-        mut g,
-        prog,
-        callee,
-        is_place,
-        drop_temp_callee,
-        args,
-        &expr.ty,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-      map.clear(mut g.proven_len_vars)
-      res
-    }
-    borrowcheck.CekFieldAccess(target, field_idx, _, drop_temp_target) -> {
-      emit_field_access_expr(
-        mut g,
-        prog,
-        expr,
-        target,
-        field_idx,
-        drop_temp_target,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-    }
-    borrowcheck.CekConstructor(type_name, type_args, variant_idx, _, args) -> {
-      let temp_mark = vec.len(&g.active_temps)
-      let mut arg_vals: Vec(String) = vec.with_capacity(vec.len(args))
-      let many_args = vec.len(args) > 1
-      for a in args {
-        let val = emit_expr(mut g, prog, a, drop_flags, ret_sink, mut buf, depth)
-        if borrowcheck.expr_diverges(a) {
-          truncate_temps(mut g, temp_mark)
-          return "el_nil()"
-        }
-        if !types.is_copy(&prog.env, &a.ty) {
-          let tmp = fresh_tmp(mut g)
-          let cty = mono.c_type_name(&a.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{cty} {tmp} = {val};\n")
-          vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.ty)))
-          vec.push(mut arg_vals, tmp)
-        } else if many_args
-          && a.ty != types.TyNil
-          && a.ty != types.TyNever
-          && is_place_like_copy_expr(a)
-        {
-          let tmp = fresh_tmp(mut g)
-          let cty = mono.c_type_name(&a.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{cty} {tmp} = {val};\n")
-          vec.push(mut arg_vals, tmp)
-        } else {
-          vec.push(mut arg_vals, val)
-        }
-      }
-      truncate_temps(mut g, temp_mark)
-      let adt_ty = types.TyAdt(clone(type_name), clone(type_args))
-      let cname = mono.c_type_name(&adt_ty)
-      let single_variant = option.unwrap_or(
-        map.with(&prog.env.types, type_name, fn(sig) { vec.len(&sig.variants) == 1 }),
-        False,
-      )
-      if single_variant {
-        if vec.is_empty(&arg_vals) {
-          "(({cname}){{ 0 }})"
-        } else {
-          let mut fields = ""
-          let na = vec.len(&arg_vals)
-          for i in 0..<na {
-            if i > 0 {
-              str.push(mut fields, ", ")
-            }
-            str.push(mut fields, ".f")
-            str.push_int(mut fields, i)
-            str.push(mut fields, " = ")
-            str.push(mut fields, &arg_vals[i])
-          }
-          "(({cname}){{ {fields} }})"
-        }
-      } else {
-        let tmp = fresh_tmp(mut g)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cname} {tmp} = {{0}};\n")
-        indent(mut buf, depth)
-        str.push(mut buf, "{tmp}.tag = {variant_idx};\n")
-        let na = vec.len(&arg_vals)
-        for i in 0..<na {
-          indent(mut buf, depth)
-          str.push(mut buf, "{tmp}.data.v{variant_idx}.f{i} = ")
-          str.push(mut buf, &arg_vals[i])
-          str.push(mut buf, ";\n")
-        }
-        tmp
-      }
-    }
-    borrowcheck.CekCase(scrutinee, scrutinee_mode, scrutinee_moves_var, tuple_elem_modes, arms) -> {
-      emit_case(
-        mut g,
-        prog,
-        scrutinee,
-        scrutinee_mode,
-        scrutinee_moves_var,
-        tuple_elem_modes,
-        arms,
-        &expr.ty,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-    }
-    borrowcheck.CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
-      emit_if_chain(
-        mut g,
-        prog,
-        conds,
-        then_branch,
-        then_end_drops,
-        else_branch,
-        &expr.ty,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-    }
-    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
-      let cval = emit_expr(mut g, prog, cond, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(cond) {
-        return "el_nil()"
-      }
-      let before_branches = clone(&g.proven_len_vars)
-      let res = fresh_tmp(mut g)
-      let cty = mono.c_type_name(&expr.ty)
-      indent(mut buf, depth)
-      str.push(mut buf, "{cty} {res} = {{0}};\n")
-      indent(mut buf, depth)
-      str.push(mut buf, "if ({cval}) {{\n")
-      let then_val = emit_block_contents(
-        mut g,
-        prog,
-        then_branch,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth + 1,
-      )
-      if !borrowcheck.block_diverges(then_branch) {
-        indent(mut buf, depth + 1)
-        str.push(mut buf, "{res} = {then_val};\n")
-      }
-      let mut joined = clone(&g.proven_len_vars)
-      indent(mut buf, depth)
-      case else_branch {
-        Some(eb) -> {
-          str.push(mut buf, "}} else {{\n")
-          g.proven_len_vars = before_branches
-          let else_val = emit_expr(mut g, prog, eb, drop_flags, ret_sink, mut buf, depth + 1)
-          if !borrowcheck.expr_diverges(eb) {
-            indent(mut buf, depth + 1)
-            str.push(mut buf, "{res} = {else_val};\n")
-          }
-          intersect_len_vars(mut joined, &g.proven_len_vars)
-          indent(mut buf, depth)
-          str.push(mut buf, "}}\n")
-        }
-        None -> {
-          intersect_len_vars(mut joined, &before_branches)
-          str.push(mut buf, "}}\n")
-        }
-      }
-      g.proven_len_vars = joined
-      res
-    }
-    borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> {
-      let res = fresh_tmp(mut g)
-      let cty = mono.c_type_name(&expr.ty)
-      indent(mut buf, depth)
-      str.push(mut buf, "{cty} {res} = {{0}};\n")
-      indent(mut buf, depth)
-      str.push(mut buf, "{{\n")
-      let val = emit_block_contents(mut g, prog, b, drop_flags, ret_sink, mut buf, depth + 1)
-      if !borrowcheck.block_diverges(b) {
-        indent(mut buf, depth + 1)
-        str.push(mut buf, "{res} = {val};\n")
-      }
-      indent(mut buf, depth)
-      str.push(mut buf, "}}\n")
-      res
-    }
-    borrowcheck.CekBreak(drops) -> {
-      emit_active_temp_drops(g, prog, mut buf, depth)
-      emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
-      indent(mut buf, depth)
-      str.push(mut buf, "break;\n")
-      "el_nil()"
-    }
-    borrowcheck.CekContinue(drops) -> {
-      emit_active_temp_drops(g, prog, mut buf, depth)
-      emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
-      indent(mut buf, depth)
-      str.push(mut buf, "continue;\n")
-      "el_nil()"
-    }
-    borrowcheck.CekReturn(value, drops) -> {
-      case value {
-        Some(v) -> {
-          let rval = emit_expr(mut g, prog, v, drop_flags, ret_sink, mut buf, depth)
-          if borrowcheck.expr_diverges(v) {
-            return "el_nil()"
-          }
-          let rtmp = fresh_tmp(mut g)
-          let cty = expr_c_type(v)
-          indent(mut buf, depth)
-          str.push(mut buf, "{cty} {rtmp} = {rval};\n")
-          emit_active_temp_drops(g, prog, mut buf, depth)
-          emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
-          emit_ret_value(ret_sink, &rtmp, mut buf, depth)
-        }
-        None -> {
-          emit_active_temp_drops(g, prog, mut buf, depth)
-          emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
-          emit_ret_value(ret_sink, "el_nil()", mut buf, depth)
-        }
-      }
-      "el_nil()"
-    }
-    borrowcheck.CekSpawn(mono_id, captures, _, _, _) -> {
-      for c in captures {
-        if c.capture_mode == types.CapMove {
-          invalidate_len_vars_for_container(mut g, c.outer_id)
-        }
-      }
-      emit_spawn_expr(mut g, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
-    }
-    borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove {
-          invalidate_len_vars_for_container(mut g, c.outer_id)
-        }
-      }
-      emit_closure_expr(mut g, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
-    }
-    borrowcheck.CekOwnedClosure(mono_id, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.moves_outer {
-          invalidate_len_vars_for_container(mut g, c.outer_id)
-        }
-      }
-      emit_owned_closure_expr(mut g, prog, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
-    }
-    borrowcheck.CekArrayLit(_, elems) -> {
-      emit_array_lit_expr(mut g, prog, &expr.ty, elems, drop_flags, ret_sink, mut buf, depth)
-    }
-    borrowcheck.CekArrayRepeat(_, value, len) -> {
-      emit_array_repeat_expr(mut g, prog, &expr.ty, value, len, drop_flags, ret_sink, mut buf, depth)
-    }
-    borrowcheck.CekIndex(
-      target,
-      index,
-      index_borrow,
-      index_drop_temp,
-      kind,
-      drop_temp_target,
-    ) -> {
-      emit_index_expr(
-        mut g,
-        prog,
-        expr,
-        target,
-        index,
-        index_borrow,
-        index_drop_temp,
-        kind,
-        drop_temp_target,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-      )
-    }
-  }
+	case &expr.kind {
+		borrowcheck.CekInt(v) -> emit_int_literal(v, &expr.ty)
+		borrowcheck.CekFloat(v) -> {
+			let s = format_float_lit(v)
+			if expr.ty == types.TyF32 {
+				"((float){s})"
+			} else {
+				"((double){s})"
+			}
+		}
+		borrowcheck.CekBool(v) -> if v { "true" } else { "false" }
+		borrowcheck.CekNil -> "el_nil()"
+		borrowcheck.CekString(s) -> {
+			if str.len(s) > 256 || str_has_zero_byte(s) {
+				let blob = intern_str_blob(mut g, s)
+				let n = str.len(s)
+				"el_string_from_bytes((const char*){blob}, (size_t){n})"
+			} else {
+				let lit = c_string_literal(s)
+				"el_string_from_cstr({lit})"
+			}
+		}
+		borrowcheck.CekStrViewLit(s) -> {
+			if str.len(s) > 256 || str_has_zero_byte(s) {
+				let blob = intern_str_blob(mut g, s)
+				let n = str.len(s)
+				"((ElStrView){{ .data = (const char*){blob}, .len = (int64_t){n} }})"
+			} else {
+				let lit = c_string_literal(s)
+				let n = str.len(s)
+				"((ElStrView){{ .data = {lit}, .len = (int64_t){n} }})"
+			}
+		}
+		borrowcheck.CekCStrLit(s) -> {
+			if str.len(s) > 256 || str_has_zero_byte(s) {
+				let blob = intern_str_blob(mut g, s)
+				"((ElCStr){blob})"
+			} else {
+				let lit = c_string_literal(s)
+				"((ElCStr){lit})"
+			}
+		}
+		borrowcheck.CekVar(id, _, mode, moves_var) -> {
+			if moves_var {
+				invalidate_len_vars_for_container(mut g, id)
+			}
+			if mode != ast.ModeOwned {
+				"(*v_{id.id})"
+			} else if moves_var && map.has(drop_flags, &id.id) {
+				let tmp = fresh_tmp(mut g)
+				let cty = mono.c_type_name(&expr.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} {tmp} = v_{id.id};\n")
+				indent(mut buf, depth)
+				str.push(mut buf, "v_{id.id}__moved = true;\n")
+				tmp
+			} else {
+				"v_{id.id}"
+			}
+		}
+		borrowcheck.CekUnary(op, inner) -> {
+			let iv = emit_expr(mut g, prog, inner, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(inner) {
+				return "el_nil()"
+			}
+			case op {
+				ast.UnNeg -> {
+					if types.is_signed_int(&expr.ty) && !is_neg_provably_safe(g, inner, &expr.ty) {
+						let sfx = int_op_suffix(&expr.ty)
+						"el_neg_{sfx}({iv})"
+					} else {
+						let cty = mono.c_type_name(&expr.ty)
+						"(({cty})(-({iv})))"
+					}
+				}
+				ast.UnNot -> "(!({iv}))"
+			}
+		}
+		borrowcheck.CekTry(inner, kind, ret_type, early_drops) -> {
+			let val = emit_expr(mut g, prog, inner, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(inner) {
+				return "el_nil()"
+			}
+			let tmp = fresh_tmp(mut g)
+			let ok_tmp = fresh_tmp(mut g)
+			let icty = expr_c_type(inner)
+			indent(mut buf, depth)
+			str.push(mut buf, "{icty} {tmp} = {val};\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "if ({tmp}.tag != 0) {{\n")
+			let ret_tmp = fresh_tmp(mut g)
+			let rcty = mono.c_type_name(ret_type)
+			indent(mut buf, depth + 1)
+			str.push(mut buf, "{rcty} {ret_tmp} = {{0}};\n")
+			indent(mut buf, depth + 1)
+			str.push(mut buf, "{ret_tmp}.tag = 1;\n")
+			if kind == types.TryResult {
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "{ret_tmp}.data.v1.f0 = {tmp}.data.v1.f0;\n")
+			}
+			emit_active_temp_drops(g, prog, mut buf, depth + 1)
+			emit_drops(mut g, prog, early_drops, drop_flags, ret_sink, mut buf, depth + 1)
+			emit_ret_value(ret_sink, &ret_tmp, mut buf, depth + 1)
+			indent(mut buf, depth)
+			str.push(mut buf, "}}\n")
+			let ecty = mono.c_type_name(&expr.ty)
+			indent(mut buf, depth)
+			str.push(mut buf, "{ecty} {ok_tmp} = {tmp}.data.v0.f0;\n")
+			ok_tmp
+		}
+		borrowcheck.CekBinary(
+			op,
+			lhs,
+			rhs,
+			lhs_borrow,
+			rhs_borrow,
+			lhs_drop_temp,
+			rhs_drop_temp,
+		) -> {
+			emit_binary_expr(
+				mut g,
+				prog,
+				expr,
+				op,
+				lhs,
+				rhs,
+				lhs_borrow,
+				rhs_borrow,
+				lhs_drop_temp,
+				rhs_drop_temp,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+		}
+		borrowcheck.CekCall(callee, args) -> {
+			let res = emit_call(mut g, prog, callee, args, &expr.ty, expr.span, drop_flags, ret_sink, mut buf, depth)
+			case callee {
+				types.CalleeClosureVar(_, _, _) -> map.clear(mut g.proven_len_vars)
+				_ -> {
+					for a in args {
+						if a.pass_mode == types.PassBorrowMut && !expr_is_indexed_place(&a.expr) {
+							case checked_expr_root_var(&a.expr) {
+								Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
+								None -> {}
+							}
+						}
+					}
+				}
+			}
+			res
+		}
+		borrowcheck.CekOwnedClosureCall(callee, is_place, drop_temp_callee, args) -> {
+			let res = emit_owned_closure_call(
+				mut g,
+				prog,
+				callee,
+				is_place,
+				drop_temp_callee,
+				args,
+				&expr.ty,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+			map.clear(mut g.proven_len_vars)
+			res
+		}
+		borrowcheck.CekFieldAccess(target, field_idx, _, drop_temp_target) -> {
+			emit_field_access_expr(
+				mut g,
+				prog,
+				expr,
+				target,
+				field_idx,
+				drop_temp_target,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+		}
+		borrowcheck.CekConstructor(type_name, type_args, variant_idx, _, args) -> {
+			let temp_mark = vec.len(&g.active_temps)
+			let mut arg_vals: Vec(String) = vec.with_capacity(vec.len(args))
+			let many_args = vec.len(args) > 1
+			for a in args {
+				let val = emit_expr(mut g, prog, a, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(a) {
+					truncate_temps(mut g, temp_mark)
+					return "el_nil()"
+				}
+				if !types.is_copy(&prog.env, &a.ty) {
+					let tmp = fresh_tmp(mut g)
+					let cty = mono.c_type_name(&a.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{cty} {tmp} = {val};\n")
+					vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.ty)))
+					vec.push(mut arg_vals, tmp)
+				} else if many_args
+					&& a.ty != types.TyNil
+					&& a.ty != types.TyNever
+					&& is_place_like_copy_expr(a)
+				{
+					let tmp = fresh_tmp(mut g)
+					let cty = mono.c_type_name(&a.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{cty} {tmp} = {val};\n")
+					vec.push(mut arg_vals, tmp)
+				} else {
+					vec.push(mut arg_vals, val)
+				}
+			}
+			truncate_temps(mut g, temp_mark)
+			let adt_ty = types.TyAdt(clone(type_name), clone(type_args))
+			let cname = mono.c_type_name(&adt_ty)
+			let single_variant = option.unwrap_or(
+				map.with(&prog.env.types, type_name, fn(sig) { vec.len(&sig.variants) == 1 }),
+				False,
+			)
+			if single_variant {
+				if vec.is_empty(&arg_vals) {
+					"(({cname}){{ 0 }})"
+				} else {
+					let mut fields = ""
+					let na = vec.len(&arg_vals)
+					for i in 0..<na {
+						if i > 0 {
+							str.push(mut fields, ", ")
+						}
+						str.push(mut fields, ".f")
+						str.push_int(mut fields, i)
+						str.push(mut fields, " = ")
+						str.push(mut fields, &arg_vals[i])
+					}
+					"(({cname}){{ {fields} }})"
+				}
+			} else {
+				let tmp = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cname} {tmp} = {{0}};\n")
+				indent(mut buf, depth)
+				str.push(mut buf, "{tmp}.tag = {variant_idx};\n")
+				let na = vec.len(&arg_vals)
+				for i in 0..<na {
+					indent(mut buf, depth)
+					str.push(mut buf, "{tmp}.data.v{variant_idx}.f{i} = ")
+					str.push(mut buf, &arg_vals[i])
+					str.push(mut buf, ";\n")
+				}
+				tmp
+			}
+		}
+		borrowcheck.CekCase(scrutinee, scrutinee_mode, scrutinee_moves_var, tuple_elem_modes, arms) -> {
+			emit_case(
+				mut g,
+				prog,
+				scrutinee,
+				scrutinee_mode,
+				scrutinee_moves_var,
+				tuple_elem_modes,
+				arms,
+				&expr.ty,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+		}
+		borrowcheck.CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
+			emit_if_chain(
+				mut g,
+				prog,
+				conds,
+				then_branch,
+				then_end_drops,
+				else_branch,
+				&expr.ty,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+		}
+		borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+			let cval = emit_expr(mut g, prog, cond, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(cond) {
+				return "el_nil()"
+			}
+			let before_branches = clone(&g.proven_len_vars)
+			let res = fresh_tmp(mut g)
+			let cty = mono.c_type_name(&expr.ty)
+			indent(mut buf, depth)
+			str.push(mut buf, "{cty} {res} = {{0}};\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "if ({cval}) {{\n")
+			let then_val = emit_block_contents(
+				mut g,
+				prog,
+				then_branch,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth + 1,
+			)
+			if !borrowcheck.block_diverges(then_branch) {
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "{res} = {then_val};\n")
+			}
+			let mut joined = clone(&g.proven_len_vars)
+			indent(mut buf, depth)
+			case else_branch {
+				Some(eb) -> {
+					str.push(mut buf, "}} else {{\n")
+					g.proven_len_vars = before_branches
+					let else_val = emit_expr(mut g, prog, eb, drop_flags, ret_sink, mut buf, depth + 1)
+					if !borrowcheck.expr_diverges(eb) {
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "{res} = {else_val};\n")
+					}
+					intersect_len_vars(mut joined, &g.proven_len_vars)
+					indent(mut buf, depth)
+					str.push(mut buf, "}}\n")
+				}
+				None -> {
+					intersect_len_vars(mut joined, &before_branches)
+					str.push(mut buf, "}}\n")
+				}
+			}
+			g.proven_len_vars = joined
+			res
+		}
+		borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> {
+			let res = fresh_tmp(mut g)
+			let cty = mono.c_type_name(&expr.ty)
+			indent(mut buf, depth)
+			str.push(mut buf, "{cty} {res} = {{0}};\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "{{\n")
+			let val = emit_block_contents(mut g, prog, b, drop_flags, ret_sink, mut buf, depth + 1)
+			if !borrowcheck.block_diverges(b) {
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "{res} = {val};\n")
+			}
+			indent(mut buf, depth)
+			str.push(mut buf, "}}\n")
+			res
+		}
+		borrowcheck.CekBreak(drops) -> {
+			emit_active_temp_drops(g, prog, mut buf, depth)
+			emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
+			indent(mut buf, depth)
+			str.push(mut buf, "break;\n")
+			"el_nil()"
+		}
+		borrowcheck.CekContinue(drops) -> {
+			emit_active_temp_drops(g, prog, mut buf, depth)
+			emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
+			indent(mut buf, depth)
+			str.push(mut buf, "continue;\n")
+			"el_nil()"
+		}
+		borrowcheck.CekReturn(value, drops) -> {
+			case value {
+				Some(v) -> {
+					let rval = emit_expr(mut g, prog, v, drop_flags, ret_sink, mut buf, depth)
+					if borrowcheck.expr_diverges(v) {
+						return "el_nil()"
+					}
+					let rtmp = fresh_tmp(mut g)
+					let cty = expr_c_type(v)
+					indent(mut buf, depth)
+					str.push(mut buf, "{cty} {rtmp} = {rval};\n")
+					emit_active_temp_drops(g, prog, mut buf, depth)
+					emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
+					emit_ret_value(ret_sink, &rtmp, mut buf, depth)
+				}
+				None -> {
+					emit_active_temp_drops(g, prog, mut buf, depth)
+					emit_drops(mut g, prog, drops, drop_flags, ret_sink, mut buf, depth)
+					emit_ret_value(ret_sink, "el_nil()", mut buf, depth)
+				}
+			}
+			"el_nil()"
+		}
+		borrowcheck.CekSpawn(mono_id, captures, _, _, _) -> {
+			for c in captures {
+				if c.capture_mode == types.CapMove {
+					invalidate_len_vars_for_container(mut g, c.outer_id)
+				}
+			}
+			emit_spawn_expr(mut g, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
+		}
+		borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove {
+					invalidate_len_vars_for_container(mut g, c.outer_id)
+				}
+			}
+			emit_closure_expr(mut g, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
+		}
+		borrowcheck.CekOwnedClosure(mono_id, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.moves_outer {
+					invalidate_len_vars_for_container(mut g, c.outer_id)
+				}
+			}
+			emit_owned_closure_expr(mut g, prog, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
+		}
+		borrowcheck.CekArrayLit(_, elems) -> {
+			emit_array_lit_expr(mut g, prog, &expr.ty, elems, drop_flags, ret_sink, mut buf, depth)
+		}
+		borrowcheck.CekArrayRepeat(_, value, len) -> {
+			emit_array_repeat_expr(mut g, prog, &expr.ty, value, len, drop_flags, ret_sink, mut buf, depth)
+		}
+		borrowcheck.CekIndex(
+			target,
+			index,
+			index_borrow,
+			index_drop_temp,
+			kind,
+			drop_temp_target,
+		) -> {
+			emit_index_expr(
+				mut g,
+				prog,
+				expr,
+				target,
+				index,
+				index_borrow,
+				index_drop_temp,
+				kind,
+				drop_temp_target,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+			)
+		}
+	}
 }
 
 fn emit_binary_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  op: ast.BinaryOp,
-  lhs: &borrowcheck.CheckedExpr,
-  rhs: &borrowcheck.CheckedExpr,
-  lhs_borrow: Option(types.ArgPassMode),
-  rhs_borrow: Option(types.ArgPassMode),
-  lhs_drop_temp: Bool,
-  rhs_drop_temp: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	op: ast.BinaryOp,
+	lhs: &borrowcheck.CheckedExpr,
+	rhs: &borrowcheck.CheckedExpr,
+	lhs_borrow: Option(types.ArgPassMode),
+	rhs_borrow: Option(types.ArgPassMode),
+	lhs_drop_temp: Bool,
+	rhs_drop_temp: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  if op == ast.BinAnd || op == ast.BinOr {
-    let res = fresh_tmp(mut g)
-    let lv = emit_expr(mut g, prog, lhs, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(lhs) {
-      return "el_nil()"
-    }
-    if op == ast.BinAnd {
-      indent(mut buf, depth)
-      str.push(mut buf, "bool {res} = false;\n")
-      indent(mut buf, depth)
-      str.push(mut buf, "if ({lv}) {{\n")
-    } else {
-      indent(mut buf, depth)
-      str.push(mut buf, "bool {res} = true;\n")
-      indent(mut buf, depth)
-      str.push(mut buf, "if (!({lv})) {{\n")
-    }
-    let rv = emit_expr(mut g, prog, rhs, drop_flags, ret_sink, mut buf, depth + 1)
-    if !borrowcheck.expr_diverges(rhs) {
-      indent(mut buf, depth + 1)
-      str.push(mut buf, "{res} = {rv};\n")
-    }
-    indent(mut buf, depth)
-    str.push(mut buf, "}}\n")
-    return res
-  }
+	if op == ast.BinAnd || op == ast.BinOr {
+		let res = fresh_tmp(mut g)
+		let lv = emit_expr(mut g, prog, lhs, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(lhs) {
+			return "el_nil()"
+		}
+		if op == ast.BinAnd {
+			indent(mut buf, depth)
+			str.push(mut buf, "bool {res} = false;\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "if ({lv}) {{\n")
+		} else {
+			indent(mut buf, depth)
+			str.push(mut buf, "bool {res} = true;\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "if (!({lv})) {{\n")
+		}
+		let rv = emit_expr(mut g, prog, rhs, drop_flags, ret_sink, mut buf, depth + 1)
+		if !borrowcheck.expr_diverges(rhs) {
+			indent(mut buf, depth + 1)
+			str.push(mut buf, "{res} = {rv};\n")
+		}
+		indent(mut buf, depth)
+		str.push(mut buf, "}}\n")
+		return res
+	}
 
-  let is_eq_ne = op == ast.BinEq || op == ast.BinNotEq
-  let is_str_cmp = (op == ast.BinLt || op == ast.BinLtEq || op == ast.BinGt || op == ast.BinGtEq)
-    && (lhs.ty == types.TyString || lhs.ty == types.TyStrView)
-  if op == ast.BinConcat
-    || (is_eq_ne && (lhs.ty == types.TyStrView || rhs.ty == types.TyStrView))
-    || is_str_cmp {
-    let temp_mark = vec.len(&g.active_temps)
-    let mut post_drops: Vec(TempDrop) = vec.new()
-    let lv = emit_str_view_operand(
-      mut g,
-      prog,
-      lhs,
-      lhs_borrow,
-      lhs_drop_temp,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-    )
-    if borrowcheck.expr_diverges(lhs) {
-      truncate_temps(mut g, temp_mark)
-      return "el_nil()"
-    }
-    let rv = emit_str_view_operand(
-      mut g,
-      prog,
-      rhs,
-      rhs_borrow,
-      rhs_drop_temp,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-    )
-    truncate_temps(mut g, temp_mark)
-    if borrowcheck.expr_diverges(rhs) {
-      return "el_nil()"
-    }
-    let res = fresh_tmp(mut g)
-    indent(mut buf, depth)
-    case op {
-      ast.BinConcat -> str.push(mut buf, "ElString {res} = el_str_view_concat({lv}, {rv});\n")
-      ast.BinEq -> str.push(mut buf, "bool {res} = el_str_view_eq({lv}, {rv});\n")
-      ast.BinNotEq -> str.push(mut buf, "bool {res} = (!el_str_view_eq({lv}, {rv}));\n")
-      ast.BinLt -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) < 0);\n")
-      ast.BinLtEq -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) <= 0);\n")
-      ast.BinGt -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) > 0);\n")
-      _ -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) >= 0);\n")
-    }
-    emit_temp_drops(prog, &post_drops, False, mut buf, depth)
-    return res
-  }
+	let is_eq_ne = op == ast.BinEq || op == ast.BinNotEq
+	let is_str_cmp = (op == ast.BinLt || op == ast.BinLtEq || op == ast.BinGt || op == ast.BinGtEq)
+		&& (lhs.ty == types.TyString || lhs.ty == types.TyStrView)
+	if op == ast.BinConcat
+		|| (is_eq_ne && (lhs.ty == types.TyStrView || rhs.ty == types.TyStrView))
+		|| is_str_cmp {
+		let temp_mark = vec.len(&g.active_temps)
+		let mut post_drops: Vec(TempDrop) = vec.new()
+		let lv = emit_str_view_operand(
+			mut g,
+			prog,
+			lhs,
+			lhs_borrow,
+			lhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		if borrowcheck.expr_diverges(lhs) {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		let rv = emit_str_view_operand(
+			mut g,
+			prog,
+			rhs,
+			rhs_borrow,
+			rhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		truncate_temps(mut g, temp_mark)
+		if borrowcheck.expr_diverges(rhs) {
+			return "el_nil()"
+		}
+		let res = fresh_tmp(mut g)
+		indent(mut buf, depth)
+		case op {
+			ast.BinConcat -> str.push(mut buf, "ElString {res} = el_str_view_concat({lv}, {rv});\n")
+			ast.BinEq -> str.push(mut buf, "bool {res} = el_str_view_eq({lv}, {rv});\n")
+			ast.BinNotEq -> str.push(mut buf, "bool {res} = (!el_str_view_eq({lv}, {rv}));\n")
+			ast.BinLt -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) < 0);\n")
+			ast.BinLtEq -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) <= 0);\n")
+			ast.BinGt -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) > 0);\n")
+			_ -> str.push(mut buf, "bool {res} = (el_str_view_cmp({lv}, {rv}) >= 0);\n")
+		}
+		emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+		return res
+	}
 
-  let is_prim_eq = types.is_numeric(&lhs.ty)
-    || lhs.ty == types.TyBool
-    || lhs.ty == types.TyStrView
-    || types.is_c_ptr(&lhs.ty)
-    || lhs.ty == types.TyNever
-  if is_eq_ne && (option.is_some(&lhs_borrow) || option.is_some(&rhs_borrow) || !is_prim_eq) {
-    let temp_mark = vec.len(&g.active_temps)
-    let mut post_drops: Vec(TempDrop) = vec.new()
-    let lptr = emit_borrowed_operand(
-      mut g,
-      prog,
-      lhs,
-      lhs_borrow,
-      lhs_drop_temp,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-    )
-    if borrowcheck.expr_diverges(lhs) {
-      truncate_temps(mut g, temp_mark)
-      return "el_nil()"
-    }
-    if lhs_drop_temp && !types.is_copy(&prog.env, &lhs.ty) {
-      let np = vec.len(&post_drops)
-      if np > 0 {
-        vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
-      }
-    }
-    let rptr = emit_borrowed_operand(
-      mut g,
-      prog,
-      rhs,
-      rhs_borrow,
-      rhs_drop_temp,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-    )
-    truncate_temps(mut g, temp_mark)
-    if borrowcheck.expr_diverges(rhs) {
-      return "el_nil()"
-    }
-    let res = fresh_tmp(mut g)
-    let eq_e = c_eq_expr(&lhs.ty, &lptr, &rptr)
-    indent(mut buf, depth)
-    if op == ast.BinEq {
-      str.push(mut buf, "bool {res} = {eq_e};\n")
-    } else {
-      str.push(mut buf, "bool {res} = !({eq_e});\n")
-    }
-    emit_temp_drops(prog, &post_drops, False, mut buf, depth)
-    return res
-  }
+	let is_prim_eq = types.is_numeric(&lhs.ty)
+		|| lhs.ty == types.TyBool
+		|| lhs.ty == types.TyStrView
+		|| types.is_c_ptr(&lhs.ty)
+		|| lhs.ty == types.TyNever
+	if is_eq_ne && (option.is_some(&lhs_borrow) || option.is_some(&rhs_borrow) || !is_prim_eq) {
+		let temp_mark = vec.len(&g.active_temps)
+		let mut post_drops: Vec(TempDrop) = vec.new()
+		let lptr = emit_borrowed_operand(
+			mut g,
+			prog,
+			lhs,
+			lhs_borrow,
+			lhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		if borrowcheck.expr_diverges(lhs) {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		if lhs_drop_temp && !types.is_copy(&prog.env, &lhs.ty) {
+			let np = vec.len(&post_drops)
+			if np > 0 {
+				vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+			}
+		}
+		let rptr = emit_borrowed_operand(
+			mut g,
+			prog,
+			rhs,
+			rhs_borrow,
+			rhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		truncate_temps(mut g, temp_mark)
+		if borrowcheck.expr_diverges(rhs) {
+			return "el_nil()"
+		}
+		let res = fresh_tmp(mut g)
+		let eq_e = c_eq_expr(&lhs.ty, &lptr, &rptr)
+		indent(mut buf, depth)
+		if op == ast.BinEq {
+			str.push(mut buf, "bool {res} = {eq_e};\n")
+		} else {
+			str.push(mut buf, "bool {res} = !({eq_e});\n")
+		}
+		emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+		return res
+	}
 
-  let lv = emit_expr(mut g, prog, lhs, drop_flags, ret_sink, mut buf, depth)
-  if borrowcheck.expr_diverges(lhs) {
-    return "el_nil()"
-  }
-  let rv = emit_expr(mut g, prog, rhs, drop_flags, ret_sink, mut buf, depth)
-  if borrowcheck.expr_diverges(rhs) {
-    return "el_nil()"
-  }
-  if lhs.ty == types.TyStrView && is_eq_ne {
-    if op == ast.BinEq {
-      return "el_str_view_eq({lv}, {rv})"
-    } else {
-      return "(!el_str_view_eq({lv}, {rv}))"
-    }
-  }
-  if op == ast.BinEq
-    || op == ast.BinNotEq
-    || op == ast.BinLt
-    || op == ast.BinLtEq
-    || op == ast.BinGt
-    || op == ast.BinGtEq {
-    let cop = case op {
-      ast.BinEq -> "=="
-      ast.BinNotEq -> "!="
-      ast.BinLt -> "<"
-      ast.BinLtEq -> "<="
-      ast.BinGt -> ">"
-      _ -> ">="
-    }
-    return "(({lv}) {cop} ({rv}))"
-  }
-  let is_arith = op == ast.BinAdd
-    || op == ast.BinSub
-    || op == ast.BinMul
-    || op == ast.BinDiv
-    || op == ast.BinMod
-  if is_arith && types.is_int(&expr.ty) && !is_arith_provably_safe(g, op, lhs, rhs, &expr.ty) {
-    let op_name = case op {
-      ast.BinAdd -> "add"
-      ast.BinSub -> "sub"
-      ast.BinMul -> "mul"
-      ast.BinDiv -> "div"
-      _ -> "mod"
-    }
-    let sfx = int_op_suffix(&expr.ty)
-    return "el_{op_name}_{sfx}({lv}, {rv})"
-  }
-  let cop = case op {
-    ast.BinAdd -> "+"
-    ast.BinSub -> "-"
-    ast.BinMul -> "*"
-    ast.BinDiv -> "/"
-    _ -> "%"
-  }
-  let cty = mono.c_type_name(&expr.ty)
-  "(({cty})(({lv}) {cop} ({rv})))"
+	let lv = emit_expr(mut g, prog, lhs, drop_flags, ret_sink, mut buf, depth)
+	if borrowcheck.expr_diverges(lhs) {
+		return "el_nil()"
+	}
+	let rv = emit_expr(mut g, prog, rhs, drop_flags, ret_sink, mut buf, depth)
+	if borrowcheck.expr_diverges(rhs) {
+		return "el_nil()"
+	}
+	if lhs.ty == types.TyStrView && is_eq_ne {
+		if op == ast.BinEq {
+			return "el_str_view_eq({lv}, {rv})"
+		} else {
+			return "(!el_str_view_eq({lv}, {rv}))"
+		}
+	}
+	if op == ast.BinEq
+		|| op == ast.BinNotEq
+		|| op == ast.BinLt
+		|| op == ast.BinLtEq
+		|| op == ast.BinGt
+		|| op == ast.BinGtEq {
+		let cop = case op {
+			ast.BinEq -> "=="
+			ast.BinNotEq -> "!="
+			ast.BinLt -> "<"
+			ast.BinLtEq -> "<="
+			ast.BinGt -> ">"
+			_ -> ">="
+		}
+		return "(({lv}) {cop} ({rv}))"
+	}
+	let is_arith = op == ast.BinAdd
+		|| op == ast.BinSub
+		|| op == ast.BinMul
+		|| op == ast.BinDiv
+		|| op == ast.BinMod
+	if is_arith && types.is_int(&expr.ty) && !is_arith_provably_safe(g, op, lhs, rhs, &expr.ty) {
+		let op_name = case op {
+			ast.BinAdd -> "add"
+			ast.BinSub -> "sub"
+			ast.BinMul -> "mul"
+			ast.BinDiv -> "div"
+			_ -> "mod"
+		}
+		let sfx = int_op_suffix(&expr.ty)
+		return "el_{op_name}_{sfx}({lv}, {rv})"
+	}
+	let cop = case op {
+		ast.BinAdd -> "+"
+		ast.BinSub -> "-"
+		ast.BinMul -> "*"
+		ast.BinDiv -> "/"
+		_ -> "%"
+	}
+	let cty = mono.c_type_name(&expr.ty)
+	"(({cty})(({lv}) {cop} ({rv})))"
 }
 
 fn emit_spawn_expr(
-  g: mut Codegen,
-  mono_id: Int,
-  captures: &Vec(borrowcheck.CheckedSpawnCapture),
-  ty: &types.Type,
-  drop_flags: &Map(Int, Nil),
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	mono_id: Int,
+	captures: &Vec(borrowcheck.CheckedSpawnCapture),
+	ty: &types.Type,
+	drop_flags: &Map(Int, Nil),
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let tname = mono.c_type_name(ty)
-  let sp_name = "el_spawn_{mono_id}"
-  let st_var = fresh_tmp(mut g)
-  let arg_var = fresh_tmp(mut g)
-  let res_var = fresh_tmp(mut g)
-  indent(mut buf, depth)
-  str.push(mut buf, "{tname}_State* {st_var} = ({tname}_State*)calloc(1, sizeof({tname}_State));\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "if (!{st_var}) el_panic(\"out of memory\");\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "{sp_name}_arg* {arg_var} = ({sp_name}_arg*)malloc(sizeof({sp_name}_arg));\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "if (!{arg_var}) el_panic(\"out of memory\");\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "{arg_var}->state = {st_var};\n")
-  let nc = vec.len(captures)
-  for i in 0..<nc {
-    let oid = captures[i].outer_id.id
-    let expr_str = case captures[i].capture_mode {
-      types.CapCopy | types.CapMove -> {
-        if captures[i].outer_mode == ast.ModeOwned {
-          "v_{oid}"
-        } else {
-          "(*v_{oid})"
-        }
-      }
-      types.CapRef -> {
-        if captures[i].outer_mode == ast.ModeOwned {
-          "&v_{oid}"
-        } else {
-          "v_{oid}"
-        }
-      }
-    }
-    indent(mut buf, depth)
-    str.push(mut buf, "{arg_var}->cap_{i} = {expr_str};\n")
-    if captures[i].moves_outer && map.has(drop_flags, &oid) {
-      indent(mut buf, depth)
-      str.push(mut buf, "v_{oid}__moved = true;\n")
-    }
-  }
-  indent(mut buf, depth)
-  str.push(
-    mut buf,
-    "if (pthread_create(&{st_var}->handle, NULL, {sp_name}_entry, {arg_var}) != 0) el_panic(\"pthread_create failed\");\n",
-  )
-  indent(mut buf, depth)
-  str.push(mut buf, "{tname} {res_var} = {{ {st_var} }};\n")
-  res_var
+	let tname = mono.c_type_name(ty)
+	let sp_name = "el_spawn_{mono_id}"
+	let st_var = fresh_tmp(mut g)
+	let arg_var = fresh_tmp(mut g)
+	let res_var = fresh_tmp(mut g)
+	indent(mut buf, depth)
+	str.push(mut buf, "{tname}_State* {st_var} = ({tname}_State*)calloc(1, sizeof({tname}_State));\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "if (!{st_var}) el_panic(\"out of memory\");\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "{sp_name}_arg* {arg_var} = ({sp_name}_arg*)malloc(sizeof({sp_name}_arg));\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "if (!{arg_var}) el_panic(\"out of memory\");\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "{arg_var}->state = {st_var};\n")
+	let nc = vec.len(captures)
+	for i in 0..<nc {
+		let oid = captures[i].outer_id.id
+		let expr_str = case captures[i].capture_mode {
+			types.CapCopy | types.CapMove -> {
+				if captures[i].outer_mode == ast.ModeOwned {
+					"v_{oid}"
+				} else {
+					"(*v_{oid})"
+				}
+			}
+			types.CapRef -> {
+				if captures[i].outer_mode == ast.ModeOwned {
+					"&v_{oid}"
+				} else {
+					"v_{oid}"
+				}
+			}
+		}
+		indent(mut buf, depth)
+		str.push(mut buf, "{arg_var}->cap_{i} = {expr_str};\n")
+		if captures[i].moves_outer && map.has(drop_flags, &oid) {
+			indent(mut buf, depth)
+			str.push(mut buf, "v_{oid}__moved = true;\n")
+		}
+	}
+	indent(mut buf, depth)
+	str.push(
+		mut buf,
+		"if (pthread_create(&{st_var}->handle, NULL, {sp_name}_entry, {arg_var}) != 0) el_panic(\"pthread_create failed\");\n",
+	)
+	indent(mut buf, depth)
+	str.push(mut buf, "{tname} {res_var} = {{ {st_var} }};\n")
+	res_var
 }
 
 fn emit_field_access_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  target: &borrowcheck.CheckedExpr,
-  field_idx: Int,
-  drop_temp_target: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	target: &borrowcheck.CheckedExpr,
+	field_idx: Int,
+	drop_temp_target: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  if !drop_temp_target {
-    let temp_mark = vec.len(&g.active_temps)
-    let mut post_drops: Vec(TempDrop) = vec.new()
-    let mut diverged = False
-    case emit_place_ptr(
-      mut g,
-      prog,
-      expr,
-      False,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-      mut diverged,
-    ) {
-      Some(ptr) -> {
-        truncate_temps(mut g, temp_mark)
-        if vec.is_empty(&post_drops) {
-          return "(*({ptr}))"
-        }
-        let res = fresh_tmp(mut g)
-        let cty = mono.c_type_name(&expr.ty)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} {res} = *({ptr});\n")
-        emit_temp_drops(prog, &post_drops, True, mut buf, depth)
-        return res
-      }
-      None -> {
-        truncate_temps(mut g, temp_mark)
-        if diverged {
-          return "el_nil()"
-        }
-      }
-    }
-  }
-  let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
-  if borrowcheck.expr_diverges(target) {
-    return "el_nil()"
-  }
-  let ttmp = fresh_tmp(mut g)
-  let tcty = mono.c_type_name(&target.ty)
-  indent(mut buf, depth)
-  str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
-  let res = fresh_tmp(mut g)
-  let ecty = mono.c_type_name(&expr.ty)
-  let derefs = types.unwrap_box_depth(&target.ty)
-  let mut access_expr = ""
-  if derefs == 0 {
-    access_expr = "{ttmp}.f{field_idx}"
-  } else {
-    let mut p = clone(&ttmp)
-    for _ in 1..<derefs {
-      p = "(*({p}))"
-    }
-    access_expr = "({p})->f{field_idx}"
-  }
-  indent(mut buf, depth)
-  str.push(mut buf, "{ecty} {res} = {access_expr};\n")
-  if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
-    let dstmt = c_drop_stmt(prog, &target.ty, "&{ttmp}")
-    if str.len(&dstmt) > 0 {
-      indent(mut buf, depth)
-      str.push(mut buf, "{dstmt};\n")
-    }
-  }
-  res
+	if !drop_temp_target {
+		let temp_mark = vec.len(&g.active_temps)
+		let mut post_drops: Vec(TempDrop) = vec.new()
+		let mut diverged = False
+		case emit_place_ptr(
+			mut g,
+			prog,
+			expr,
+			False,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+			mut diverged,
+		) {
+			Some(ptr) -> {
+				truncate_temps(mut g, temp_mark)
+				if vec.is_empty(&post_drops) {
+					return "(*({ptr}))"
+				}
+				let res = fresh_tmp(mut g)
+				let cty = mono.c_type_name(&expr.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} {res} = *({ptr});\n")
+				emit_temp_drops(prog, &post_drops, True, mut buf, depth)
+				return res
+			}
+			None -> {
+				truncate_temps(mut g, temp_mark)
+				if diverged {
+					return "el_nil()"
+				}
+			}
+		}
+	}
+	let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
+	if borrowcheck.expr_diverges(target) {
+		return "el_nil()"
+	}
+	let ttmp = fresh_tmp(mut g)
+	let tcty = mono.c_type_name(&target.ty)
+	indent(mut buf, depth)
+	str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
+	let res = fresh_tmp(mut g)
+	let ecty = mono.c_type_name(&expr.ty)
+	let derefs = types.unwrap_box_depth(&target.ty)
+	let mut access_expr = ""
+	if derefs == 0 {
+		access_expr = "{ttmp}.f{field_idx}"
+	} else {
+		let mut p = clone(&ttmp)
+		for _ in 1..<derefs {
+			p = "(*({p}))"
+		}
+		access_expr = "({p})->f{field_idx}"
+	}
+	indent(mut buf, depth)
+	str.push(mut buf, "{ecty} {res} = {access_expr};\n")
+	if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
+		let dstmt = c_drop_stmt(prog, &target.ty, "&{ttmp}")
+		if str.len(&dstmt) > 0 {
+			indent(mut buf, depth)
+			str.push(mut buf, "{dstmt};\n")
+		}
+	}
+	res
 }
 
 fn emit_closure_expr(
-  g: mut Codegen,
-  mono_id: Int,
-  captures: &Vec(borrowcheck.CheckedClosureCapture),
-  fn_ty: &types.Type,
-  drop_flags: &Map(Int, Nil),
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	mono_id: Int,
+	captures: &Vec(borrowcheck.CheckedClosureCapture),
+	fn_ty: &types.Type,
+	drop_flags: &Map(Int, Nil),
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let cname = "el_clos_{mono_id}"
-  let fn_cty = mono.c_type_name(fn_ty)
-  let res_var = fresh_tmp(mut g)
-  if vec.is_empty(captures) {
-    indent(mut buf, depth)
-    str.push(mut buf, "{fn_cty} {res_var} = {{ NULL, {cname} }};\n")
-  } else {
-    let env_var = fresh_tmp(mut g)
-    let mut fields = ""
-    let mut moved_outer: Vec(Int) = vec.new()
-    let nc = vec.len(captures)
-    for i in 0..<nc {
-      let oid = captures[i].outer_id.id
-      let field_val = case captures[i].capture_mode {
-        types.ClCapMove -> {
-          if map.has(drop_flags, &oid) {
-            vec.push(mut moved_outer, oid)
-          }
-          "v_{oid}"
-        }
-        types.ClCapRef | types.ClCapMut -> {
-          if captures[i].outer_mode == ast.ModeOwned {
-            "&v_{oid}"
-          } else {
-            "v_{oid}"
-          }
-        }
-      }
-      if i > 0 {
-        str.push(mut fields, ", ")
-      }
-      str.push(mut fields, ".cap_{i} = {field_val}")
-    }
-    indent(mut buf, depth)
-    str.push(mut buf, "{cname}_env {env_var} = {{ {fields} }};\n")
-    for oid in moved_outer {
-      indent(mut buf, depth)
-      str.push(mut buf, "v_{oid}__moved = true;\n")
-    }
-    indent(mut buf, depth)
-    str.push(mut buf, "{fn_cty} {res_var} = {{ &{env_var}, {cname} }};\n")
-  }
-  res_var
+	let cname = "el_clos_{mono_id}"
+	let fn_cty = mono.c_type_name(fn_ty)
+	let res_var = fresh_tmp(mut g)
+	if vec.is_empty(captures) {
+		indent(mut buf, depth)
+		str.push(mut buf, "{fn_cty} {res_var} = {{ NULL, {cname} }};\n")
+	} else {
+		let env_var = fresh_tmp(mut g)
+		let mut fields = ""
+		let mut moved_outer: Vec(Int) = vec.new()
+		let nc = vec.len(captures)
+		for i in 0..<nc {
+			let oid = captures[i].outer_id.id
+			let field_val = case captures[i].capture_mode {
+				types.ClCapMove -> {
+					if map.has(drop_flags, &oid) {
+						vec.push(mut moved_outer, oid)
+					}
+					"v_{oid}"
+				}
+				types.ClCapRef | types.ClCapMut -> {
+					if captures[i].outer_mode == ast.ModeOwned {
+						"&v_{oid}"
+					} else {
+						"v_{oid}"
+					}
+				}
+			}
+			if i > 0 {
+				str.push(mut fields, ", ")
+			}
+			str.push(mut fields, ".cap_{i} = {field_val}")
+		}
+		indent(mut buf, depth)
+		str.push(mut buf, "{cname}_env {env_var} = {{ {fields} }};\n")
+		for oid in moved_outer {
+			indent(mut buf, depth)
+			str.push(mut buf, "v_{oid}__moved = true;\n")
+		}
+		indent(mut buf, depth)
+		str.push(mut buf, "{fn_cty} {res_var} = {{ &{env_var}, {cname} }};\n")
+	}
+	res_var
 }
 
 fn emit_owned_closure_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  mono_id: Int,
-  captures: &Vec(borrowcheck.CheckedOwnedClosureCapture),
-  fn_ty: &types.Type,
-  drop_flags: &Map(Int, Nil),
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	mono_id: Int,
+	captures: &Vec(borrowcheck.CheckedOwnedClosureCapture),
+	fn_ty: &types.Type,
+	drop_flags: &Map(Int, Nil),
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let cname = "el_owned_closure_{mono_id}"
-  let fn_cty = mono.c_type_name(fn_ty)
-  let res_var = fresh_tmp(mut g)
-  if vec.is_empty(captures) {
-    indent(mut buf, depth)
-    str.push(mut buf, "{fn_cty} {res_var} = {{ NULL, {cname}, NULL, NULL }};\n")
-    return res_var
-  }
-  let env_var = fresh_tmp(mut g)
-  indent(mut buf, depth)
-  str.push(mut buf, "{cname}_env* {env_var} = ({cname}_env*)malloc(sizeof({cname}_env));\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "if (!{env_var}) el_panic(\"out of memory\");\n")
-  let nc = vec.len(captures)
-  for i in 0..<nc {
-    let oid = captures[i].outer_id.id
-    let val_expr = if captures[i].outer_mode == ast.ModeOwned {
-      "v_{oid}"
-    } else {
-      "(*v_{oid})"
-    }
-    indent(mut buf, depth)
-    str.push(mut buf, "{env_var}->cap_{i} = {val_expr};\n")
-    if captures[i].moves_outer && map.has(drop_flags, &oid) {
-      indent(mut buf, depth)
-      str.push(mut buf, "v_{oid}__moved = true;\n")
-    }
-  }
-  let mut clonable = False
-  for oc in &prog.owned_closures {
-    if oc.id == mono_id {
-      clonable = oc.clonable
-      break
-    }
-  }
-  let clone_fn = if clonable { "{cname}_clone_env" } else { "NULL" }
-  indent(mut buf, depth)
-  str.push(mut buf, "{fn_cty} {res_var} = {{ {env_var}, {cname}, {cname}_drop_env, {clone_fn} }};\n")
-  res_var
+	let cname = "el_owned_closure_{mono_id}"
+	let fn_cty = mono.c_type_name(fn_ty)
+	let res_var = fresh_tmp(mut g)
+	if vec.is_empty(captures) {
+		indent(mut buf, depth)
+		str.push(mut buf, "{fn_cty} {res_var} = {{ NULL, {cname}, NULL, NULL }};\n")
+		return res_var
+	}
+	let env_var = fresh_tmp(mut g)
+	indent(mut buf, depth)
+	str.push(mut buf, "{cname}_env* {env_var} = ({cname}_env*)malloc(sizeof({cname}_env));\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "if (!{env_var}) el_panic(\"out of memory\");\n")
+	let nc = vec.len(captures)
+	for i in 0..<nc {
+		let oid = captures[i].outer_id.id
+		let val_expr = if captures[i].outer_mode == ast.ModeOwned {
+			"v_{oid}"
+		} else {
+			"(*v_{oid})"
+		}
+		indent(mut buf, depth)
+		str.push(mut buf, "{env_var}->cap_{i} = {val_expr};\n")
+		if captures[i].moves_outer && map.has(drop_flags, &oid) {
+			indent(mut buf, depth)
+			str.push(mut buf, "v_{oid}__moved = true;\n")
+		}
+	}
+	let mut clonable = False
+	for oc in &prog.owned_closures {
+		if oc.id == mono_id {
+			clonable = oc.clonable
+			break
+		}
+	}
+	let clone_fn = if clonable { "{cname}_clone_env" } else { "NULL" }
+	indent(mut buf, depth)
+	str.push(mut buf, "{fn_cty} {res_var} = {{ {env_var}, {cname}, {cname}_drop_env, {clone_fn} }};\n")
+	res_var
 }
 
 fn emit_array_lit_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  ty: &types.Type,
-  elems: &Vec(borrowcheck.CheckedExpr),
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	elems: &Vec(borrowcheck.CheckedExpr),
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let temp_mark = vec.len(&g.active_temps)
-  let mut elem_vals: Vec(String) = vec.with_capacity(vec.len(elems))
-  for e in elems {
-    let val = emit_expr(mut g, prog, e, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(e) {
-      truncate_temps(mut g, temp_mark)
-      return "el_nil()"
-    }
-    if !types.is_copy(&prog.env, &e.ty) {
-      let tmp = fresh_tmp(mut g)
-      let cty = mono.c_type_name(&e.ty)
-      indent(mut buf, depth)
-      str.push(mut buf, "{cty} {tmp} = {val};\n")
-      vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&e.ty)))
-      vec.push(mut elem_vals, tmp)
-    } else {
-      vec.push(mut elem_vals, val)
-    }
-  }
-  truncate_temps(mut g, temp_mark)
-  let res = fresh_tmp(mut g)
-  let cty = mono.c_type_name(ty)
-  let joined = str.join(&elem_vals, ", ")
-  indent(mut buf, depth)
-  str.push(mut buf, "{cty} {res} = {{ .data = {{ {joined} }} }};\n")
-  res
+	let temp_mark = vec.len(&g.active_temps)
+	let mut elem_vals: Vec(String) = vec.with_capacity(vec.len(elems))
+	for e in elems {
+		let val = emit_expr(mut g, prog, e, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(e) {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		if !types.is_copy(&prog.env, &e.ty) {
+			let tmp = fresh_tmp(mut g)
+			let cty = mono.c_type_name(&e.ty)
+			indent(mut buf, depth)
+			str.push(mut buf, "{cty} {tmp} = {val};\n")
+			vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&e.ty)))
+			vec.push(mut elem_vals, tmp)
+		} else {
+			vec.push(mut elem_vals, val)
+		}
+	}
+	truncate_temps(mut g, temp_mark)
+	let res = fresh_tmp(mut g)
+	let cty = mono.c_type_name(ty)
+	let joined = str.join(&elem_vals, ", ")
+	indent(mut buf, depth)
+	str.push(mut buf, "{cty} {res} = {{ .data = {{ {joined} }} }};\n")
+	res
 }
 
 fn emit_array_repeat_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  ty: &types.Type,
-  value: &borrowcheck.CheckedExpr,
-  len: Int,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	value: &borrowcheck.CheckedExpr,
+	len: Int,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
-  if borrowcheck.expr_diverges(value) {
-    return "el_nil()"
-  }
-  let val_tmp = fresh_tmp(mut g)
-  let vcty = mono.c_type_name(&value.ty)
-  indent(mut buf, depth)
-  str.push(mut buf, "{vcty} {val_tmp} = {val};\n")
-  let res = fresh_tmp(mut g)
-  let idx = fresh_tmp(mut g)
-  let cty = mono.c_type_name(ty)
-  indent(mut buf, depth)
-  str.push(mut buf, "{cty} {res};\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "for (size_t {idx} = 0; {idx} < {len}; {idx}++) {{\n")
-  indent(mut buf, depth + 1)
-  str.push(mut buf, "{res}.data[{idx}] = {val_tmp};\n")
-  indent(mut buf, depth)
-  str.push(mut buf, "}}\n")
-  res
+	let val = emit_expr(mut g, prog, value, drop_flags, ret_sink, mut buf, depth)
+	if borrowcheck.expr_diverges(value) {
+		return "el_nil()"
+	}
+	let val_tmp = fresh_tmp(mut g)
+	let vcty = mono.c_type_name(&value.ty)
+	indent(mut buf, depth)
+	str.push(mut buf, "{vcty} {val_tmp} = {val};\n")
+	let res = fresh_tmp(mut g)
+	let idx = fresh_tmp(mut g)
+	let cty = mono.c_type_name(ty)
+	indent(mut buf, depth)
+	str.push(mut buf, "{cty} {res};\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "for (size_t {idx} = 0; {idx} < {len}; {idx}++) {{\n")
+	indent(mut buf, depth + 1)
+	str.push(mut buf, "{res}.data[{idx}] = {val_tmp};\n")
+	indent(mut buf, depth)
+	str.push(mut buf, "}}\n")
+	res
 }
 
 fn emit_index_expr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  target: &borrowcheck.CheckedExpr,
-  index: &borrowcheck.CheckedExpr,
-  index_borrow: Option(types.ArgPassMode),
-  index_drop_temp: Bool,
-  kind: types.IndexKind,
-  drop_temp_target: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	target: &borrowcheck.CheckedExpr,
+	index: &borrowcheck.CheckedExpr,
+	index_borrow: Option(types.ArgPassMode),
+	index_drop_temp: Bool,
+	kind: types.IndexKind,
+	drop_temp_target: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  if kind == types.IdxStrViewByte {
-    let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(target) {
-      return "el_nil()"
-    }
-    let ival = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(index) {
-      return "el_nil()"
-    }
-    if is_index_provably_in_bounds(g, target, index, kind) {
-      return "((int64_t)((uint8_t)({tval}).data[{ival}]))"
-    }
-    return "el_str_view_byte_at_checked({tval}, {ival})"
-  }
-  if kind != types.IdxStringByte && !drop_temp_target {
-    let temp_mark = vec.len(&g.active_temps)
-    let mut post_drops: Vec(TempDrop) = vec.new()
-    let mut diverged = False
-    case emit_place_ptr(
-      mut g,
-      prog,
-      expr,
-      False,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-      mut diverged,
-    ) {
-      Some(ptr) -> {
-        truncate_temps(mut g, temp_mark)
-        if vec.is_empty(&post_drops) {
-          return "(*({ptr}))"
-        }
-        let res = fresh_tmp(mut g)
-        let cty = mono.c_type_name(&expr.ty)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} {res} = *({ptr});\n")
-        emit_temp_drops(prog, &post_drops, True, mut buf, depth)
-        return res
-      }
-      None -> {
-        truncate_temps(mut g, temp_mark)
-        if diverged {
-          return "el_nil()"
-        }
-      }
-    }
-  }
-  let temp_mark = vec.len(&g.active_temps)
-  let mut post_drops: Vec(TempDrop) = vec.new()
-  let target_mode = if drop_temp_target {
-    Some(types.PassTempBorrow)
-  } else {
-    Some(types.PassBorrowRef)
-  }
-  let tptr = emit_borrowed_operand(
-    mut g,
-    prog,
-    target,
-    target_mode,
-    drop_temp_target,
-    drop_flags,
-    ret_sink,
-    mut buf,
-    depth,
-    mut post_drops,
-  )
-  if borrowcheck.expr_diverges(target) {
-    truncate_temps(mut g, temp_mark)
-    return "el_nil()"
-  }
-  if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
-    let np = vec.len(&post_drops)
-    if np > 0 {
-      vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
-    }
-  }
-  let res = fresh_tmp(mut g)
-  if kind == types.IdxStringByte {
-    let ival = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
-    truncate_temps(mut g, temp_mark)
-    if borrowcheck.expr_diverges(index) {
-      return "el_nil()"
-    }
-    indent(mut buf, depth)
-    if is_index_provably_in_bounds(g, target, index, kind) {
-      str.push(mut buf, "int64_t {res} = ((int64_t)((uint8_t)(({tptr})->data[{ival}])));\n")
-    } else {
-      str.push(mut buf, "int64_t {res} = el_string_byte_at_checked({tptr}, {ival});\n")
-    }
-  } else {
-    let idx_arg = if kind == types.IdxMap {
-      let kptr = emit_map_key_operand(
-        mut g,
-        prog,
-        index,
-        index_borrow,
-        index_drop_temp,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-        mut post_drops,
-      )
-      if borrowcheck.expr_diverges(index) {
-        truncate_temps(mut g, temp_mark)
-        return "el_nil()"
-      }
-      kptr
-    } else {
-      let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
-      if borrowcheck.expr_diverges(index) {
-        truncate_temps(mut g, temp_mark)
-        return "el_nil()"
-      }
-      iv
-    }
-    truncate_temps(mut g, temp_mark)
-    let cty = mono.c_type_name(&expr.ty)
-    indent(mut buf, depth)
-    if is_index_provably_in_bounds(g, target, index, kind) {
-      str.push(mut buf, "{cty} {res} = ({tptr})->data[{idx_arg}];\n")
-    } else {
-      let fn_prefix = if kind == types.IdxArena {
-        mono.c_type_name(&index.ty)
-      } else {
-        mono.c_type_name(&target.ty)
-      }
-      str.push(mut buf, "{cty} {res} = *({fn_prefix}_ptr_const({tptr}, {idx_arg}));\n")
-    }
-  }
-  emit_temp_drops(prog, &post_drops, True, mut buf, depth)
-  res
+	if kind == types.IdxStrViewByte {
+		let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(target) {
+			return "el_nil()"
+		}
+		let ival = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(index) {
+			return "el_nil()"
+		}
+		if is_index_provably_in_bounds(g, target, index, kind) {
+			return "((int64_t)((uint8_t)({tval}).data[{ival}]))"
+		}
+		return "el_str_view_byte_at_checked({tval}, {ival})"
+	}
+	if kind != types.IdxStringByte && !drop_temp_target {
+		let temp_mark = vec.len(&g.active_temps)
+		let mut post_drops: Vec(TempDrop) = vec.new()
+		let mut diverged = False
+		case emit_place_ptr(
+			mut g,
+			prog,
+			expr,
+			False,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+			mut diverged,
+		) {
+			Some(ptr) -> {
+				truncate_temps(mut g, temp_mark)
+				if vec.is_empty(&post_drops) {
+					return "(*({ptr}))"
+				}
+				let res = fresh_tmp(mut g)
+				let cty = mono.c_type_name(&expr.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} {res} = *({ptr});\n")
+				emit_temp_drops(prog, &post_drops, True, mut buf, depth)
+				return res
+			}
+			None -> {
+				truncate_temps(mut g, temp_mark)
+				if diverged {
+					return "el_nil()"
+				}
+			}
+		}
+	}
+	let temp_mark = vec.len(&g.active_temps)
+	let mut post_drops: Vec(TempDrop) = vec.new()
+	let target_mode = if drop_temp_target {
+		Some(types.PassTempBorrow)
+	} else {
+		Some(types.PassBorrowRef)
+	}
+	let tptr = emit_borrowed_operand(
+		mut g,
+		prog,
+		target,
+		target_mode,
+		drop_temp_target,
+		drop_flags,
+		ret_sink,
+		mut buf,
+		depth,
+		mut post_drops,
+	)
+	if borrowcheck.expr_diverges(target) {
+		truncate_temps(mut g, temp_mark)
+		return "el_nil()"
+	}
+	if drop_temp_target && !types.is_copy(&prog.env, &target.ty) {
+		let np = vec.len(&post_drops)
+		if np > 0 {
+			vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+		}
+	}
+	let res = fresh_tmp(mut g)
+	if kind == types.IdxStringByte {
+		let ival = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
+		truncate_temps(mut g, temp_mark)
+		if borrowcheck.expr_diverges(index) {
+			return "el_nil()"
+		}
+		indent(mut buf, depth)
+		if is_index_provably_in_bounds(g, target, index, kind) {
+			str.push(mut buf, "int64_t {res} = ((int64_t)((uint8_t)(({tptr})->data[{ival}])));\n")
+		} else {
+			str.push(mut buf, "int64_t {res} = el_string_byte_at_checked({tptr}, {ival});\n")
+		}
+	} else {
+		let idx_arg = if kind == types.IdxMap {
+			let kptr = emit_map_key_operand(
+				mut g,
+				prog,
+				index,
+				index_borrow,
+				index_drop_temp,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+				mut post_drops,
+			)
+			if borrowcheck.expr_diverges(index) {
+				truncate_temps(mut g, temp_mark)
+				return "el_nil()"
+			}
+			kptr
+		} else {
+			let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(index) {
+				truncate_temps(mut g, temp_mark)
+				return "el_nil()"
+			}
+			iv
+		}
+		truncate_temps(mut g, temp_mark)
+		let cty = mono.c_type_name(&expr.ty)
+		indent(mut buf, depth)
+		if is_index_provably_in_bounds(g, target, index, kind) {
+			str.push(mut buf, "{cty} {res} = ({tptr})->data[{idx_arg}];\n")
+		} else {
+			let fn_prefix = if kind == types.IdxArena {
+				mono.c_type_name(&index.ty)
+			} else {
+				mono.c_type_name(&target.ty)
+			}
+			str.push(mut buf, "{cty} {res} = *({fn_prefix}_ptr_const({tptr}, {idx_arg}));\n")
+		}
+	}
+	emit_temp_drops(prog, &post_drops, True, mut buf, depth)
+	res
 }
 
 pub fn emit_place_ptr(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  mutable: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
-  post_drops: mut Vec(TempDrop),
-  diverged: mut Bool,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	mutable: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
+	post_drops: mut Vec(TempDrop),
+	diverged: mut Bool,
 ) -> Option(String) {
-  case &expr.kind {
-    borrowcheck.CekVar(id, _, mode, _) -> {
-      if mode == ast.ModeOwned {
-        Some("&v_{id.id}")
-      } else {
-        Some("v_{id.id}")
-      }
-    }
-    borrowcheck.CekFieldAccess(target, field_idx, _, _) -> {
-      let mut base = case emit_place_ptr(
-        mut g,
-        prog,
-        target,
-        mutable,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-        mut post_drops,
-        mut diverged,
-      ) {
-        Some(b) -> b
-        None -> {
-          if diverged || mutable {
-            return None
-          }
-          let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
-          if borrowcheck.expr_diverges(target) {
-            diverged = True
-            return None
-          }
-          let ttmp = fresh_tmp(mut g)
-          let tcty = mono.c_type_name(&target.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
-          if !types.is_copy(&prog.env, &target.ty) {
-            let td = TempDrop(clone(&ttmp), clone(&target.ty))
-            vec.push(mut g.active_temps, clone(&td))
-            vec.push(mut post_drops, td)
-          }
-          "&{ttmp}"
-        }
-      }
-      let derefs = expr_box_depth(target)
-      for _ in 0..<derefs {
-        base = "(*({base}))"
-      }
-      Some("(&(({base})->f{field_idx}))")
-    }
-    borrowcheck.CekIndex(target, index, index_borrow, index_drop_temp, kind, _) -> {
-      if kind == types.IdxStringByte || kind == types.IdxStrViewByte {
-        return None
-      }
-      let base = case emit_place_ptr(
-        mut g,
-        prog,
-        target,
-        mutable,
-        drop_flags,
-        ret_sink,
-        mut buf,
-        depth,
-        mut post_drops,
-        mut diverged,
-      ) {
-        Some(b) -> b
-        None -> {
-          if diverged || mutable {
-            return None
-          }
-          let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
-          if borrowcheck.expr_diverges(target) {
-            diverged = True
-            return None
-          }
-          let ttmp = fresh_tmp(mut g)
-          let tcty = mono.c_type_name(&target.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
-          if !types.is_copy(&prog.env, &target.ty) {
-            let td = TempDrop(clone(&ttmp), clone(&target.ty))
-            vec.push(mut g.active_temps, clone(&td))
-            vec.push(mut post_drops, td)
-          }
-          "&{ttmp}"
-        }
-      }
-      let idx_arg = if kind == types.IdxMap {
-        let kptr = emit_map_key_operand(
-          mut g,
-          prog,
-          index,
-          index_borrow,
-          index_drop_temp,
-          drop_flags,
-          ret_sink,
-          mut buf,
-          depth,
-          mut post_drops,
-        )
-        if borrowcheck.expr_diverges(index) {
-          diverged = True
-          return None
-        }
-        if index_drop_temp && !expr_is_copy(prog, index) {
-          let np = vec.len(&post_drops)
-          if np > 0 {
-            vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
-          }
-        }
-        kptr
-      } else {
-        let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
-        if borrowcheck.expr_diverges(index) {
-          diverged = True
-          return None
-        }
-        iv
-      }
-      if is_index_provably_in_bounds(g, target, index, kind) {
-        Some("(&(({base})->data[{idx_arg}]))")
-      } else {
-        let fn_prefix = if kind == types.IdxArena {
-          expr_c_type(index)
-        } else {
-          expr_c_type(target)
-        }
-        let suffix = if mutable { "ptr_mut" } else { "ptr_const" }
-        Some("{fn_prefix}_{suffix}({base}, {idx_arg})")
-      }
-    }
-    _ -> None
-  }
+	case &expr.kind {
+		borrowcheck.CekVar(id, _, mode, _) -> {
+			if mode == ast.ModeOwned {
+				Some("&v_{id.id}")
+			} else {
+				Some("v_{id.id}")
+			}
+		}
+		borrowcheck.CekFieldAccess(target, field_idx, _, _) -> {
+			let mut base = case emit_place_ptr(
+				mut g,
+				prog,
+				target,
+				mutable,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+				mut post_drops,
+				mut diverged,
+			) {
+				Some(b) -> b
+				None -> {
+					if diverged || mutable {
+						return None
+					}
+					let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
+					if borrowcheck.expr_diverges(target) {
+						diverged = True
+						return None
+					}
+					let ttmp = fresh_tmp(mut g)
+					let tcty = mono.c_type_name(&target.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
+					if !types.is_copy(&prog.env, &target.ty) {
+						let td = TempDrop(clone(&ttmp), clone(&target.ty))
+						vec.push(mut g.active_temps, clone(&td))
+						vec.push(mut post_drops, td)
+					}
+					"&{ttmp}"
+				}
+			}
+			let derefs = expr_box_depth(target)
+			for _ in 0..<derefs {
+				base = "(*({base}))"
+			}
+			Some("(&(({base})->f{field_idx}))")
+		}
+		borrowcheck.CekIndex(target, index, index_borrow, index_drop_temp, kind, _) -> {
+			if kind == types.IdxStringByte || kind == types.IdxStrViewByte {
+				return None
+			}
+			let base = case emit_place_ptr(
+				mut g,
+				prog,
+				target,
+				mutable,
+				drop_flags,
+				ret_sink,
+				mut buf,
+				depth,
+				mut post_drops,
+				mut diverged,
+			) {
+				Some(b) -> b
+				None -> {
+					if diverged || mutable {
+						return None
+					}
+					let tval = emit_expr(mut g, prog, target, drop_flags, ret_sink, mut buf, depth)
+					if borrowcheck.expr_diverges(target) {
+						diverged = True
+						return None
+					}
+					let ttmp = fresh_tmp(mut g)
+					let tcty = mono.c_type_name(&target.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{tcty} {ttmp} = {tval};\n")
+					if !types.is_copy(&prog.env, &target.ty) {
+						let td = TempDrop(clone(&ttmp), clone(&target.ty))
+						vec.push(mut g.active_temps, clone(&td))
+						vec.push(mut post_drops, td)
+					}
+					"&{ttmp}"
+				}
+			}
+			let idx_arg = if kind == types.IdxMap {
+				let kptr = emit_map_key_operand(
+					mut g,
+					prog,
+					index,
+					index_borrow,
+					index_drop_temp,
+					drop_flags,
+					ret_sink,
+					mut buf,
+					depth,
+					mut post_drops,
+				)
+				if borrowcheck.expr_diverges(index) {
+					diverged = True
+					return None
+				}
+				if index_drop_temp && !expr_is_copy(prog, index) {
+					let np = vec.len(&post_drops)
+					if np > 0 {
+						vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+					}
+				}
+				kptr
+			} else {
+				let iv = emit_expr(mut g, prog, index, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(index) {
+					diverged = True
+					return None
+				}
+				iv
+			}
+			if is_index_provably_in_bounds(g, target, index, kind) {
+				Some("(&(({base})->data[{idx_arg}]))")
+			} else {
+				let fn_prefix = if kind == types.IdxArena {
+					expr_c_type(index)
+				} else {
+					expr_c_type(target)
+				}
+				let suffix = if mutable { "ptr_mut" } else { "ptr_const" }
+				Some("{fn_prefix}_{suffix}({base}, {idx_arg})")
+			}
+		}
+		_ -> None
+	}
 }
 
 pub fn emit_borrowed_operand(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  borrow: Option(types.ArgPassMode),
-  drop_temp: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
-  post_drops: mut Vec(TempDrop),
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	borrow: Option(types.ArgPassMode),
+	drop_temp: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
+	post_drops: mut Vec(TempDrop),
 ) -> String {
-  let is_borrow_ref = case borrow {
-    Some(types.PassBorrowRef) -> True
-    _ -> False
-  }
-  if is_borrow_ref {
-    let mut diverged = False
-    case emit_place_ptr(
-      mut g,
-      prog,
-      expr,
-      False,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-      mut diverged,
-    ) {
-      Some(ptr) -> return ptr
-      None -> {
-        if diverged {
-          return "NULL"
-        }
-      }
-    }
-  }
-  let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
-  if borrowcheck.expr_diverges(expr) {
-    return "NULL"
-  }
-  let tmp = fresh_tmp(mut g)
-  let cty = mono.c_type_name(&expr.ty)
-  indent(mut buf, depth)
-  str.push(mut buf, "{cty} {tmp} = {val};\n")
-  if drop_temp {
-    vec.push(mut post_drops, TempDrop(clone(&tmp), clone(&expr.ty)))
-  }
-  "&{tmp}"
+	let is_borrow_ref = case borrow {
+		Some(types.PassBorrowRef) -> True
+		_ -> False
+	}
+	if is_borrow_ref {
+		let mut diverged = False
+		case emit_place_ptr(
+			mut g,
+			prog,
+			expr,
+			False,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+			mut diverged,
+		) {
+			Some(ptr) -> return ptr
+			None -> {
+				if diverged {
+					return "NULL"
+				}
+			}
+		}
+	}
+	let val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+	if borrowcheck.expr_diverges(expr) {
+		return "NULL"
+	}
+	let tmp = fresh_tmp(mut g)
+	let cty = mono.c_type_name(&expr.ty)
+	indent(mut buf, depth)
+	str.push(mut buf, "{cty} {tmp} = {val};\n")
+	if drop_temp {
+		vec.push(mut post_drops, TempDrop(clone(&tmp), clone(&expr.ty)))
+	}
+	"&{tmp}"
 }
 
 pub fn emit_map_key_operand(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  borrow: Option(types.ArgPassMode),
-  drop_temp: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
-  post_drops: mut Vec(TempDrop),
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	borrow: Option(types.ArgPassMode),
+	drop_temp: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
+	post_drops: mut Vec(TempDrop),
 ) -> String {
-  if expr.ty == types.TyStrView {
-    let sv_val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(expr) {
-      return "NULL"
-    }
-    let sv_tmp = fresh_tmp(mut g)
-    let s_tmp = fresh_tmp(mut g)
-    indent(mut buf, depth)
-    str.push(mut buf, "ElStrView {sv_tmp} = {sv_val};\n")
-    indent(mut buf, depth)
-    str.push(mut buf, "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n")
-    return "&{s_tmp}"
-  }
-  emit_borrowed_operand(
-    mut g,
-    prog,
-    expr,
-    borrow,
-    drop_temp,
-    drop_flags,
-    ret_sink,
-    mut buf,
-    depth,
-    mut post_drops,
-  )
+	if expr.ty == types.TyStrView {
+		let sv_val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(expr) {
+			return "NULL"
+		}
+		let sv_tmp = fresh_tmp(mut g)
+		let s_tmp = fresh_tmp(mut g)
+		indent(mut buf, depth)
+		str.push(mut buf, "ElStrView {sv_tmp} = {sv_val};\n")
+		indent(mut buf, depth)
+		str.push(mut buf, "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n")
+		return "&{s_tmp}"
+	}
+	emit_borrowed_operand(
+		mut g,
+		prog,
+		expr,
+		borrow,
+		drop_temp,
+		drop_flags,
+		ret_sink,
+		mut buf,
+		depth,
+		mut post_drops,
+	)
 }
 
 pub fn emit_str_view_operand(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  expr: &borrowcheck.CheckedExpr,
-  borrow: Option(types.ArgPassMode),
-  drop_temp: Bool,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
-  post_drops: mut Vec(TempDrop),
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	expr: &borrowcheck.CheckedExpr,
+	borrow: Option(types.ArgPassMode),
+	drop_temp: Bool,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
+	post_drops: mut Vec(TempDrop),
 ) -> String {
-  if expr.ty == types.TyStrView {
-    emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
-  } else {
-    let ptr = emit_borrowed_operand(
-      mut g,
-      prog,
-      expr,
-      borrow,
-      drop_temp,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-    )
-    if borrowcheck.expr_diverges(expr) {
-      return "((ElStrView){{ .data = NULL, .len = 0 }})"
-    }
-    if drop_temp && !types.is_copy(&prog.env, &expr.ty) {
-      let np = vec.len(&post_drops)
-      if np > 0 {
-        vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
-      }
-    }
-    "el_str_as_view({ptr})"
-  }
+	if expr.ty == types.TyStrView {
+		emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+	} else {
+		let ptr = emit_borrowed_operand(
+			mut g,
+			prog,
+			expr,
+			borrow,
+			drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		if borrowcheck.expr_diverges(expr) {
+			return "((ElStrView){{ .data = NULL, .len = 0 }})"
+		}
+		if drop_temp && !types.is_copy(&prog.env, &expr.ty) {
+			let np = vec.len(&post_drops)
+			if np > 0 {
+				vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+			}
+		}
+		"el_str_as_view({ptr})"
+	}
 }
 
 pub fn emit_drop_uncalled_closure(
-  arg: &borrowcheck.CheckedCallArg,
-  fp_var: StrView,
-  buf: mut String,
-  depth: Int,
+	arg: &borrowcheck.CheckedCallArg,
+	fp_var: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> Nil {
-  case &arg.expr.kind {
-    borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
-      let mut has_move = False
-      for c in captures {
-        if c.capture_mode == types.ClCapMove {
-          has_move = True
-          break
-        }
-      }
-      if has_move {
-        indent(mut buf, depth)
-        str.push(mut buf, "el_clos_{mono_id}_drop_uncalled({fp_var}.env);\n")
-      }
-    }
-    _ -> {}
-  }
+	case &arg.expr.kind {
+		borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
+			let mut has_move = False
+			for c in captures {
+				if c.capture_mode == types.ClCapMove {
+					has_move = True
+					break
+				}
+			}
+			if has_move {
+				indent(mut buf, depth)
+				str.push(mut buf, "el_clos_{mono_id}_drop_uncalled({fp_var}.env);\n")
+			}
+		}
+		_ -> {}
+	}
 }
 
 fn is_place_like_copy_expr(expr: &borrowcheck.CheckedExpr) -> Bool {
-  case &expr.kind {
-    borrowcheck.CekVar(_, _, _, _)
-    | borrowcheck.CekFieldAccess(_, _, _, _)
-    | borrowcheck.CekIndex(_, _, _, _, _, _) -> True
-    _ -> False
-  }
+	case &expr.kind {
+		borrowcheck.CekVar(_, _, _, _)
+		| borrowcheck.CekFieldAccess(_, _, _, _)
+		| borrowcheck.CekIndex(_, _, _, _, _, _) -> True
+		_ -> False
+	}
 }
 
 pub fn emit_call_args_c(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  args: &Vec(borrowcheck.CheckedCallArg),
-  temp_mark: Int,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
-  post_drops: mut Vec(TempDrop),
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	args: &Vec(borrowcheck.CheckedCallArg),
+	temp_mark: Int,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
+	post_drops: mut Vec(TempDrop),
 ) -> Option(Vec(String)) {
-  let mut c_args: Vec(String) = vec.with_capacity(vec.len(args))
-  let many_args = vec.len(args) > 1
-  for a in args {
-    let carg = case a.pass_mode {
-      types.PassMove -> {
-        let val = emit_expr(mut g, prog, &a.expr, drop_flags, ret_sink, mut buf, depth)
-        if borrowcheck.expr_diverges(&a.expr) {
-          truncate_temps(mut g, temp_mark)
-          return None
-        }
-        if !types.is_copy(&prog.env, &a.expr.ty) {
-          let tmp = fresh_tmp(mut g)
-          let cty = mono.c_type_name(&a.expr.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{cty} {tmp} = {val};\n")
-          vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
-          tmp
-        } else if many_args
-          && a.expr.ty != types.TyNil
-          && a.expr.ty != types.TyNever
-          && is_place_like_copy_expr(&a.expr)
-        {
-          let tmp = fresh_tmp(mut g)
-          let cty = mono.c_type_name(&a.expr.ty)
-          indent(mut buf, depth)
-          str.push(mut buf, "{cty} {tmp} = {val};\n")
-          tmp
-        } else {
-          val
-        }
-      }
-      types.PassTempBorrow -> {
-        let val = emit_expr(mut g, prog, &a.expr, drop_flags, ret_sink, mut buf, depth)
-        if borrowcheck.expr_diverges(&a.expr) {
-          truncate_temps(mut g, temp_mark)
-          return None
-        }
-        let tmp = fresh_tmp(mut g)
-        let cty = mono.c_type_name(&a.expr.ty)
-        indent(mut buf, depth)
-        str.push(mut buf, "{cty} {tmp} = {val};\n")
-        if a.drop_temp {
-          vec.push(mut post_drops, TempDrop(clone(&tmp), clone(&a.expr.ty)))
-          vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
-        }
-        if a.deref_box {
-          case &a.expr.ty {
-            types.TyBox(inner) -> {
-              let iname = mono.c_type_name(inner)
-              "(const {iname}*){tmp}"
-            }
-            _ -> "&{tmp}"
-          }
-        } else {
-          "&{tmp}"
-        }
-      }
-      types.PassBorrowRef -> {
-        let mut diverged = False
-        let ptr_opt = emit_place_ptr(
-          mut g,
-          prog,
-          &a.expr,
-          False,
-          drop_flags,
-          ret_sink,
-          mut buf,
-          depth,
-          mut post_drops,
-          mut diverged,
-        )
-        if diverged {
-          truncate_temps(mut g, temp_mark)
-          return None
-        }
-        let ptr = case ptr_opt {
-          Some(p) -> p
-          None -> return None
-        }
-        if a.deref_box {
-          case &a.expr.ty {
-            types.TyBox(inner) -> {
-              let iname = mono.c_type_name(inner)
-              "(const {iname}*)(*({ptr}))"
-            }
-            _ -> ptr
-          }
-        } else {
-          ptr
-        }
-      }
-      types.PassBorrowMut -> {
-        let mut diverged = False
-        let ptr_opt = emit_place_ptr(
-          mut g,
-          prog,
-          &a.expr,
-          True,
-          drop_flags,
-          ret_sink,
-          mut buf,
-          depth,
-          mut post_drops,
-          mut diverged,
-        )
-        if diverged {
-          truncate_temps(mut g, temp_mark)
-          return None
-        }
-        let ptr = case ptr_opt {
-          Some(p) -> p
-          None -> return None
-        }
-        if a.deref_box {
-          case &a.expr.ty {
-            types.TyBox(inner) -> {
-              let iname = mono.c_type_name(inner)
-              "({iname}*)(*({ptr}))"
-            }
-            _ -> ptr
-          }
-        } else {
-          ptr
-        }
-      }
-    }
-    let coerced = case a.view_coercion {
-      types.VcNone -> carg
-      types.VcStrToView -> "el_str_as_view({carg})"
-      types.VcVecToSlice -> {
-        emit_vec_to_slice_coercion(mut g, &a.expr.ty, a.deref_box, &carg, mut buf, depth)
-      }
-      types.VcArrToSlice(len) -> {
-        emit_arr_to_slice_coercion(&a.expr.ty, a.deref_box, &carg, len)
-      }
-      types.VcViewToStrRef -> {
-        let sv_tmp = fresh_tmp(mut g)
-        let s_tmp = fresh_tmp(mut g)
-        indent(mut buf, depth)
-        str.push(mut buf, "ElStrView {sv_tmp} = {carg};\n")
-        indent(mut buf, depth)
-        str.push(
-          mut buf,
-          "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n",
-        )
-        "&{s_tmp}"
-      }
-    }
-    vec.push(mut c_args, coerced)
-  }
-  Some(c_args)
+	let mut c_args: Vec(String) = vec.with_capacity(vec.len(args))
+	let many_args = vec.len(args) > 1
+	for a in args {
+		let carg = case a.pass_mode {
+			types.PassMove -> {
+				let val = emit_expr(mut g, prog, &a.expr, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(&a.expr) {
+					truncate_temps(mut g, temp_mark)
+					return None
+				}
+				if !types.is_copy(&prog.env, &a.expr.ty) {
+					let tmp = fresh_tmp(mut g)
+					let cty = mono.c_type_name(&a.expr.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{cty} {tmp} = {val};\n")
+					vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
+					tmp
+				} else if many_args
+					&& a.expr.ty != types.TyNil
+					&& a.expr.ty != types.TyNever
+					&& is_place_like_copy_expr(&a.expr)
+				{
+					let tmp = fresh_tmp(mut g)
+					let cty = mono.c_type_name(&a.expr.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{cty} {tmp} = {val};\n")
+					tmp
+				} else {
+					val
+				}
+			}
+			types.PassTempBorrow -> {
+				let val = emit_expr(mut g, prog, &a.expr, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(&a.expr) {
+					truncate_temps(mut g, temp_mark)
+					return None
+				}
+				let tmp = fresh_tmp(mut g)
+				let cty = mono.c_type_name(&a.expr.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{cty} {tmp} = {val};\n")
+				if a.drop_temp {
+					vec.push(mut post_drops, TempDrop(clone(&tmp), clone(&a.expr.ty)))
+					vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
+				}
+				if a.deref_box {
+					case &a.expr.ty {
+						types.TyBox(inner) -> {
+							let iname = mono.c_type_name(inner)
+							"(const {iname}*){tmp}"
+						}
+						_ -> "&{tmp}"
+					}
+				} else {
+					"&{tmp}"
+				}
+			}
+			types.PassBorrowRef -> {
+				let mut diverged = False
+				let ptr_opt = emit_place_ptr(
+					mut g,
+					prog,
+					&a.expr,
+					False,
+					drop_flags,
+					ret_sink,
+					mut buf,
+					depth,
+					mut post_drops,
+					mut diverged,
+				)
+				if diverged {
+					truncate_temps(mut g, temp_mark)
+					return None
+				}
+				let ptr = case ptr_opt {
+					Some(p) -> p
+					None -> return None
+				}
+				if a.deref_box {
+					case &a.expr.ty {
+						types.TyBox(inner) -> {
+							let iname = mono.c_type_name(inner)
+							"(const {iname}*)(*({ptr}))"
+						}
+						_ -> ptr
+					}
+				} else {
+					ptr
+				}
+			}
+			types.PassBorrowMut -> {
+				let mut diverged = False
+				let ptr_opt = emit_place_ptr(
+					mut g,
+					prog,
+					&a.expr,
+					True,
+					drop_flags,
+					ret_sink,
+					mut buf,
+					depth,
+					mut post_drops,
+					mut diverged,
+				)
+				if diverged {
+					truncate_temps(mut g, temp_mark)
+					return None
+				}
+				let ptr = case ptr_opt {
+					Some(p) -> p
+					None -> return None
+				}
+				if a.deref_box {
+					case &a.expr.ty {
+						types.TyBox(inner) -> {
+							let iname = mono.c_type_name(inner)
+							"({iname}*)(*({ptr}))"
+						}
+						_ -> ptr
+					}
+				} else {
+					ptr
+				}
+			}
+		}
+		let coerced = case a.view_coercion {
+			types.VcNone -> carg
+			types.VcStrToView -> "el_str_as_view({carg})"
+			types.VcVecToSlice -> {
+				emit_vec_to_slice_coercion(mut g, &a.expr.ty, a.deref_box, &carg, mut buf, depth)
+			}
+			types.VcArrToSlice(len) -> {
+				emit_arr_to_slice_coercion(&a.expr.ty, a.deref_box, &carg, len)
+			}
+			types.VcViewToStrRef -> {
+				let sv_tmp = fresh_tmp(mut g)
+				let s_tmp = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "ElStrView {sv_tmp} = {carg};\n")
+				indent(mut buf, depth)
+				str.push(
+					mut buf,
+					"ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n",
+				)
+				"&{s_tmp}"
+			}
+		}
+		vec.push(mut c_args, coerced)
+	}
+	Some(c_args)
 }
 
 fn emit_owned_closure_call(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  callee: &borrowcheck.CheckedExpr,
-  is_place: Bool,
-  drop_temp_callee: Bool,
-  args: &Vec(borrowcheck.CheckedCallArg),
-  ret_ty: &types.Type,
-  drop_flags: &Map(Int, Nil),
-  ret_sink: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	callee: &borrowcheck.CheckedExpr,
+	is_place: Bool,
+	drop_temp_callee: Bool,
+	args: &Vec(borrowcheck.CheckedCallArg),
+	ret_ty: &types.Type,
+	drop_flags: &Map(Int, Nil),
+	ret_sink: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  let temp_mark = vec.len(&g.active_temps)
-  let mut post_drops: Vec(TempDrop) = vec.new()
-  let fcty = mono.c_type_name(&callee.ty)
-  let mut via_ptr = False
-  let cal_var = if is_place {
-    let mut diverged = False
-    let ptr_opt = emit_place_ptr(
-      mut g,
-      prog,
-      callee,
-      True,
-      drop_flags,
-      ret_sink,
-      mut buf,
-      depth,
-      mut post_drops,
-      mut diverged,
-    )
-    if diverged {
-      truncate_temps(mut g, temp_mark)
-      return "el_nil()"
-    }
-    let ptr = case ptr_opt {
-      Some(p) -> p
-      None -> {
-        truncate_temps(mut g, temp_mark)
-        return "el_nil()"
-      }
-    }
-    let fp = fresh_tmp(mut g)
-    indent(mut buf, depth)
-    str.push(mut buf, "{fcty}* {fp} = {ptr};\n")
-    via_ptr = True
-    fp
-  } else {
-    let cal_val = emit_expr(mut g, prog, callee, drop_flags, ret_sink, mut buf, depth)
-    if borrowcheck.expr_diverges(callee) {
-      truncate_temps(mut g, temp_mark)
-      return "el_nil()"
-    }
-    let fv = fresh_tmp(mut g)
-    indent(mut buf, depth)
-    str.push(mut buf, "{fcty} {fv} = {cal_val};\n")
-    if drop_temp_callee && !types.is_copy(&prog.env, &callee.ty) {
-      vec.push(mut post_drops, TempDrop(clone(&fv), clone(&callee.ty)))
-      vec.push(mut g.active_temps, TempDrop(clone(&fv), clone(&callee.ty)))
-    }
-    fv
-  }
+	let temp_mark = vec.len(&g.active_temps)
+	let mut post_drops: Vec(TempDrop) = vec.new()
+	let fcty = mono.c_type_name(&callee.ty)
+	let mut via_ptr = False
+	let cal_var = if is_place {
+		let mut diverged = False
+		let ptr_opt = emit_place_ptr(
+			mut g,
+			prog,
+			callee,
+			True,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+			mut diverged,
+		)
+		if diverged {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		let ptr = case ptr_opt {
+			Some(p) -> p
+			None -> {
+				truncate_temps(mut g, temp_mark)
+				return "el_nil()"
+			}
+		}
+		let fp = fresh_tmp(mut g)
+		indent(mut buf, depth)
+		str.push(mut buf, "{fcty}* {fp} = {ptr};\n")
+		via_ptr = True
+		fp
+	} else {
+		let cal_val = emit_expr(mut g, prog, callee, drop_flags, ret_sink, mut buf, depth)
+		if borrowcheck.expr_diverges(callee) {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		let fv = fresh_tmp(mut g)
+		indent(mut buf, depth)
+		str.push(mut buf, "{fcty} {fv} = {cal_val};\n")
+		if drop_temp_callee && !types.is_copy(&prog.env, &callee.ty) {
+			vec.push(mut post_drops, TempDrop(clone(&fv), clone(&callee.ty)))
+			vec.push(mut g.active_temps, TempDrop(clone(&fv), clone(&callee.ty)))
+		}
+		fv
+	}
 
-  let c_args = case emit_call_args_c(
-    mut g,
-    prog,
-    args,
-    temp_mark,
-    drop_flags,
-    ret_sink,
-    mut buf,
-    depth,
-    mut post_drops,
-  ) {
-    Some(ca) -> ca
-    None -> return "el_nil()"
-  }
-  truncate_temps(mut g, temp_mark)
+	let c_args = case emit_call_args_c(
+		mut g,
+		prog,
+		args,
+		temp_mark,
+		drop_flags,
+		ret_sink,
+		mut buf,
+		depth,
+		mut post_drops,
+	) {
+		Some(ca) -> ca
+		None -> return "el_nil()"
+	}
+	truncate_temps(mut g, temp_mark)
 
-  let call_str = if via_ptr {
-    if vec.is_empty(&c_args) {
-      "{cal_var}->call({cal_var}->env)"
-    } else {
-      let joined = str.join(&c_args, ", ")
-      "{cal_var}->call({cal_var}->env, {joined})"
-    }
-  } else if vec.is_empty(&c_args) {
-    "{cal_var}.call({cal_var}.env)"
-  } else {
-    let joined = str.join(&c_args, ", ")
-    "{cal_var}.call({cal_var}.env, {joined})"
-  }
+	let call_str = if via_ptr {
+		if vec.is_empty(&c_args) {
+			"{cal_var}->call({cal_var}->env)"
+		} else {
+			let joined = str.join(&c_args, ", ")
+			"{cal_var}->call({cal_var}->env, {joined})"
+		}
+	} else if vec.is_empty(&c_args) {
+		"{cal_var}.call({cal_var}.env)"
+	} else {
+		let joined = str.join(&c_args, ", ")
+		"{cal_var}.call({cal_var}.env, {joined})"
+	}
 
-  let res = fresh_tmp(mut g)
-  let rcty = mono.c_type_name(ret_ty)
-  indent(mut buf, depth)
-  str.push(mut buf, "{rcty} {res} = {call_str};\n")
-  emit_temp_drops(prog, &post_drops, True, mut buf, depth)
-  res
+	let res = fresh_tmp(mut g)
+	let rcty = mono.c_type_name(ret_ty)
+	indent(mut buf, depth)
+	str.push(mut buf, "{rcty} {res} = {call_str};\n")
+	emit_temp_drops(prog, &post_drops, True, mut buf, depth)
+	res
 }
 
 pub fn checked_expr_root_var(expr: &borrowcheck.CheckedExpr) -> Option(types.VarId) {
-  case &expr.kind {
-    borrowcheck.CekVar(id, _, _, _) -> Some(id)
-    borrowcheck.CekFieldAccess(target, _, _, _) | borrowcheck.CekIndex(target, _, _, _, _, _) -> {
-      checked_expr_root_var(target)
-    }
-    _ -> None
-  }
+	case &expr.kind {
+		borrowcheck.CekVar(id, _, _, _) -> Some(id)
+		borrowcheck.CekFieldAccess(target, _, _, _) | borrowcheck.CekIndex(target, _, _, _, _, _) -> {
+			checked_expr_root_var(target)
+		}
+		_ -> None
+	}
 }
 
 fn emit_vec_to_slice_coercion(
-  g: mut Codegen,
-  ty: &types.Type,
-  deref_box: Bool,
-  carg: StrView,
-  buf: mut String,
-  depth: Int,
+	g: mut Codegen,
+	ty: &types.Type,
+	deref_box: Bool,
+	carg: StrView,
+	buf: mut String,
+	depth: Int,
 ) -> String {
-  if deref_box {
-    case ty {
-      types.TyBox(inner) -> return emit_vec_to_slice_coercion(mut g, inner, False, carg, mut buf, depth)
-      _ -> {}
-    }
-  }
-  case ty {
-    types.TyVec(elem) -> {
-      let vp = fresh_tmp(mut g)
-      let vname = mono.c_type_name(ty)
-      let sname = mono.c_type_name(&types.TySlice(clone(elem)))
-      indent(mut buf, depth)
-      str.push(mut buf, "const {vname}* {vp} = {carg};\n")
-      "{sname}_from_ptr({vp}->data, (int64_t){vp}->len, 0, (int64_t){vp}->len)"
-    }
-    _ -> clone_str(carg)
-  }
+	if deref_box {
+		case ty {
+			types.TyBox(inner) -> return emit_vec_to_slice_coercion(mut g, inner, False, carg, mut buf, depth)
+			_ -> {}
+		}
+	}
+	case ty {
+		types.TyVec(elem) -> {
+			let vp = fresh_tmp(mut g)
+			let vname = mono.c_type_name(ty)
+			let sname = mono.c_type_name(&types.TySlice(clone(elem)))
+			indent(mut buf, depth)
+			str.push(mut buf, "const {vname}* {vp} = {carg};\n")
+			"{sname}_from_ptr({vp}->data, (int64_t){vp}->len, 0, (int64_t){vp}->len)"
+		}
+		_ -> clone_str(carg)
+	}
 }
 
 fn emit_arr_to_slice_coercion(
-  ty: &types.Type,
-  deref_box: Bool,
-  carg: StrView,
-  len: Int,
+	ty: &types.Type,
+	deref_box: Bool,
+	carg: StrView,
+	len: Int,
 ) -> String {
-  if deref_box {
-    case ty {
-      types.TyBox(inner) -> return emit_arr_to_slice_coercion(inner, False, carg, len)
-      _ -> {}
-    }
-  }
-  case ty {
-    types.TyArray(elem, _) -> {
-      let sname = mono.c_type_name(&types.TySlice(clone(elem)))
-      "{sname}_from_ptr(({carg})->data, (int64_t){len}, 0, (int64_t){len})"
-    }
-    _ -> str.to_string(carg)
-  }
+	if deref_box {
+		case ty {
+			types.TyBox(inner) -> return emit_arr_to_slice_coercion(inner, False, carg, len)
+			_ -> {}
+		}
+	}
+	case ty {
+		types.TyArray(elem, _) -> {
+			let sname = mono.c_type_name(&types.TySlice(clone(elem)))
+			"{sname}_from_ptr(({carg})->data, (int64_t){len}, 0, (int64_t){len})"
+		}
+		_ -> str.to_string(carg)
+	}
 }
 
 fn clone_str(s: StrView) -> String {
-  str.to_string(s)
+	str.to_string(s)
 }
 
 pub fn block_mutates_var(block: &borrowcheck.CheckedBlock, var_id: types.VarId) -> Bool {
-  for s in &block.stmts {
-    if stmt_mutates_var(s, var_id) {
-      return True
-    }
-  }
-  case &block.tail {
-    Some(e) -> expr_mutates_var(e, var_id)
-    None -> False
-  }
+	for s in &block.stmts {
+		if stmt_mutates_var(s, var_id) {
+			return True
+		}
+	}
+	case &block.tail {
+		Some(e) -> expr_mutates_var(e, var_id)
+		None -> False
+	}
 }
 
 pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
-  case stmt {
-    borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_mutates_var(value, var_id)
-    borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
-      if target_id.id == var_id.id {
-        return True
-      }
-      for st in steps {
-        case st {
-          borrowcheck.CpsField(_, _, _, _) -> {}
-          borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
-            if expr_mutates_var(index, var_id) {
-              return True
-            }
-          }
-        }
-      }
-      expr_mutates_var(value, var_id)
-    }
-    borrowcheck.CsWhile(cond, body, _) -> {
-      expr_mutates_var(cond, var_id) || block_mutates_var(body, var_id)
-    }
-    borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
-      expr_mutates_var(start, var_id)
-        || expr_mutates_var(end, var_id)
-        || block_mutates_var(body, var_id)
-    }
-    borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
-      expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
-    }
-    borrowcheck.CsExpr(expr, _) -> expr_mutates_var(expr, var_id)
-  }
+	case stmt {
+		borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_mutates_var(value, var_id)
+		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
+			if target_id.id == var_id.id {
+				return True
+			}
+			for st in steps {
+				case st {
+					borrowcheck.CpsField(_, _, _, _) -> {}
+					borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
+						if expr_mutates_var(index, var_id) {
+							return True
+						}
+					}
+				}
+			}
+			expr_mutates_var(value, var_id)
+		}
+		borrowcheck.CsWhile(cond, body, _) -> {
+			expr_mutates_var(cond, var_id) || block_mutates_var(body, var_id)
+		}
+		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+			expr_mutates_var(start, var_id)
+				|| expr_mutates_var(end, var_id)
+				|| block_mutates_var(body, var_id)
+		}
+		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
+		}
+		borrowcheck.CsExpr(expr, _) -> expr_mutates_var(expr, var_id)
+	}
 }
 
 pub fn expr_mutates_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> Bool {
-  case &expr.kind {
-    borrowcheck.CekVar(id, _, _, moves_var) -> id.id == var_id.id && moves_var
-    borrowcheck.CekUnary(_, inner)
-    | borrowcheck.CekTry(inner, _, _, _)
-    | borrowcheck.CekFieldAccess(inner, _, _, _)
-    | borrowcheck.CekArrayRepeat(_, inner, _) -> expr_mutates_var(inner, var_id)
-    borrowcheck.CekBinary(_, lhs, rhs, _, _, _, _) -> {
-      expr_mutates_var(lhs, var_id) || expr_mutates_var(rhs, var_id)
-    }
-    borrowcheck.CekArrayLit(_, elems) | borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-      for e in elems {
-        if expr_mutates_var(e, var_id) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekIndex(target, index, _, _, _, _) -> {
-      expr_mutates_var(target, var_id) || expr_mutates_var(index, var_id)
-    }
-    borrowcheck.CekCall(callee, args) -> {
-      let cal_mut = case callee {
-        types.CalleeClosureVar(_, _, _) -> True
-        _ -> False
-      }
-      if cal_mut {
-        return True
-      }
-      args_mutate_var(args, var_id)
-    }
-    borrowcheck.CekCase(scrutinee, scrutinee_mode, _, tuple_elem_modes, arms) -> {
-      if !vec.is_empty(tuple_elem_modes) {
-        case &scrutinee.kind {
-          borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-            let ne = vec.len(elems)
-            for ei in 0..<ne {
-              if tuple_elem_modes[ei] == ast.ModeMut {
-                case checked_expr_root_var(&elems[ei]) {
-                  Some(rid) -> {
-                    if rid.id == var_id.id {
-                      return True
-                    }
-                  }
-                  None -> {}
-                }
-              }
-            }
-          }
-          _ -> {}
-        }
-      } else if scrutinee_mode == ast.ModeMut {
-        case checked_expr_root_var(scrutinee) {
-          Some(rid) -> {
-            if rid.id == var_id.id {
-              return True
-            }
-          }
-          None -> {}
-        }
-      }
-      if expr_mutates_var(scrutinee, var_id) {
-        return True
-      }
-      for a in arms {
-        case &a.guard {
-          Some(g) -> {
-            if expr_mutates_var(g, var_id) {
-              return True
-            }
-          }
-          None -> {}
-        }
-        if expr_mutates_var(&a.body, var_id) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
-      if expr_mutates_var(cond, var_id) || block_mutates_var(then_branch, var_id) {
-        return True
-      }
-      case else_branch {
-        Some(eb) -> expr_mutates_var(eb, var_id)
-        None -> False
-      }
-    }
-    borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
-      for cl in conds {
-        case cl {
-          borrowcheck.CicExpr(e, _) -> {
-            if expr_mutates_var(e, var_id) {
-              return True
-            }
-          }
-          borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
-            if !vec.is_empty(tmodes) {
-              case &scrut.kind {
-                borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-                  let ne = vec.len(elems)
-                  for ei in 0..<ne {
-                    if tmodes[ei] == ast.ModeMut {
-                      case checked_expr_root_var(&elems[ei]) {
-                        Some(rid) -> {
-                          if rid.id == var_id.id {
-                            return True
-                          }
-                        }
-                        None -> {}
-                      }
-                    }
-                  }
-                }
-                _ -> {}
-              }
-            } else if smode == ast.ModeMut {
-              case checked_expr_root_var(scrut) {
-                Some(rid) -> {
-                  if rid.id == var_id.id {
-                    return True
-                  }
-                }
-                None -> {}
-              }
-            }
-            if expr_mutates_var(scrut, var_id) {
-              return True
-            }
-          }
-        }
-      }
-      if block_mutates_var(then_branch, var_id) {
-        return True
-      }
-      case else_branch {
-        Some(eb) -> expr_mutates_var(eb, var_id)
-        None -> False
-      }
-    }
-    borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> block_mutates_var(b, var_id)
-    borrowcheck.CekSpawn(_, captures, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id && c.capture_mode == types.CapMove {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekClosure(_, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id
-          && (c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id && c.moves_outer {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekOwnedClosureCall(callee, is_place, _, args) -> {
-      let place_mut = if is_place {
-        case checked_expr_root_var(callee) {
-          Some(rid) -> rid.id == var_id.id
-          None -> False
-        }
-      } else {
-        False
-      }
-      place_mut || expr_mutates_var(callee, var_id) || args_mutate_var(args, var_id)
-    }
-    borrowcheck.CekReturn(Some(v), _) -> expr_mutates_var(v, var_id)
-    _ -> False
-  }
+	case &expr.kind {
+		borrowcheck.CekVar(id, _, _, moves_var) -> id.id == var_id.id && moves_var
+		borrowcheck.CekUnary(_, inner)
+		| borrowcheck.CekTry(inner, _, _, _)
+		| borrowcheck.CekFieldAccess(inner, _, _, _)
+		| borrowcheck.CekArrayRepeat(_, inner, _) -> expr_mutates_var(inner, var_id)
+		borrowcheck.CekBinary(_, lhs, rhs, _, _, _, _) -> {
+			expr_mutates_var(lhs, var_id) || expr_mutates_var(rhs, var_id)
+		}
+		borrowcheck.CekArrayLit(_, elems) | borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+			for e in elems {
+				if expr_mutates_var(e, var_id) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekIndex(target, index, _, _, _, _) -> {
+			expr_mutates_var(target, var_id) || expr_mutates_var(index, var_id)
+		}
+		borrowcheck.CekCall(callee, args) -> {
+			let cal_mut = case callee {
+				types.CalleeClosureVar(_, _, _) -> True
+				_ -> False
+			}
+			if cal_mut {
+				return True
+			}
+			args_mutate_var(args, var_id)
+		}
+		borrowcheck.CekCase(scrutinee, scrutinee_mode, _, tuple_elem_modes, arms) -> {
+			if !vec.is_empty(tuple_elem_modes) {
+				case &scrutinee.kind {
+					borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+						let ne = vec.len(elems)
+						for ei in 0..<ne {
+							if tuple_elem_modes[ei] == ast.ModeMut {
+								case checked_expr_root_var(&elems[ei]) {
+									Some(rid) -> {
+										if rid.id == var_id.id {
+											return True
+										}
+									}
+									None -> {}
+								}
+							}
+						}
+					}
+					_ -> {}
+				}
+			} else if scrutinee_mode == ast.ModeMut {
+				case checked_expr_root_var(scrutinee) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
+			if expr_mutates_var(scrutinee, var_id) {
+				return True
+			}
+			for a in arms {
+				case &a.guard {
+					Some(g) -> {
+						if expr_mutates_var(g, var_id) {
+							return True
+						}
+					}
+					None -> {}
+				}
+				if expr_mutates_var(&a.body, var_id) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+			if expr_mutates_var(cond, var_id) || block_mutates_var(then_branch, var_id) {
+				return True
+			}
+			case else_branch {
+				Some(eb) -> expr_mutates_var(eb, var_id)
+				None -> False
+			}
+		}
+		borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
+			for cl in conds {
+				case cl {
+					borrowcheck.CicExpr(e, _) -> {
+						if expr_mutates_var(e, var_id) {
+							return True
+						}
+					}
+					borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
+						if !vec.is_empty(tmodes) {
+							case &scrut.kind {
+								borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+									let ne = vec.len(elems)
+									for ei in 0..<ne {
+										if tmodes[ei] == ast.ModeMut {
+											case checked_expr_root_var(&elems[ei]) {
+												Some(rid) -> {
+													if rid.id == var_id.id {
+														return True
+													}
+												}
+												None -> {}
+											}
+										}
+									}
+								}
+								_ -> {}
+							}
+						} else if smode == ast.ModeMut {
+							case checked_expr_root_var(scrut) {
+								Some(rid) -> {
+									if rid.id == var_id.id {
+										return True
+									}
+								}
+								None -> {}
+							}
+						}
+						if expr_mutates_var(scrut, var_id) {
+							return True
+						}
+					}
+				}
+			}
+			if block_mutates_var(then_branch, var_id) {
+				return True
+			}
+			case else_branch {
+				Some(eb) -> expr_mutates_var(eb, var_id)
+				None -> False
+			}
+		}
+		borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> block_mutates_var(b, var_id)
+		borrowcheck.CekSpawn(_, captures, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id && c.capture_mode == types.CapMove {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekClosure(_, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id
+					&& (c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id && c.moves_outer {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekOwnedClosureCall(callee, is_place, _, args) -> {
+			let place_mut = if is_place {
+				case checked_expr_root_var(callee) {
+					Some(rid) -> rid.id == var_id.id
+					None -> False
+				}
+			} else {
+				False
+			}
+			place_mut || expr_mutates_var(callee, var_id) || args_mutate_var(args, var_id)
+		}
+		borrowcheck.CekReturn(Some(v), _) -> expr_mutates_var(v, var_id)
+		_ -> False
+	}
 }
 
 fn args_mutate_var(args: &Vec(borrowcheck.CheckedCallArg), var_id: types.VarId) -> Bool {
-  for a in args {
-    let mut_borrow = if a.pass_mode == types.PassBorrowMut {
-      case checked_expr_root_var(&a.expr) {
-        Some(rid) -> rid.id == var_id.id
-        None -> False
-      }
-    } else {
-      False
-    }
-    if mut_borrow || expr_mutates_var(&a.expr, var_id) {
-      return True
-    }
-  }
-  False
+	for a in args {
+		let mut_borrow = if a.pass_mode == types.PassBorrowMut {
+			case checked_expr_root_var(&a.expr) {
+				Some(rid) -> rid.id == var_id.id
+				None -> False
+			}
+		} else {
+			False
+		}
+		if mut_borrow || expr_mutates_var(&a.expr, var_id) {
+			return True
+		}
+	}
+	False
 }
 
 pub fn block_may_resize_var(block: &borrowcheck.CheckedBlock, var_id: types.VarId) -> Bool {
-  for s in &block.stmts {
-    if stmt_may_resize_var(s, var_id) {
-      return True
-    }
-  }
-  case &block.tail {
-    Some(e) -> expr_may_resize_var(e, var_id)
-    None -> False
-  }
+	for s in &block.stmts {
+		if stmt_may_resize_var(s, var_id) {
+			return True
+		}
+	}
+	case &block.tail {
+		Some(e) -> expr_may_resize_var(e, var_id)
+		None -> False
+	}
 }
 
 pub fn stmt_may_resize_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
-  case stmt {
-    borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_may_resize_var(value, var_id)
-    borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
-      if target_id.id == var_id.id && vec.is_empty(steps) {
-        return True
-      }
-      for st in steps {
-        case st {
-          borrowcheck.CpsField(_, _, _, _) -> {}
-          borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
-            if expr_may_resize_var(index, var_id) {
-              return True
-            }
-          }
-        }
-      }
-      expr_may_resize_var(value, var_id)
-    }
-    borrowcheck.CsWhile(cond, body, _) -> {
-      expr_may_resize_var(cond, var_id) || block_may_resize_var(body, var_id)
-    }
-    borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
-      expr_may_resize_var(start, var_id)
-        || expr_may_resize_var(end, var_id)
-        || block_may_resize_var(body, var_id)
-    }
-    borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
-      expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
-    }
-    borrowcheck.CsExpr(expr, _) -> expr_may_resize_var(expr, var_id)
-  }
+	case stmt {
+		borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_may_resize_var(value, var_id)
+		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
+			if target_id.id == var_id.id && vec.is_empty(steps) {
+				return True
+			}
+			for st in steps {
+				case st {
+					borrowcheck.CpsField(_, _, _, _) -> {}
+					borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
+						if expr_may_resize_var(index, var_id) {
+							return True
+						}
+					}
+				}
+			}
+			expr_may_resize_var(value, var_id)
+		}
+		borrowcheck.CsWhile(cond, body, _) -> {
+			expr_may_resize_var(cond, var_id) || block_may_resize_var(body, var_id)
+		}
+		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+			expr_may_resize_var(start, var_id)
+				|| expr_may_resize_var(end, var_id)
+				|| block_may_resize_var(body, var_id)
+		}
+		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
+		}
+		borrowcheck.CsExpr(expr, _) -> expr_may_resize_var(expr, var_id)
+	}
 }
 
 pub fn expr_may_resize_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> Bool {
-  case &expr.kind {
-    borrowcheck.CekVar(id, _, _, moves_var) -> id.id == var_id.id && moves_var
-    borrowcheck.CekUnary(_, inner)
-    | borrowcheck.CekTry(inner, _, _, _)
-    | borrowcheck.CekFieldAccess(inner, _, _, _)
-    | borrowcheck.CekArrayRepeat(_, inner, _) -> expr_may_resize_var(inner, var_id)
-    borrowcheck.CekBinary(_, lhs, rhs, _, _, _, _) -> {
-      expr_may_resize_var(lhs, var_id) || expr_may_resize_var(rhs, var_id)
-    }
-    borrowcheck.CekArrayLit(_, elems) | borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-      for e in elems {
-        if expr_may_resize_var(e, var_id) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekIndex(target, index, _, _, _, _) -> {
-      expr_may_resize_var(target, var_id) || expr_may_resize_var(index, var_id)
-    }
-    borrowcheck.CekCall(callee, args) -> {
-      case callee {
-        types.CalleeClosureVar(_, _, _) -> True
-        _ -> args_may_resize_var(args, var_id)
-      }
-    }
-    borrowcheck.CekCase(scrutinee, scrutinee_mode, _, tuple_elem_modes, arms) -> {
-      if !vec.is_empty(tuple_elem_modes) {
-        case &scrutinee.kind {
-          borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-            let ne = vec.len(elems)
-            for ei in 0..<ne {
-              if tuple_elem_modes[ei] == ast.ModeMut && !expr_is_indexed_place(&elems[ei]) {
-                case checked_expr_root_var(&elems[ei]) {
-                  Some(rid) -> {
-                    if rid.id == var_id.id {
-                      return True
-                    }
-                  }
-                  None -> {}
-                }
-              }
-            }
-          }
-          _ -> {}
-        }
-      } else if scrutinee_mode == ast.ModeMut && !expr_is_indexed_place(scrutinee) {
-        case checked_expr_root_var(scrutinee) {
-          Some(rid) -> {
-            if rid.id == var_id.id {
-              return True
-            }
-          }
-          None -> {}
-        }
-      }
-      if expr_may_resize_var(scrutinee, var_id) {
-        return True
-      }
-      for a in arms {
-        case &a.guard {
-          Some(g) -> {
-            if expr_may_resize_var(g, var_id) {
-              return True
-            }
-          }
-          None -> {}
-        }
-        if expr_may_resize_var(&a.body, var_id) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
-      if expr_may_resize_var(cond, var_id) || block_may_resize_var(then_branch, var_id) {
-        return True
-      }
-      case else_branch {
-        Some(eb) -> expr_may_resize_var(eb, var_id)
-        None -> False
-      }
-    }
-    borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
-      for cl in conds {
-        case cl {
-          borrowcheck.CicExpr(e, _) -> {
-            if expr_may_resize_var(e, var_id) {
-              return True
-            }
-          }
-          borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
-            if !vec.is_empty(tmodes) {
-              case &scrut.kind {
-                borrowcheck.CekConstructor(_, _, _, _, elems) -> {
-                  let ne = vec.len(elems)
-                  for ei in 0..<ne {
-                    if tmodes[ei] == ast.ModeMut && !expr_is_indexed_place(&elems[ei]) {
-                      case checked_expr_root_var(&elems[ei]) {
-                        Some(rid) -> {
-                          if rid.id == var_id.id {
-                            return True
-                          }
-                        }
-                        None -> {}
-                      }
-                    }
-                  }
-                }
-                _ -> {}
-              }
-            } else if smode == ast.ModeMut && !expr_is_indexed_place(scrut) {
-              case checked_expr_root_var(scrut) {
-                Some(rid) -> {
-                  if rid.id == var_id.id {
-                    return True
-                  }
-                }
-                None -> {}
-              }
-            }
-            if expr_may_resize_var(scrut, var_id) {
-              return True
-            }
-          }
-        }
-      }
-      if block_may_resize_var(then_branch, var_id) {
-        return True
-      }
-      case else_branch {
-        Some(eb) -> expr_may_resize_var(eb, var_id)
-        None -> False
-      }
-    }
-    borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> block_may_resize_var(b, var_id)
-    borrowcheck.CekSpawn(_, captures, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id && c.capture_mode == types.CapMove {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekClosure(_, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id
-          && (c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove) {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
-      for c in captures {
-        if c.outer_id.id == var_id.id && c.moves_outer {
-          return True
-        }
-      }
-      False
-    }
-    borrowcheck.CekOwnedClosureCall(_, _, _, _) -> True
-    borrowcheck.CekReturn(Some(v), _) -> expr_may_resize_var(v, var_id)
-    _ -> False
-  }
+	case &expr.kind {
+		borrowcheck.CekVar(id, _, _, moves_var) -> id.id == var_id.id && moves_var
+		borrowcheck.CekUnary(_, inner)
+		| borrowcheck.CekTry(inner, _, _, _)
+		| borrowcheck.CekFieldAccess(inner, _, _, _)
+		| borrowcheck.CekArrayRepeat(_, inner, _) -> expr_may_resize_var(inner, var_id)
+		borrowcheck.CekBinary(_, lhs, rhs, _, _, _, _) -> {
+			expr_may_resize_var(lhs, var_id) || expr_may_resize_var(rhs, var_id)
+		}
+		borrowcheck.CekArrayLit(_, elems) | borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+			for e in elems {
+				if expr_may_resize_var(e, var_id) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekIndex(target, index, _, _, _, _) -> {
+			expr_may_resize_var(target, var_id) || expr_may_resize_var(index, var_id)
+		}
+		borrowcheck.CekCall(callee, args) -> {
+			case callee {
+				types.CalleeClosureVar(_, _, _) -> True
+				_ -> args_may_resize_var(args, var_id)
+			}
+		}
+		borrowcheck.CekCase(scrutinee, scrutinee_mode, _, tuple_elem_modes, arms) -> {
+			if !vec.is_empty(tuple_elem_modes) {
+				case &scrutinee.kind {
+					borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+						let ne = vec.len(elems)
+						for ei in 0..<ne {
+							if tuple_elem_modes[ei] == ast.ModeMut && !expr_is_indexed_place(&elems[ei]) {
+								case checked_expr_root_var(&elems[ei]) {
+									Some(rid) -> {
+										if rid.id == var_id.id {
+											return True
+										}
+									}
+									None -> {}
+								}
+							}
+						}
+					}
+					_ -> {}
+				}
+			} else if scrutinee_mode == ast.ModeMut && !expr_is_indexed_place(scrutinee) {
+				case checked_expr_root_var(scrutinee) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
+			if expr_may_resize_var(scrutinee, var_id) {
+				return True
+			}
+			for a in arms {
+				case &a.guard {
+					Some(g) -> {
+						if expr_may_resize_var(g, var_id) {
+							return True
+						}
+					}
+					None -> {}
+				}
+				if expr_may_resize_var(&a.body, var_id) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+			if expr_may_resize_var(cond, var_id) || block_may_resize_var(then_branch, var_id) {
+				return True
+			}
+			case else_branch {
+				Some(eb) -> expr_may_resize_var(eb, var_id)
+				None -> False
+			}
+		}
+		borrowcheck.CekIfChain(conds, then_branch, _, else_branch) -> {
+			for cl in conds {
+				case cl {
+					borrowcheck.CicExpr(e, _) -> {
+						if expr_may_resize_var(e, var_id) {
+							return True
+						}
+					}
+					borrowcheck.CicLet(_, scrut, smode, tmodes, _, _) -> {
+						if !vec.is_empty(tmodes) {
+							case &scrut.kind {
+								borrowcheck.CekConstructor(_, _, _, _, elems) -> {
+									let ne = vec.len(elems)
+									for ei in 0..<ne {
+										if tmodes[ei] == ast.ModeMut && !expr_is_indexed_place(&elems[ei]) {
+											case checked_expr_root_var(&elems[ei]) {
+												Some(rid) -> {
+													if rid.id == var_id.id {
+														return True
+													}
+												}
+												None -> {}
+											}
+										}
+									}
+								}
+								_ -> {}
+							}
+						} else if smode == ast.ModeMut && !expr_is_indexed_place(scrut) {
+							case checked_expr_root_var(scrut) {
+								Some(rid) -> {
+									if rid.id == var_id.id {
+										return True
+									}
+								}
+								None -> {}
+							}
+						}
+						if expr_may_resize_var(scrut, var_id) {
+							return True
+						}
+					}
+				}
+			}
+			if block_may_resize_var(then_branch, var_id) {
+				return True
+			}
+			case else_branch {
+				Some(eb) -> expr_may_resize_var(eb, var_id)
+				None -> False
+			}
+		}
+		borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> block_may_resize_var(b, var_id)
+		borrowcheck.CekSpawn(_, captures, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id && c.capture_mode == types.CapMove {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekClosure(_, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id
+					&& (c.capture_mode == types.ClCapMut || c.capture_mode == types.ClCapMove) {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
+			for c in captures {
+				if c.outer_id.id == var_id.id && c.moves_outer {
+					return True
+				}
+			}
+			False
+		}
+		borrowcheck.CekOwnedClosureCall(_, _, _, _) -> True
+		borrowcheck.CekReturn(Some(v), _) -> expr_may_resize_var(v, var_id)
+		_ -> False
+	}
 }
 
 fn args_may_resize_var(args: &Vec(borrowcheck.CheckedCallArg), var_id: types.VarId) -> Bool {
-  for a in args {
-    let mut_borrow = if a.pass_mode == types.PassBorrowMut && !expr_is_indexed_place(&a.expr) {
-      case checked_expr_root_var(&a.expr) {
-        Some(rid) -> rid.id == var_id.id
-        None -> False
-      }
-    } else {
-      False
-    }
-    if mut_borrow || expr_may_resize_var(&a.expr, var_id) {
-      return True
-    }
-  }
-  False
+	for a in args {
+		let mut_borrow = if a.pass_mode == types.PassBorrowMut && !expr_is_indexed_place(&a.expr) {
+			case checked_expr_root_var(&a.expr) {
+				Some(rid) -> rid.id == var_id.id
+				None -> False
+			}
+		} else {
+			False
+		}
+		if mut_borrow || expr_may_resize_var(&a.expr, var_id) {
+			return True
+		}
+	}
+	False
 }

@@ -1,1089 +1,1092 @@
 import "../ast"
-import "../types"
 import "../borrowcheck"
 import "../mono"
+import "../types"
 
 pub fn emit_box_eq(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
-  let m = mono.mangle_type(inner)
-  let bname = "El_Box__{m}"
-  let eq_e = c_eq_expr(inner, "*a", "*b")
-  str.push(
-    mut g.out,
-    "{hl}bool {bname}_eq(const {bname}* a, const {bname}* b) {{\n    if (*a == *b) return true;\n    if (!*a || !*b) return false;\n    return {eq_e};\n}}\n",
-  )
+	let m = mono.mangle_type(inner)
+	let bname = "El_Box__{m}"
+	let eq_e = c_eq_expr(inner, "*a", "*b")
+	str.push(
+		mut g.out,
+		"{hl}bool {bname}_eq(const {bname}* a, const {bname}* b) {{\n    if (*a == *b) return true;\n    if (!*a || !*b) return false;\n    return {eq_e};\n}}\n",
+	)
 }
 
 pub fn emit_box_hash(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
-  let m = mono.mangle_type(inner)
-  let bname = "El_Box__{m}"
-  let h_e = c_hash_expr(inner, "*p")
-  str.push(
-    mut g.out,
-    "{hl}uint64_t {bname}_hash(const {bname}* p) {{\n    if (!p || !*p) return 0x9e3779b97f4a7c15ULL;\n    return el_u64_hash({h_e});\n}}\n",
-  )
+	let m = mono.mangle_type(inner)
+	let bname = "El_Box__{m}"
+	let h_e = c_hash_expr(inner, "*p")
+	str.push(
+		mut g.out,
+		"{hl}uint64_t {bname}_hash(const {bname}* p) {{\n    if (!p || !*p) return 0x9e3779b97f4a7c15ULL;\n    return el_u64_hash({h_e});\n}}\n",
+	)
 }
 
 pub fn emit_type_eq(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  ty: &types.Type,
-  hl: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	hl: StrView,
 ) -> Nil {
-  let cname = mono.c_type_name(ty)
-  case ty {
-    types.TyVec(inner) -> {
-      let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->len; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
-      )
-    }
-    types.TySlice(inner) -> {
-      let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
-      )
-    }
-    types.TyArray(inner, len) -> {
-      let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    for (size_t i = 0; i < {len}; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
-      )
-    }
-    types.TyMap(_, v) -> {
-      let cv = mono.c_type_name(v)
-      let eq_e = c_eq_expr(v, "&a->vals[i]", "bv")
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->cap; i++) {{\n        if (a->states[i] == 1) {{\n            const {cv}* bv = {cname}_try_get_ptr(b, &a->keys[i]);\n            if (!bv || !({eq_e})) return false;\n        }}\n    }}\n    return true;\n}}\n",
-      )
-    }
-    types.TyHandle(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    return a->idx == b->idx && a->gen == b->gen;\n}}\n",
-      )
-    }
-    types.TyArenaRef(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    return a->ptr == b->ptr && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}\n",
-      )
-    }
-    types.TyArenaSlice(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    bool same_buf = a->len == 0 ? b->len == 0 : (a->len == b->len && a->ptr == b->ptr);\n    return same_buf && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}\n",
-      )
-    }
-    types.TyPool(inner) -> {
-      let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->live_len != b->live_len) return false;\n    for (size_t i = 0; i < a->slot_len; i++) {{\n        if (a->occupied[i]) {{\n            if (i >= b->slot_len || !b->occupied[i] || a->generations[i] != b->generations[i] || !({eq_e})) return false;\n        }}\n    }}\n    return true;\n}}\n",
-      )
-    }
-    types.TyAdt(name, args) -> {
-      let _ = map.with(&prog.env.types, name, fn(sig) {
-        let sub = build_adt_sub(sig, args)
-        str.push(
-          mut g.out,
-          "{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n",
-        )
-        let vlen = vec.len(&sig.variants)
-        if vlen == 1 {
-          let flen = vec.len(&sig.variants[0].fields)
-          for fi in 0..<flen {
-            let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-            let eq_e = c_eq_expr(&cf, "&a->f{fi}", "&b->f{fi}")
-            str.push(mut g.out, "    if (!({eq_e})) return false;\n")
-          }
-          str.push(mut g.out, "    return true;\n}}\n")
-        } else {
-          str.push(mut g.out, "    if (a->tag != b->tag) return false;\n    switch (a->tag) {{\n")
-          for vi in 0..<vlen {
-            str.push(mut g.out, "        case {vi}: {{\n")
-            let flen = vec.len(&sig.variants[vi].fields)
-            for fi in 0..<flen {
-              let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-              let eq_e = c_eq_expr(&cf, "&a->data.v{vi}.f{fi}", "&b->data.v{vi}.f{fi}")
-              str.push(mut g.out, "            if (!({eq_e})) return false;\n")
-            }
-            str.push(mut g.out, "            return true;\n        }}\n")
-          }
-          str.push(mut g.out, "        default: return false;\n    }}\n}}\n")
-        }
-        Nil
-      })
-    }
-    _ -> {}
-  }
+	let cname = mono.c_type_name(ty)
+	case ty {
+		types.TyVec(inner) -> {
+			let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->len; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
+			)
+		}
+		types.TySlice(inner) -> {
+			let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
+			)
+		}
+		types.TyArray(inner, len) -> {
+			let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    for (size_t i = 0; i < {len}; i++) {{\n        if (!({eq_e})) return false;\n    }}\n    return true;\n}}\n",
+			)
+		}
+		types.TyMap(_, v) -> {
+			let cv = mono.c_type_name(v)
+			let eq_e = c_eq_expr(v, "&a->vals[i]", "bv")
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->len != b->len) return false;\n    for (size_t i = 0; i < a->cap; i++) {{\n        if (a->states[i] == 1) {{\n            const {cv}* bv = {cname}_try_get_ptr(b, &a->keys[i]);\n            if (!bv || !({eq_e})) return false;\n        }}\n    }}\n    return true;\n}}\n",
+			)
+		}
+		types.TyHandle(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    return a->idx == b->idx && a->gen == b->gen;\n}}\n",
+			)
+		}
+		types.TyArenaRef(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    return a->ptr == b->ptr && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}\n",
+			)
+		}
+		types.TyArenaSlice(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    bool same_buf = a->len == 0 ? b->len == 0 : (a->len == b->len && a->ptr == b->ptr);\n    return same_buf && a->arena_id == b->arena_id && a->gen == b->gen && a->depth == b->depth;\n}}\n",
+			)
+		}
+		types.TyPool(inner) -> {
+			let eq_e = c_eq_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n    if (a->live_len != b->live_len) return false;\n    for (size_t i = 0; i < a->slot_len; i++) {{\n        if (a->occupied[i]) {{\n            if (i >= b->slot_len || !b->occupied[i] || a->generations[i] != b->generations[i] || !({eq_e})) return false;\n        }}\n    }}\n    return true;\n}}\n",
+			)
+		}
+		types.TyAdt(name, args) -> {
+			let _ = map.with(&prog.env.types, name, fn(sig) {
+					let sub = build_adt_sub(sig, args)
+					str.push(
+						mut g.out,
+						"{hl}bool {cname}_eq(const {cname}* a, const {cname}* b) {{\n    if (a == b) return true;\n",
+					)
+					let vlen = vec.len(&sig.variants)
+					if vlen == 1 {
+						let flen = vec.len(&sig.variants[0].fields)
+						for fi in 0..<flen {
+							let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+							let eq_e = c_eq_expr(&cf, "&a->f{fi}", "&b->f{fi}")
+							str.push(mut g.out, "    if (!({eq_e})) return false;\n")
+						}
+						str.push(mut g.out, "    return true;\n}}\n")
+					} else {
+						str.push(mut g.out, "    if (a->tag != b->tag) return false;\n    switch (a->tag) {{\n")
+						for vi in 0..<vlen {
+							str.push(mut g.out, "        case {vi}: {{\n")
+							let flen = vec.len(&sig.variants[vi].fields)
+							for fi in 0..<flen {
+								let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+								let eq_e = c_eq_expr(&cf, "&a->data.v{vi}.f{fi}", "&b->data.v{vi}.f{fi}")
+								str.push(mut g.out, "            if (!({eq_e})) return false;\n")
+							}
+							str.push(mut g.out, "            return true;\n        }}\n")
+						}
+						str.push(mut g.out, "        default: return false;\n    }}\n}}\n")
+					}
+					Nil
+				},
+			)
+		}
+		_ -> {}
+	}
 }
 
 pub fn emit_type_hash(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  ty: &types.Type,
-  hl: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	hl: StrView,
 ) -> Nil {
-  let cname = mono.c_type_name(ty)
-  case ty {
-    types.TyVec(inner) -> {
-      let he = c_hash_expr(inner, "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->len; i++) {{\n        h = el_hash_combine(h, {he});\n    }}\n    return h;\n}}\n",
-      )
-    }
-    types.TyArray(inner, len) -> {
-      let he = c_hash_expr(inner, "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t){len});\n    for (size_t i = 0; i < {len}; i++) {{\n        h = el_hash_combine(h, {he});\n    }}\n    return h;\n}}\n",
-      )
-    }
-    types.TyMap(k, v) -> {
-      let kh = c_hash_expr(k, "&p->keys[i]")
-      let vh = c_hash_expr(v, "&p->vals[i]")
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            uint64_t kh = {kh};\n            uint64_t vh = {vh};\n            h += el_u64_hash(el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}\n",
-      )
-    }
-    types.TyHandle(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    return el_u64_hash((((uint64_t)p->gen) << 32) | (uint64_t)p->idx);\n}}\n",
-      )
-    }
-    types.TyArenaRef(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}\n",
-      )
-    }
-    types.TyArenaSlice(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash(p->len == 0 ? 0ULL : (uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_int_hash(p->len));\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}\n",
-      )
-    }
-    types.TyPool(inner) -> {
-      let vh = c_hash_expr(inner, "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->live_len);\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            uint64_t kh = el_u64_hash((((uint64_t)p->generations[i]) << 32) | (uint64_t)i);\n            uint64_t vh = {vh};\n            h = el_hash_combine(h, el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}\n",
-      )
-    }
-    types.TyAdt(name, args) -> {
-      let _ = map.with(&prog.env.types, name, fn(sig) {
-        let sub = build_adt_sub(sig, args)
-        str.push(
-          mut g.out,
-          "{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    (void)p;\n",
-        )
-        let vlen = vec.len(&sig.variants)
-        if vlen == 1 {
-          str.push(mut g.out, "    uint64_t h = 0x517cc1b727220a95ULL;\n")
-          let flen = vec.len(&sig.variants[0].fields)
-          for fi in 0..<flen {
-            let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
-            let he = c_hash_expr(&cf, "&p->f{fi}")
-            str.push(mut g.out, "    h = el_hash_combine(h, {he});\n")
-          }
-          str.push(mut g.out, "    return h;\n}}\n")
-        } else {
-          str.push(
-            mut g.out,
-            "    uint64_t h = el_u64_hash((uint64_t)p->tag);\n    switch (p->tag) {{\n",
-          )
-          for vi in 0..<vlen {
-            str.push(mut g.out, "        case {vi}: {{\n")
-            let flen = vec.len(&sig.variants[vi].fields)
-            for fi in 0..<flen {
-              let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
-              let he = c_hash_expr(&cf, "&p->data.v{vi}.f{fi}")
-              str.push(mut g.out, "            h = el_hash_combine(h, {he});\n")
-            }
-            str.push(mut g.out, "            break;\n        }}\n")
-          }
-          str.push(mut g.out, "        default: break;\n    }}\n    return h;\n}}\n")
-        }
-        Nil
-      })
-    }
-    _ -> {}
-  }
+	let cname = mono.c_type_name(ty)
+	case ty {
+		types.TyVec(inner) -> {
+			let he = c_hash_expr(inner, "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->len; i++) {{\n        h = el_hash_combine(h, {he});\n    }}\n    return h;\n}}\n",
+			)
+		}
+		types.TyArray(inner, len) -> {
+			let he = c_hash_expr(inner, "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t){len});\n    for (size_t i = 0; i < {len}; i++) {{\n        h = el_hash_combine(h, {he});\n    }}\n    return h;\n}}\n",
+			)
+		}
+		types.TyMap(k, v) -> {
+			let kh = c_hash_expr(k, "&p->keys[i]")
+			let vh = c_hash_expr(v, "&p->vals[i]")
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->len);\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            uint64_t kh = {kh};\n            uint64_t vh = {vh};\n            h += el_u64_hash(el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}\n",
+			)
+		}
+		types.TyHandle(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    return el_u64_hash((((uint64_t)p->gen) << 32) | (uint64_t)p->idx);\n}}\n",
+			)
+		}
+		types.TyArenaRef(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}\n",
+			)
+		}
+		types.TyArenaSlice(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash(p->len == 0 ? 0ULL : (uint64_t)(uintptr_t)p->ptr);\n    h = el_hash_combine(h, el_int_hash(p->len));\n    h = el_hash_combine(h, el_u64_hash(p->arena_id));\n    h = el_hash_combine(h, el_u64_hash(p->gen));\n    return el_hash_combine(h, el_u64_hash((uint64_t)p->depth));\n}}\n",
+			)
+		}
+		types.TyPool(inner) -> {
+			let vh = c_hash_expr(inner, "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    uint64_t h = el_u64_hash((uint64_t)p->live_len);\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            uint64_t kh = el_u64_hash((((uint64_t)p->generations[i]) << 32) | (uint64_t)i);\n            uint64_t vh = {vh};\n            h = el_hash_combine(h, el_hash_combine(kh, vh));\n        }}\n    }}\n    return h;\n}}\n",
+			)
+		}
+		types.TyAdt(name, args) -> {
+			let _ = map.with(&prog.env.types, name, fn(sig) {
+					let sub = build_adt_sub(sig, args)
+					str.push(
+						mut g.out,
+						"{hl}uint64_t {cname}_hash(const {cname}* p) {{\n    (void)p;\n",
+					)
+					let vlen = vec.len(&sig.variants)
+					if vlen == 1 {
+						str.push(mut g.out, "    uint64_t h = 0x517cc1b727220a95ULL;\n")
+						let flen = vec.len(&sig.variants[0].fields)
+						for fi in 0..<flen {
+							let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+							let he = c_hash_expr(&cf, "&p->f{fi}")
+							str.push(mut g.out, "    h = el_hash_combine(h, {he});\n")
+						}
+						str.push(mut g.out, "    return h;\n}}\n")
+					} else {
+						str.push(
+							mut g.out,
+							"    uint64_t h = el_u64_hash((uint64_t)p->tag);\n    switch (p->tag) {{\n",
+						)
+						for vi in 0..<vlen {
+							str.push(mut g.out, "        case {vi}: {{\n")
+							let flen = vec.len(&sig.variants[vi].fields)
+							for fi in 0..<flen {
+								let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+								let he = c_hash_expr(&cf, "&p->data.v{vi}.f{fi}")
+								str.push(mut g.out, "            h = el_hash_combine(h, {he});\n")
+							}
+							str.push(mut g.out, "            break;\n        }}\n")
+						}
+						str.push(mut g.out, "        default: break;\n    }}\n    return h;\n}}\n")
+					}
+					Nil
+				},
+			)
+		}
+		_ -> {}
+	}
 }
 
 fn emit_debug_wrapper(g: mut Codegen, cname: StrView, hl: StrView) -> Nil {
-  str.push(
-    mut g.out,
-    "{hl}ElString {cname}_debug(const {cname}* p) {{\n    ElString out = el_string_with_capacity(32);\n    {cname}_debug_into(&out, p);\n    return out;\n}}\n",
-  )
+	str.push(
+		mut g.out,
+		"{hl}ElString {cname}_debug(const {cname}* p) {{\n    ElString out = el_string_with_capacity(32);\n    {cname}_debug_into(&out, p);\n    return out;\n}}\n",
+	)
 }
 
 pub fn emit_box_debug(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
-  let m = mono.mangle_type(inner)
-  let bname = "El_Box__{m}"
-  let dinto = c_debug_into_stmt(inner, "out", "*p")
-  str.push(
-    mut g.out,
-    "{hl}void {bname}_debug_into(ElString* out, const {bname}* p) {{\n    if (!p || !(*p)) {{ el_string_push_cstr(out, \"Box(NULL)\"); return; }}\n    el_string_push_cstr(out, \"Box(\");\n    {dinto};\n    el_string_push_cstr(out, \")\");\n}}\n",
-  )
-  emit_debug_wrapper(mut g, &bname, hl)
+	let m = mono.mangle_type(inner)
+	let bname = "El_Box__{m}"
+	let dinto = c_debug_into_stmt(inner, "out", "*p")
+	str.push(
+		mut g.out,
+		"{hl}void {bname}_debug_into(ElString* out, const {bname}* p) {{\n    if (!p || !(*p)) {{ el_string_push_cstr(out, \"Box(NULL)\"); return; }}\n    el_string_push_cstr(out, \"Box(\");\n    {dinto};\n    el_string_push_cstr(out, \")\");\n}}\n",
+	)
+	emit_debug_wrapper(mut g, &bname, hl)
 }
 
 pub fn emit_type_debug(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  ty: &types.Type,
-  hl: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	hl: StrView,
 ) -> Nil {
-  let cname = mono.c_type_name(ty)
-  case ty {
-    types.TyVec(inner) -> {
-      let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TySlice(inner) -> {
-      let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (int64_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyArray(inner, len) -> {
-      let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < {len}; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyMap(k, v) -> {
-      let kd = c_debug_into_stmt(k, "out", "&p->keys[i]")
-      let vd = c_debug_into_stmt(v, "out", "&p->vals[i]")
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"{{}}\"); return; }}\n    el_string_push_cstr(out, \"{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            {kd};\n            el_string_push_cstr(out, \": \");\n            {vd};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyHandle(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Handle(0:0)\"); return; }}\n    el_string_push_cstr(out, \"Handle(\");\n    el_debug_append_u64(out, (uint64_t)p->idx);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, (uint64_t)p->gen);\n    el_string_push_cstr(out, \")\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyArenaRef(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaRef(0:0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaRef(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \")\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyArenaSlice(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaSlice(0:0, len=0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaSlice(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \", len=\");\n    el_debug_append_int(out, p->len);\n    el_string_push_cstr(out, \")\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyPool(inner) -> {
-      let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Pool{{}}\"); return; }}\n    el_string_push_cstr(out, \"Pool{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            el_debug_append_u64(out, (uint64_t)i);\n            el_string_push_cstr(out, \":\");\n            el_debug_append_u64(out, (uint64_t)p->generations[i]);\n            el_string_push_cstr(out, \" => \");\n            {dinto};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyChan(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Chan>\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyMutex(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Mutex>\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyThread(_) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Thread>\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyFn(_, _) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<fn>\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyOwnedFn(_, _) -> {
-      str.push(
-        mut g.out,
-        "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Fn>\");\n}}\n",
-      )
-      emit_debug_wrapper(mut g, &cname, hl)
-    }
-    types.TyAdt(name, args) -> {
-      let _ = map.with(&prog.env.types, name, fn(sig) {
-        let sub = build_adt_sub(sig, args)
-        str.push(
-          mut g.out,
-          "{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n",
-        )
-        let vlen = vec.len(&sig.variants)
-        if vlen == 1 {
-          emit_variant_debug(mut g, &sig.variants[0], &sub, -1)
-        } else {
-          str.push(mut g.out, "    switch (p->tag) {{\n")
-          for vi in 0..<vlen {
-            str.push(mut g.out, "        case {vi}: {{\n")
-            emit_variant_debug(mut g, &sig.variants[vi], &sub, vi)
-            str.push(mut g.out, "            break;\n        }}\n")
-          }
-          str.push(mut g.out, "        default: break;\n    }}\n")
-        }
-        str.push(mut g.out, "}}\n")
-        emit_debug_wrapper(mut g, &cname, hl)
-        Nil
-      })
-    }
-    _ -> {}
-  }
+	let cname = mono.c_type_name(ty)
+	case ty {
+		types.TyVec(inner) -> {
+			let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TySlice(inner) -> {
+			let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (int64_t i = 0; i < p->len; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyArray(inner, len) -> {
+			let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"[]\"); return; }}\n    el_string_push_cstr(out, \"[\");\n    for (size_t i = 0; i < {len}; i++) {{\n        if (i > 0) el_string_push_cstr(out, \", \");\n        {dinto};\n    }}\n    el_string_push_cstr(out, \"]\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyMap(k, v) -> {
+			let kd = c_debug_into_stmt(k, "out", "&p->keys[i]")
+			let vd = c_debug_into_stmt(v, "out", "&p->vals[i]")
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"{{}}\"); return; }}\n    el_string_push_cstr(out, \"{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->cap; i++) {{\n        if (p->states[i] == 1) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            {kd};\n            el_string_push_cstr(out, \": \");\n            {vd};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyHandle(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Handle(0:0)\"); return; }}\n    el_string_push_cstr(out, \"Handle(\");\n    el_debug_append_u64(out, (uint64_t)p->idx);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, (uint64_t)p->gen);\n    el_string_push_cstr(out, \")\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyArenaRef(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaRef(0:0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaRef(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \")\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyArenaSlice(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"ArenaSlice(0:0, len=0)\"); return; }}\n    el_string_push_cstr(out, \"ArenaSlice(\");\n    el_debug_append_u64(out, (uint64_t)p->seq);\n    el_string_push_cstr(out, \":\");\n    el_debug_append_u64(out, p->gen);\n    el_string_push_cstr(out, \", len=\");\n    el_debug_append_int(out, p->len);\n    el_string_push_cstr(out, \")\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyPool(inner) -> {
+			let dinto = c_debug_into_stmt(inner, "out", "&p->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    if (!p) {{ el_string_push_cstr(out, \"Pool{{}}\"); return; }}\n    el_string_push_cstr(out, \"Pool{{\");\n    bool first = true;\n    for (size_t i = 0; i < p->slot_len; i++) {{\n        if (p->occupied[i]) {{\n            if (!first) el_string_push_cstr(out, \", \");\n            first = false;\n            el_debug_append_u64(out, (uint64_t)i);\n            el_string_push_cstr(out, \":\");\n            el_debug_append_u64(out, (uint64_t)p->generations[i]);\n            el_string_push_cstr(out, \" => \");\n            {dinto};\n        }}\n    }}\n    el_string_push_cstr(out, \"}}\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyChan(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Chan>\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyMutex(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Mutex>\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyThread(_) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Thread>\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyFn(_, _) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<fn>\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyOwnedFn(_, _) -> {
+			str.push(
+				mut g.out,
+				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<Fn>\");\n}}\n",
+			)
+			emit_debug_wrapper(mut g, &cname, hl)
+		}
+		types.TyAdt(name, args) -> {
+			let _ = map.with(&prog.env.types, name, fn(sig) {
+					let sub = build_adt_sub(sig, args)
+					str.push(
+						mut g.out,
+						"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n",
+					)
+					let vlen = vec.len(&sig.variants)
+					if vlen == 1 {
+						emit_variant_debug(mut g, &sig.variants[0], &sub, -1)
+					} else {
+						str.push(mut g.out, "    switch (p->tag) {{\n")
+						for vi in 0..<vlen {
+							str.push(mut g.out, "        case {vi}: {{\n")
+							emit_variant_debug(mut g, &sig.variants[vi], &sub, vi)
+							str.push(mut g.out, "            break;\n        }}\n")
+						}
+						str.push(mut g.out, "        default: break;\n    }}\n")
+					}
+					str.push(mut g.out, "}}\n")
+					emit_debug_wrapper(mut g, &cname, hl)
+					Nil
+				},
+			)
+		}
+		_ -> {}
+	}
 }
 
 fn emit_variant_debug(
-  g: mut Codegen,
-  v: &types.VariantSig,
-  sub: &Map(String, types.Type),
-  variant_idx: Int,
+	g: mut Codegen,
+	v: &types.VariantSig,
+	sub: &Map(String, types.Type),
+	variant_idx: Int,
 ) -> Nil {
-  let ind = if variant_idx >= 0 { "            " } else { "    " }
-  if vec.is_empty(&v.fields) {
-    let lit = c_string_literal(&v.name)
-    str.push(mut g.out, "{ind}el_string_push_cstr(out, {lit});\n")
-    return Nil
-  }
-  let is_tup = types.is_tuple_type_name(&v.name)
-  let open_lit = if is_tup {
-    c_string_literal("(")
-  } else {
-    c_string_literal("{v.name}(")
-  }
-  str.push(mut g.out, "{ind}el_string_push_cstr(out, {open_lit});\n")
-  let flen = vec.len(&v.fields)
-  for fi in 0..<flen {
-    if fi > 0 {
-      str.push(mut g.out, "{ind}el_string_push_cstr(out, \", \");\n")
-    }
-    if !is_tup && fi < vec.len(&v.field_names) {
-      case &v.field_names[fi] {
-        Some(fname) -> {
-          let flit = c_string_literal("{fname}: ")
-          str.push(mut g.out, "{ind}el_string_push_cstr(out, {flit});\n")
-        }
-        None -> {}
-      }
-    }
-    let cf = types.substitute_type(&v.fields[fi], sub)
-    let fptr = if variant_idx >= 0 {
-      "&p->data.v{variant_idx}.f{fi}"
-    } else {
-      "&p->f{fi}"
-    }
-    let stmt = c_debug_into_stmt(&cf, "out", &fptr)
-    str.push(mut g.out, "{ind}{stmt};\n")
-  }
-  str.push(mut g.out, "{ind}el_string_push_cstr(out, \")\");\n")
+	let ind = if variant_idx >= 0 { "            " } else { "    " }
+	if vec.is_empty(&v.fields) {
+		let lit = c_string_literal(&v.name)
+		str.push(mut g.out, "{ind}el_string_push_cstr(out, {lit});\n")
+		return Nil
+	}
+	let is_tup = types.is_tuple_type_name(&v.name)
+	let open_lit = if is_tup {
+		c_string_literal("(")
+	} else {
+		c_string_literal("{v.name}(")
+	}
+	str.push(mut g.out, "{ind}el_string_push_cstr(out, {open_lit});\n")
+	let flen = vec.len(&v.fields)
+	for fi in 0..<flen {
+		if fi > 0 {
+			str.push(mut g.out, "{ind}el_string_push_cstr(out, \", \");\n")
+		}
+		if !is_tup && fi < vec.len(&v.field_names) {
+			case &v.field_names[fi] {
+				Some(fname) -> {
+					let flit = c_string_literal("{fname}: ")
+					str.push(mut g.out, "{ind}el_string_push_cstr(out, {flit});\n")
+				}
+				None -> {}
+			}
+		}
+		let cf = types.substitute_type(&v.fields[fi], sub)
+		let fptr = if variant_idx >= 0 {
+			"&p->data.v{variant_idx}.f{fi}"
+		} else {
+			"&p->f{fi}"
+		}
+		let stmt = c_debug_into_stmt(&cf, "out", &fptr)
+		str.push(mut g.out, "{ind}{stmt};\n")
+	}
+	str.push(mut g.out, "{ind}el_string_push_cstr(out, \")\");\n")
 }
 
 pub fn emit_stdlib_wrappers(g: mut Codegen, prog: &mono.MonoProgram) -> Nil {
-  if has_option(g, &types.TyInt) {
-    str.push(
-      mut g.out,
-      "static inline El_Option__Int el_rt_str_byte_at(ElStrView v, int64_t idx) {{\n    if (idx < 0 || idx >= v.len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)v.data[idx] }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Option__Int el_rt_str_find_byte(ElStrView v, int64_t byte, int64_t from) {{\n    int64_t pos = el_str_view_find_byte_raw(v, byte, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Option__Int el_rt_str_find_sub(ElStrView v, ElStrView needle, int64_t from) {{\n    int64_t pos = el_str_view_find_sub_raw(v, needle, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Option__Int el_rt_str_rfind_byte(ElStrView v, int64_t byte) {{\n    int64_t pos = el_str_view_rfind_byte_raw(v, byte);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Option__Int el_rt_str_rfind_sub(ElStrView v, ElStrView needle) {{\n    int64_t pos = el_str_view_rfind_sub_raw(v, needle);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
-    )
-  }
-  if has_result(g, &types.TyInt, &types.TyString) {
-    str.push(
-      mut g.out,
-      "static inline El_Result__Int__String el_rt_int_parse(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Result__Int__String el_rt_int_parse_hex(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_hex_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex Int\") }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Result__Int__String el_rt_int_parse_radix(ElStrView s, int64_t radix) {{\n    int64_t v = 0;\n    if (el_parse_int_radix_raw(s, radix, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix Int\") }} }} }};\n}}\n",
-    )
-  }
-  if has_result(g, &types.TyU64, &types.TyString) {
-    str.push(
-      mut g.out,
-      "static inline El_Result__U64__String el_rt_u64_parse(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid U64\") }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Result__U64__String el_rt_u64_parse_hex(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_hex_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex U64\") }} }} }};\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Result__U64__String el_rt_u64_parse_radix(ElStrView s, int64_t radix) {{\n    uint64_t v = 0;\n    if (el_parse_u64_radix_raw(s, radix, UINT64_MAX, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix U64\") }} }} }};\n}}\n",
-    )
-  }
-  if has_result(g, &types.TyFloat, &types.TyString) {
-    str.push(
-      mut g.out,
-      "static inline El_Result__Float__String el_rt_float_parse(ElStrView s) {{\n    double v = 0.0;\n    if (el_parse_float_raw(s, &v)) return (El_Result__Float__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Float__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Float\") }} }} }};\n}}\n",
-    )
-  }
-  if has_vec(g, &types.TyString) {
-    str.push(
-      mut g.out,
-      "static inline El_Vec__String el_rt_str_split(ElStrView s, ElStrView sep) {{\n    El_Vec__String out = El_Vec__String_new();\n    if (sep.len == 0) {{\n        El_Vec__String_push(&out, el_str_view_to_string(s));\n        return out;\n    }}\n    int64_t start = 0;\n    int64_t i = 0;\n    while (i + sep.len <= s.len) {{\n        if (memcmp(s.data + i, sep.data, (size_t)sep.len) == 0) {{\n            ElStrView part = {{ i > start ? s.data + start : NULL, i - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            i += sep.len;\n            start = i;\n        }} else {{\n            i++;\n        }}\n    }}\n    ElStrView last = {{ s.len > start ? s.data + start : NULL, s.len - start }};\n    El_Vec__String_push(&out, el_str_view_to_string(last));\n    return out;\n}}\n",
-    )
-    str.push(
-      mut g.out,
-      "static inline El_Vec__String el_rt_str_lines(ElStrView s) {{\n    El_Vec__String out = El_Vec__String_new();\n    int64_t start = 0;\n    for (int64_t i = 0; i < s.len; i++) {{\n        if (s.data[i] == '\\n') {{\n            int64_t end = i;\n            if (end > start && s.data[end - 1] == '\\r') end--;\n            ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            start = i + 1;\n        }}\n    }}\n    if (start < s.len) {{\n        int64_t end = s.len;\n        if (end > start && s.data[end - 1] == '\\r') end--;\n        ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n        El_Vec__String_push(&out, el_str_view_to_string(part));\n    }}\n    return out;\n}}\n",
-    )
-  }
-  let slice_str = types.TySlice(box.new(types.TyString))
-  let has_slice_str = has_value_type(g, &slice_str)
-  if has_slice_str {
-    str.push(
-      mut g.out,
-      "static inline ElString el_rt_str_join(El_Slice__String s, ElStrView sep) {{\n    return el_str_join_raw(s.data, (size_t)s.len, sep);\n}}\n",
-    )
-  }
+	if has_option(g, &types.TyInt) {
+		str.push(
+			mut g.out,
+			"static inline El_Option__Int el_rt_str_byte_at(ElStrView v, int64_t idx) {{\n    if (idx < 0 || idx >= v.len) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = (int64_t)(unsigned char)v.data[idx] }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Option__Int el_rt_str_find_byte(ElStrView v, int64_t byte, int64_t from) {{\n    int64_t pos = el_str_view_find_byte_raw(v, byte, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Option__Int el_rt_str_find_sub(ElStrView v, ElStrView needle, int64_t from) {{\n    int64_t pos = el_str_view_find_sub_raw(v, needle, from);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Option__Int el_rt_str_rfind_byte(ElStrView v, int64_t byte) {{\n    int64_t pos = el_str_view_rfind_byte_raw(v, byte);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Option__Int el_rt_str_rfind_sub(ElStrView v, ElStrView needle) {{\n    int64_t pos = el_str_view_rfind_sub_raw(v, needle);\n    if (pos < 0) return (El_Option__Int){{ .tag = 1 }};\n    return (El_Option__Int){{ .tag = 0, .data = {{ .v0 = {{ .f0 = pos }} }} }};\n}}\n",
+		)
+	}
+	if has_result(g, &types.TyInt, &types.TyString) {
+		str.push(
+			mut g.out,
+			"static inline El_Result__Int__String el_rt_int_parse(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_int_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Int\") }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Result__Int__String el_rt_int_parse_hex(ElStrView s) {{\n    int64_t v = 0;\n    if (el_parse_hex_raw(s, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex Int\") }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Result__Int__String el_rt_int_parse_radix(ElStrView s, int64_t radix) {{\n    int64_t v = 0;\n    if (el_parse_int_radix_raw(s, radix, &v)) return (El_Result__Int__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Int__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix Int\") }} }} }};\n}}\n",
+		)
+	}
+	if has_result(g, &types.TyU64, &types.TyString) {
+		str.push(
+			mut g.out,
+			"static inline El_Result__U64__String el_rt_u64_parse(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid U64\") }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Result__U64__String el_rt_u64_parse_hex(ElStrView s) {{\n    uint64_t v = 0;\n    if (el_parse_u64_hex_raw(s, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid hex U64\") }} }} }};\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Result__U64__String el_rt_u64_parse_radix(ElStrView s, int64_t radix) {{\n    uint64_t v = 0;\n    if (el_parse_u64_radix_raw(s, radix, UINT64_MAX, &v)) return (El_Result__U64__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__U64__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid radix U64\") }} }} }};\n}}\n",
+		)
+	}
+	if has_result(g, &types.TyFloat, &types.TyString) {
+		str.push(
+			mut g.out,
+			"static inline El_Result__Float__String el_rt_float_parse(ElStrView s) {{\n    double v = 0.0;\n    if (el_parse_float_raw(s, &v)) return (El_Result__Float__String){{ .tag = 0, .data = {{ .v0 = {{ .f0 = v }} }} }};\n    return (El_Result__Float__String){{ .tag = 1, .data = {{ .v1 = {{ .f0 = el_string_from_cstr(\"invalid Float\") }} }} }};\n}}\n",
+		)
+	}
+	if has_vec(g, &types.TyString) {
+		str.push(
+			mut g.out,
+			"static inline El_Vec__String el_rt_str_split(ElStrView s, ElStrView sep) {{\n    El_Vec__String out = El_Vec__String_new();\n    if (sep.len == 0) {{\n        El_Vec__String_push(&out, el_str_view_to_string(s));\n        return out;\n    }}\n    int64_t start = 0;\n    int64_t i = 0;\n    while (i + sep.len <= s.len) {{\n        if (memcmp(s.data + i, sep.data, (size_t)sep.len) == 0) {{\n            ElStrView part = {{ i > start ? s.data + start : NULL, i - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            i += sep.len;\n            start = i;\n        }} else {{\n            i++;\n        }}\n    }}\n    ElStrView last = {{ s.len > start ? s.data + start : NULL, s.len - start }};\n    El_Vec__String_push(&out, el_str_view_to_string(last));\n    return out;\n}}\n",
+		)
+		str.push(
+			mut g.out,
+			"static inline El_Vec__String el_rt_str_lines(ElStrView s) {{\n    El_Vec__String out = El_Vec__String_new();\n    int64_t start = 0;\n    for (int64_t i = 0; i < s.len; i++) {{\n        if (s.data[i] == '\\n') {{\n            int64_t end = i;\n            if (end > start && s.data[end - 1] == '\\r') end--;\n            ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n            El_Vec__String_push(&out, el_str_view_to_string(part));\n            start = i + 1;\n        }}\n    }}\n    if (start < s.len) {{\n        int64_t end = s.len;\n        if (end > start && s.data[end - 1] == '\\r') end--;\n        ElStrView part = {{ end > start ? s.data + start : NULL, end - start }};\n        El_Vec__String_push(&out, el_str_view_to_string(part));\n    }}\n    return out;\n}}\n",
+		)
+	}
+	let slice_str = types.TySlice(box.new(types.TyString))
+	let has_slice_str = has_value_type(g, &slice_str)
+	if has_slice_str {
+		str.push(
+			mut g.out,
+			"static inline ElString el_rt_str_join(El_Slice__String s, ElStrView sep) {{\n    return el_str_join_raw(s.data, (size_t)s.len, sep);\n}}\n",
+		)
+	}
 }
 
 pub fn c_drop_stmt(prog: &mono.MonoProgram, ty: &types.Type, ptr_expr: StrView) -> String {
-  case ty {
-    types.TyInt
-    | types.TyI8
-    | types.TyI16
-    | types.TyI32
-    | types.TyU8
-    | types.TyU16
-    | types.TyU32
-    | types.TyU64
-    | types.TyFloat
-    | types.TyF32
-    | types.TyBool
-    | types.TyNil
-    | types.TyNever
-    | types.TyStrView
-    | types.TySlice(_)
-    | types.TyHandle(_)
-    | types.TyArenaRef(_)
-    | types.TyArenaSlice(_)
-    | types.TyArenaStr
-    | types.TyArenaMark
-    | types.TyRawPtr
-    | types.TyCStr
-    | types.TyExtern(_, _)
-    | types.TyFn(_, _) -> ""
-    types.TyString -> "el_string_drop({ptr_expr})"
-    types.TyArena -> "el_arena_drop({ptr_expr})"
-    types.TyWaitGroup -> "el_wg_drop({ptr_expr})"
-    types.TyVec(_)
-    | types.TyArray(_, _)
-    | types.TyBox(_)
-    | types.TyMap(_, _)
-    | types.TyPool(_)
-    | types.TyMutex(_)
-    | types.TyThread(_)
-    | types.TyChan(_)
-    | types.TyOwnedFn(_, _)
-    | types.TyAdt(_, _) -> {
-      let cname = mono.c_type_name(ty)
-      "{cname}_drop({ptr_expr})"
-    }
-    types.TyParam(_) | types.TyVar(_) -> ""
-  }
+	case ty {
+		types.TyInt
+		| types.TyI8
+		| types.TyI16
+		| types.TyI32
+		| types.TyU8
+		| types.TyU16
+		| types.TyU32
+		| types.TyU64
+		| types.TyFloat
+		| types.TyF32
+		| types.TyBool
+		| types.TyNil
+		| types.TyNever
+		| types.TyStrView
+		| types.TySlice(_)
+		| types.TyHandle(_)
+		| types.TyArenaRef(_)
+		| types.TyArenaSlice(_)
+		| types.TyArenaStr
+		| types.TyArenaMark
+		| types.TyRawPtr
+		| types.TyCStr
+		| types.TyExtern(_, _)
+		| types.TyFn(_, _) -> ""
+		types.TyString -> "el_string_drop({ptr_expr})"
+		types.TyArena -> "el_arena_drop({ptr_expr})"
+		types.TyWaitGroup -> "el_wg_drop({ptr_expr})"
+		types.TyVec(_)
+		| types.TyArray(_, _)
+		| types.TyBox(_)
+		| types.TyMap(_, _)
+		| types.TyPool(_)
+		| types.TyMutex(_)
+		| types.TyThread(_)
+		| types.TyChan(_)
+		| types.TyOwnedFn(_, _)
+		| types.TyAdt(_, _) -> {
+			let cname = mono.c_type_name(ty)
+			"{cname}_drop({ptr_expr})"
+		}
+		types.TyParam(_) | types.TyVar(_) -> ""
+	}
 }
 
 pub fn c_debug_into_stmt(ty: &types.Type, out_ptr: StrView, val_ptr: StrView) -> String {
-  case ty {
-    types.TyInt -> "el_debug_append_int({out_ptr}, *({val_ptr}))"
-    types.TyI8 | types.TyI16 | types.TyI32 -> {
-      "el_debug_append_int({out_ptr}, (int64_t)(*({val_ptr})))"
-    }
-    types.TyU8 | types.TyU16 | types.TyU32 | types.TyU64 -> {
-      "el_debug_append_u64({out_ptr}, (uint64_t)(*({val_ptr})))"
-    }
-    types.TyFloat -> "el_debug_append_float({out_ptr}, *({val_ptr}))"
-    types.TyF32 -> "el_debug_append_f32({out_ptr}, *({val_ptr}))"
-    types.TyBool -> "el_debug_append_bool({out_ptr}, *({val_ptr}))"
-    types.TyNil | types.TyNever -> "el_debug_append_nil({out_ptr})"
-    types.TyString -> "el_debug_append_string({out_ptr}, {val_ptr})"
-    types.TyStrView -> "el_str_view_debug_into({out_ptr}, {val_ptr})"
-    types.TyArena -> "el_arena_debug_into({out_ptr}, {val_ptr})"
-    types.TyArenaStr -> "el_arena_str_debug_into({out_ptr}, {val_ptr})"
-    types.TyArenaMark -> "el_arena_mark_debug_into({out_ptr}, {val_ptr})"
-    types.TyWaitGroup -> "el_string_push_cstr({out_ptr}, \"<WaitGroup>\")"
-    types.TyRawPtr -> "el_debug_append_ptr({out_ptr}, \"RawPtr\", (const void*)(*({val_ptr})))"
-    types.TyCStr -> "el_debug_append_ptr({out_ptr}, \"CStr\", (const void*)(*({val_ptr})))"
-    types.TyExtern(name, _) -> {
-      let nlit = c_string_literal(name)
-      "el_debug_append_ptr({out_ptr}, {nlit}, (const void*)(*({val_ptr})))"
-    }
-    types.TyVec(_)
-    | types.TySlice(_)
-    | types.TyArray(_, _)
-    | types.TyBox(_)
-    | types.TyMap(_, _)
-    | types.TyPool(_)
-    | types.TyHandle(_)
-    | types.TyArenaRef(_)
-    | types.TyArenaSlice(_)
-    | types.TyMutex(_)
-    | types.TyThread(_)
-    | types.TyChan(_)
-    | types.TyFn(_, _)
-    | types.TyOwnedFn(_, _)
-    | types.TyAdt(_, _) -> {
-      let cname = mono.c_type_name(ty)
-      "{cname}_debug_into({out_ptr}, {val_ptr})"
-    }
-    types.TyParam(_) | types.TyVar(_) -> ""
-  }
+	case ty {
+		types.TyInt -> "el_debug_append_int({out_ptr}, *({val_ptr}))"
+		types.TyI8 | types.TyI16 | types.TyI32 -> {
+			"el_debug_append_int({out_ptr}, (int64_t)(*({val_ptr})))"
+		}
+		types.TyU8 | types.TyU16 | types.TyU32 | types.TyU64 -> {
+			"el_debug_append_u64({out_ptr}, (uint64_t)(*({val_ptr})))"
+		}
+		types.TyFloat -> "el_debug_append_float({out_ptr}, *({val_ptr}))"
+		types.TyF32 -> "el_debug_append_f32({out_ptr}, *({val_ptr}))"
+		types.TyBool -> "el_debug_append_bool({out_ptr}, *({val_ptr}))"
+		types.TyNil | types.TyNever -> "el_debug_append_nil({out_ptr})"
+		types.TyString -> "el_debug_append_string({out_ptr}, {val_ptr})"
+		types.TyStrView -> "el_str_view_debug_into({out_ptr}, {val_ptr})"
+		types.TyArena -> "el_arena_debug_into({out_ptr}, {val_ptr})"
+		types.TyArenaStr -> "el_arena_str_debug_into({out_ptr}, {val_ptr})"
+		types.TyArenaMark -> "el_arena_mark_debug_into({out_ptr}, {val_ptr})"
+		types.TyWaitGroup -> "el_string_push_cstr({out_ptr}, \"<WaitGroup>\")"
+		types.TyRawPtr -> "el_debug_append_ptr({out_ptr}, \"RawPtr\", (const void*)(*({val_ptr})))"
+		types.TyCStr -> "el_debug_append_ptr({out_ptr}, \"CStr\", (const void*)(*({val_ptr})))"
+		types.TyExtern(name, _) -> {
+			let nlit = c_string_literal(name)
+			"el_debug_append_ptr({out_ptr}, {nlit}, (const void*)(*({val_ptr})))"
+		}
+		types.TyVec(_)
+		| types.TySlice(_)
+		| types.TyArray(_, _)
+		| types.TyBox(_)
+		| types.TyMap(_, _)
+		| types.TyPool(_)
+		| types.TyHandle(_)
+		| types.TyArenaRef(_)
+		| types.TyArenaSlice(_)
+		| types.TyMutex(_)
+		| types.TyThread(_)
+		| types.TyChan(_)
+		| types.TyFn(_, _)
+		| types.TyOwnedFn(_, _)
+		| types.TyAdt(_, _) -> {
+			let cname = mono.c_type_name(ty)
+			"{cname}_debug_into({out_ptr}, {val_ptr})"
+		}
+		types.TyParam(_) | types.TyVar(_) -> ""
+	}
 }
 
 pub fn c_debug_expr(ty: &types.Type, val_ptr: StrView) -> String {
-  case ty {
-    types.TyInt -> "el_debug_int({val_ptr})"
-    types.TyI8 | types.TyI16 | types.TyI32 -> "el_int_to_string((int64_t)(*({val_ptr})))"
-    types.TyU8 | types.TyU16 | types.TyU32 | types.TyU64 -> {
-      "el_u64_to_string((uint64_t)(*({val_ptr})))"
-    }
-    types.TyFloat -> "el_debug_float({val_ptr})"
-    types.TyF32 -> "el_debug_f32({val_ptr})"
-    types.TyBool -> "el_debug_bool({val_ptr})"
-    types.TyNil | types.TyNever -> "el_debug_nil({val_ptr})"
-    types.TyString -> "el_debug_string({val_ptr})"
-    types.TyStrView -> "el_str_view_debug({val_ptr})"
-    types.TyArena -> "el_arena_debug({val_ptr})"
-    types.TyArenaStr -> "el_arena_str_debug({val_ptr})"
-    types.TyArenaMark -> "el_arena_mark_debug({val_ptr})"
-    types.TyWaitGroup -> "el_debug_wg({val_ptr})"
-    types.TyRawPtr -> "el_debug_ptr(\"RawPtr\", (const void*)(*({val_ptr})))"
-    types.TyCStr -> "el_debug_ptr(\"CStr\", (const void*)(*({val_ptr})))"
-    types.TyExtern(name, _) -> {
-      let nlit = c_string_literal(name)
-      "el_debug_ptr({nlit}, (const void*)(*({val_ptr})))"
-    }
-    types.TyVec(_)
-    | types.TySlice(_)
-    | types.TyArray(_, _)
-    | types.TyBox(_)
-    | types.TyMap(_, _)
-    | types.TyPool(_)
-    | types.TyHandle(_)
-    | types.TyArenaRef(_)
-    | types.TyArenaSlice(_)
-    | types.TyMutex(_)
-    | types.TyThread(_)
-    | types.TyChan(_)
-    | types.TyFn(_, _)
-    | types.TyOwnedFn(_, _)
-    | types.TyAdt(_, _) -> {
-      let cname = mono.c_type_name(ty)
-      "{cname}_debug({val_ptr})"
-    }
-    types.TyParam(_) | types.TyVar(_) -> "el_debug_nil({val_ptr})"
-  }
+	case ty {
+		types.TyInt -> "el_debug_int({val_ptr})"
+		types.TyI8 | types.TyI16 | types.TyI32 -> "el_int_to_string((int64_t)(*({val_ptr})))"
+		types.TyU8 | types.TyU16 | types.TyU32 | types.TyU64 -> {
+			"el_u64_to_string((uint64_t)(*({val_ptr})))"
+		}
+		types.TyFloat -> "el_debug_float({val_ptr})"
+		types.TyF32 -> "el_debug_f32({val_ptr})"
+		types.TyBool -> "el_debug_bool({val_ptr})"
+		types.TyNil | types.TyNever -> "el_debug_nil({val_ptr})"
+		types.TyString -> "el_debug_string({val_ptr})"
+		types.TyStrView -> "el_str_view_debug({val_ptr})"
+		types.TyArena -> "el_arena_debug({val_ptr})"
+		types.TyArenaStr -> "el_arena_str_debug({val_ptr})"
+		types.TyArenaMark -> "el_arena_mark_debug({val_ptr})"
+		types.TyWaitGroup -> "el_debug_wg({val_ptr})"
+		types.TyRawPtr -> "el_debug_ptr(\"RawPtr\", (const void*)(*({val_ptr})))"
+		types.TyCStr -> "el_debug_ptr(\"CStr\", (const void*)(*({val_ptr})))"
+		types.TyExtern(name, _) -> {
+			let nlit = c_string_literal(name)
+			"el_debug_ptr({nlit}, (const void*)(*({val_ptr})))"
+		}
+		types.TyVec(_)
+		| types.TySlice(_)
+		| types.TyArray(_, _)
+		| types.TyBox(_)
+		| types.TyMap(_, _)
+		| types.TyPool(_)
+		| types.TyHandle(_)
+		| types.TyArenaRef(_)
+		| types.TyArenaSlice(_)
+		| types.TyMutex(_)
+		| types.TyThread(_)
+		| types.TyChan(_)
+		| types.TyFn(_, _)
+		| types.TyOwnedFn(_, _)
+		| types.TyAdt(_, _) -> {
+			let cname = mono.c_type_name(ty)
+			"{cname}_debug({val_ptr})"
+		}
+		types.TyParam(_) | types.TyVar(_) -> "el_debug_nil({val_ptr})"
+	}
 }
 
 pub fn c_clone_expr(prog: &mono.MonoProgram, ty: &types.Type, ptr_expr: StrView) -> String {
-  case ty {
-    types.TyInt
-    | types.TyI8
-    | types.TyI16
-    | types.TyI32
-    | types.TyU8
-    | types.TyU16
-    | types.TyU32
-    | types.TyU64
-    | types.TyFloat
-    | types.TyF32
-    | types.TyBool
-    | types.TyNil
-    | types.TyNever
-    | types.TyStrView
-    | types.TySlice(_)
-    | types.TyHandle(_)
-    | types.TyArenaRef(_)
-    | types.TyArenaSlice(_)
-    | types.TyArenaStr
-    | types.TyArenaMark
-    | types.TyRawPtr
-    | types.TyCStr
-    | types.TyExtern(_, _)
-    | types.TyFn(_, _) -> "(*({ptr_expr}))"
-    types.TyString -> "el_string_clone({ptr_expr})"
-    types.TyArena -> "el_arena_clone({ptr_expr})"
-    types.TyWaitGroup -> "el_wg_clone({ptr_expr})"
-    types.TyVec(_)
-    | types.TyArray(_, _)
-    | types.TyBox(_)
-    | types.TyMap(_, _)
-    | types.TyPool(_)
-    | types.TyMutex(_)
-    | types.TyThread(_)
-    | types.TyChan(_)
-    | types.TyOwnedFn(_, _)
-    | types.TyAdt(_, _) -> {
-      let cname = mono.c_type_name(ty)
-      "{cname}_clone({ptr_expr})"
-    }
-    types.TyParam(_) | types.TyVar(_) -> "(*({ptr_expr}))"
-  }
+	case ty {
+		types.TyInt
+		| types.TyI8
+		| types.TyI16
+		| types.TyI32
+		| types.TyU8
+		| types.TyU16
+		| types.TyU32
+		| types.TyU64
+		| types.TyFloat
+		| types.TyF32
+		| types.TyBool
+		| types.TyNil
+		| types.TyNever
+		| types.TyStrView
+		| types.TySlice(_)
+		| types.TyHandle(_)
+		| types.TyArenaRef(_)
+		| types.TyArenaSlice(_)
+		| types.TyArenaStr
+		| types.TyArenaMark
+		| types.TyRawPtr
+		| types.TyCStr
+		| types.TyExtern(_, _)
+		| types.TyFn(_, _) -> "(*({ptr_expr}))"
+		types.TyString -> "el_string_clone({ptr_expr})"
+		types.TyArena -> "el_arena_clone({ptr_expr})"
+		types.TyWaitGroup -> "el_wg_clone({ptr_expr})"
+		types.TyVec(_)
+		| types.TyArray(_, _)
+		| types.TyBox(_)
+		| types.TyMap(_, _)
+		| types.TyPool(_)
+		| types.TyMutex(_)
+		| types.TyThread(_)
+		| types.TyChan(_)
+		| types.TyOwnedFn(_, _)
+		| types.TyAdt(_, _) -> {
+			let cname = mono.c_type_name(ty)
+			"{cname}_clone({ptr_expr})"
+		}
+		types.TyParam(_) | types.TyVar(_) -> "(*({ptr_expr}))"
+	}
 }
 
 fn format_c_params(params: &Vec(types.TypedParam), include_env: Bool) -> String {
-  let mut parts: Vec(String) = vec.new()
-  if include_env {
-    vec.push(mut parts, "void* __raw_env")
-  }
-  for p in params {
-    let cty = mono.c_type_name(&p.ty)
-    let vid = p.id.id
-    case p.mode {
-      ast.ModeOwned -> vec.push(mut parts, "{cty} v_{vid}")
-      ast.ModeRef -> vec.push(mut parts, "const {cty}* v_{vid}")
-      ast.ModeMut -> vec.push(mut parts, "{cty}* v_{vid}")
-    }
-  }
-  if vec.is_empty(&parts) {
-    "void"
-  } else {
-    str.join(&parts, ", ")
-  }
+	let mut parts: Vec(String) = vec.new()
+	if include_env {
+		vec.push(mut parts, "void* __raw_env")
+	}
+	for p in params {
+		let cty = mono.c_type_name(&p.ty)
+		let vid = p.id.id
+		case p.mode {
+			ast.ModeOwned -> vec.push(mut parts, "{cty} v_{vid}")
+			ast.ModeRef -> vec.push(mut parts, "const {cty}* v_{vid}")
+			ast.ModeMut -> vec.push(mut parts, "{cty}* v_{vid}")
+		}
+	}
+	if vec.is_empty(&parts) {
+		"void"
+	} else {
+		str.join(&parts, ", ")
+	}
 }
 
 pub fn fn_signature_with_linkage(f: &mono.MonoFn, linkage: StrView) -> String {
-  let ret = mono.c_type_name(&f.ret_type)
-  let ps = format_c_params(&f.params, False)
-  "{linkage}{ret} {f.c_name}({ps})"
+	let ret = mono.c_type_name(&f.ret_type)
+	let ps = format_c_params(&f.params, False)
+	"{linkage}{ret} {f.c_name}({ps})"
 }
 
 pub fn fn_signature(f: &mono.MonoFn) -> String {
-  fn_signature_with_linkage(f, "static ")
+	fn_signature_with_linkage(f, "static ")
 }
 
 pub fn closure_fn_signature_with_linkage(cl: &mono.MonoClosure, linkage: StrView) -> String {
-  let ret = mono.c_type_name(&cl.ret_type)
-  let ps = format_c_params(&cl.params, True)
-  "{linkage}{ret} {cl.c_name}({ps})"
+	let ret = mono.c_type_name(&cl.ret_type)
+	let ps = format_c_params(&cl.params, True)
+	"{linkage}{ret} {cl.c_name}({ps})"
 }
 
 pub fn closure_fn_signature(cl: &mono.MonoClosure) -> String {
-  closure_fn_signature_with_linkage(cl, "static ")
+	closure_fn_signature_with_linkage(cl, "static ")
 }
 
 pub fn owned_closure_fn_signature_with_linkage(
-  oc: &mono.MonoOwnedClosure,
-  linkage: StrView,
+	oc: &mono.MonoOwnedClosure,
+	linkage: StrView,
 ) -> String {
-  let ret = mono.c_type_name(&oc.ret_type)
-  let ps = format_c_params(&oc.params, True)
-  "{linkage}{ret} {oc.c_name}({ps})"
+	let ret = mono.c_type_name(&oc.ret_type)
+	let ps = format_c_params(&oc.params, True)
+	"{linkage}{ret} {oc.c_name}({ps})"
 }
 
 pub fn owned_closure_fn_signature(oc: &mono.MonoOwnedClosure) -> String {
-  owned_closure_fn_signature_with_linkage(oc, "static ")
+	owned_closure_fn_signature_with_linkage(oc, "static ")
 }
 
 pub fn emit_spawn_fn_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  sp: &mono.MonoSpawn,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	sp: &mono.MonoSpawn,
+	linkage: StrView,
 ) -> Nil {
-  g.last_line = None
-  if str.is_empty(linkage) {
-    g.tmp_counter = 0
-  }
-  let mut head = ""
-  emit_line_directive(mut g, sp.body.span, mut head)
-  str.push(mut g.out, &head)
-  str.push(mut g.out, "{linkage}void* {sp.c_name}_entry(void* raw) {{\n")
-  let mut body_buf = str.with_capacity(512)
-  let thread_ty = types.TyThread(box.new(clone(&sp.ret_type)))
-  let tname = mono.c_type_name(&thread_ty)
-  str.push(mut body_buf, "    {sp.c_name}_arg* __arg = ({sp.c_name}_arg*)raw;\n")
-  str.push(mut body_buf, "    {tname}_State* __state = __arg->state;\n")
-  let cn = vec.len(&sp.captures)
-  for i in 0..<cn {
-    let cty = mono.c_type_name(&sp.captures[i].ty)
-    let vid = sp.captures[i].inner_id.id
-    case sp.captures[i].capture_mode {
-      types.CapCopy | types.CapMove -> {
-        str.push(mut body_buf, "    {cty} v_{vid} = __arg->cap_{i};\n")
-        if sp.captures[i].capture_mode == types.CapMove && map.has(&sp.drop_flag_vars, &vid) {
-          str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
-        }
-      }
-      types.CapRef -> {
-        str.push(mut body_buf, "    const {cty}* v_{vid} = __arg->cap_{i};\n")
-      }
-    }
-  }
-  str.push(mut body_buf, "    free(__arg);\n")
+	g.last_line = None
+	if str.is_empty(linkage) {
+		g.tmp_counter = 0
+	}
+	let mut head = ""
+	emit_line_directive(mut g, sp.body.span, mut head)
+	str.push(mut g.out, &head)
+	str.push(mut g.out, "{linkage}void* {sp.c_name}_entry(void* raw) {{\n")
+	let mut body_buf = str.with_capacity(512)
+	let thread_ty = types.TyThread(box.new(clone(&sp.ret_type)))
+	let tname = mono.c_type_name(&thread_ty)
+	str.push(mut body_buf, "    {sp.c_name}_arg* __arg = ({sp.c_name}_arg*)raw;\n")
+	str.push(mut body_buf, "    {tname}_State* __state = __arg->state;\n")
+	let cn = vec.len(&sp.captures)
+	for i in 0..<cn {
+		let cty = mono.c_type_name(&sp.captures[i].ty)
+		let vid = sp.captures[i].inner_id.id
+		case sp.captures[i].capture_mode {
+			types.CapCopy | types.CapMove -> {
+				str.push(mut body_buf, "    {cty} v_{vid} = __arg->cap_{i};\n")
+				if sp.captures[i].capture_mode == types.CapMove && map.has(&sp.drop_flag_vars, &vid) {
+					str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
+				}
+			}
+			types.CapRef -> {
+				str.push(mut body_buf, "    const {cty}* v_{vid} = __arg->cap_{i};\n")
+			}
+		}
+	}
+	str.push(mut body_buf, "    free(__arg);\n")
 
-  let tail_expr = emit_block_contents(
-    mut g,
-    prog,
-    &sp.body,
-    &sp.drop_flag_vars,
-    "__state->result",
-    mut body_buf,
-    1,
-  )
-  if !borrowcheck.block_diverges(&sp.body) {
-    if sp.ret_type != types.TyNil && sp.ret_type != types.TyNever {
-      str.push(mut body_buf, "    __state->result = {tail_expr};\n")
-    } else {
-      str.push(mut body_buf, "    __state->result = el_nil();\n")
-    }
-    emit_drops(
-      mut g,
-      prog,
-      &sp.capture_end_drops,
-      &sp.drop_flag_vars,
-      "__state->result",
-      mut body_buf,
-      1,
-    )
-  }
-  str.push(mut body_buf, "    return NULL;\n}}\n\n")
-  str.push(mut g.out, &body_buf)
+	let tail_expr = emit_block_contents(
+		mut g,
+		prog,
+		&sp.body,
+		&sp.drop_flag_vars,
+		"__state->result",
+		mut body_buf,
+		1,
+	)
+	if !borrowcheck.block_diverges(&sp.body) {
+		if sp.ret_type != types.TyNil && sp.ret_type != types.TyNever {
+			str.push(mut body_buf, "    __state->result = {tail_expr};\n")
+		} else {
+			str.push(mut body_buf, "    __state->result = el_nil();\n")
+		}
+		emit_drops(
+			mut g,
+			prog,
+			&sp.capture_end_drops,
+			&sp.drop_flag_vars,
+			"__state->result",
+			mut body_buf,
+			1,
+		)
+	}
+	str.push(mut body_buf, "    return NULL;\n}}\n\n")
+	str.push(mut g.out, &body_buf)
 }
 
 pub fn emit_spawn_fn(g: mut Codegen, prog: &mono.MonoProgram, sp: &mono.MonoSpawn) -> Nil {
-  emit_spawn_fn_with_linkage(mut g, prog, sp, "static ")
+	emit_spawn_fn_with_linkage(mut g, prog, sp, "static ")
 }
 
 pub fn emit_closure_drop_uncalled(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  cl: &mono.MonoClosure,
-  hl: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	cl: &mono.MonoClosure,
+	hl: StrView,
 ) -> Nil {
-  let mut has_move = False
-  for c in &cl.captures {
-    if c.capture_mode == types.ClCapMove {
-      has_move = True
-      break
-    }
-  }
-  if !has_move {
-    return Nil
-  }
-  str.push(mut g.out, "{hl}void {cl.c_name}_drop_uncalled(void* __raw_env) {{\n")
-  str.push(mut g.out, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n    (void)__env;\n")
-  let mut i = vec.len(&cl.captures)
-  while i > 0 {
-    i -= 1
-    if cl.captures[i].capture_mode == types.ClCapMove {
-      let dstmt = c_drop_stmt(prog, &cl.captures[i].ty, "&__env->cap_{i}")
-      if !str.is_empty(&dstmt) {
-        str.push(mut g.out, "    {dstmt};\n")
-      }
-    }
-  }
-  str.push(mut g.out, "}}\n\n")
+	let mut has_move = False
+	for c in &cl.captures {
+		if c.capture_mode == types.ClCapMove {
+			has_move = True
+			break
+		}
+	}
+	if !has_move {
+		return Nil
+	}
+	str.push(mut g.out, "{hl}void {cl.c_name}_drop_uncalled(void* __raw_env) {{\n")
+	str.push(mut g.out, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n    (void)__env;\n")
+	let mut i = vec.len(&cl.captures)
+	while i > 0 {
+		i -= 1
+		if cl.captures[i].capture_mode == types.ClCapMove {
+			let dstmt = c_drop_stmt(prog, &cl.captures[i].ty, "&__env->cap_{i}")
+			if !str.is_empty(&dstmt) {
+				str.push(mut g.out, "    {dstmt};\n")
+			}
+		}
+	}
+	str.push(mut g.out, "}}\n\n")
 }
 
 fn emit_fn_body_tail(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  body: &borrowcheck.CheckedBlock,
-  drop_flag_vars: &Map(Int, Nil),
-  ret_type: &types.Type,
-  param_end_drops: &Vec(borrowcheck.DropTarget),
-  body_buf: mut String,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	body: &borrowcheck.CheckedBlock,
+	drop_flag_vars: &Map(Int, Nil),
+	ret_type: &types.Type,
+	param_end_drops: &Vec(borrowcheck.DropTarget),
+	body_buf: mut String,
 ) -> Nil {
-  let tail_expr = emit_block_contents(mut g, prog, body, drop_flag_vars, "", mut body_buf, 1)
-  if borrowcheck.block_diverges(body) {
-    if ret_type == types.TyNil || ret_type == types.TyNever {
-      str.push(mut body_buf, "    return el_nil();\n")
-    } else {
-      let rname = mono.c_type_name(ret_type)
-      str.push(mut body_buf, "    {rname} __fn_ret = {{0}};\n    return __fn_ret;\n")
-    }
-  } else if ret_type != types.TyNil && ret_type != types.TyNever {
-    let rname = mono.c_type_name(ret_type)
-    str.push(mut body_buf, "    {rname} __fn_ret = {tail_expr};\n")
-    emit_drops(mut g, prog, param_end_drops, drop_flag_vars, "", mut body_buf, 1)
-    str.push(mut body_buf, "    return __fn_ret;\n")
-  } else {
-    emit_drops(mut g, prog, param_end_drops, drop_flag_vars, "", mut body_buf, 1)
-    str.push(mut body_buf, "    return el_nil();\n")
-  }
+	let tail_expr = emit_block_contents(mut g, prog, body, drop_flag_vars, "", mut body_buf, 1)
+	if borrowcheck.block_diverges(body) {
+		if ret_type == types.TyNil || ret_type == types.TyNever {
+			str.push(mut body_buf, "    return el_nil();\n")
+		} else {
+			let rname = mono.c_type_name(ret_type)
+			str.push(mut body_buf, "    {rname} __fn_ret = {{0}};\n    return __fn_ret;\n")
+		}
+	} else if ret_type != types.TyNil && ret_type != types.TyNever {
+		let rname = mono.c_type_name(ret_type)
+		str.push(mut body_buf, "    {rname} __fn_ret = {tail_expr};\n")
+		emit_drops(mut g, prog, param_end_drops, drop_flag_vars, "", mut body_buf, 1)
+		str.push(mut body_buf, "    return __fn_ret;\n")
+	} else {
+		emit_drops(mut g, prog, param_end_drops, drop_flag_vars, "", mut body_buf, 1)
+		str.push(mut body_buf, "    return el_nil();\n")
+	}
 }
 
 pub fn emit_closure_fn_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  cl: &mono.MonoClosure,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	cl: &mono.MonoClosure,
+	linkage: StrView,
 ) -> Nil {
-  g.last_line = None
-  if str.is_empty(linkage) {
-    g.tmp_counter = 0
-  }
-  let mut head = ""
-  emit_line_directive(mut g, cl.body.span, mut head)
-  str.push(mut g.out, &head)
-  let sig = closure_fn_signature_with_linkage(cl, linkage)
-  str.push(mut g.out, "{sig} {{\n")
-  let mut body_buf = str.with_capacity(512)
+	g.last_line = None
+	if str.is_empty(linkage) {
+		g.tmp_counter = 0
+	}
+	let mut head = ""
+	emit_line_directive(mut g, cl.body.span, mut head)
+	str.push(mut g.out, &head)
+	let sig = closure_fn_signature_with_linkage(cl, linkage)
+	str.push(mut g.out, "{sig} {{\n")
+	let mut body_buf = str.with_capacity(512)
 
-  if vec.is_empty(&cl.captures) {
-    str.push(mut body_buf, "    (void)__raw_env;\n")
-  } else {
-    str.push(mut body_buf, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n")
-    let cn = vec.len(&cl.captures)
-    for i in 0..<cn {
-      let cty = mono.c_type_name(&cl.captures[i].ty)
-      let vid = cl.captures[i].inner_id.id
-      case cl.captures[i].capture_mode {
-        types.ClCapRef -> {
-          str.push(mut body_buf, "    const {cty}* v_{vid} = __env->cap_{i};\n")
-        }
-        types.ClCapMut -> {
-          str.push(mut body_buf, "    {cty}* v_{vid} = __env->cap_{i};\n")
-        }
-        types.ClCapMove -> {
-          str.push(mut body_buf, "    {cty} v_{vid} = __env->cap_{i};\n")
-          if map.has(&cl.drop_flag_vars, &vid) {
-            str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
-          }
-        }
-      }
-    }
-  }
+	if vec.is_empty(&cl.captures) {
+		str.push(mut body_buf, "    (void)__raw_env;\n")
+	} else {
+		str.push(mut body_buf, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n")
+		let cn = vec.len(&cl.captures)
+		for i in 0..<cn {
+			let cty = mono.c_type_name(&cl.captures[i].ty)
+			let vid = cl.captures[i].inner_id.id
+			case cl.captures[i].capture_mode {
+				types.ClCapRef -> {
+					str.push(mut body_buf, "    const {cty}* v_{vid} = __env->cap_{i};\n")
+				}
+				types.ClCapMut -> {
+					str.push(mut body_buf, "    {cty}* v_{vid} = __env->cap_{i};\n")
+				}
+				types.ClCapMove -> {
+					str.push(mut body_buf, "    {cty} v_{vid} = __env->cap_{i};\n")
+					if map.has(&cl.drop_flag_vars, &vid) {
+						str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
+					}
+				}
+			}
+		}
+	}
 
-  for p in &cl.params {
-    if p.mode == ast.ModeOwned && map.has(&cl.drop_flag_vars, &p.id.id) {
-      str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
-    }
-  }
+	for p in &cl.params {
+		if p.mode == ast.ModeOwned && map.has(&cl.drop_flag_vars, &p.id.id) {
+			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
+		}
+	}
 
-  emit_fn_body_tail(
-    mut g,
-    prog,
-    &cl.body,
-    &cl.drop_flag_vars,
-    &cl.ret_type,
-    &cl.param_end_drops,
-    mut body_buf,
-  )
-  str.push(mut body_buf, "}}\n\n")
-  str.push(mut g.out, &body_buf)
+	emit_fn_body_tail(
+		mut g,
+		prog,
+		&cl.body,
+		&cl.drop_flag_vars,
+		&cl.ret_type,
+		&cl.param_end_drops,
+		mut body_buf,
+	)
+	str.push(mut body_buf, "}}\n\n")
+	str.push(mut g.out, &body_buf)
 }
 
 pub fn emit_closure_fn(g: mut Codegen, prog: &mono.MonoProgram, cl: &mono.MonoClosure) -> Nil {
-  emit_closure_fn_with_linkage(mut g, prog, cl, "static ")
+	emit_closure_fn_with_linkage(mut g, prog, cl, "static ")
 }
 
 pub fn emit_owned_closure_drop_env_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
+	linkage: StrView,
 ) -> Nil {
-  if vec.is_empty(&oc.captures) {
-    return Nil
-  }
-  str.push(mut g.out, "{linkage}void {oc.c_name}_drop_env(void* __raw_env) {{\n")
-  str.push(mut g.out, "    {oc.c_name}_env* __env = ({oc.c_name}_env*)__raw_env;\n    (void)__env;\n")
-  let mut i = vec.len(&oc.captures)
-  while i > 0 {
-    i -= 1
-    let dstmt = c_drop_stmt(prog, &oc.captures[i].ty, "&__env->cap_{i}")
-    if !str.is_empty(&dstmt) {
-      str.push(mut g.out, "    {dstmt};\n")
-    }
-  }
-  str.push(mut g.out, "    free(__env);\n}}\n\n")
+	if vec.is_empty(&oc.captures) {
+		return Nil
+	}
+	str.push(mut g.out, "{linkage}void {oc.c_name}_drop_env(void* __raw_env) {{\n")
+	str.push(mut g.out, "    {oc.c_name}_env* __env = ({oc.c_name}_env*)__raw_env;\n    (void)__env;\n")
+	let mut i = vec.len(&oc.captures)
+	while i > 0 {
+		i -= 1
+		let dstmt = c_drop_stmt(prog, &oc.captures[i].ty, "&__env->cap_{i}")
+		if !str.is_empty(&dstmt) {
+			str.push(mut g.out, "    {dstmt};\n")
+		}
+	}
+	str.push(mut g.out, "    free(__env);\n}}\n\n")
 }
 
 pub fn emit_owned_closure_drop_env(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
 ) -> Nil {
-  emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "static ")
+	emit_owned_closure_drop_env_with_linkage(mut g, prog, oc, "static ")
 }
 
 pub fn emit_owned_closure_clone_env_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
+	linkage: StrView,
 ) -> Nil {
-  if vec.is_empty(&oc.captures) || !oc.clonable {
-    return Nil
-  }
-  str.push(mut g.out, "{linkage}void* {oc.c_name}_clone_env(const void* __raw_env) {{\n")
-  str.push(mut g.out, "    const {oc.c_name}_env* __src = (const {oc.c_name}_env*)__raw_env;\n    (void)__src;\n")
-  str.push(
-    mut g.out,
-    "    {oc.c_name}_env* __dst = ({oc.c_name}_env*)malloc(sizeof({oc.c_name}_env));\n    if (!__dst) el_panic(\"out of memory\");\n",
-  )
-  let cn = vec.len(&oc.captures)
-  for i in 0..<cn {
-    let cexpr = c_clone_expr(prog, &oc.captures[i].ty, "&__src->cap_{i}")
-    str.push(mut g.out, "    __dst->cap_{i} = {cexpr};\n")
-  }
-  str.push(mut g.out, "    return __dst;\n}}\n\n")
+	if vec.is_empty(&oc.captures) || !oc.clonable {
+		return Nil
+	}
+	str.push(mut g.out, "{linkage}void* {oc.c_name}_clone_env(const void* __raw_env) {{\n")
+	str.push(mut g.out, "    const {oc.c_name}_env* __src = (const {oc.c_name}_env*)__raw_env;\n    (void)__src;\n")
+	str.push(
+		mut g.out,
+		"    {oc.c_name}_env* __dst = ({oc.c_name}_env*)malloc(sizeof({oc.c_name}_env));\n    if (!__dst) el_panic(\"out of memory\");\n",
+	)
+	let cn = vec.len(&oc.captures)
+	for i in 0..<cn {
+		let cexpr = c_clone_expr(prog, &oc.captures[i].ty, "&__src->cap_{i}")
+		str.push(mut g.out, "    __dst->cap_{i} = {cexpr};\n")
+	}
+	str.push(mut g.out, "    return __dst;\n}}\n\n")
 }
 
 pub fn emit_owned_closure_clone_env(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
 ) -> Nil {
-  emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "static ")
+	emit_owned_closure_clone_env_with_linkage(mut g, prog, oc, "static ")
 }
 
 pub fn emit_owned_closure_fn_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
+	linkage: StrView,
 ) -> Nil {
-  g.last_line = None
-  if str.is_empty(linkage) {
-    g.tmp_counter = 0
-  }
-  let mut head = ""
-  emit_line_directive(mut g, oc.body.span, mut head)
-  str.push(mut g.out, &head)
-  let sig = owned_closure_fn_signature_with_linkage(oc, linkage)
-  str.push(mut g.out, "{sig} {{\n")
-  let mut body_buf = str.with_capacity(512)
+	g.last_line = None
+	if str.is_empty(linkage) {
+		g.tmp_counter = 0
+	}
+	let mut head = ""
+	emit_line_directive(mut g, oc.body.span, mut head)
+	str.push(mut g.out, &head)
+	let sig = owned_closure_fn_signature_with_linkage(oc, linkage)
+	str.push(mut g.out, "{sig} {{\n")
+	let mut body_buf = str.with_capacity(512)
 
-  if vec.is_empty(&oc.captures) {
-    str.push(mut body_buf, "    (void)__raw_env;\n")
-  } else {
-    str.push(mut body_buf, "    {oc.c_name}_env* __env = ({oc.c_name}_env*)__raw_env;\n")
-    let cn = vec.len(&oc.captures)
-    for i in 0..<cn {
-      let cty = mono.c_type_name(&oc.captures[i].ty)
-      let vid = oc.captures[i].inner_id.id
-      if oc.captures[i].mutable {
-        str.push(mut body_buf, "    {cty}* v_{vid} = &__env->cap_{i};\n")
-      } else {
-        str.push(mut body_buf, "    const {cty}* v_{vid} = &__env->cap_{i};\n")
-      }
-      str.push(mut body_buf, "    (void)v_{vid};\n")
-    }
-  }
+	if vec.is_empty(&oc.captures) {
+		str.push(mut body_buf, "    (void)__raw_env;\n")
+	} else {
+		str.push(mut body_buf, "    {oc.c_name}_env* __env = ({oc.c_name}_env*)__raw_env;\n")
+		let cn = vec.len(&oc.captures)
+		for i in 0..<cn {
+			let cty = mono.c_type_name(&oc.captures[i].ty)
+			let vid = oc.captures[i].inner_id.id
+			if oc.captures[i].mutable {
+				str.push(mut body_buf, "    {cty}* v_{vid} = &__env->cap_{i};\n")
+			} else {
+				str.push(mut body_buf, "    const {cty}* v_{vid} = &__env->cap_{i};\n")
+			}
+			str.push(mut body_buf, "    (void)v_{vid};\n")
+		}
+	}
 
-  for p in &oc.params {
-    if p.mode == ast.ModeOwned && map.has(&oc.drop_flag_vars, &p.id.id) {
-      str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
-    }
-  }
+	for p in &oc.params {
+		if p.mode == ast.ModeOwned && map.has(&oc.drop_flag_vars, &p.id.id) {
+			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
+		}
+	}
 
-  emit_fn_body_tail(
-    mut g,
-    prog,
-    &oc.body,
-    &oc.drop_flag_vars,
-    &oc.ret_type,
-    &oc.param_end_drops,
-    mut body_buf,
-  )
-  str.push(mut body_buf, "}}\n\n")
-  str.push(mut g.out, &body_buf)
+	emit_fn_body_tail(
+		mut g,
+		prog,
+		&oc.body,
+		&oc.drop_flag_vars,
+		&oc.ret_type,
+		&oc.param_end_drops,
+		mut body_buf,
+	)
+	str.push(mut body_buf, "}}\n\n")
+	str.push(mut g.out, &body_buf)
 }
 
 pub fn emit_owned_closure_fn(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  oc: &mono.MonoOwnedClosure,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	oc: &mono.MonoOwnedClosure,
 ) -> Nil {
-  emit_owned_closure_fn_with_linkage(mut g, prog, oc, "static ")
+	emit_owned_closure_fn_with_linkage(mut g, prog, oc, "static ")
 }
 
 pub fn emit_fn_with_linkage(
-  g: mut Codegen,
-  prog: &mono.MonoProgram,
-  f: &mono.MonoFn,
-  linkage: StrView,
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	f: &mono.MonoFn,
+	linkage: StrView,
 ) -> Nil {
-  g.last_line = None
-  if str.is_empty(linkage) {
-    g.tmp_counter = 0
-  }
-  map.clear(mut g.proven_ranges)
-  map.clear(mut g.proven_len_bounds)
-  map.clear(mut g.proven_len_vars)
-  let mut head = ""
-  emit_line_directive(mut g, f.span, mut head)
-  str.push(mut g.out, &head)
-  let sig = fn_signature_with_linkage(f, linkage)
-  str.push(mut g.out, "{sig} {{\n")
-  let mut body_buf = str.with_capacity(512)
+	g.last_line = None
+	if str.is_empty(linkage) {
+		g.tmp_counter = 0
+	}
+	map.clear(mut g.proven_ranges)
+	map.clear(mut g.proven_len_bounds)
+	map.clear(mut g.proven_len_vars)
+	let mut head = ""
+	emit_line_directive(mut g, f.span, mut head)
+	str.push(mut g.out, &head)
+	let sig = fn_signature_with_linkage(f, linkage)
+	str.push(mut g.out, "{sig} {{\n")
+	let mut body_buf = str.with_capacity(512)
 
-  for p in &f.params {
-    if p.mode == ast.ModeOwned && map.has(&f.drop_flag_vars, &p.id.id) {
-      str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
-    }
-  }
+	for p in &f.params {
+		if p.mode == ast.ModeOwned && map.has(&f.drop_flag_vars, &p.id.id) {
+			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
+		}
+	}
 
-  emit_fn_body_tail(
-    mut g,
-    prog,
-    &f.body,
-    &f.drop_flag_vars,
-    &f.ret_type,
-    &f.param_end_drops,
-    mut body_buf,
-  )
-  str.push(mut body_buf, "}}\n\n")
-  str.push(mut g.out, &body_buf)
+	emit_fn_body_tail(
+		mut g,
+		prog,
+		&f.body,
+		&f.drop_flag_vars,
+		&f.ret_type,
+		&f.param_end_drops,
+		mut body_buf,
+	)
+	str.push(mut body_buf, "}}\n\n")
+	str.push(mut g.out, &body_buf)
 }
 
 pub fn emit_fn(g: mut Codegen, prog: &mono.MonoProgram, f: &mono.MonoFn) -> Nil {
-  emit_fn_with_linkage(mut g, prog, f, "static ")
+	emit_fn_with_linkage(mut g, prog, f, "static ")
 }

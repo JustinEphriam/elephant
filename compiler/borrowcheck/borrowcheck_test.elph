@@ -1,606 +1,607 @@
 import "std:fs"
 import "std:path"
-import "../span"
+
 import "../parser"
 import "../pkg"
-import "../types"
+import "../span"
 import "../typecheck"
+import "../types"
 
 fn bc_source(src: StrView) -> Result(CheckedModule, span.Diagnostic) {
-  let m = parser.parse_source(src)?
-  let tm = typecheck.typecheck_module(&m)?
-  borrowcheck_module(&tm)
+	let m = parser.parse_source(src)?
+	let tm = typecheck.typecheck_module(&m)?
+	borrowcheck_module(&tm)
 }
 
 fn assert_bc_ok(src: StrView) -> Nil {
-  case bc_source(src) {
-    Ok(_) -> Nil
-    Err(d) -> assert(False, "unexpected borrowcheck failure: {d.message}")
-  }
+	case bc_source(src) {
+		Ok(_) -> Nil
+		Err(d) -> assert(False, "unexpected borrowcheck failure: {d.message}")
+	}
 }
 
 fn assert_bc_err(src: StrView, substr: StrView) -> Nil {
-  case bc_source(src) {
-    Ok(_) -> assert(False, "expected borrowcheck failure containing `{substr}`")
-    Err(d) -> {
-      if !str.contains(&d.message, substr) {
-        assert(False, "expected `{substr}` in error `{d.message}`")
-      }
-    }
-  }
+	case bc_source(src) {
+		Ok(_) -> assert(False, "expected borrowcheck failure containing `{substr}`")
+		Err(d) -> {
+			if !str.contains(&d.message, substr) {
+				assert(False, "expected `{substr}` in error `{d.message}`")
+			}
+		}
+	}
 }
 
 fn assert_bc_err_with_note(src: StrView, substr: StrView, note_substr: StrView) -> Nil {
-  case bc_source(src) {
-    Ok(_) -> assert(False, "expected borrowcheck failure containing `{substr}`")
-    Err(d) -> {
-      if !str.contains(&d.message, substr) {
-        assert(False, "expected `{substr}` in error `{d.message}`")
-      }
-      let mut has_note = False
-      for n in &d.notes {
-        if str.contains(&n.message, note_substr) {
-          has_note = True
-          break
-        }
-      }
-      if !has_note {
-        assert(False, "expected note `{note_substr}` in error `{d.message}`")
-      }
-    }
-  }
+	case bc_source(src) {
+		Ok(_) -> assert(False, "expected borrowcheck failure containing `{substr}`")
+		Err(d) -> {
+			if !str.contains(&d.message, substr) {
+				assert(False, "expected `{substr}` in error `{d.message}`")
+			}
+			let mut has_note = False
+			for n in &d.notes {
+				if str.contains(&n.message, note_substr) {
+					has_note = True
+					break
+				}
+			}
+			if !has_note {
+				assert(False, "expected note `{note_substr}` in error `{d.message}`")
+			}
+		}
+	}
 }
 
 fn check_pkg_bc_ok(base: StrView, rel_path: StrView) -> Nil {
-  let full = path.join(base, rel_path)
-  case pkg.load_package_from_path(&full) {
-    Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
-    Ok(loaded) -> {
-      case typecheck.typecheck_module(&loaded.module) {
-        Err(d) -> {
-          let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
-          assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
-        }
-        Ok(tm) -> {
-          case borrowcheck_module(&tm) {
-            Ok(_) -> {}
-            Err(d) -> {
-              let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
-              assert(False, "failed borrowchecking `{rel_path}`:\n{rendered}")
-            }
-          }
-        }
-      }
-    }
-  }
+	let full = path.join(base, rel_path)
+	case pkg.load_package_from_path(&full) {
+		Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
+		Ok(loaded) -> {
+			case typecheck.typecheck_module(&loaded.module) {
+				Err(d) -> {
+					let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+					assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
+				}
+				Ok(tm) -> {
+					case borrowcheck_module(&tm) {
+						Ok(_) -> {}
+						Err(d) -> {
+							let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+							assert(False, "failed borrowchecking `{rel_path}`:\n{rendered}")
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 test "borrowcheck positive features drop schedules and flags" {
-  let src = "type Pair {{\n  Pair(a: String, b: String)\n}}\nfn take(s: String) -> Int {{ str.len(&s) }}\nfn keep_view(s: &String) -> Int {{ str.len(s) }}\nfn mut_vec(v: mut Vec(String)) -> Nil {{ vec.push(mut v, \"z\") }}\nfn main() -> Nil {{\n  let mut s = \"hello\"\n  let mut cond = True\n  if cond {{\n    let _ = take(s)\n  }}\n  s = \"world\"\n  let v1 = str.as_view(&s)\n  let _ = str.len(v1)\n  defer {{ let _ = str.len(&s) }}\n  let mut xs: Vec(String) = vec.new()\n  vec.push(mut xs, \"a\")\n  mut_vec(mut xs)\n  for item in &xs {{\n    let _ = str.len(item)\n  }}\n  let p = Pair(\"x\", \"y\")\n  case &p {{\n    Pair(a, b) -> {{\n      let _ = str.len(a) + str.len(b)\n    }}\n  }}\n  let mut owned_v: Vec(String) = vec.new()\n  vec.push(mut owned_v, \"k\")\n  for elem in owned_v {{\n    let _ = str.len(&elem)\n  }}\n  for i in 0..<3 {{\n    cond = i < 2\n  }}\n  let base_s = \"abc\"\n  let mut f: Fn(Int) -> Int = Fn(n: Int) -> Int {{ n + str.len(&base_s) }}\n  assert_eq(f(1), 4)\n  let thr_s = \"xyz\"\n  let thr = thread.scope {{\n    let t = spawn {{ keep_view(&thr_s) }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let mut m: Map(String, Vec(Int)) = map.new()\n  m[\"k\"] = vec.new()\n  vec.push(mut m[\"k\"], 7)\n  vec.each(vec.as_slice(&xs), fn(it) {{ let _ = str.len(it) }})\n  Nil\n}}\n"
-  case bc_source(src) {
-    Ok(cm) -> {
-      assert_eq(vec.len(&cm.functions), 4)
-      assert(vec.len(&cm.functions[3].body.stmts) > 0)
-      assert(map.len(&cm.functions[3].drop_flag_vars) > 0)
-    }
-    Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
-  }
+	let src = "type Pair {{\n  Pair(a: String, b: String)\n}}\nfn take(s: String) -> Int {{ str.len(&s) }}\nfn keep_view(s: &String) -> Int {{ str.len(s) }}\nfn mut_vec(v: mut Vec(String)) -> Nil {{ vec.push(mut v, \"z\") }}\nfn main() -> Nil {{\n  let mut s = \"hello\"\n  let mut cond = True\n  if cond {{\n    let _ = take(s)\n  }}\n  s = \"world\"\n  let v1 = str.as_view(&s)\n  let _ = str.len(v1)\n  defer {{ let _ = str.len(&s) }}\n  let mut xs: Vec(String) = vec.new()\n  vec.push(mut xs, \"a\")\n  mut_vec(mut xs)\n  for item in &xs {{\n    let _ = str.len(item)\n  }}\n  let p = Pair(\"x\", \"y\")\n  case &p {{\n    Pair(a, b) -> {{\n      let _ = str.len(a) + str.len(b)\n    }}\n  }}\n  let mut owned_v: Vec(String) = vec.new()\n  vec.push(mut owned_v, \"k\")\n  for elem in owned_v {{\n    let _ = str.len(&elem)\n  }}\n  for i in 0..<3 {{\n    cond = i < 2\n  }}\n  let base_s = \"abc\"\n  let mut f: Fn(Int) -> Int = Fn(n: Int) -> Int {{ n + str.len(&base_s) }}\n  assert_eq(f(1), 4)\n  let thr_s = \"xyz\"\n  let thr = thread.scope {{\n    let t = spawn {{ keep_view(&thr_s) }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let mut m: Map(String, Vec(Int)) = map.new()\n  m[\"k\"] = vec.new()\n  vec.push(mut m[\"k\"], 7)\n  vec.each(vec.as_slice(&xs), fn(it) {{ let _ = str.len(it) }})\n  Nil\n}}\n"
+	case bc_source(src) {
+		Ok(cm) -> {
+			assert_eq(vec.len(&cm.functions), 4)
+			assert(vec.len(&cm.functions[3].body.stmts) > 0)
+			assert(map.len(&cm.functions[3].drop_flag_vars) > 0)
+		}
+		Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
+	}
 }
 
 test "borrowcheck negative diagnostics" {
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = take(s)\n  let _ = take(s)\n}}\n",
-    "use of moved value",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  if True {{ let _ = take(s) }}\n  let _ = take(s)\n}}\n",
-    "use of partially moved value",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn f(s: &String) -> Int {{ take(s) }}\n",
-    "out of a `&` borrow",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn f(s: mut String) -> Int {{ take(s) }}\n",
-    "out of a `mut` borrow",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let s = \"a\"\n  s = \"b\"\n}}\n",
-    "cannot mutate immutable variable",
-  )
-  assert_bc_err(
-    "fn f(s: &String) -> Nil {{ s = \"b\" }}\n",
-    "cannot mutate through shared `&` borrow",
-  )
-  assert_bc_err(
-    "fn f(a: mut String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = \"a\"\n  f(mut s, &s)\n}}\n",
-    "cannot borrow `s` as `mut` while it or an overlapping field is also used in the same call",
-  )
-  assert_bc_err(
-    "type Boxed {{ Boxed(s: String) }}\nfn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let b = Boxed(\"x\")\n  case &b {{ Boxed(_) -> {{ let _ = take(b.s) }} }}\n}}\n",
-    "cannot move owned field `s` out of record; borrow it with `&`, clone with `clone(&...)`, or destructure with `let Type(...) = ...` / `case`",
-  )
-  assert_bc_err(
-    "type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  Boxed(\"x\").s\n  Nil\n}}\n",
-    "cannot move owned field `s` out of temporary record; destructure with `let Type(...) = ...` / `case`, or bind the record first",
-  )
-  assert_bc_err(
-    "type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  let mut b = Boxed(\"x\")\n  case &b {{ Boxed(_) -> {{ b.s = \"y\" }} }}\n}}\n",
-    "borrowed by `case &b`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  for x in &v {{ vec.push(mut v, \"a\") }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut s = \"x\"\n  let _ = thread.scope {{ s = \"y\" }}\n}}\n",
-    "frozen by an enclosing `thread.scope`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut s = \"x\"\n  let v = str.as_view(&s)\n  s = \"y\"\n  let _ = str.len(v)\n}}\n",
-    "borrowed by a view",
-  )
-  assert_bc_err(
-    "fn take_v(v: StrView) -> Int {{ str.len(v) }}\nfn main() -> Nil {{\n  let _ = take_v({{\n    let s = \"x\"\n    str.as_view(&s)\n  }})\n}}\n",
-    "cannot return a view borrowing local variable",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{ let _ = str.as_view(&(\"a\" <> \"b\")) }}\n",
-    "cannot create a view from a temporary value",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let s = \"a\"\n  while take(s) {{ Nil }}\n}}\n",
-    "in a loop condition",
-  )
-  assert_bc_err_with_note(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"a\"\n  let mut n = 0\n  while n < 2 {{\n    if n == 0 {{ let _ = take(s) }}\n    n += 1\n  }}\n}}\n",
-    "moved inside a loop but not reassigned",
-    "does not reassign `s`",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  defer {{ let _ = take(s) }}\n  Nil\n}}\n",
-    "inside `defer`",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  defer {{ let _ = str.len(&s) }}\n  let _ = take(s)\n}}\n",
-    "pending `defer`",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = True && take(s) > 0\n  let _ = take(s)\n}}\n",
-    "use of partially moved value",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = False || take(s) > 0\n  let _ = take(s)\n}}\n",
-    "use of partially moved value",
-  )
-  assert_bc_err(
-    "fn f(_a: &Option(String), _b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut opt: Option(String) = Some(\"hi\")\n  case mut opt {{\n    Some(s) -> f(&opt, mut s)\n    None -> {{}}\n  }}\n}}\n",
-    "case mut",
-  )
-  assert_bc_err(
-    "fn f(_a: &String, _b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  f(&v[0], {{\n    vec.push(mut v, \"b\")\n    0\n  }})\n}}\n",
-    "borrowed earlier",
-  )
-  assert_bc_err(
-    "fn f(_a: &String, _b: Fn() -> Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  f(&s, Fn() -> Int {{ str.len(&s) }})\n}}\n",
-    "borrowed earlier",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  let _ = s <> {{\n    let _ = take(s)\n    \"!\"\n  }}\n}}\n",
-    "borrowed earlier",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut grid: Vec(Vec(Int)) = vec.new()\n  vec.push(mut grid, vec.new())\n  grid[0][{{\n    vec.clear(mut grid)\n    0\n  }}] = 1\n}}\n",
-    "borrowed earlier",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  while False {{ s = \"fresh\" }}\n  let _ = take(s)\n}}\n",
-    "partially moved",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  defer {{ s = \"fresh\" }}\n  Nil\n}}\n",
-    "inside `defer`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  case str.as_view(&s) {{\n    v -> {{\n      str.push(mut s, \"!\")\n      let _ = str.len(v)\n    }}\n  }}\n}}\n",
-    "borrowed by a view",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let _d: StrView = {{\n    let s = \"hi\"\n    case str.as_view(&s) {{ v -> v }}\n  }}\n}}\n",
-    "cannot return a view borrowing local variable",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut s = \"hi\"\n  let v: StrView = thread.scope {{ str.as_view(&s) }}\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
-    "borrowed by a view",
-  )
-  assert_bc_err(
-    "extern fn c_pair(a: mut I32, b: mut I32) -> Nil\nfn main() -> Nil {{\n  let mut x: I32 = 1i32\n  c_pair(mut x, mut x)\n}}\n",
-    "cannot borrow `x` as `mut`",
-  )
-  assert_bc_ok(
-    "type S {{ S(a: Vec(Int), b: Vec(Int), n: Int) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new(), 0)\n  for x in &s.a {{\n    vec.push(mut s.b, x)\n    s.n += x\n  }}\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.b, x)\n  }}\n}}\n",
-  )
-  assert_bc_err(
-    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in &s.a {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn touch(s: mut S) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    touch(mut s)\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    s.a = vec.new()\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    let _t = s\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = take(s)\n  let _ = take(s)\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  if True {{ let _ = take(s) }}\n  let _ = take(s)\n}}\n",
+		"use of partially moved value",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn f(s: &String) -> Int {{ take(s) }}\n",
+		"out of a `&` borrow",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn f(s: mut String) -> Int {{ take(s) }}\n",
+		"out of a `mut` borrow",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let s = \"a\"\n  s = \"b\"\n}}\n",
+		"cannot mutate immutable variable",
+	)
+	assert_bc_err(
+		"fn f(s: &String) -> Nil {{ s = \"b\" }}\n",
+		"cannot mutate through shared `&` borrow",
+	)
+	assert_bc_err(
+		"fn f(a: mut String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = \"a\"\n  f(mut s, &s)\n}}\n",
+		"cannot borrow `s` as `mut` while it or an overlapping field is also used in the same call",
+	)
+	assert_bc_err(
+		"type Boxed {{ Boxed(s: String) }}\nfn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let b = Boxed(\"x\")\n  case &b {{ Boxed(_) -> {{ let _ = take(b.s) }} }}\n}}\n",
+		"cannot move owned field `s` out of record; borrow it with `&`, clone with `clone(&...)`, or destructure with `let Type(...) = ...` / `case`",
+	)
+	assert_bc_err(
+		"type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  Boxed(\"x\").s\n  Nil\n}}\n",
+		"cannot move owned field `s` out of temporary record; destructure with `let Type(...) = ...` / `case`, or bind the record first",
+	)
+	assert_bc_err(
+		"type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  let mut b = Boxed(\"x\")\n  case &b {{ Boxed(_) -> {{ b.s = \"y\" }} }}\n}}\n",
+		"borrowed by `case &b`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  for x in &v {{ vec.push(mut v, \"a\") }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut s = \"x\"\n  let _ = thread.scope {{ s = \"y\" }}\n}}\n",
+		"frozen by an enclosing `thread.scope`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut s = \"x\"\n  let v = str.as_view(&s)\n  s = \"y\"\n  let _ = str.len(v)\n}}\n",
+		"borrowed by a view",
+	)
+	assert_bc_err(
+		"fn take_v(v: StrView) -> Int {{ str.len(v) }}\nfn main() -> Nil {{\n  let _ = take_v({{\n    let s = \"x\"\n    str.as_view(&s)\n  }})\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{ let _ = str.as_view(&(\"a\" <> \"b\")) }}\n",
+		"cannot create a view from a temporary value",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let s = \"a\"\n  while take(s) {{ Nil }}\n}}\n",
+		"in a loop condition",
+	)
+	assert_bc_err_with_note(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"a\"\n  let mut n = 0\n  while n < 2 {{\n    if n == 0 {{ let _ = take(s) }}\n    n += 1\n  }}\n}}\n",
+		"moved inside a loop but not reassigned",
+		"does not reassign `s`",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  defer {{ let _ = take(s) }}\n  Nil\n}}\n",
+		"inside `defer`",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  defer {{ let _ = str.len(&s) }}\n  let _ = take(s)\n}}\n",
+		"pending `defer`",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = True && take(s) > 0\n  let _ = take(s)\n}}\n",
+		"use of partially moved value",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"a\"\n  let _ = False || take(s) > 0\n  let _ = take(s)\n}}\n",
+		"use of partially moved value",
+	)
+	assert_bc_err(
+		"fn f(_a: &Option(String), _b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut opt: Option(String) = Some(\"hi\")\n  case mut opt {{\n    Some(s) -> f(&opt, mut s)\n    None -> {{}}\n  }}\n}}\n",
+		"case mut",
+	)
+	assert_bc_err(
+		"fn f(_a: &String, _b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  f(&v[0], {{\n    vec.push(mut v, \"b\")\n    0\n  }})\n}}\n",
+		"borrowed earlier",
+	)
+	assert_bc_err(
+		"fn f(_a: &String, _b: Fn() -> Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  f(&s, Fn() -> Int {{ str.len(&s) }})\n}}\n",
+		"borrowed earlier",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"abc\"\n  let _ = s <> {{\n    let _ = take(s)\n    \"!\"\n  }}\n}}\n",
+		"borrowed earlier",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut grid: Vec(Vec(Int)) = vec.new()\n  vec.push(mut grid, vec.new())\n  grid[0][{{\n    vec.clear(mut grid)\n    0\n  }}] = 1\n}}\n",
+		"borrowed earlier",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  while False {{ s = \"fresh\" }}\n  let _ = take(s)\n}}\n",
+		"partially moved",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let mut s = \"hi\"\n  let _ = take(s)\n  defer {{ s = \"fresh\" }}\n  Nil\n}}\n",
+		"inside `defer`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut s = \"hi\"\n  case str.as_view(&s) {{\n    v -> {{\n      str.push(mut s, \"!\")\n      let _ = str.len(v)\n    }}\n  }}\n}}\n",
+		"borrowed by a view",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let _d: StrView = {{\n    let s = \"hi\"\n    case str.as_view(&s) {{ v -> v }}\n  }}\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut s = \"hi\"\n  let v: StrView = thread.scope {{ str.as_view(&s) }}\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
+		"borrowed by a view",
+	)
+	assert_bc_err(
+		"extern fn c_pair(a: mut I32, b: mut I32) -> Nil\nfn main() -> Nil {{\n  let mut x: I32 = 1i32\n  c_pair(mut x, mut x)\n}}\n",
+		"cannot borrow `x` as `mut`",
+	)
+	assert_bc_ok(
+		"type S {{ S(a: Vec(Int), b: Vec(Int), n: Int) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new(), 0)\n  for x in &s.a {{\n    vec.push(mut s.b, x)\n    s.n += x\n  }}\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.b, x)\n  }}\n}}\n",
+	)
+	assert_bc_err(
+		"type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in &s.a {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn touch(s: mut S) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    touch(mut s)\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    s.a = vec.new()\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let s = S(vec.new(), vec.new())\n  for _x in &s.a {{\n    let _t = s\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"type S {{ S(a: Vec(Int), b: Vec(Int)) }}\nfn main() -> Nil {{\n  let mut s = S(vec.new(), vec.new())\n  for x in vec.as_slice(&s.a) {{\n    vec.push(mut s.a, x)\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
 }
 
 test "borrowcheck short circuit logical moves drop flags and diverging rhs" {
-  let src = "fn take(s: String) -> Int {{ str.len(&s) }}\nfn check_sc(cond: Bool) -> Bool {{\n  let s1 = \"a\"\n  let b1 = cond && take(s1) > 0\n  let s2 = \"b\"\n  let b2 = cond || take(s2) > 0\n  let s3 = \"c\"\n  let b3 = cond && {{\n    let _ = take(s3)\n    return True\n  }}\n  let _ = take(s3)\n  b1 && b2 && b3\n}}\nfn main() -> Nil {{ Nil }}\n"
-  case bc_source(src) {
-    Ok(cm) -> {
-      assert_eq(map.len(&cm.functions[1].drop_flag_vars), 2)
-    }
-    Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
-  }
+	let src = "fn take(s: String) -> Int {{ str.len(&s) }}\nfn check_sc(cond: Bool) -> Bool {{\n  let s1 = \"a\"\n  let b1 = cond && take(s1) > 0\n  let s2 = \"b\"\n  let b2 = cond || take(s2) > 0\n  let s3 = \"c\"\n  let b3 = cond && {{\n    let _ = take(s3)\n    return True\n  }}\n  let _ = take(s3)\n  b1 && b2 && b3\n}}\nfn main() -> Nil {{ Nil }}\n"
+	case bc_source(src) {
+		Ok(cm) -> {
+			assert_eq(map.len(&cm.functions[1].drop_flag_vars), 2)
+		}
+		Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
+	}
 
-  let wild_src = "fn check_wild(c: Bool) -> Result(Int, String) {{\n  let mut x: Result(Int, String) = Err(\"ab\")\n  case x {{\n    Ok(n) -> {{ x = Ok(n + 1) }}\n    _ -> {{\n      if c {{ x = Ok(1) }} else {{ x = Ok(2) }}\n    }}\n  }}\n  x\n}}\nfn cond_reinit(c1: Bool, c2: Bool) -> Nil {{\n  let mut s = \"init\"\n  let _t = s\n  if c1 {{\n    if c2 {{ s = \"leaked\" }}\n  }}\n  Nil\n}}\nfn main() -> Nil {{ Nil }}\n"
-  case bc_source(wild_src) {
-    Ok(cm) -> {
-      assert(map.len(&cm.functions[1].drop_flag_vars) >= 1)
-    }
-    Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
-  }
+	let wild_src = "fn check_wild(c: Bool) -> Result(Int, String) {{\n  let mut x: Result(Int, String) = Err(\"ab\")\n  case x {{\n    Ok(n) -> {{ x = Ok(n + 1) }}\n    _ -> {{\n      if c {{ x = Ok(1) }} else {{ x = Ok(2) }}\n    }}\n  }}\n  x\n}}\nfn cond_reinit(c1: Bool, c2: Bool) -> Nil {{\n  let mut s = \"init\"\n  let _t = s\n  if c1 {{\n    if c2 {{ s = \"leaked\" }}\n  }}\n  Nil\n}}\nfn main() -> Nil {{ Nil }}\n"
+	case bc_source(wild_src) {
+		Ok(cm) -> {
+			assert(map.len(&cm.functions[1].drop_flag_vars) >= 1)
+		}
+		Err(d) -> assert(False, "unexpected borrowcheck error: {d.message}")
+	}
 }
 
 test "self-hosted borrowcheck of examples and compiler packages" {
-  let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
-  check_pkg_bc_ok(&base, "examples/ckw")
-  check_pkg_bc_ok(&base, "compiler/span")
-  check_pkg_bc_ok(&base, "compiler/ast")
-  check_pkg_bc_ok(&base, "compiler/lexer")
-  check_pkg_bc_ok(&base, "compiler/parser")
-  check_pkg_bc_ok(&base, "compiler/pkg")
-  check_pkg_bc_ok(&base, "compiler/types")
-  check_pkg_bc_ok(&base, "compiler/typecheck")
-  check_pkg_bc_ok(&base, "compiler/borrowcheck")
+	let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
+	check_pkg_bc_ok(&base, "examples/ckw")
+	check_pkg_bc_ok(&base, "compiler/span")
+	check_pkg_bc_ok(&base, "compiler/ast")
+	check_pkg_bc_ok(&base, "compiler/lexer")
+	check_pkg_bc_ok(&base, "compiler/parser")
+	check_pkg_bc_ok(&base, "compiler/pkg")
+	check_pkg_bc_ok(&base, "compiler/types")
+	check_pkg_bc_ok(&base, "compiler/typecheck")
+	check_pkg_bc_ok(&base, "compiler/borrowcheck")
 }
 
 fn bc_source_all(src: StrView) -> Vec(span.Diagnostic) {
-  case parser.parse_source(src) {
-    Ok(m) -> {
-      case typecheck.typecheck_module_all(&m) {
-        Ok(tm) -> {
-          case borrowcheck_module_all(&tm) {
-            Ok(_) -> vec.new()
-            Err(ds) -> ds
-          }
-        }
-        Err(ds) -> {
-          assert(False, "unexpected typecheck error: {ds[0].message}")
-          vec.new()
-        }
-      }
-    }
-    Err(d) -> {
-      assert(False, "unexpected parse error: {d.message}")
-      vec.new()
-    }
-  }
+	case parser.parse_source(src) {
+		Ok(m) -> {
+			case typecheck.typecheck_module_all(&m) {
+				Ok(tm) -> {
+					case borrowcheck_module_all(&tm) {
+						Ok(_) -> vec.new()
+						Err(ds) -> ds
+					}
+				}
+				Err(ds) -> {
+					assert(False, "unexpected typecheck error: {ds[0].message}")
+					vec.new()
+				}
+			}
+		}
+		Err(d) -> {
+			assert(False, "unexpected parse error: {d.message}")
+			vec.new()
+		}
+	}
 }
 
 fn bc_has_diag(ds: &Vec(span.Diagnostic), substr: StrView) -> Bool {
-  for d in ds {
-    if str.contains(&d.message, substr) {
-      return True
-    }
-  }
-  False
+	for d in ds {
+		if str.contains(&d.message, substr) {
+			return True
+		}
+	}
+	False
 }
 
 test "context accurate aliasing diagnostics" {
-  assert_bc_err(
-    "fn f(a: &String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(&s, s)\n}}\n",
-    "cannot move `s` while it or an overlapping field is also borrowed in the same call",
-  )
-  assert_bc_err(
-    "fn f(a: String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(s, &s)\n}}\n",
-    "cannot borrow `s` while it or an overlapping field is also moved in the same call",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let x: Option(String) = Some(\"hi\")\n  let _ = case (&x, x) {{\n    (Some(a), Some(b)) -> str.len(a) + str.len(&b)\n    _ -> 0\n  }}\n}}\n",
-    "cannot move `x` while it or an overlapping field is also borrowed in the same `case` scrutinee",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, &x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
-    "cannot borrow `x` as `mut` while it or an overlapping field is also used in the same `case` scrutinee",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, mut x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
-    "cannot borrow `x` as `mut` more than once in the same `case` scrutinee",
-  )
-  assert_bc_err(
-    "fn take_opt(s: String) -> Option(String) {{ Some(s) }}\nfn main() -> Nil {{\n  let x = \"hi\"\n  let _ = case (&x, &take_opt(x)) {{\n    (a, Some(b)) -> str.len(a) + str.len(b)\n    _ -> 0\n  }}\n}}\n",
-    "cannot move `x` while it or an overlapping field is borrowed earlier in the same `case` scrutinee",
-  )
+	assert_bc_err(
+		"fn f(a: &String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(&s, s)\n}}\n",
+		"cannot move `s` while it or an overlapping field is also borrowed in the same call",
+	)
+	assert_bc_err(
+		"fn f(a: String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let s = \"a\"\n  f(s, &s)\n}}\n",
+		"cannot borrow `s` while it or an overlapping field is also moved in the same call",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let x: Option(String) = Some(\"hi\")\n  let _ = case (&x, x) {{\n    (Some(a), Some(b)) -> str.len(a) + str.len(&b)\n    _ -> 0\n  }}\n}}\n",
+		"cannot move `x` while it or an overlapping field is also borrowed in the same `case` scrutinee",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, &x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
+		"cannot borrow `x` as `mut` while it or an overlapping field is also used in the same `case` scrutinee",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut x: Option(String) = Some(\"hi\")\n  case (mut x, mut x) {{\n    (Some(a), Some(b)) -> str.push(mut a, b)\n    _ -> {{}}\n  }}\n}}\n",
+		"cannot borrow `x` as `mut` more than once in the same `case` scrutinee",
+	)
+	assert_bc_err(
+		"fn take_opt(s: String) -> Option(String) {{ Some(s) }}\nfn main() -> Nil {{\n  let x = \"hi\"\n  let _ = case (&x, &take_opt(x)) {{\n    (a, Some(b)) -> str.len(a) + str.len(b)\n    _ -> 0\n  }}\n}}\n",
+		"cannot move `x` while it or an overlapping field is borrowed earlier in the same `case` scrutinee",
+	)
 }
 
 test "borrowcheck multi error diagnostic collection" {
-  let ds_fns = bc_source_all(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn a() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n}}\nfn b() -> Nil {{\n  let t = \"y\"\n  t = \"z\"\n}}\n",
-  )
-  assert(vec.len(&ds_fns) >= 2)
-  assert(bc_has_diag(&ds_fns, "use of moved value"))
-  assert(bc_has_diag(&ds_fns, "cannot mutate immutable variable"))
+	let ds_fns = bc_source_all(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn a() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n}}\nfn b() -> Nil {{\n  let t = \"y\"\n  t = \"z\"\n}}\n",
+	)
+	assert(vec.len(&ds_fns) >= 2)
+	assert(bc_has_diag(&ds_fns, "use of moved value"))
+	assert(bc_has_diag(&ds_fns, "cannot mutate immutable variable"))
 
-  let ds_stmts = bc_source_all(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n  let t = \"y\"\n  t = \"z\"\n}}\n",
-  )
-  assert(vec.len(&ds_stmts) >= 2)
-  assert(bc_has_diag(&ds_stmts, "use of moved value"))
-  assert(bc_has_diag(&ds_stmts, "cannot mutate immutable variable"))
+	let ds_stmts = bc_source_all(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = \"x\"\n  let _ = take(s)\n  let _ = take(s)\n  let t = \"y\"\n  t = \"z\"\n}}\n",
+	)
+	assert(vec.len(&ds_stmts) >= 2)
+	assert(bc_has_diag(&ds_stmts, "use of moved value"))
+	assert(bc_has_diag(&ds_stmts, "cannot mutate immutable variable"))
 
-  let ds_arms = bc_source_all(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let b = True\n  case b {{\n    True -> {{\n      let s = \"x\"\n      let _ = take(s)\n      let _ = take(s)\n    }}\n    False -> {{\n      let t = \"y\"\n      t = \"z\"\n    }}\n  }}\n}}\n",
-  )
-  assert(vec.len(&ds_arms) >= 2)
-  assert(bc_has_diag(&ds_arms, "use of moved value"))
-  assert(bc_has_diag(&ds_arms, "cannot mutate immutable variable"))
+	let ds_arms = bc_source_all(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let b = True\n  case b {{\n    True -> {{\n      let s = \"x\"\n      let _ = take(s)\n      let _ = take(s)\n    }}\n    False -> {{\n      let t = \"y\"\n      t = \"z\"\n    }}\n  }}\n}}\n",
+	)
+	assert(vec.len(&ds_arms) >= 2)
+	assert(bc_has_diag(&ds_arms, "use of moved value"))
+	assert(bc_has_diag(&ds_arms, "cannot mutate immutable variable"))
 
-  let ds_if = bc_source_all(
-    "fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  if True {{\n    let s = \"x\"\n    let _ = take(s)\n    let _ = take(s)\n  }} else {{\n    let t = \"y\"\n    t = \"z\"\n  }}\n}}\n",
-  )
-  assert(vec.len(&ds_if) >= 2)
-  assert(bc_has_diag(&ds_if, "use of moved value"))
-  assert(bc_has_diag(&ds_if, "cannot mutate immutable variable"))
+	let ds_if = bc_source_all(
+		"fn take(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  if True {{\n    let s = \"x\"\n    let _ = take(s)\n    let _ = take(s)\n  }} else {{\n    let t = \"y\"\n    t = \"z\"\n  }}\n}}\n",
+	)
+	assert(vec.len(&ds_if) >= 2)
+	assert(bc_has_diag(&ds_if, "use of moved value"))
+	assert(bc_has_diag(&ds_if, "cannot mutate immutable variable"))
 }
 
 test "borrowcheck pattern guards and if let chain drop flags" {
-  assert_bc_ok("fn f(o: Option(String)) -> String {{ case o {{ Some(s) if str.len(&s) > 2 -> s, _ -> \"no\" }} }}\n")
-  assert_bc_err(
-    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn f(o: Option(String)) -> Int {{ case o {{ Some(s) if take(s) -> 1, _ -> 0 }} }}\n",
-    "cannot move owned value `s` out of a `&` borrow",
-  )
-  assert_bc_err(
-    "fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let outer = \"hi\"\n  let o: Option(Int) = Some(1)\n  if let Some(n) = o && n > 0 && take(outer) {{\n    let _ = 1\n  }} else {{\n    let _ = str.len(&outer)\n  }}\n}}\n",
-    "use of partially moved value",
-  )
-  assert_bc_err(
-    "fn f(o: Option(String)) -> Int {{\n  let v: StrView = if let Some(s) = o && str.len(&s) > 0 {{\n    str.as_view(&s)\n  }} else {{\n    \"empty\"\n  }}\n  str.len(v)\n}}\n",
-    "cannot return a view",
-  )
+	assert_bc_ok("fn f(o: Option(String)) -> String {{ case o {{ Some(s) if str.len(&s) > 2 -> s, _ -> \"no\" }} }}\n")
+	assert_bc_err(
+		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn f(o: Option(String)) -> Int {{ case o {{ Some(s) if take(s) -> 1, _ -> 0 }} }}\n",
+		"cannot move owned value `s` out of a `&` borrow",
+	)
+	assert_bc_err(
+		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let outer = \"hi\"\n  let o: Option(Int) = Some(1)\n  if let Some(n) = o && n > 0 && take(outer) {{\n    let _ = 1\n  }} else {{\n    let _ = str.len(&outer)\n  }}\n}}\n",
+		"use of partially moved value",
+	)
+	assert_bc_err(
+		"fn f(o: Option(String)) -> Int {{\n  let v: StrView = if let Some(s) = o && str.len(&s) > 0 {{\n    str.as_view(&s)\n  }} else {{\n    \"empty\"\n  }}\n  str.len(v)\n}}\n",
+		"cannot return a view",
+	)
 }
 
 test "borrowcheck lifetime-free view returns" {
-  assert_bc_ok("fn lit() -> StrView {{ \"hello\" }}\n")
-  assert_bc_ok("fn id_sv(s: StrView) -> StrView {{ s }}\n")
-  assert_bc_ok("fn id_str(s: &String) -> StrView {{ str.as_view(s) }}\n")
-  assert_bc_ok("fn id_slice(xs: Slice(a)) -> Slice(a) {{ xs }}\n")
-  assert_bc_ok("fn vec_head(v: &Vec(a)) -> Slice(a) {{ vec.slice(v, 0, 1) }}\n")
-  assert_bc_ok("fn arena_view(a: &Arena, r: ArenaStr) -> StrView {{ arena.str(a, r) }}\n")
-  assert_bc_ok("fn from_opt_case(o: &Option(String)) -> StrView {{\n  case o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n")
-  assert_bc_ok("fn from_opt_if_let(o: &Option(String)) -> StrView {{\n  if let Some(s) = o && str.len(s) > 0 {{\n    str.as_view(s)\n  }} else {{\n    \"\"\n  }}\n}}\n")
-  assert_bc_ok("fn from_opt_let_else(o: &Option(String)) -> StrView {{\n  let Some(s) = o else {{ return \"\" }}\n  str.as_view(s)\n}}\n")
-  assert_bc_ok("fn find_hit(items: &Vec(String), target: StrView) -> StrView {{\n  for s in items {{\n    if str.eq(s, target) {{\n      return str.as_view(s)\n    }}\n  }}\n  \"\"\n}}\n")
-  assert_bc_ok("fn find_pair(pairs: &Vec((String, String)), key: StrView) -> StrView {{\n  for (k, v) in pairs {{\n    if str.eq(k, key) {{\n      return str.as_view(v)\n    }}\n  }}\n  \"\"\n}}\n")
-  assert_bc_ok("fn pick(a: StrView, b: StrView) -> StrView {{\n  if str.len(a) >= str.len(b) {{ a }} else {{ b }}\n}}\n")
-  assert_bc_ok("fn strip_dots(s: StrView) -> StrView {{\n  if str.starts_with(s, \".\") {{\n    strip_dots(str.slice(s, 1, str.len(s)))\n  }} else {{\n    s\n  }}\n}}\n")
-  assert_bc_ok("fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n")
-  assert_bc_ok("fn pick_mut(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let b = str.to_string(\"bbb\")\n  let p = pick_mut(&a, &b)\n  let _ = str.len(p)\n}}\n")
+	assert_bc_ok("fn lit() -> StrView {{ \"hello\" }}\n")
+	assert_bc_ok("fn id_sv(s: StrView) -> StrView {{ s }}\n")
+	assert_bc_ok("fn id_str(s: &String) -> StrView {{ str.as_view(s) }}\n")
+	assert_bc_ok("fn id_slice(xs: Slice(a)) -> Slice(a) {{ xs }}\n")
+	assert_bc_ok("fn vec_head(v: &Vec(a)) -> Slice(a) {{ vec.slice(v, 0, 1) }}\n")
+	assert_bc_ok("fn arena_view(a: &Arena, r: ArenaStr) -> StrView {{ arena.str(a, r) }}\n")
+	assert_bc_ok("fn from_opt_case(o: &Option(String)) -> StrView {{\n  case o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n")
+	assert_bc_ok("fn from_opt_if_let(o: &Option(String)) -> StrView {{\n  if let Some(s) = o && str.len(s) > 0 {{\n    str.as_view(s)\n  }} else {{\n    \"\"\n  }}\n}}\n")
+	assert_bc_ok("fn from_opt_let_else(o: &Option(String)) -> StrView {{\n  let Some(s) = o else {{ return \"\" }}\n  str.as_view(s)\n}}\n")
+	assert_bc_ok("fn find_hit(items: &Vec(String), target: StrView) -> StrView {{\n  for s in items {{\n    if str.eq(s, target) {{\n      return str.as_view(s)\n    }}\n  }}\n  \"\"\n}}\n")
+	assert_bc_ok("fn find_pair(pairs: &Vec((String, String)), key: StrView) -> StrView {{\n  for (k, v) in pairs {{\n    if str.eq(k, key) {{\n      return str.as_view(v)\n    }}\n  }}\n  \"\"\n}}\n")
+	assert_bc_ok("fn pick(a: StrView, b: StrView) -> StrView {{\n  if str.len(a) >= str.len(b) {{ a }} else {{ b }}\n}}\n")
+	assert_bc_ok("fn strip_dots(s: StrView) -> StrView {{\n  if str.starts_with(s, \".\") {{\n    strip_dots(str.slice(s, 1, str.len(s)))\n  }} else {{\n    s\n  }}\n}}\n")
+	assert_bc_ok("fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n")
+	assert_bc_ok("fn pick_mut(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let b = str.to_string(\"bbb\")\n  let p = pick_mut(&a, &b)\n  let _ = str.len(p)\n}}\n")
 
-  assert_bc_err(
-    "fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  str.as_view(&s)\n}}\n",
-    "cannot return a view borrowing local variable `s`",
-  )
-  assert_bc_err(
-    "fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  return str.as_view(&s)\n}}\n",
-    "cannot return a view borrowing local variable `s` from this function",
-  )
-  assert_bc_err(
-    "fn bad(s: String) -> StrView {{\n  str.as_view(&s)\n}}\n",
-    "cannot return a view borrowing owned parameter `s` from this function",
-  )
-  assert_bc_err(
-    "fn bad(s: String) -> StrView {{\n  return str.as_view(&s)\n}}\n",
-    "cannot return a view borrowing owned parameter `s` from this function",
-  )
-  assert_bc_err(
-    "fn bad(a: [Int; 4]) -> Slice(Int) {{\n  arr.as_slice(&a)\n}}\n",
-    "cannot return a view borrowing owned parameter `a` from this function",
-  )
-  assert_bc_err(
-    "fn bad(o: Option(String)) -> StrView {{\n  case &o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
-    "cannot return a view borrowing owned parameter `o` from this function",
-  )
-  assert_bc_err(
-    "fn make_opt() -> Option(String) {{ Some(str.to_string(\"x\")) }}\nfn bad() -> StrView {{\n  case &make_opt() {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
-    "cannot return a view borrowing local variable",
-  )
-  assert_bc_err(
-    "fn make_vec() -> Vec(String) {{ vec.from([str.to_string(\"x\")]) }}\nfn bad() -> StrView {{\n  for s in &make_vec() {{\n    return str.as_view(s)\n  }}\n  \"\"\n}}\n",
-    "cannot return a view borrowing local variable",
-  )
-  assert_bc_err(
-    "fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let _v = id_view(&str.to_string(\"hi\"))\n}}\n",
-    "cannot create a view from a temporary value",
-  )
-  assert_bc_err(
-    "fn from_ref(s: &String) -> StrView {{ str.as_view(s) }}\nfn main() -> Nil {{\n  let _v = from_ref(\"hi\")\n}}\n",
-    "cannot create a view from a temporary value",
-  )
-  assert_bc_err(
-    "fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&vec.from([1, 2]))\n}}\n",
-    "cannot create a view from a temporary value",
-  )
-  assert_bc_err(
-    "fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&[1, 2])\n}}\n",
-    "cannot create a view from a temporary value",
-  )
-  assert_bc_err(
-    "fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = id_view(&s)\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
-    "cannot borrow `s` as `mut`",
-  )
-  assert_bc_err(
-    "fn pick(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let mut b = str.to_string(\"bbb\")\n  let v = pick(&a, &b)\n  str.push(mut b, \"!\")\n  let _ = str.len(v)\n}}\n",
-    "cannot borrow `b` as `mut`",
-  )
-  assert_bc_err(
-    "fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = push_and_view(mut s)\n  str.push(mut s, \"?\")\n  let _ = str.len(v)\n}}\n",
-    "cannot borrow `s` as `mut`",
-  )
-  assert_bc_err(
-    "fn id_view(s: StrView) -> StrView {{ s }}\nfn push_and_read(a: mut String, b: StrView) -> Int {{\n  str.push(mut a, b)\n  str.len(a)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let _ = push_and_read(mut s, id_view(&s))\n}}\n",
-    "cannot borrow `s`",
-  )
-  assert_bc_err(
-    "fn bad(s: mut String) -> StrView {{\n  defer str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n",
-    "pending `defer`",
-  )
+	assert_bc_err(
+		"fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  str.as_view(&s)\n}}\n",
+		"cannot return a view borrowing local variable `s`",
+	)
+	assert_bc_err(
+		"fn bad() -> StrView {{\n  let s = str.to_string(\"hi\")\n  return str.as_view(&s)\n}}\n",
+		"cannot return a view borrowing local variable `s` from this function",
+	)
+	assert_bc_err(
+		"fn bad(s: String) -> StrView {{\n  str.as_view(&s)\n}}\n",
+		"cannot return a view borrowing owned parameter `s` from this function",
+	)
+	assert_bc_err(
+		"fn bad(s: String) -> StrView {{\n  return str.as_view(&s)\n}}\n",
+		"cannot return a view borrowing owned parameter `s` from this function",
+	)
+	assert_bc_err(
+		"fn bad(a: [Int; 4]) -> Slice(Int) {{\n  arr.as_slice(&a)\n}}\n",
+		"cannot return a view borrowing owned parameter `a` from this function",
+	)
+	assert_bc_err(
+		"fn bad(o: Option(String)) -> StrView {{\n  case &o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
+		"cannot return a view borrowing owned parameter `o` from this function",
+	)
+	assert_bc_err(
+		"fn make_opt() -> Option(String) {{ Some(str.to_string(\"x\")) }}\nfn bad() -> StrView {{\n  case &make_opt() {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn make_vec() -> Vec(String) {{ vec.from([str.to_string(\"x\")]) }}\nfn bad() -> StrView {{\n  for s in &make_vec() {{\n    return str.as_view(s)\n  }}\n  \"\"\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let _v = id_view(&str.to_string(\"hi\"))\n}}\n",
+		"cannot create a view from a temporary value",
+	)
+	assert_bc_err(
+		"fn from_ref(s: &String) -> StrView {{ str.as_view(s) }}\nfn main() -> Nil {{\n  let _v = from_ref(\"hi\")\n}}\n",
+		"cannot create a view from a temporary value",
+	)
+	assert_bc_err(
+		"fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&vec.from([1, 2]))\n}}\n",
+		"cannot create a view from a temporary value",
+	)
+	assert_bc_err(
+		"fn id_slice(xs: Slice(Int)) -> Slice(Int) {{ xs }}\nfn main() -> Nil {{\n  let _v = id_slice(&[1, 2])\n}}\n",
+		"cannot create a view from a temporary value",
+	)
+	assert_bc_err(
+		"fn id_view(s: StrView) -> StrView {{ s }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = id_view(&s)\n  str.push(mut s, \"!\")\n  let _ = str.len(v)\n}}\n",
+		"cannot borrow `s` as `mut`",
+	)
+	assert_bc_err(
+		"fn pick(a: &String, b: &String) -> StrView {{\n  if str.len(a) >= str.len(b) {{ str.as_view(a) }} else {{ str.as_view(b) }}\n}}\nfn main() -> Nil {{\n  let a = str.to_string(\"aa\")\n  let mut b = str.to_string(\"bbb\")\n  let v = pick(&a, &b)\n  str.push(mut b, \"!\")\n  let _ = str.len(v)\n}}\n",
+		"cannot borrow `b` as `mut`",
+	)
+	assert_bc_err(
+		"fn push_and_view(s: mut String) -> StrView {{\n  str.push(mut s, \"!\")\n  str.as_view(s)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let v = push_and_view(mut s)\n  str.push(mut s, \"?\")\n  let _ = str.len(v)\n}}\n",
+		"cannot borrow `s` as `mut`",
+	)
+	assert_bc_err(
+		"fn id_view(s: StrView) -> StrView {{ s }}\nfn push_and_read(a: mut String, b: StrView) -> Int {{\n  str.push(mut a, b)\n  str.len(a)\n}}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"hi\")\n  let _ = push_and_read(mut s, id_view(&s))\n}}\n",
+		"cannot borrow `s`",
+	)
+	assert_bc_err(
+		"fn bad(s: mut String) -> StrView {{\n  defer str.push(mut s, \"!\")\n  str.as_view(s)\n}}\n",
+		"pending `defer`",
+	)
 }
 
 test "borrowcheck mutable owned params two-phase borrows and copy field reads with moves" {
-  assert_bc_ok("fn bump(mut x: Int) -> Int {{ x += 1\n  x }}\n")
-  assert_bc_ok("fn push_bang(mut v: Vec(Int)) -> Vec(Int) {{ vec.push(mut v, 1)\n  v }}\n")
-  assert_bc_ok("fn replace_str(mut s: String) -> String {{ s = str.to_string(\"new\")\n  s }}\n")
-  assert_bc_ok("fn take(s: String) -> Int {{ str.len(&s) }}\nfn cond_move(mut s: String, flag: Bool) -> Int {{\n  if flag {{\n    return take(s)\n  }}\n  str.push(mut s, \"!\")\n  str.len(&s)\n}}\n")
-  assert_bc_ok("fn sum_vec(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
-  assert_bc_err(
-    "fn bad(mut s: String) -> StrView {{ str.as_view(&s) }}\n",
-    "cannot return a view borrowing owned parameter `s` from this function",
-  )
+	assert_bc_ok("fn bump(mut x: Int) -> Int {{ x += 1\n  x }}\n")
+	assert_bc_ok("fn push_bang(mut v: Vec(Int)) -> Vec(Int) {{ vec.push(mut v, 1)\n  v }}\n")
+	assert_bc_ok("fn replace_str(mut s: String) -> String {{ s = str.to_string(\"new\")\n  s }}\n")
+	assert_bc_ok("fn take(s: String) -> Int {{ str.len(&s) }}\nfn cond_move(mut s: String, flag: Bool) -> Int {{\n  if flag {{\n    return take(s)\n  }}\n  str.push(mut s, \"!\")\n  str.len(&s)\n}}\n")
+	assert_bc_ok("fn sum_vec(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
+	assert_bc_err(
+		"fn bad(mut s: String) -> StrView {{ str.as_view(&s) }}\n",
+		"cannot return a view borrowing owned parameter `s` from this function",
+	)
 
-  assert_bc_ok("fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([10, 20])\n  vec.push(mut v, vec.len(&v))\n  vec.push(mut v, v[0])\n  let mut m: Map(String, Int) = map.new()\n  map.set(mut m, str.to_string(\"k\"), map.len(&m))\n  let mut s = str.to_string(\"hi\")\n  str.push(mut s, int.to_string(str.len(&s)))\n}}\n")
-  assert_bc_ok("fn pair(a: Int, b: mut Vec(Int)) -> Int {{ vec.push(mut b, a)\n  vec.len(&b) }}\nfn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let _ = pair(v[0], mut v)\n  bump(mut v[vec.len(&v) - 1])\n  let _ = case (mut v, vec.len(&v)) {{\n    (mv, n) -> {{\n      vec.push(mut mv, n)\n      vec.len(mv)\n    }}\n  }}\n}}\n")
-  assert_bc_err(
-    "fn f(a: mut String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, &s)\n}}\n",
-    "cannot borrow `s` as `mut`",
-  )
-  assert_bc_err(
-    "fn f(a: mut String, b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, mut s)\n}}\n",
-    "cannot borrow `s` as `mut` more than once",
-  )
-  assert_bc_err(
-    "fn f(a: mut String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, s)\n}}\n",
-    "cannot borrow `s` as `mut`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut s = str.to_string(\"abc\")\n  str.push(mut s, str.slice(&s, 0, 2))\n}}\n",
-    "cannot borrow `s`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  vec.extend_slice(mut v, vec.as_slice(&v))\n}}\n",
-    "cannot borrow `v`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  case vec.pop(mut v) {{\n    Some(x) -> vec.push(mut v, x)\n    None -> {{}}\n  }}\n  vec.push(mut v, option.unwrap_or(vec.pop(mut v), 0))\n}}\n",
-    "cannot mutably borrow `v`",
-  )
-  assert_bc_err(
-    "fn consume(v: Vec(Int)) -> Int {{ vec.len(&v) }}\nfn f(a: mut Vec(Int), b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1])\n  f(mut v, consume(v))\n}}\n",
-    "cannot move `v`",
-  )
-  assert_bc_err(
-    "fn f(a: mut Int, b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  f(mut v[0], {{\n    vec.push(mut v, 3)\n    0\n  }})\n}}\n",
-    "cannot mutably borrow `v`",
-  )
-  assert_bc_err(
-    "fn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  bump(mut v[{{\n    vec.clear(mut v)\n    0\n  }}])\n}}\n",
-    "cannot mutably borrow `v`",
-  )
+	assert_bc_ok("fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([10, 20])\n  vec.push(mut v, vec.len(&v))\n  vec.push(mut v, v[0])\n  let mut m: Map(String, Int) = map.new()\n  map.set(mut m, str.to_string(\"k\"), map.len(&m))\n  let mut s = str.to_string(\"hi\")\n  str.push(mut s, int.to_string(str.len(&s)))\n}}\n")
+	assert_bc_ok("fn pair(a: Int, b: mut Vec(Int)) -> Int {{ vec.push(mut b, a)\n  vec.len(&b) }}\nfn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let _ = pair(v[0], mut v)\n  bump(mut v[vec.len(&v) - 1])\n  let _ = case (mut v, vec.len(&v)) {{\n    (mv, n) -> {{\n      vec.push(mut mv, n)\n      vec.len(mv)\n    }}\n  }}\n}}\n")
+	assert_bc_err(
+		"fn f(a: mut String, b: &String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, &s)\n}}\n",
+		"cannot borrow `s` as `mut`",
+	)
+	assert_bc_err(
+		"fn f(a: mut String, b: mut String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, mut s)\n}}\n",
+		"cannot borrow `s` as `mut` more than once",
+	)
+	assert_bc_err(
+		"fn f(a: mut String, b: String) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut s = str.to_string(\"a\")\n  f(mut s, s)\n}}\n",
+		"cannot borrow `s` as `mut`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut s = str.to_string(\"abc\")\n  str.push(mut s, str.slice(&s, 0, 2))\n}}\n",
+		"cannot borrow `s`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  vec.extend_slice(mut v, vec.as_slice(&v))\n}}\n",
+		"cannot borrow `v`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  case vec.pop(mut v) {{\n    Some(x) -> vec.push(mut v, x)\n    None -> {{}}\n  }}\n  vec.push(mut v, option.unwrap_or(vec.pop(mut v), 0))\n}}\n",
+		"cannot mutably borrow `v`",
+	)
+	assert_bc_err(
+		"fn consume(v: Vec(Int)) -> Int {{ vec.len(&v) }}\nfn f(a: mut Vec(Int), b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1])\n  f(mut v, consume(v))\n}}\n",
+		"cannot move `v`",
+	)
+	assert_bc_err(
+		"fn f(a: mut Int, b: Int) -> Nil {{ Nil }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  f(mut v[0], {{\n    vec.push(mut v, 3)\n    0\n  }})\n}}\n",
+		"cannot mutably borrow `v`",
+	)
+	assert_bc_err(
+		"fn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  bump(mut v[{{\n    vec.clear(mut v)\n    0\n  }}])\n}}\n",
+		"cannot mutably borrow `v`",
+	)
 
-  assert_bc_ok("type Item {{\n  Item(name: String, span: Int)\n}}\ntype Node {{\n  Leaf\n  Wrap(item: Item, span: Int)\n  Boxed(item: Box(Item), span: Int)\n}}\nfn make_node(item: Item, span: Int) -> Node {{ Wrap(item, span) }}\nfn span_add(a: Int, b: Int) -> Int {{ a + b }}\nfn check_span(sp: Int) -> Result(Int, String) {{ Ok(sp) }}\nfn main() -> Result(Nil, String) {{\n  let s1 = Item(str.to_string(\"a\"), 10)\n  let _n1 = Wrap(s1, s1.span)\n  let s2 = Item(str.to_string(\"b\"), 20)\n  let _t = (s2, s2.span)\n  let s3 = Item(str.to_string(\"c\"), 30)\n  let _n3 = make_node(s3, s3.span)\n  let s4 = Item(str.to_string(\"d\"), 40)\n  let _n4 = Boxed(box.new(s4), s4.span)\n  let s5 = Item(str.to_string(\"e\"), 50)\n  let _n5 = Wrap(s5, span_add(s5.span, 1))\n  let b1 = box.new(Item(str.to_string(\"f\"), 60))\n  let _bt = (b1, b1.span)\n  let s6 = Item(str.to_string(\"g\"), 70)\n  let _n6 = Wrap(s6, check_span(s6.span)?)\n  Ok(Nil)\n}}\n")
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn consume(x: Item) -> Int {{ x.span }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(consume(scrut), scrut.span)\n}}\n",
-    "use of moved value",
-  )
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut)\n}}\n",
-    "use of moved value",
-  )
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut.name)\n}}\n",
-    "cannot move owned field",
-  )
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, b: &Int) -> Int {{ a.span + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, &scrut.span)\n}}\n",
-    "cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
-  )
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, g: fn() -> Int) -> Int {{ a.span + g() }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, fn() {{ scrut.span }})\n}}\n",
-    "cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
-  )
-  assert_bc_err(
-    "type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _p = (scrut, scrut.span)\n  let _again = scrut.span\n}}\n",
-    "use of moved value",
-  )
-  assert_bc_err(
-    "type P {{\n  P(x: Int, s: String)\n}}\nfn consume(p: P) -> Int {{ p.x }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let p = P(1, str.to_string(\"hi\"))\n  let _ = f(p.x, consume(p))\n}}\n",
-    "cannot move `p`",
-  )
+	assert_bc_ok("type Item {{\n  Item(name: String, span: Int)\n}}\ntype Node {{\n  Leaf\n  Wrap(item: Item, span: Int)\n  Boxed(item: Box(Item), span: Int)\n}}\nfn make_node(item: Item, span: Int) -> Node {{ Wrap(item, span) }}\nfn span_add(a: Int, b: Int) -> Int {{ a + b }}\nfn check_span(sp: Int) -> Result(Int, String) {{ Ok(sp) }}\nfn main() -> Result(Nil, String) {{\n  let s1 = Item(str.to_string(\"a\"), 10)\n  let _n1 = Wrap(s1, s1.span)\n  let s2 = Item(str.to_string(\"b\"), 20)\n  let _t = (s2, s2.span)\n  let s3 = Item(str.to_string(\"c\"), 30)\n  let _n3 = make_node(s3, s3.span)\n  let s4 = Item(str.to_string(\"d\"), 40)\n  let _n4 = Boxed(box.new(s4), s4.span)\n  let s5 = Item(str.to_string(\"e\"), 50)\n  let _n5 = Wrap(s5, span_add(s5.span, 1))\n  let b1 = box.new(Item(str.to_string(\"f\"), 60))\n  let _bt = (b1, b1.span)\n  let s6 = Item(str.to_string(\"g\"), 70)\n  let _n6 = Wrap(s6, check_span(s6.span)?)\n  Ok(Nil)\n}}\n")
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn consume(x: Item) -> Int {{ x.span }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(consume(scrut), scrut.span)\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut)\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut.name)\n}}\n",
+		"cannot move owned field",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, b: &Int) -> Int {{ a.span + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, &scrut.span)\n}}\n",
+		"cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn f(a: Item, g: fn() -> Int) -> Int {{ a.span + g() }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(scrut, fn() {{ scrut.span }})\n}}\n",
+		"cannot borrow `scrut` while it or an overlapping field is also moved in the same call",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _p = (scrut, scrut.span)\n  let _again = scrut.span\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"type P {{\n  P(x: Int, s: String)\n}}\nfn consume(p: P) -> Int {{ p.x }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let p = P(1, str.to_string(\"hi\"))\n  let _ = f(p.x, consume(p))\n}}\n",
+		"cannot move `p`",
+	)
 }
 
 test "borrowcheck StrView map lookup provenance aliasing" {
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut m: Map(String, String) = map.new()\n  m[\"a\"] = str.to_string(\"hello\")\n  let sv = str.as_view(&m[\"a\"])\n  let _ = map.remove(mut m, sv)\n}}\n",
-    "cannot borrow `m` as `mut`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut m: Map(String, String) = map.new()\n  m[\"a\"] = str.to_string(\"hello\")\n  let sv = str.as_view(&m[\"a\"])\n  let _ = map.with_mut(mut m, sv, fn(v) {{ str.push(mut v, \"!\")\n    1 }})\n}}\n",
-    "cannot borrow `m` as `mut`",
-  )
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut m: Map(String, String) = map.new()\n  m[\"a\"] = str.to_string(\"hello\")\n  let sv = str.as_view(&m[\"a\"])\n  let _ = map.remove(mut m, sv)\n}}\n",
+		"cannot borrow `m` as `mut`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut m: Map(String, String) = map.new()\n  m[\"a\"] = str.to_string(\"hello\")\n  let sv = str.as_view(&m[\"a\"])\n  let _ = map.with_mut(mut m, sv, fn(v) {{ str.push(mut v, \"!\")\n    1 }})\n}}\n",
+		"cannot borrow `m` as `mut`",
+	)
 }
 
 test "borrowcheck local fn and scoped let closure soundness" {
-  assert_bc_ok("fn main() -> Nil {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(10)\n  add(20)\n  assert_eq(sum, 30)\n}}\n")
-  assert_bc_ok("fn both(f: fn() -> Int, g: fn() -> Int) -> Int {{ f() + g() }}\nfn main() -> Nil {{\n  let s = str.to_string(\"hi\")\n  let rd = fn() -> Int {{ str.len(&s) }}\n  let _ = both(rd, rd)\n}}\n")
-  assert_bc_ok("fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let s = str.to_string(\"abc\")\n  let v = head(&s)\n  assert_eq(str.len(v), 1)\n}}\n")
-  assert_bc_ok("fn wrap(xs: &Vec(Int), f: fn(&Int) -> Int) -> Int {{\n  let mut total = 0\n  let accum = fn(x: &Int) {{ total += f(x) }}\n  vec.each(vec.as_slice(xs), accum)\n  total\n}}\n")
+	assert_bc_ok("fn main() -> Nil {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(10)\n  add(20)\n  assert_eq(sum, 30)\n}}\n")
+	assert_bc_ok("fn both(f: fn() -> Int, g: fn() -> Int) -> Int {{ f() + g() }}\nfn main() -> Nil {{\n  let s = str.to_string(\"hi\")\n  let rd = fn() -> Int {{ str.len(&s) }}\n  let _ = both(rd, rd)\n}}\n")
+	assert_bc_ok("fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let s = str.to_string(\"abc\")\n  let v = head(&s)\n  assert_eq(str.len(v), 1)\n}}\n")
+	assert_bc_ok("fn wrap(xs: &Vec(Int), f: fn(&Int) -> Int) -> Int {{\n  let mut total = 0\n  let accum = fn(x: &Int) {{ total += f(x) }}\n  vec.each(vec.as_slice(xs), accum)\n  total\n}}\n")
 
-  assert_bc_err(
-    "fn consume(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let f = fn() -> Int {{ str.len(&s) }}\n  let _ = consume(s)\n  let _ = f()\n}}\n",
-    "use of moved value",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let push_one = fn(x: Int) {{ vec.push(mut v, x) }}\n  for x in &v {{\n    push_one(x)\n  }}\n}}\n",
-    "borrowed by a `for` loop",
-  )
-  assert_bc_err(
-    "fn call_with_ref(f: fn(&Vec(Int)) -> Int, v: &Vec(Int)) -> Int {{ f(v) }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let f = fn(r: &Vec(Int)) -> Int {{\n    vec.push(mut v, 3)\n    vec.len(r)\n  }}\n  let _ = call_with_ref(f, &v)\n}}\n",
-    "cannot borrow `v` as `mut`",
-  )
-  assert_bc_err(
-    "fn both(f: fn() -> Nil, g: fn() -> Nil) -> Nil {{ f()\n  g() }}\nfn main() -> Nil {{\n  let mut v = 0\n  let f1 = fn() {{ v += 1 }}\n  let f2 = fn() {{ v += 2 }}\n  both(f1, f2)\n}}\n",
-    "cannot borrow `v` as `mut`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  let bad = fn() {{\n    add(1)\n    sum += 2\n  }}\n  bad()\n}}\n",
-    "cannot borrow `sum` as `mut`",
-  )
-  assert_bc_err(
-    "fn consume(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let f = fn() -> Int {{ str.len(&s) }}\n  defer {{ let _ = f() }}\n  let _ = consume(s)\n}}\n",
-    "pending `defer`",
-  )
-  assert_bc_err(
-    "fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let v = {{\n    let local = str.to_string(\"abc\")\n    head(&local)\n  }}\n  let _ = str.len(v)\n}}\n",
-    "cannot return a view borrowing local variable",
-  )
-  assert_bc_err(
-    "fn f(opt: Option(Int)) -> Int {{\n  case opt {{\n    Some(mut x) if {{\n      x += 1\n      True\n    }} -> x\n    _ -> 0\n  }}\n}}\n",
-    "cannot mutate immutable variable",
-  )
-  assert_bc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Int {{\n  let _next = Account(..acc, balance: 1)\n  acc.balance\n}}\n",
-    "moved",
-  )
-  assert_bc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn consume(a: Account) -> String {{ clone(&a.owner) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, owner: consume(acc))\n}}\n",
-    "moved",
-  )
+	assert_bc_err(
+		"fn consume(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let f = fn() -> Int {{ str.len(&s) }}\n  let _ = consume(s)\n  let _ = f()\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let push_one = fn(x: Int) {{ vec.push(mut v, x) }}\n  for x in &v {{\n    push_one(x)\n  }}\n}}\n",
+		"borrowed by a `for` loop",
+	)
+	assert_bc_err(
+		"fn call_with_ref(f: fn(&Vec(Int)) -> Int, v: &Vec(Int)) -> Int {{ f(v) }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let f = fn(r: &Vec(Int)) -> Int {{\n    vec.push(mut v, 3)\n    vec.len(r)\n  }}\n  let _ = call_with_ref(f, &v)\n}}\n",
+		"cannot borrow `v` as `mut`",
+	)
+	assert_bc_err(
+		"fn both(f: fn() -> Nil, g: fn() -> Nil) -> Nil {{ f()\n  g() }}\nfn main() -> Nil {{\n  let mut v = 0\n  let f1 = fn() {{ v += 1 }}\n  let f2 = fn() {{ v += 2 }}\n  both(f1, f2)\n}}\n",
+		"cannot borrow `v` as `mut`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  let bad = fn() {{\n    add(1)\n    sum += 2\n  }}\n  bad()\n}}\n",
+		"cannot borrow `sum` as `mut`",
+	)
+	assert_bc_err(
+		"fn consume(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let f = fn() -> Int {{ str.len(&s) }}\n  defer {{ let _ = f() }}\n  let _ = consume(s)\n}}\n",
+		"pending `defer`",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let v = {{\n    let local = str.to_string(\"abc\")\n    head(&local)\n  }}\n  let _ = str.len(v)\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn f(opt: Option(Int)) -> Int {{\n  case opt {{\n    Some(mut x) if {{\n      x += 1\n      True\n    }} -> x\n    _ -> 0\n  }}\n}}\n",
+		"cannot mutate immutable variable",
+	)
+	assert_bc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Int {{\n  let _next = Account(..acc, balance: 1)\n  acc.balance\n}}\n",
+		"moved",
+	)
+	assert_bc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn consume(a: Account) -> String {{ clone(&a.owner) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, owner: consume(acc))\n}}\n",
+		"moved",
+	)
 }

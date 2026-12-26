@@ -2,359 +2,359 @@ import "std:bytes"
 import "std:net"
 
 pub type Header {
-  Header(name: String, value: String)
+	Header(name: String, value: String)
 }
 
 pub type Request {
-  Request(method: String, target: String, version: String, headers: Vec(Header), body: Vec(U8))
+	Request(method: String, target: String, version: String, headers: Vec(Header), body: Vec(U8))
 }
 
 pub type Response {
-  Response(status: Int, reason: String, headers: Vec(Header), body: Vec(U8))
+	Response(status: Int, reason: String, headers: Vec(Header), body: Vec(U8))
 }
 
 pub fn status_reason(code: Int) -> String {
-  case code {
-    200 -> str.to_string("OK")
-    201 -> str.to_string("Created")
-    204 -> str.to_string("No Content")
-    301 -> str.to_string("Moved Permanently")
-    302 -> str.to_string("Found")
-    304 -> str.to_string("Not Modified")
-    400 -> str.to_string("Bad Request")
-    401 -> str.to_string("Unauthorized")
-    403 -> str.to_string("Forbidden")
-    404 -> str.to_string("Not Found")
-    405 -> str.to_string("Method Not Allowed")
-    500 -> str.to_string("Internal Server Error")
-    502 -> str.to_string("Bad Gateway")
-    503 -> str.to_string("Service Unavailable")
-    _ -> str.to_string("Unknown")
-  }
+	case code {
+		200 -> str.to_string("OK")
+		201 -> str.to_string("Created")
+		204 -> str.to_string("No Content")
+		301 -> str.to_string("Moved Permanently")
+		302 -> str.to_string("Found")
+		304 -> str.to_string("Not Modified")
+		400 -> str.to_string("Bad Request")
+		401 -> str.to_string("Unauthorized")
+		403 -> str.to_string("Forbidden")
+		404 -> str.to_string("Not Found")
+		405 -> str.to_string("Method Not Allowed")
+		500 -> str.to_string("Internal Server Error")
+		502 -> str.to_string("Bad Gateway")
+		503 -> str.to_string("Service Unavailable")
+		_ -> str.to_string("Unknown")
+	}
 }
 
 pub fn header_get(headers: Slice(Header), name: StrView) -> Option(String) {
-  let target = str.to_lower(name)
-  let n = slice.len(headers)
-  for i in 0..<n {
-    if str.eq(&str.to_lower(&headers[i].name), &target) {
-      return Some(clone(&headers[i].value))
-    }
-  }
-  None
+	let target = str.to_lower(name)
+	let n = slice.len(headers)
+	for i in 0..<n {
+		if str.eq(&str.to_lower(&headers[i].name), &target) {
+			return Some(clone(&headers[i].value))
+		}
+	}
+	None
 }
 
 fn push_str_bytes(buf: mut Vec(U8), s: StrView) -> Nil {
-  let n = str.len(s)
-  for i in 0..<n {
-    vec.push(mut buf, u8(s[i]))
-  }
+	let n = str.len(s)
+	for i in 0..<n {
+		vec.push(mut buf, u8(s[i]))
+	}
 }
 
 pub fn format_request(req: &Request) -> Vec(U8) {
-  let ver = if str.is_empty(&req.version) { str.to_string("HTTP/1.1") } else { clone(&req.version) }
-  let line = "{req.method} {req.target} {ver}\r\n"
-  let mut out: Vec(U8) = vec.with_capacity(str.len(&line) + vec.len(&req.body) + 128)
-  push_str_bytes(mut out, &line)
-  for h in &req.headers {
-    let hline = "{h.name}: {h.value}\r\n"
-    push_str_bytes(mut out, &hline)
-  }
-  push_str_bytes(mut out, "\r\n")
-  vec.extend_slice(mut out, &req.body)
-  out
+	let ver = if str.is_empty(&req.version) { str.to_string("HTTP/1.1") } else { clone(&req.version) }
+	let line = "{req.method} {req.target} {ver}\r\n"
+	let mut out: Vec(U8) = vec.with_capacity(str.len(&line) + vec.len(&req.body) + 128)
+	push_str_bytes(mut out, &line)
+	for h in &req.headers {
+		let hline = "{h.name}: {h.value}\r\n"
+		push_str_bytes(mut out, &hline)
+	}
+	push_str_bytes(mut out, "\r\n")
+	vec.extend_slice(mut out, &req.body)
+	out
 }
 
 pub fn format_response(resp: &Response) -> Vec(U8) {
-  let reason = if str.is_empty(&resp.reason) { status_reason(resp.status) } else { clone(&resp.reason) }
-  let line = "HTTP/1.1 {resp.status} {reason}\r\n"
-  let mut out: Vec(U8) = vec.with_capacity(str.len(&line) + vec.len(&resp.body) + 128)
-  push_str_bytes(mut out, &line)
-  for h in &resp.headers {
-    let hline = "{h.name}: {h.value}\r\n"
-    push_str_bytes(mut out, &hline)
-  }
-  push_str_bytes(mut out, "\r\n")
-  vec.extend_slice(mut out, &resp.body)
-  out
+	let reason = if str.is_empty(&resp.reason) { status_reason(resp.status) } else { clone(&resp.reason) }
+	let line = "HTTP/1.1 {resp.status} {reason}\r\n"
+	let mut out: Vec(U8) = vec.with_capacity(str.len(&line) + vec.len(&resp.body) + 128)
+	push_str_bytes(mut out, &line)
+	for h in &resp.headers {
+		let hline = "{h.name}: {h.value}\r\n"
+		push_str_bytes(mut out, &hline)
+	}
+	push_str_bytes(mut out, "\r\n")
+	vec.extend_slice(mut out, &resp.body)
+	out
 }
 
 type StreamBuf {
-  StreamBuf(data: Vec(U8), pos: Int)
+	StreamBuf(data: Vec(U8), pos: Int)
 }
 
 fn find_header_end(buf: &Vec(U8), from: Int) -> Option(Int) {
-  let n = vec.len(buf)
-  if n < 4 {
-    return None
-  }
-  let start = if from < 0 { 0 } else { from }
-  let limit = n - 3
-  let mut i = start
-  while i < limit {
-    if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
-      return Some(i)
-    }
-    i += 1
-  }
-  None
+	let n = vec.len(buf)
+	if n < 4 {
+		return None
+	}
+	let start = if from < 0 { 0 } else { from }
+	let limit = n - 3
+	let mut i = start
+	while i < limit {
+		if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+			return Some(i)
+		}
+		i += 1
+	}
+	None
 }
 
 fn read_head_bytes(stream: &net.TcpStream) -> Result([Vec(U8); 2], String) {
-  let mut buf: Vec(U8) = vec.new()
-  let mut scan_from = 0
-  while vec.len(&buf) < 65536 {
-    case find_header_end(&buf, scan_from) {
-      Some(end_idx) -> {
-        let head = slice.to_vec(vec.slice(&buf, 0, end_idx))
-        let rest = slice.to_vec(vec.slice(&buf, end_idx + 4, vec.len(&buf)))
-        return Ok([head, rest])
-      }
-      None -> {}
-    }
-    let cur_len = vec.len(&buf)
-    scan_from = if cur_len >= 3 { cur_len - 3 } else { 0 }
-    let chunk = net.tcp_read(stream, 4096)?
-    if vec.is_empty(&chunk) {
-      return Err(str.to_string("unexpected EOF while reading HTTP headers"))
-    }
-    vec.extend_slice(mut buf, &chunk)
-  }
-  Err(str.to_string("HTTP headers exceeded 64 KiB limit"))
+	let mut buf: Vec(U8) = vec.new()
+	let mut scan_from = 0
+	while vec.len(&buf) < 65536 {
+		case find_header_end(&buf, scan_from) {
+			Some(end_idx) -> {
+				let head = slice.to_vec(vec.slice(&buf, 0, end_idx))
+				let rest = slice.to_vec(vec.slice(&buf, end_idx + 4, vec.len(&buf)))
+				return Ok([head, rest])
+			}
+			None -> {}
+		}
+		let cur_len = vec.len(&buf)
+		scan_from = if cur_len >= 3 { cur_len - 3 } else { 0 }
+		let chunk = net.tcp_read(stream, 4096)?
+		if vec.is_empty(&chunk) {
+			return Err(str.to_string("unexpected EOF while reading HTTP headers"))
+		}
+		vec.extend_slice(mut buf, &chunk)
+	}
+	Err(str.to_string("HTTP headers exceeded 64 KiB limit"))
 }
 
 fn parse_header_lines(lines: Slice(String), start_idx: Int) -> Result(Vec(Header), String) {
-  let mut headers: Vec(Header) = vec.new()
-  let n = slice.len(lines)
-  for i in start_idx..<n {
-    let lv = str.as_view(&lines[i])
-    if str.is_empty(lv) {
-      continue
-    }
-    case str.find_byte(lv, ':', 0) {
-      Some(col) -> {
-        let name = str.to_string(str.trim(str.view(lv, 0, col)))
-        let val = str.to_string(str.trim(str.view(lv, col + 1, str.len(lv))))
-        vec.push(mut headers, Header(name, val))
-      }
-      None -> return Err("malformed HTTP header line: `{lv}`")
-    }
-  }
-  Ok(headers)
+	let mut headers: Vec(Header) = vec.new()
+	let n = slice.len(lines)
+	for i in start_idx..<n {
+		let lv = str.as_view(&lines[i])
+		if str.is_empty(lv) {
+			continue
+		}
+		case str.find_byte(lv, ':', 0) {
+			Some(col) -> {
+				let name = str.to_string(str.trim(str.view(lv, 0, col)))
+				let val = str.to_string(str.trim(str.view(lv, col + 1, str.len(lv))))
+				vec.push(mut headers, Header(name, val))
+			}
+			None -> return Err("malformed HTTP header line: `{lv}`")
+		}
+	}
+	Ok(headers)
 }
 
 fn sbuf_fill(stream: &net.TcpStream, sb: mut StreamBuf) -> Result(Bool, String) {
-  let chunk = net.tcp_read(stream, 4096)?
-  if vec.is_empty(&chunk) {
-    return Ok(False)
-  }
-  vec.extend_slice(mut sb.data, &chunk)
-  Ok(True)
+	let chunk = net.tcp_read(stream, 4096)?
+	if vec.is_empty(&chunk) {
+		return Ok(False)
+	}
+	vec.extend_slice(mut sb.data, &chunk)
+	Ok(True)
 }
 
 fn sbuf_read_line(stream: &net.TcpStream, sb: mut StreamBuf) -> Result(String, String) {
-  while True {
-    let n = vec.len(&sb.data)
-    let mut i = sb.pos
-    while i + 1 < n {
-      if sb.data[i] == 13u8 && sb.data[i + 1] == 10u8 {
-        let line = bytes.to_string(vec.slice(&sb.data, sb.pos, i))
-        sb.pos = i + 2
-        return Ok(line)
-      }
-      i += 1
-    }
-    if !sbuf_fill(stream, mut sb)? {
-      return Err(str.to_string("unexpected EOF in HTTP chunked stream"))
-    }
-  }
-  Err(str.to_string("unreachable"))
+	while True {
+		let n = vec.len(&sb.data)
+		let mut i = sb.pos
+		while i + 1 < n {
+			if sb.data[i] == 13u8 && sb.data[i + 1] == 10u8 {
+				let line = bytes.to_string(vec.slice(&sb.data, sb.pos, i))
+				sb.pos = i + 2
+				return Ok(line)
+			}
+			i += 1
+		}
+		if !sbuf_fill(stream, mut sb)? {
+			return Err(str.to_string("unexpected EOF in HTTP chunked stream"))
+		}
+	}
+	Err(str.to_string("unreachable"))
 }
 
 fn sbuf_read_exact_into(stream: &net.TcpStream, sb: mut StreamBuf, count: Int, out: mut Vec(U8)) -> Result(Nil, String) {
-  let mut rem = count
-  while rem > 0 {
-    let avail = vec.len(&sb.data) - sb.pos
-    if avail > 0 {
-      let take = if avail < rem { avail } else { rem }
-      vec.extend_slice(mut out, vec.slice(&sb.data, sb.pos, sb.pos + take))
-      sb.pos += take
-      rem -= take
-    } else {
-      if !sbuf_fill(stream, mut sb)? {
-        return Err(str.to_string("unexpected EOF reading HTTP body"))
-      }
-    }
-  }
-  Ok(Nil)
+	let mut rem = count
+	while rem > 0 {
+		let avail = vec.len(&sb.data) - sb.pos
+		if avail > 0 {
+			let take = if avail < rem { avail } else { rem }
+			vec.extend_slice(mut out, vec.slice(&sb.data, sb.pos, sb.pos + take))
+			sb.pos += take
+			rem -= take
+		} else {
+			if !sbuf_fill(stream, mut sb)? {
+				return Err(str.to_string("unexpected EOF reading HTTP body"))
+			}
+		}
+	}
+	Ok(Nil)
 }
 
 fn read_chunked_body(stream: &net.TcpStream, sb: mut StreamBuf) -> Result(Vec(U8), String) {
-  let mut out: Vec(U8) = vec.new()
-  while True {
-    let line = sbuf_read_line(stream, mut sb)?
-    let lv = str.as_view(&line)
-    let size_part = case str.find_byte(lv, ';', 0) {
-      Some(semi) -> str.trim(str.view(lv, 0, semi))
-      None -> str.trim(lv)
-    }
-    let sz = case int.parse_hex(size_part) {
-      Ok(v) -> v
-      Err(_) -> return Err("invalid HTTP chunk size `{size_part}`")
-    }
-    if sz < 0 {
-      return Err(str.to_string("negative HTTP chunk size"))
-    }
-    if sz == 0 {
-      while True {
-        let trailer = sbuf_read_line(stream, mut sb)?
-        if str.is_empty(&trailer) {
-          break
-        }
-      }
-      break
-    }
-    sbuf_read_exact_into(stream, mut sb, sz, mut out)?
-    let crlf = sbuf_read_line(stream, mut sb)?
-    if !str.is_empty(&crlf) {
-      return Err(str.to_string("expected CRLF after HTTP chunk data"))
-    }
-  }
-  Ok(out)
+	let mut out: Vec(U8) = vec.new()
+	while True {
+		let line = sbuf_read_line(stream, mut sb)?
+		let lv = str.as_view(&line)
+		let size_part = case str.find_byte(lv, ';', 0) {
+			Some(semi) -> str.trim(str.view(lv, 0, semi))
+			None -> str.trim(lv)
+		}
+		let sz = case int.parse_hex(size_part) {
+			Ok(v) -> v
+			Err(_) -> return Err("invalid HTTP chunk size `{size_part}`")
+		}
+		if sz < 0 {
+			return Err(str.to_string("negative HTTP chunk size"))
+		}
+		if sz == 0 {
+			while True {
+				let trailer = sbuf_read_line(stream, mut sb)?
+				if str.is_empty(&trailer) {
+					break
+				}
+			}
+			break
+		}
+		sbuf_read_exact_into(stream, mut sb, sz, mut out)?
+		let crlf = sbuf_read_line(stream, mut sb)?
+		if !str.is_empty(&crlf) {
+			return Err(str.to_string("expected CRLF after HTTP chunk data"))
+		}
+	}
+	Ok(out)
 }
 
 fn is_chunked(headers: Slice(Header)) -> Bool {
-  case header_get(headers, "Transfer-Encoding") {
-    Some(v) -> str.contains(&str.to_lower(&v), "chunked")
-    None -> False
-  }
+	case header_get(headers, "Transfer-Encoding") {
+		Some(v) -> str.contains(&str.to_lower(&v), "chunked")
+		None -> False
+	}
 }
 
 fn read_body(stream: &net.TcpStream, headers: Slice(Header), leftover: Vec(U8), read_eof: Bool) -> Result(Vec(U8), String) {
-  if is_chunked(headers) {
-    let mut sb = StreamBuf(leftover, 0)
-    return read_chunked_body(stream, mut sb)
-  }
-  case header_get(headers, "Content-Length") {
-    Some(cl_str) -> {
-      let cl = case int.parse(str.trim(&cl_str)) {
-        Ok(v) -> v
-        Err(_) -> return Err("invalid Content-Length `{cl_str}`")
-      }
-      if cl < 0 {
-        return Err(str.to_string("negative Content-Length"))
-      }
-      let mut out: Vec(U8) = vec.with_capacity(cl)
-      let mut sb = StreamBuf(leftover, 0)
-      sbuf_read_exact_into(stream, mut sb, cl, mut out)?
-      return Ok(out)
-    }
-    None -> {}
-  }
-  if !read_eof {
-    return Ok(vec.new())
-  }
-  let mut out = leftover
-  while True {
-    let chunk = net.tcp_read(stream, 4096)?
-    if vec.is_empty(&chunk) {
-      break
-    }
-    vec.extend_slice(mut out, &chunk)
-  }
-  Ok(out)
+	if is_chunked(headers) {
+		let mut sb = StreamBuf(leftover, 0)
+		return read_chunked_body(stream, mut sb)
+	}
+	case header_get(headers, "Content-Length") {
+		Some(cl_str) -> {
+			let cl = case int.parse(str.trim(&cl_str)) {
+				Ok(v) -> v
+				Err(_) -> return Err("invalid Content-Length `{cl_str}`")
+			}
+			if cl < 0 {
+				return Err(str.to_string("negative Content-Length"))
+			}
+			let mut out: Vec(U8) = vec.with_capacity(cl)
+			let mut sb = StreamBuf(leftover, 0)
+			sbuf_read_exact_into(stream, mut sb, cl, mut out)?
+			return Ok(out)
+		}
+		None -> {}
+	}
+	if !read_eof {
+		return Ok(vec.new())
+	}
+	let mut out = leftover
+	while True {
+		let chunk = net.tcp_read(stream, 4096)?
+		if vec.is_empty(&chunk) {
+			break
+		}
+		vec.extend_slice(mut out, &chunk)
+	}
+	Ok(out)
 }
 
 pub fn read_request(stream: &net.TcpStream) -> Result(Request, String) {
-  let parts = read_head_bytes(stream)?
-  let head_str = bytes.to_string(&parts[0])
-  let lines = str.lines(&head_str)
-  if vec.is_empty(&lines) {
-    return Err(str.to_string("empty HTTP request"))
-  }
-  let req_line = str.as_view(&lines[0])
-  let tokens = str.split(req_line, " ")
-  if vec.len(&tokens) != 3 {
-    return Err("malformed HTTP request line: `{req_line}`")
-  }
-  let headers = parse_header_lines(&lines, 1)?
-  let body = read_body(stream, &headers, clone(&parts[1]), False)?
-  Ok(Request(clone(&tokens[0]), clone(&tokens[1]), clone(&tokens[2]), headers, body))
+	let parts = read_head_bytes(stream)?
+	let head_str = bytes.to_string(&parts[0])
+	let lines = str.lines(&head_str)
+	if vec.is_empty(&lines) {
+		return Err(str.to_string("empty HTTP request"))
+	}
+	let req_line = str.as_view(&lines[0])
+	let tokens = str.split(req_line, " ")
+	if vec.len(&tokens) != 3 {
+		return Err("malformed HTTP request line: `{req_line}`")
+	}
+	let headers = parse_header_lines(&lines, 1)?
+	let body = read_body(stream, &headers, clone(&parts[1]), False)?
+	Ok(Request(clone(&tokens[0]), clone(&tokens[1]), clone(&tokens[2]), headers, body))
 }
 
 pub fn read_response(stream: &net.TcpStream) -> Result(Response, String) {
-  let parts = read_head_bytes(stream)?
-  let head_str = bytes.to_string(&parts[0])
-  let lines = str.lines(&head_str)
-  if vec.is_empty(&lines) {
-    return Err(str.to_string("empty HTTP response"))
-  }
-  let status_line = str.as_view(&lines[0])
-  let sp1 = case str.find_byte(status_line, ' ', 0) {
-    Some(idx) -> idx
-    None -> return Err("malformed HTTP status line: `{status_line}`")
-  }
-  let after_ver = sp1 + 1
-  let sp2_opt = str.find_byte(status_line, ' ', after_ver)
-  let code_view = case sp2_opt {
-    Some(sp2) -> str.view(status_line, after_ver, sp2)
-    None -> str.view(status_line, after_ver, str.len(status_line))
-  }
-  let status = case int.parse(code_view) {
-    Ok(v) -> v
-    Err(_) -> return Err("invalid HTTP status code `{code_view}`")
-  }
-  let reason = case sp2_opt {
-    Some(sp2) -> str.to_string(str.trim(str.view(status_line, sp2 + 1, str.len(status_line))))
-    None -> status_reason(status)
-  }
-  let headers = parse_header_lines(&lines, 1)?
-  let no_body_status = status == 204 || status == 304 || (status >= 100 && status < 200)
-  let body = read_body(stream, &headers, clone(&parts[1]), !no_body_status)?
-  Ok(Response(status, reason, headers, body))
+	let parts = read_head_bytes(stream)?
+	let head_str = bytes.to_string(&parts[0])
+	let lines = str.lines(&head_str)
+	if vec.is_empty(&lines) {
+		return Err(str.to_string("empty HTTP response"))
+	}
+	let status_line = str.as_view(&lines[0])
+	let sp1 = case str.find_byte(status_line, ' ', 0) {
+		Some(idx) -> idx
+		None -> return Err("malformed HTTP status line: `{status_line}`")
+	}
+	let after_ver = sp1 + 1
+	let sp2_opt = str.find_byte(status_line, ' ', after_ver)
+	let code_view = case sp2_opt {
+		Some(sp2) -> str.view(status_line, after_ver, sp2)
+		None -> str.view(status_line, after_ver, str.len(status_line))
+	}
+	let status = case int.parse(code_view) {
+		Ok(v) -> v
+		Err(_) -> return Err("invalid HTTP status code `{code_view}`")
+	}
+	let reason = case sp2_opt {
+		Some(sp2) -> str.to_string(str.trim(str.view(status_line, sp2 + 1, str.len(status_line))))
+		None -> status_reason(status)
+	}
+	let headers = parse_header_lines(&lines, 1)?
+	let no_body_status = status == 204 || status == 304 || (status >= 100 && status < 200)
+	let body = read_body(stream, &headers, clone(&parts[1]), !no_body_status)?
+	Ok(Response(status, reason, headers, body))
 }
 
 pub fn response_text(status: Int, body: StrView) -> Response {
-  let bs = bytes.from_str(body)
-  let mut headers: Vec(Header) = vec.new()
-  vec.push(mut headers, Header(str.to_string("Content-Type"), str.to_string("text/plain; charset=utf-8")))
-  vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&bs))))
-  Response(status, status_reason(status), headers, bs)
+	let bs = bytes.from_str(body)
+	let mut headers: Vec(Header) = vec.new()
+	vec.push(mut headers, Header(str.to_string("Content-Type"), str.to_string("text/plain; charset=utf-8")))
+	vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&bs))))
+	Response(status, status_reason(status), headers, bs)
 }
 
 pub fn response_json(status: Int, body: StrView) -> Response {
-  let bs = bytes.from_str(body)
-  let mut headers: Vec(Header) = vec.new()
-  vec.push(mut headers, Header(str.to_string("Content-Type"), str.to_string("application/json")))
-  vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&bs))))
-  Response(status, status_reason(status), headers, bs)
+	let bs = bytes.from_str(body)
+	let mut headers: Vec(Header) = vec.new()
+	vec.push(mut headers, Header(str.to_string("Content-Type"), str.to_string("application/json")))
+	vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&bs))))
+	Response(status, status_reason(status), headers, bs)
 }
 
 pub fn send_response(stream: &net.TcpStream, resp: &Response) -> Result(Nil, String) {
-  let raw = format_response(resp)
-  net.tcp_write_all(stream, &raw)
+	let raw = format_response(resp)
+	net.tcp_write_all(stream, &raw)
 }
 
 pub fn request(host: StrView, port: Int, req: &Request) -> Result(Response, String) {
-  let mut headers: Vec(Header) = clone(&req.headers)
-  if option.is_none(&header_get(&headers, "Host")) {
-    vec.push(mut headers, Header(str.to_string("Host"), "{host}:{port}"))
-  }
-  if option.is_none(&header_get(&headers, "Connection")) {
-    vec.push(mut headers, Header(str.to_string("Connection"), str.to_string("close")))
-  }
-  if !vec.is_empty(&req.body) && option.is_none(&header_get(&headers, "Content-Length")) {
-    vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&req.body))))
-  }
-  let full_req = Request(clone(&req.method), clone(&req.target), clone(&req.version), headers, clone(&req.body))
-  let raw = format_request(&full_req)
-  let stream = net.tcp_connect(host, port)?
-  defer net.tcp_close(stream)
-  net.tcp_write_all(&stream, &raw)?
-  read_response(&stream)
+	let mut headers: Vec(Header) = clone(&req.headers)
+	if option.is_none(&header_get(&headers, "Host")) {
+		vec.push(mut headers, Header(str.to_string("Host"), "{host}:{port}"))
+	}
+	if option.is_none(&header_get(&headers, "Connection")) {
+		vec.push(mut headers, Header(str.to_string("Connection"), str.to_string("close")))
+	}
+	if !vec.is_empty(&req.body) && option.is_none(&header_get(&headers, "Content-Length")) {
+		vec.push(mut headers, Header(str.to_string("Content-Length"), int.to_string(vec.len(&req.body))))
+	}
+	let full_req = Request(clone(&req.method), clone(&req.target), clone(&req.version), headers, clone(&req.body))
+	let raw = format_request(&full_req)
+	let stream = net.tcp_connect(host, port)?
+	defer net.tcp_close(stream)
+	net.tcp_write_all(&stream, &raw)?
+	read_response(&stream)
 }
 
 pub fn get(host: StrView, port: Int, target: StrView) -> Result(Response, String) {
-  let req = Request(str.to_string("GET"), str.to_string(target), str.to_string("HTTP/1.1"), vec.new(), vec.new())
-  request(host, port, &req)
+	let req = Request(str.to_string("GET"), str.to_string(target), str.to_string("HTTP/1.1"), vec.new(), vec.new())
+	request(host, port, &req)
 }

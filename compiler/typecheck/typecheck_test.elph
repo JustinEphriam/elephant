@@ -1,607 +1,608 @@
 import "std:fs"
 import "std:path"
-import "../span"
+
 import "../ast"
-import "../types"
 import "../parser"
 import "../pkg"
+import "../span"
+import "../types"
 
 fn tc_source(src: StrView) -> Result(types.TypedModule, span.Diagnostic) {
-  let m = parser.parse_source(src)?
-  typecheck_module(&m)
+	let m = parser.parse_source(src)?
+	typecheck_module(&m)
 }
 
 fn assert_tc_ok(src: StrView) -> Nil {
-  case tc_source(src) {
-    Ok(_) -> {}
-    Err(d) -> assert(False, "expected typecheck success, got: {d.message}")
-  }
+	case tc_source(src) {
+		Ok(_) -> {}
+		Err(d) -> assert(False, "expected typecheck success, got: {d.message}")
+	}
 }
 
 fn assert_tc_err(src: StrView, substr: StrView) -> Nil {
-  case tc_source(src) {
-    Ok(_) -> assert(False, "expected typecheck failure containing `{substr}`")
-    Err(d) -> {
-      if !str.contains(&d.message, substr) {
-        assert(False, "expected `{substr}` in error `{d.message}`")
-      }
-    }
-  }
+	case tc_source(src) {
+		Ok(_) -> assert(False, "expected typecheck failure containing `{substr}`")
+		Err(d) -> {
+			if !str.contains(&d.message, substr) {
+				assert(False, "expected `{substr}` in error `{d.message}`")
+			}
+		}
+	}
 }
 
 fn check_pkg_ok(base: StrView, rel_path: StrView) -> Nil {
-  let full = path.join(base, rel_path)
-  case pkg.load_package_from_path(&full) {
-    Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
-    Ok(loaded) -> {
-      case typecheck_module(&loaded.module) {
-        Ok(_) -> {}
-        Err(d) -> {
-          let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
-          assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
-        }
-      }
-    }
-  }
+	let full = path.join(base, rel_path)
+	case pkg.load_package_from_path(&full) {
+		Err(msg) -> assert(False, "failed loading `{rel_path}`: {msg}")
+		Ok(loaded) -> {
+			case typecheck_module(&loaded.module) {
+				Ok(_) -> {}
+				Err(d) -> {
+					let rendered = pkg.format_package_diagnostic(&loaded.units, &d)
+					assert(False, "failed typechecking `{rel_path}`:\n{rendered}")
+				}
+			}
+		}
+	}
 }
 
 test "typecheck_module positive language features" {
-  let src = "const N = 3\nconst FLAG = True\ntype Point {{\n  Point(x: Int, y: Int)\n}}\ntype Color {{\n  Red\n  Rgb(r: U8, g: U8, b: U8)\n}}\nfn make_map(k: a, v: b) -> Map(a, b) {{\n  let mut m = map.new()\n  map.set(mut m, k, v)\n  m\n}}\nfn greet(name: StrView, prefix: String = \"hi\") -> String {{\n  \"{{prefix}} {{name}}\"\n}}\nfn unwrap_or_zero(x: Option(Int)) -> Option(Int) {{\n  let v = x?\n  Some(v)\n}}\nfn sum_arr(a: &[Int; N]) -> Int {{\n  let mut total = 0\n  for x in a {{\n    total += x\n  }}\n  total\n}}\nfn main() -> Nil {{\n  let mut p = Point(y: 2, x: 1)\n  p.x += 5\n  let Point(px, py) = p\n  let _ = px + py\n  let m = make_map(\"k\", 42)\n  assert_eq(map.get(&m, &\"k\"), Some(42))\n  let msg = greet(name: \"elph\")\n  assert(str.contains(&msg, \"elph\"))\n  let arr: [Int; N] = [0; N]\n  assert_eq(sum_arr(&arr), 0)\n  let sl: Slice(Int) = arr.as_slice(&arr)\n  assert_eq(slice.len(sl), 3)\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + px }}\n  assert_eq(f(10), 11)\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  vec.contains(vec.as_slice(&v), &\"a\")\n  let opt: Option(Int) = Some(7)\n  let Some(ov) = opt else {{ return Nil }}\n  let _ = unwrap_or_zero(Some(ov))\n  let mut i = ov\n  while i > 0 {{\n    if i == 5 {{ break }}\n    i -= 1\n  }}\n  let c: Color = Rgb(1u8, 2u8, 3u8)\n  let code = case c {{\n    Red -> 0\n    Rgb(r, _, _) -> int(r)\n  }}\n  let r_ok = case FLAG {{\n    True -> 1\n    False -> 0\n  }}\n  let thr = thread.scope {{\n    let t = spawn {{ px + code + r_ok }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let ch: Chan(Int) = chan.new(1)\n  chan.send(&ch, 1)\n  let mut a = arena.new()\n  let ar = arena.alloc(mut a, 99)\n  assert_eq(a[ar], 99)\n  let _ = bit.and(0xFFu8, 0x0Fu8)\n  let eq_a = \"hello\"\n  let eq_b = \"hello\"\n  assert(&eq_a == eq_b)\n  assert(eq_a == &eq_b)\n  let mut hp: Pool(Arena) = pool.new()\n  let hh = pool.insert(mut hp, arena.new())\n  assert(same_handle(hh, hh))\n  Nil\n}}\nfn same_handle(a: Handle(t), b: Handle(t)) -> Bool {{\n  a == b\n}}\nfn spin_forever() -> Never {{\n  while True {{ }}\n}}\ntype NestedBox {{\n  Boxed(v: Option(Int))\n  Empty\n}}\nfn nested_exhaust(nb: NestedBox) -> Int {{\n  case nb {{\n    Boxed(Some(v)) -> v\n    Boxed(None) -> 0\n    Empty -> -1\n  }}\n}}\n"
-  case tc_source(src) {
-    Ok(tm) -> {
-      assert_eq(vec.len(&tm.functions), 8)
-    }
-    Err(d) -> assert(False, "unexpected typecheck error: {d.message}")
-  }
+	let src = "const N = 3\nconst FLAG = True\ntype Point {{\n  Point(x: Int, y: Int)\n}}\ntype Color {{\n  Red\n  Rgb(r: U8, g: U8, b: U8)\n}}\nfn make_map(k: a, v: b) -> Map(a, b) {{\n  let mut m = map.new()\n  map.set(mut m, k, v)\n  m\n}}\nfn greet(name: StrView, prefix: String = \"hi\") -> String {{\n  \"{{prefix}} {{name}}\"\n}}\nfn unwrap_or_zero(x: Option(Int)) -> Option(Int) {{\n  let v = x?\n  Some(v)\n}}\nfn sum_arr(a: &[Int; N]) -> Int {{\n  let mut total = 0\n  for x in a {{\n    total += x\n  }}\n  total\n}}\nfn main() -> Nil {{\n  let mut p = Point(y: 2, x: 1)\n  p.x += 5\n  let Point(px, py) = p\n  let _ = px + py\n  let m = make_map(\"k\", 42)\n  assert_eq(map.get(&m, &\"k\"), Some(42))\n  let msg = greet(name: \"elph\")\n  assert(str.contains(&msg, \"elph\"))\n  let arr: [Int; N] = [0; N]\n  assert_eq(sum_arr(&arr), 0)\n  let sl: Slice(Int) = arr.as_slice(&arr)\n  assert_eq(slice.len(sl), 3)\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + px }}\n  assert_eq(f(10), 11)\n  let mut v: Vec(String) = vec.new()\n  vec.push(mut v, \"a\")\n  vec.contains(vec.as_slice(&v), &\"a\")\n  let opt: Option(Int) = Some(7)\n  let Some(ov) = opt else {{ return Nil }}\n  let _ = unwrap_or_zero(Some(ov))\n  let mut i = ov\n  while i > 0 {{\n    if i == 5 {{ break }}\n    i -= 1\n  }}\n  let c: Color = Rgb(1u8, 2u8, 3u8)\n  let code = case c {{\n    Red -> 0\n    Rgb(r, _, _) -> int(r)\n  }}\n  let r_ok = case FLAG {{\n    True -> 1\n    False -> 0\n  }}\n  let thr = thread.scope {{\n    let t = spawn {{ px + code + r_ok }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let ch: Chan(Int) = chan.new(1)\n  chan.send(&ch, 1)\n  let mut a = arena.new()\n  let ar = arena.alloc(mut a, 99)\n  assert_eq(a[ar], 99)\n  let _ = bit.and(0xFFu8, 0x0Fu8)\n  let eq_a = \"hello\"\n  let eq_b = \"hello\"\n  assert(&eq_a == eq_b)\n  assert(eq_a == &eq_b)\n  let mut hp: Pool(Arena) = pool.new()\n  let hh = pool.insert(mut hp, arena.new())\n  assert(same_handle(hh, hh))\n  Nil\n}}\nfn same_handle(a: Handle(t), b: Handle(t)) -> Bool {{\n  a == b\n}}\nfn spin_forever() -> Never {{\n  while True {{ }}\n}}\ntype NestedBox {{\n  Boxed(v: Option(Int))\n  Empty\n}}\nfn nested_exhaust(nb: NestedBox) -> Int {{\n  case nb {{\n    Boxed(Some(v)) -> v\n    Boxed(None) -> 0\n    Empty -> -1\n  }}\n}}\n"
+	case tc_source(src) {
+		Ok(tm) -> {
+			assert_eq(vec.len(&tm.functions), 8)
+		}
+		Err(d) -> assert(False, "unexpected typecheck error: {d.message}")
+	}
 }
 
 test "typecheck_module negative diagnostics" {
-  assert_tc_err("fn f() -> Int {{ \"oops\" }}\n", "type mismatch")
-  assert_tc_err(
-    "fn ins(k: a) -> Nil {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n}}\nfn main() -> Nil {{ ins(1.5) }}\n",
-    "not hashable",
-  )
-  assert_tc_err(
-    "type AB {{\n  A\n  B\n}}\nfn f(x: AB) -> Int {{ case x {{ A -> 1 }} }}\n",
-    "non-exhaustive",
-  )
-  assert_tc_err(
-    "type Pt {{ Pt(x: Int, y: Int) }}\nfn f(p: Pt) -> Int {{ p.z }}\n",
-    "has no field",
-  )
-  assert_tc_err("type Bad {{ Bad(s: StrView) }}\n", "view type")
-  assert_tc_ok("fn f() -> StrView {{ \"hi\" }}\n")
-  assert_tc_ok("fn f(xs: Slice(Int)) -> Slice(Int) {{ xs }}\n")
-  assert_tc_ok("fn f() -> Slice(Int) {{ &[] }}\n")
-  assert_tc_ok("fn f(flag: Bool, xs: Slice(Int)) -> Slice(Int) {{ if flag {{ xs }} else {{ &[] }} }}\n")
-  assert_tc_err("fn f() -> Option(StrView) {{ None }}\n", "view type")
-  assert_tc_err("fn f() -> (StrView, Int) {{ (\"hi\", 1) }}\n", "view type")
-  assert_tc_err("fn f() -> Vec(StrView) {{ vec.new() }}\n", "view type")
-  assert_tc_err("fn f(g: fn() -> StrView) -> Nil {{ Nil }}\n", "second-class")
-  assert_tc_err("fn f() -> Fn() -> StrView {{ Fn() -> StrView {{ \"hi\" }} }}\n", "second-class")
-  assert_tc_err("fn f(c: Chan(Thread(Int))) -> Nil {{ Nil }}\n", "`Chan` cannot hold")
-  assert_tc_err(
-    "fn f() -> Thread(Int) {{ thread.scope {{ spawn {{ 1 }} }} }}\n",
-    "cannot contain `Thread` and escape",
-  )
-  assert_tc_err("fn f() -> Nil {{\n  defer {{ return Nil }}\n  Nil\n}}\n", "inside `defer`")
-  assert_tc_err("fn f() -> Nil {{ break }}\n", "inside a loop")
-  assert_tc_err(
-    "fn f(v: &Vec(String)) -> Option(String) {{ vec.get(v, 0) }}\n",
-    "requires a Copy value type",
-  )
-  assert_tc_err("fn dup(x: Int, x: Int) -> Int {{ x }}\n", "duplicate parameter")
-  assert_tc_err(
-    "type NestedBox {{\n  Boxed(v: Option(Int))\n  Empty\n}}\nfn f(nb: NestedBox) -> Int {{ case nb {{ Boxed(Some(v)) -> v, Empty -> 0 }} }}\n",
-    "non-exhaustive",
-  )
-  assert_tc_err(
-    "fn f() -> Never {{\n  while True {{ break }}\n}}\n",
-    "type mismatch",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{\n  let _f = Fn(s: &String) {{ str.as_view(s) }}\n}}\n",
-    "second-class",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{\n  let t = spawn {{ 1 }}\n  let _f: Fn() -> Int = Fn() -> Int {{\n    let _x = &t\n    0\n  }}\n  Nil\n}}\n",
-    "cannot capture",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{\n  let mut a = arena.new()\n  let r = arena.alloc(mut a, 1)\n  let _f = Fn() -> Int {{\n    let _x = r\n    0\n  }}\n}}\n",
-    "arena handle",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{\n  let _t = spawn {{\n    let v: StrView = \"hi\"\n    v\n  }}\n}}\n",
-    "second-class view type",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{\n  let _v: Vec(nonsense) = vec.new()\n}}\n",
-    "unknown type parameter",
-  )
-  assert_tc_err(
-    "fn wrap_mutex(x: a) -> Int {{\n  let _m = mutex.new(x)\n  0\n}}\nfn main() -> Nil {{ let _ = wrap_mutex(spawn {{ 1 }}) }}\n",
-    "not valid",
-  )
-  assert_tc_err(
-    "fn make_chan() -> Chan(a) {{ chan.unbounded() }}\nfn main() -> Nil {{\n  let c = make_chan()\n  let _ = chan.send(&c, spawn {{ 1 }})\n}}\n",
-    "`Thread`",
-  )
-  assert_tc_err(
-    "fn bad_add() -> Int {{ (return 0) + \"hi\" }}\n",
-    "numeric type",
-  )
-  assert_tc_err(
-    "fn bad_eq() -> Bool {{ (return False) == arena.new() }}\n",
-    "not supported",
-  )
-  assert_tc_err(
-    "fn bad_pat(r: Result(Int, Never)) -> Int {{ case r {{ Ok(n) -> n, Err(Some(42)) -> 0, Err(_) -> 1 }} }}\n",
-    "type mismatch",
-  )
-  assert_tc_err(
-    "type Pair {{ Pair(a: String, b: Int) }}\nfn f(p: Pair) -> Int {{ case p {{ Pair(x, x) -> 1 }} }}\n",
-    "duplicate binding",
-  )
-  assert_tc_err(
-    "type Holder {{ Holder(m: Map(BadKey, Int)) }}\ntype BadKey {{ BadKey(x: Float) }}\nfn f(_h: Holder) -> Nil {{ Nil }}\n",
-    "not hashable",
-  )
-  assert_tc_err(
-    "type MyMap(a) {{ MyMap(m: Map(a, Int)) }}\nfn f(_m: MyMap(Float)) -> Nil {{ Nil }}\n",
-    "not hashable",
-  )
-  assert_tc_err(
-    "const N: U64 = 18446744073709551615u64\nfn f(_a: &[Int; N]) -> Nil {{ Nil }}\n",
-    "must have type `Int`",
-  )
-  assert_tc_err("const X = 100u8 + (-50)\nfn f() -> Nil {{ Nil }}\n", "out of range")
-  assert_tc_err("const X = 1u8 == -1\nfn f() -> Nil {{ Nil }}\n", "out of range")
-  assert_tc_err("const X: I8 = -128i8 % -1i8\nfn f() -> Nil {{ Nil }}\n", "overflow")
-  assert_tc_err("const X = i8(bogus: 1)\nfn f() -> Nil {{ Nil }}\n", "labeled argument")
-  assert_tc_err("type Pool {{ P }}\n", "already defined")
-  assert_tc_err("type Handle {{ H }}\n", "already defined")
-  assert_tc_err("type Mutex {{ M }}\n", "already defined")
-  assert_tc_err("type RawPtr {{ R }}\n", "already defined")
-  assert_tc_err("type CStr {{ C }}\n", "already defined")
+	assert_tc_err("fn f() -> Int {{ \"oops\" }}\n", "type mismatch")
+	assert_tc_err(
+		"fn ins(k: a) -> Nil {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n}}\nfn main() -> Nil {{ ins(1.5) }}\n",
+		"not hashable",
+	)
+	assert_tc_err(
+		"type AB {{\n  A\n  B\n}}\nfn f(x: AB) -> Int {{ case x {{ A -> 1 }} }}\n",
+		"non-exhaustive",
+	)
+	assert_tc_err(
+		"type Pt {{ Pt(x: Int, y: Int) }}\nfn f(p: Pt) -> Int {{ p.z }}\n",
+		"has no field",
+	)
+	assert_tc_err("type Bad {{ Bad(s: StrView) }}\n", "view type")
+	assert_tc_ok("fn f() -> StrView {{ \"hi\" }}\n")
+	assert_tc_ok("fn f(xs: Slice(Int)) -> Slice(Int) {{ xs }}\n")
+	assert_tc_ok("fn f() -> Slice(Int) {{ &[] }}\n")
+	assert_tc_ok("fn f(flag: Bool, xs: Slice(Int)) -> Slice(Int) {{ if flag {{ xs }} else {{ &[] }} }}\n")
+	assert_tc_err("fn f() -> Option(StrView) {{ None }}\n", "view type")
+	assert_tc_err("fn f() -> (StrView, Int) {{ (\"hi\", 1) }}\n", "view type")
+	assert_tc_err("fn f() -> Vec(StrView) {{ vec.new() }}\n", "view type")
+	assert_tc_err("fn f(g: fn() -> StrView) -> Nil {{ Nil }}\n", "second-class")
+	assert_tc_err("fn f() -> Fn() -> StrView {{ Fn() -> StrView {{ \"hi\" }} }}\n", "second-class")
+	assert_tc_err("fn f(c: Chan(Thread(Int))) -> Nil {{ Nil }}\n", "`Chan` cannot hold")
+	assert_tc_err(
+		"fn f() -> Thread(Int) {{ thread.scope {{ spawn {{ 1 }} }} }}\n",
+		"cannot contain `Thread` and escape",
+	)
+	assert_tc_err("fn f() -> Nil {{\n  defer {{ return Nil }}\n  Nil\n}}\n", "inside `defer`")
+	assert_tc_err("fn f() -> Nil {{ break }}\n", "inside a loop")
+	assert_tc_err(
+		"fn f(v: &Vec(String)) -> Option(String) {{ vec.get(v, 0) }}\n",
+		"requires a Copy value type",
+	)
+	assert_tc_err("fn dup(x: Int, x: Int) -> Int {{ x }}\n", "duplicate parameter")
+	assert_tc_err(
+		"type NestedBox {{\n  Boxed(v: Option(Int))\n  Empty\n}}\nfn f(nb: NestedBox) -> Int {{ case nb {{ Boxed(Some(v)) -> v, Empty -> 0 }} }}\n",
+		"non-exhaustive",
+	)
+	assert_tc_err(
+		"fn f() -> Never {{\n  while True {{ break }}\n}}\n",
+		"type mismatch",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{\n  let _f = Fn(s: &String) {{ str.as_view(s) }}\n}}\n",
+		"second-class",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{\n  let t = spawn {{ 1 }}\n  let _f: Fn() -> Int = Fn() -> Int {{\n    let _x = &t\n    0\n  }}\n  Nil\n}}\n",
+		"cannot capture",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{\n  let mut a = arena.new()\n  let r = arena.alloc(mut a, 1)\n  let _f = Fn() -> Int {{\n    let _x = r\n    0\n  }}\n}}\n",
+		"arena handle",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{\n  let _t = spawn {{\n    let v: StrView = \"hi\"\n    v\n  }}\n}}\n",
+		"second-class view type",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{\n  let _v: Vec(nonsense) = vec.new()\n}}\n",
+		"unknown type parameter",
+	)
+	assert_tc_err(
+		"fn wrap_mutex(x: a) -> Int {{\n  let _m = mutex.new(x)\n  0\n}}\nfn main() -> Nil {{ let _ = wrap_mutex(spawn {{ 1 }}) }}\n",
+		"not valid",
+	)
+	assert_tc_err(
+		"fn make_chan() -> Chan(a) {{ chan.unbounded() }}\nfn main() -> Nil {{\n  let c = make_chan()\n  let _ = chan.send(&c, spawn {{ 1 }})\n}}\n",
+		"`Thread`",
+	)
+	assert_tc_err(
+		"fn bad_add() -> Int {{ (return 0) + \"hi\" }}\n",
+		"numeric type",
+	)
+	assert_tc_err(
+		"fn bad_eq() -> Bool {{ (return False) == arena.new() }}\n",
+		"not supported",
+	)
+	assert_tc_err(
+		"fn bad_pat(r: Result(Int, Never)) -> Int {{ case r {{ Ok(n) -> n, Err(Some(42)) -> 0, Err(_) -> 1 }} }}\n",
+		"type mismatch",
+	)
+	assert_tc_err(
+		"type Pair {{ Pair(a: String, b: Int) }}\nfn f(p: Pair) -> Int {{ case p {{ Pair(x, x) -> 1 }} }}\n",
+		"duplicate binding",
+	)
+	assert_tc_err(
+		"type Holder {{ Holder(m: Map(BadKey, Int)) }}\ntype BadKey {{ BadKey(x: Float) }}\nfn f(_h: Holder) -> Nil {{ Nil }}\n",
+		"not hashable",
+	)
+	assert_tc_err(
+		"type MyMap(a) {{ MyMap(m: Map(a, Int)) }}\nfn f(_m: MyMap(Float)) -> Nil {{ Nil }}\n",
+		"not hashable",
+	)
+	assert_tc_err(
+		"const N: U64 = 18446744073709551615u64\nfn f(_a: &[Int; N]) -> Nil {{ Nil }}\n",
+		"must have type `Int`",
+	)
+	assert_tc_err("const X = 100u8 + (-50)\nfn f() -> Nil {{ Nil }}\n", "out of range")
+	assert_tc_err("const X = 1u8 == -1\nfn f() -> Nil {{ Nil }}\n", "out of range")
+	assert_tc_err("const X: I8 = -128i8 % -1i8\nfn f() -> Nil {{ Nil }}\n", "overflow")
+	assert_tc_err("const X = i8(bogus: 1)\nfn f() -> Nil {{ Nil }}\n", "labeled argument")
+	assert_tc_err("type Pool {{ P }}\n", "already defined")
+	assert_tc_err("type Handle {{ H }}\n", "already defined")
+	assert_tc_err("type Mutex {{ M }}\n", "already defined")
+	assert_tc_err("type RawPtr {{ R }}\n", "already defined")
+	assert_tc_err("type CStr {{ C }}\n", "already defined")
 
-  assert_tc_ok(
-    "extern type Db = \"sqlite3\"\nextern fn open_db(path: CStr, out: mut Db) -> I32\nextern fn close_db(db: Db) -> Nil\nfn f() -> Nil {{\n  let mut db: Db = ffi.null()\n  let _ = open_db(\"test.db\", mut db)\n  if !ffi.is_null(db) {{\n    let raw = ffi.to_raw(db)\n    let db2: Db = ffi.from_raw(raw)\n    close_db(db2)\n  }}\n}}\n",
-  )
-  assert_tc_err(
-    "extern fn bad_param(s: String) -> Nil\n",
-    "unsupported FFI parameter type",
-  )
-  assert_tc_err(
-    "extern fn bad_ret() -> String\n",
-    "unsupported FFI return type",
-  )
-  assert_tc_err(
-    "extern fn bad_gen(x: a) -> Nil\n",
-    "generic type parameters",
-  )
-  assert_tc_err(
-    "extern type A\nextern type B\nfn f() -> Nil {{\n  let a: A = ffi.null()\n  let _b: B = a\n}}\n",
-    "type mismatch",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{ let _x: Int = ffi.null() }}\n",
-    "pointer type",
-  )
-  assert_tc_err(
-    "fn f(p: RawPtr) -> Nil {{ let _s: String = ffi.read(p) }}\n",
-    "FFI value type",
-  )
-  assert_tc_err(
-    "fn f(v: mut Vec(String)) -> Nil {{ ffi.vec_set_len(mut v, 0) }}\n",
-    "Copy value type",
-  )
-  assert_tc_err(
-    "fn f() -> Nil {{ let _v = vec.from([\"hi\"; 3]) }}\n",
-    "Copy value type",
-  )
-  assert_tc_err(
-    "fn f(t: (Int, String)) -> Int {{ t.2 }}\n",
-    "tuple `(Int, String)` has no element `.2` (valid indices: 0..<2)",
-  )
-  assert_tc_err(
-    "fn f(_t: (StrView, Int)) -> Nil {{ Nil }}\n",
-    "view type `StrView` cannot be stored inside `tuple`",
-  )
-  assert_tc_err(
-    "fn f(_m: Map((Float, Int), Int)) -> Nil {{ Nil }}\n",
-    "not hashable",
-  )
+	assert_tc_ok(
+		"extern type Db = \"sqlite3\"\nextern fn open_db(path: CStr, out: mut Db) -> I32\nextern fn close_db(db: Db) -> Nil\nfn f() -> Nil {{\n  let mut db: Db = ffi.null()\n  let _ = open_db(\"test.db\", mut db)\n  if !ffi.is_null(db) {{\n    let raw = ffi.to_raw(db)\n    let db2: Db = ffi.from_raw(raw)\n    close_db(db2)\n  }}\n}}\n",
+	)
+	assert_tc_err(
+		"extern fn bad_param(s: String) -> Nil\n",
+		"unsupported FFI parameter type",
+	)
+	assert_tc_err(
+		"extern fn bad_ret() -> String\n",
+		"unsupported FFI return type",
+	)
+	assert_tc_err(
+		"extern fn bad_gen(x: a) -> Nil\n",
+		"generic type parameters",
+	)
+	assert_tc_err(
+		"extern type A\nextern type B\nfn f() -> Nil {{\n  let a: A = ffi.null()\n  let _b: B = a\n}}\n",
+		"type mismatch",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{ let _x: Int = ffi.null() }}\n",
+		"pointer type",
+	)
+	assert_tc_err(
+		"fn f(p: RawPtr) -> Nil {{ let _s: String = ffi.read(p) }}\n",
+		"FFI value type",
+	)
+	assert_tc_err(
+		"fn f(v: mut Vec(String)) -> Nil {{ ffi.vec_set_len(mut v, 0) }}\n",
+		"Copy value type",
+	)
+	assert_tc_err(
+		"fn f() -> Nil {{ let _v = vec.from([\"hi\"; 3]) }}\n",
+		"Copy value type",
+	)
+	assert_tc_err(
+		"fn f(t: (Int, String)) -> Int {{ t.2 }}\n",
+		"tuple `(Int, String)` has no element `.2` (valid indices: 0..<2)",
+	)
+	assert_tc_err(
+		"fn f(_t: (StrView, Int)) -> Nil {{ Nil }}\n",
+		"view type `StrView` cannot be stored inside `tuple`",
+	)
+	assert_tc_err(
+		"fn f(_m: Map((Float, Int), Int)) -> Nil {{ Nil }}\n",
+		"not hashable",
+	)
 }
 
 test "self-hosted typecheck of examples and compiler packages" {
-  let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
-  check_pkg_ok(&base, "examples/ckw")
-  check_pkg_ok(&base, "compiler/span")
-  check_pkg_ok(&base, "compiler/ast")
-  check_pkg_ok(&base, "compiler/lexer")
-  check_pkg_ok(&base, "compiler/parser")
-  check_pkg_ok(&base, "compiler/pkg")
-  check_pkg_ok(&base, "compiler/types")
-  check_pkg_ok(&base, "compiler/typecheck")
+	let base = if fs.is_dir("examples/ckw") { "." } else { "elephant" }
+	check_pkg_ok(&base, "examples/ckw")
+	check_pkg_ok(&base, "compiler/span")
+	check_pkg_ok(&base, "compiler/ast")
+	check_pkg_ok(&base, "compiler/lexer")
+	check_pkg_ok(&base, "compiler/parser")
+	check_pkg_ok(&base, "compiler/pkg")
+	check_pkg_ok(&base, "compiler/types")
+	check_pkg_ok(&base, "compiler/typecheck")
 }
 
 fn tc_source_all(src: StrView) -> Vec(span.Diagnostic) {
-  case parser.parse_source(src) {
-    Ok(m) -> {
-      case typecheck_module_all(&m) {
-        Ok(_) -> vec.new()
-        Err(ds) -> ds
-      }
-    }
-    Err(d) -> {
-      assert(False, "unexpected parse error: {d.message}")
-      vec.new()
-    }
-  }
+	case parser.parse_source(src) {
+		Ok(m) -> {
+			case typecheck_module_all(&m) {
+				Ok(_) -> vec.new()
+				Err(ds) -> ds
+			}
+		}
+		Err(d) -> {
+			assert(False, "unexpected parse error: {d.message}")
+			vec.new()
+		}
+	}
 }
 
 fn has_diag(ds: &Vec(span.Diagnostic), substr: StrView) -> Bool {
-  for d in ds {
-    if str.contains(&d.message, substr) {
-      return True
-    }
-  }
-  False
+	for d in ds {
+		if str.contains(&d.message, substr) {
+			return True
+		}
+	}
+	False
 }
 
 test "unreachable and shadowed case arm detection" {
-  assert_tc_err(
-    "fn f(x: Int) -> Int {{ case x {{ _ -> 1, 2 -> 2 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "type AB {{\n  A\n  B\n}}\nfn f(x: AB) -> Int {{ case x {{ A -> 1, A -> 2, B -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(b: Bool) -> Int {{ case b {{ True -> 1, False -> 2, _ -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(o: Option(Int)) -> Int {{ case o {{ Some(_) -> 1, None -> 2, _ -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A -> 1, B -> 2, C -> 3, _ -> 4 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(x: Int) -> Int {{ case x {{ 1 -> 1, 1 -> 2, _ -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(s: String) -> Int {{ case &s {{ \"a\" -> 1, \"a\" -> 2, _ -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(x: Int) -> Int {{ case x {{ 0..=10 -> 1, 5 -> 2, _ -> 3 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(x: Int) -> Int {{ case x {{ 0..=5 -> 1, 6..=10 -> 2, 3..=7 -> 3, _ -> 4 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(a: Bool, b: Bool) -> Int {{\n  case (a, b) {{\n    (True, True) -> 1\n    (True, False) -> 2\n    (False, _) -> 3\n    (True, _) -> 4\n  }}\n}}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A | B -> 1, B | C -> 2 }} }}\n",
-    "unreachable pattern in `case` arm",
-  )
-  assert_tc_err(
-    "type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A | A -> 1, B -> 2, C -> 3 }} }}\n",
-    "unreachable pattern in `case` arm",
-  )
-  assert_tc_ok("fn f(x: Int) -> Int {{ case x {{ 0..=5 -> 1, 3..=7 -> 2, _ -> 3 }} }}\n")
-  assert_tc_ok("fn f(r: Result(Int, Never)) -> Int {{ case r {{ Ok(n) -> n, Err(_) -> 0 }} }}\n")
+	assert_tc_err(
+		"fn f(x: Int) -> Int {{ case x {{ _ -> 1, 2 -> 2 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"type AB {{\n  A\n  B\n}}\nfn f(x: AB) -> Int {{ case x {{ A -> 1, A -> 2, B -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(b: Bool) -> Int {{ case b {{ True -> 1, False -> 2, _ -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(o: Option(Int)) -> Int {{ case o {{ Some(_) -> 1, None -> 2, _ -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A -> 1, B -> 2, C -> 3, _ -> 4 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(x: Int) -> Int {{ case x {{ 1 -> 1, 1 -> 2, _ -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(s: String) -> Int {{ case &s {{ \"a\" -> 1, \"a\" -> 2, _ -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(x: Int) -> Int {{ case x {{ 0..=10 -> 1, 5 -> 2, _ -> 3 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(x: Int) -> Int {{ case x {{ 0..=5 -> 1, 6..=10 -> 2, 3..=7 -> 3, _ -> 4 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(a: Bool, b: Bool) -> Int {{\n  case (a, b) {{\n    (True, True) -> 1\n    (True, False) -> 2\n    (False, _) -> 3\n    (True, _) -> 4\n  }}\n}}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A | B -> 1, B | C -> 2 }} }}\n",
+		"unreachable pattern in `case` arm",
+	)
+	assert_tc_err(
+		"type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{ case x {{ A | A -> 1, B -> 2, C -> 3 }} }}\n",
+		"unreachable pattern in `case` arm",
+	)
+	assert_tc_ok("fn f(x: Int) -> Int {{ case x {{ 0..=5 -> 1, 3..=7 -> 2, _ -> 3 }} }}\n")
+	assert_tc_ok("fn f(r: Result(Int, Never)) -> Int {{ case r {{ Ok(n) -> n, Err(_) -> 0 }} }}\n")
 }
 
 test "typecheck multi error diagnostic collection" {
-  let ds_fns = tc_source_all(
-    "fn a() -> Int {{ \"bad\" }}\nfn b() -> String {{ 42 }}\n",
-  )
-  assert(vec.len(&ds_fns) >= 2)
-  assert(has_diag(&ds_fns, "type mismatch"))
+	let ds_fns = tc_source_all(
+		"fn a() -> Int {{ \"bad\" }}\nfn b() -> String {{ 42 }}\n",
+	)
+	assert(vec.len(&ds_fns) >= 2)
+	assert(has_diag(&ds_fns, "type mismatch"))
 
-  let ds_stmts = tc_source_all(
-    "fn f() -> Nil {{\n  let _a: Int = \"oops\"\n  let _b: Bool = 123\n  Nil\n}}\n",
-  )
-  assert_eq(vec.len(&ds_stmts), 2)
+	let ds_stmts = tc_source_all(
+		"fn f() -> Nil {{\n  let _a: Int = \"oops\"\n  let _b: Bool = 123\n  Nil\n}}\n",
+	)
+	assert_eq(vec.len(&ds_stmts), 2)
 
-  let ds_case = tc_source_all(
-    "type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{\n  case x {{\n    A -> 1\n    A -> 2\n  }}\n}}\n",
-  )
-  assert(vec.len(&ds_case) >= 2)
-  assert(has_diag(&ds_case, "unreachable `case` arm"))
-  assert(has_diag(&ds_case, "non-exhaustive"))
+	let ds_case = tc_source_all(
+		"type ABC {{\n  A\n  B\n  C\n}}\nfn f(x: ABC) -> Int {{\n  case x {{\n    A -> 1\n    A -> 2\n  }}\n}}\n",
+	)
+	assert(vec.len(&ds_case) >= 2)
+	assert(has_diag(&ds_case, "unreachable `case` arm"))
+	assert(has_diag(&ds_case, "non-exhaustive"))
 
-  let ds_defer = tc_source_all(
-    "fn f() -> Nil {{\n  let mut m: Map(Float, Int) = map.new()\n  map.set(mut m, 1.5, 1)\n  let _eq = arena.new() == arena.new()\n  Nil\n}}\n",
-  )
-  assert(vec.len(&ds_defer) >= 2)
-  assert(has_diag(&ds_defer, "not hashable"))
-  assert(has_diag(&ds_defer, "not supported"))
+	let ds_defer = tc_source_all(
+		"fn f() -> Nil {{\n  let mut m: Map(Float, Int) = map.new()\n  map.set(mut m, 1.5, 1)\n  let _eq = arena.new() == arena.new()\n  Nil\n}}\n",
+	)
+	assert(vec.len(&ds_defer) >= 2)
+	assert(has_diag(&ds_defer, "not hashable"))
+	assert(has_diag(&ds_defer, "not supported"))
 
-  let ds_cap = tc_source_all(
-    "fn need_hash(k: a) -> Nil {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n}}\nfn need_eq(x: a, y: a) -> Bool {{ x == y }}\nfn main() -> Nil {{\n  need_hash(1.5)\n  let _ = need_eq(arena.new(), arena.new())\n  Nil\n}}\n",
-  )
-  assert(vec.len(&ds_cap) >= 2)
-  assert(has_diag(&ds_cap, "not hashable"))
-  assert(has_diag(&ds_cap, "not comparable"))
+	let ds_cap = tc_source_all(
+		"fn need_hash(k: a) -> Nil {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n}}\nfn need_eq(x: a, y: a) -> Bool {{ x == y }}\nfn main() -> Nil {{\n  need_hash(1.5)\n  let _ = need_eq(arena.new(), arena.new())\n  Nil\n}}\n",
+	)
+	assert(vec.len(&ds_cap) >= 2)
+	assert(has_diag(&ds_cap, "not hashable"))
+	assert(has_diag(&ds_cap, "not comparable"))
 }
 
 test "typecheck pattern guards exhaustiveness reachability and if let chains" {
-  assert_tc_ok("fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x > 0 -> x, Some(_) -> 0, None -> -1 }} }}\n")
-  let g_ds = tc_source_all("fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x > 0 -> x, None -> 0 }} }}\n")
-  assert(!vec.is_empty(&g_ds))
-  assert(str.contains(&g_ds[0].message, "missing pattern(s) Some"))
-  assert(!vec.is_empty(&g_ds[0].helps) && str.contains(&g_ds[0].helps[0], "guards are not counted toward exhaustiveness"))
-  assert_tc_err(
-    "fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) -> x, Some(x) if x > 0 -> x, None -> 0 }} }}\n",
-    "unreachable `case` arm",
-  )
-  assert_tc_err(
-    "fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x -> x, _ -> 0 }} }}\n",
-    "type mismatch",
-  )
-  assert_tc_ok("fn f(a: Option(Int), b: Option(Int)) -> Int {{ if let Some(x) = a && x > 0 && let Some(y) = b {{ x + y }} else {{ 0 }} }}\n")
-  assert_tc_err(
-    "fn f(a: Option(Int)) -> Int {{ if let Some(x) = a && x > 0 {{ x }} else {{ x }} }}\n",
-    "undefined variable `x`",
-  )
+	assert_tc_ok("fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x > 0 -> x, Some(_) -> 0, None -> -1 }} }}\n")
+	let g_ds = tc_source_all("fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x > 0 -> x, None -> 0 }} }}\n")
+	assert(!vec.is_empty(&g_ds))
+	assert(str.contains(&g_ds[0].message, "missing pattern(s) Some"))
+	assert(!vec.is_empty(&g_ds[0].helps) && str.contains(&g_ds[0].helps[0], "guards are not counted toward exhaustiveness"))
+	assert_tc_err(
+		"fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) -> x, Some(x) if x > 0 -> x, None -> 0 }} }}\n",
+		"unreachable `case` arm",
+	)
+	assert_tc_err(
+		"fn f(o: Option(Int)) -> Int {{ case o {{ Some(x) if x -> x, _ -> 0 }} }}\n",
+		"type mismatch",
+	)
+	assert_tc_ok("fn f(a: Option(Int), b: Option(Int)) -> Int {{ if let Some(x) = a && x > 0 && let Some(y) = b {{ x + y }} else {{ 0 }} }}\n")
+	assert_tc_err(
+		"fn f(a: Option(Int)) -> Int {{ if let Some(x) = a && x > 0 {{ x }} else {{ x }} }}\n",
+		"undefined variable `x`",
+	)
 }
 
 test "typecheck mutable owned parameters" {
-  assert_tc_ok("fn f(mut x: Int) -> Int {{ x += 1\n  x }}\n")
-  assert_tc_ok("fn f(mut s: String) -> String {{ str.push(mut s, \"!\")\n  s }}\n")
-  assert_tc_ok("fn f(mut x: Int = 1) -> Int {{ x += 2\n  x }}\n")
-  assert_tc_ok("fn run(mut f: Fn() -> Int) -> Int {{ f() + f() }}\n")
-  assert_tc_ok("fn f(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
-  assert_tc_ok("fn main() -> Nil {{\n  let mut g = Fn(mut x: Int) -> Int {{ x += 1\n    x }}\n  let _ = g(5)\n}}\n")
+	assert_tc_ok("fn f(mut x: Int) -> Int {{ x += 1\n  x }}\n")
+	assert_tc_ok("fn f(mut s: String) -> String {{ str.push(mut s, \"!\")\n  s }}\n")
+	assert_tc_ok("fn f(mut x: Int = 1) -> Int {{ x += 2\n  x }}\n")
+	assert_tc_ok("fn run(mut f: Fn() -> Int) -> Int {{ f() + f() }}\n")
+	assert_tc_ok("fn f(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
+	assert_tc_ok("fn main() -> Nil {{\n  let mut g = Fn(mut x: Int) -> Int {{ x += 1\n    x }}\n  let _ = g(5)\n}}\n")
 
-  assert_tc_err(
-    "fn f(mut s: StrView) -> Int {{ str.len(s) }}\n",
-    "cannot declare mutable second-class parameter",
-  )
-  assert_tc_err(
-    "fn f(mut xs: Slice(Int)) -> Int {{ slice.len(xs) }}\n",
-    "cannot declare mutable second-class parameter",
-  )
-  assert_tc_err(
-    "fn f(mut g: fn(Int) -> Int) -> Int {{ g(1) }}\n",
-    "cannot declare mutable second-class parameter",
-  )
-  assert_tc_err(
-    "fn apply(v: &Int, f: fn(&Int) -> Int) -> Int {{ f(v) }}\nfn main() -> Nil {{\n  let n = 1\n  let _ = apply(&n, fn(mut x) {{ x }})\n}}\n",
-    "cannot mark borrowed closure parameter",
-  )
-  assert_tc_err(
-    "fn apply(v: mut Int, f: fn(mut Int) -> Int) -> Int {{ f(mut v) }}\nfn main() -> Nil {{\n  let mut n = 1\n  let _ = apply(mut n, fn(mut x) {{ x }})\n}}\n",
-    "cannot mark borrowed closure parameter",
-  )
-  assert_tc_err(
-    "fn f(mut x: &Int) -> Int {{ x }}\n",
-    "cannot mark a `&` borrow parameter as `mut`",
-  )
-  assert_tc_err(
-    "fn f(mut x: mut Int) -> Int {{ x }}\n",
-    "redundant `mut` before parameter",
-  )
-  assert_tc_err(
-    "fn f(mut (a, b): (Int, Int)) -> Int {{ a + b }}\n",
-    "cannot mark a destructured parameter as `mut`",
-  )
-  assert_tc_err(
-    "extern fn f(mut x: Int) -> Int\n",
-    "`extern fn` parameters cannot be marked `mut` before the parameter name",
-  )
+	assert_tc_err(
+		"fn f(mut s: StrView) -> Int {{ str.len(s) }}\n",
+		"cannot declare mutable second-class parameter",
+	)
+	assert_tc_err(
+		"fn f(mut xs: Slice(Int)) -> Int {{ slice.len(xs) }}\n",
+		"cannot declare mutable second-class parameter",
+	)
+	assert_tc_err(
+		"fn f(mut g: fn(Int) -> Int) -> Int {{ g(1) }}\n",
+		"cannot declare mutable second-class parameter",
+	)
+	assert_tc_err(
+		"fn apply(v: &Int, f: fn(&Int) -> Int) -> Int {{ f(v) }}\nfn main() -> Nil {{\n  let n = 1\n  let _ = apply(&n, fn(mut x) {{ x }})\n}}\n",
+		"cannot mark borrowed closure parameter",
+	)
+	assert_tc_err(
+		"fn apply(v: mut Int, f: fn(mut Int) -> Int) -> Int {{ f(mut v) }}\nfn main() -> Nil {{\n  let mut n = 1\n  let _ = apply(mut n, fn(mut x) {{ x }})\n}}\n",
+		"cannot mark borrowed closure parameter",
+	)
+	assert_tc_err(
+		"fn f(mut x: &Int) -> Int {{ x }}\n",
+		"cannot mark a `&` borrow parameter as `mut`",
+	)
+	assert_tc_err(
+		"fn f(mut x: mut Int) -> Int {{ x }}\n",
+		"redundant `mut` before parameter",
+	)
+	assert_tc_err(
+		"fn f(mut (a, b): (Int, Int)) -> Int {{ a + b }}\n",
+		"cannot mark a destructured parameter as `mut`",
+	)
+	assert_tc_err(
+		"extern fn f(mut x: Int) -> Int\n",
+		"`extern fn` parameters cannot be marked `mut` before the parameter name",
+	)
 }
 
 test "typecheck str find rfind find_byte and StrView map lookups" {
-  assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find(s, \"ab\") }}\n")
-  assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find(s, \"ab\", 1) }}\n")
-  assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.rfind(s, \"ab\") }}\n")
-  assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find_byte(s, ':') }}\n")
-  assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find_byte(s, ':', 2) }}\n")
-  assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Bool {{ map.has(m, k) }}\n")
-  assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.get(m, k) }}\n")
-  assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.get_clone(m, k) }}\n")
-  assert_tc_ok("fn f(m: mut Map(String, Int), k: StrView) -> Option(Int) {{ map.remove(mut m, k) }}\n")
-  assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.with(m, k, fn(v) {{ v + 1 }}) }}\n")
-  assert_tc_ok("fn f(m: mut Map(String, Int), k: StrView) -> Option(Int) {{ map.with_mut(mut m, k, fn(v) {{ v += 1\n  v }}) }}\n")
-  assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Int {{ m[k] + m[\"lit\"] }}\n")
+	assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find(s, \"ab\") }}\n")
+	assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find(s, \"ab\", 1) }}\n")
+	assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.rfind(s, \"ab\") }}\n")
+	assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find_byte(s, ':') }}\n")
+	assert_tc_ok("fn f(s: StrView) -> Option(Int) {{ str.find_byte(s, ':', 2) }}\n")
+	assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Bool {{ map.has(m, k) }}\n")
+	assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.get(m, k) }}\n")
+	assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.get_clone(m, k) }}\n")
+	assert_tc_ok("fn f(m: mut Map(String, Int), k: StrView) -> Option(Int) {{ map.remove(mut m, k) }}\n")
+	assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Option(Int) {{ map.with(m, k, fn(v) {{ v + 1 }}) }}\n")
+	assert_tc_ok("fn f(m: mut Map(String, Int), k: StrView) -> Option(Int) {{ map.with_mut(mut m, k, fn(v) {{ v += 1\n  v }}) }}\n")
+	assert_tc_ok("fn f(m: &Map(String, Int), k: StrView) -> Int {{ m[k] + m[\"lit\"] }}\n")
 
-  assert_tc_err(
-    "fn f(m: &Map(Int, Int), k: StrView) -> Bool {{ map.has(m, k) }}\n",
-    "type mismatch",
-  )
-  assert_tc_err(
-    "fn f(m: mut Map(String, Int), k: StrView) -> Nil {{ map.set(mut m, k, 1) }}\n",
-    "type mismatch",
-  )
-  assert_tc_err(
-    "fn f(m: &Map(String, Int), k: String) -> Bool {{ map.has(m, k) }}\n",
-    "without `&`",
-  )
+	assert_tc_err(
+		"fn f(m: &Map(Int, Int), k: StrView) -> Bool {{ map.has(m, k) }}\n",
+		"type mismatch",
+	)
+	assert_tc_err(
+		"fn f(m: mut Map(String, Int), k: StrView) -> Nil {{ map.set(mut m, k, 1) }}\n",
+		"type mismatch",
+	)
+	assert_tc_err(
+		"fn f(m: &Map(String, Int), k: String) -> Bool {{ map.has(m, k) }}\n",
+		"without `&`",
+	)
 }
 
 test "typecheck local nested fn helpers and scoped let closures" {
-  assert_tc_ok("fn outer(n: Int) -> Int {{\n  fn fib(k: Int) -> Int {{ if k <= 1 {{ k }} else {{ fib(k - 1) + fib(k - 2) }} }}\n  fib(n)\n}}\n")
-  assert_tc_ok("fn outer(n: Int) -> Bool {{\n  fn even(k: Int) -> Bool {{ if k == 0 {{ True }} else {{ odd(k - 1) }} }}\n  fn odd(k: Int) -> Bool {{ if k == 0 {{ False }} else {{ even(k - 1) }} }}\n  even(n)\n}}\n")
-  assert_tc_ok("fn outer() -> Int {{\n  fn id(x: a) -> a {{ x }}\n  id(1) + str.len(id(\"ab\"))\n}}\n")
-  assert_tc_ok("fn outer() -> Int {{\n  fn add(a: Int, b: Int = 5) -> Int {{ a + b }}\n  add(a: 2) + add(a: 1, b: 2)\n}}\n")
-  assert_tc_ok("type P {{ P(x: Int, y: Int) }}\nfn outer(p: P) -> Int {{\n  fn sum_p(mut acc: Int, P(x:, y:): &P) -> Int {{ acc += x + y\n    acc }}\n  sum_p(1, &p)\n}}\n")
-  assert_tc_ok("fn outer(s: &String) -> Int {{\n  fn head(t: &String) -> StrView {{ str.slice(t, 0, 1) }}\n  str.len(head(s))\n}}\n")
-  assert_tc_ok("fn outer(x: Int) -> Int {{\n  fn inner(a: Int) -> Int {{\n    fn leaf(b: Int) -> Int {{ b * 2 }}\n    leaf(a + 1)\n  }}\n  inner(x)\n}}\n")
-  assert_tc_ok("fn outer() -> Int {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(3)\n  let inc: fn(Int) -> Int = fn(x) {{ x + 1 }}\n  inc(sum)\n}}\n")
-  assert_tc_ok("fn outer(xs: &Vec(Int)) -> Vec(Int) {{\n  let k = 2\n  let scale = fn(x: &Int) -> Int {{ x * k }}\n  vec.map(vec.as_slice(xs), scale)\n}}\n")
-  assert_tc_ok("fn outer() -> Int {{\n  let g = fn() -> Int {{ 2 }}\n  if True {{\n    fn g() -> Int {{ 1 }}\n    let _ = g()\n  }}\n  g()\n}}\n")
+	assert_tc_ok("fn outer(n: Int) -> Int {{\n  fn fib(k: Int) -> Int {{ if k <= 1 {{ k }} else {{ fib(k - 1) + fib(k - 2) }} }}\n  fib(n)\n}}\n")
+	assert_tc_ok("fn outer(n: Int) -> Bool {{\n  fn even(k: Int) -> Bool {{ if k == 0 {{ True }} else {{ odd(k - 1) }} }}\n  fn odd(k: Int) -> Bool {{ if k == 0 {{ False }} else {{ even(k - 1) }} }}\n  even(n)\n}}\n")
+	assert_tc_ok("fn outer() -> Int {{\n  fn id(x: a) -> a {{ x }}\n  id(1) + str.len(id(\"ab\"))\n}}\n")
+	assert_tc_ok("fn outer() -> Int {{\n  fn add(a: Int, b: Int = 5) -> Int {{ a + b }}\n  add(a: 2) + add(a: 1, b: 2)\n}}\n")
+	assert_tc_ok("type P {{ P(x: Int, y: Int) }}\nfn outer(p: P) -> Int {{\n  fn sum_p(mut acc: Int, P(x:, y:): &P) -> Int {{ acc += x + y\n    acc }}\n  sum_p(1, &p)\n}}\n")
+	assert_tc_ok("fn outer(s: &String) -> Int {{\n  fn head(t: &String) -> StrView {{ str.slice(t, 0, 1) }}\n  str.len(head(s))\n}}\n")
+	assert_tc_ok("fn outer(x: Int) -> Int {{\n  fn inner(a: Int) -> Int {{\n    fn leaf(b: Int) -> Int {{ b * 2 }}\n    leaf(a + 1)\n  }}\n  inner(x)\n}}\n")
+	assert_tc_ok("fn outer() -> Int {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(3)\n  let inc: fn(Int) -> Int = fn(x) {{ x + 1 }}\n  inc(sum)\n}}\n")
+	assert_tc_ok("fn outer(xs: &Vec(Int)) -> Vec(Int) {{\n  let k = 2\n  let scale = fn(x: &Int) -> Int {{ x * k }}\n  vec.map(vec.as_slice(xs), scale)\n}}\n")
+	assert_tc_ok("fn outer() -> Int {{\n  let g = fn() -> Int {{ 2 }}\n  if True {{\n    fn g() -> Int {{ 1 }}\n    let _ = g()\n  }}\n  g()\n}}\n")
 
-  assert_tc_err(
-    "fn outer(x: Int) -> Int {{\n  fn bad() -> Int {{ x }}\n  bad()\n}}\n",
-    "cannot capture outer variable",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  fn dup() -> Int {{ 1 }}\n  fn dup() -> Int {{ 2 }}\n  let _ = dup()\n}}\n",
-    "already defined",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  let mut f = fn(x: Int) -> Int {{ x }}\n  let _ = f(1)\n}}\n",
-    "cannot declare mutable closure binding",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let g = f\n  let _ = g(1)\n}}\n",
-    "second-class",
-  )
-  assert_tc_err(
-    "fn outer() -> Int {{\n  let f = {{\n    let g = fn(x: Int) -> Int {{ x }}\n    g\n  }}\n  let _ = f\n  0\n}}\n",
-    "cannot escape",
-  )
-  assert_tc_err(
-    "fn outer() -> Int {{\n  let f = case True {{\n    True -> fn(x: Int) -> Int {{ x }}\n    False -> fn(x: Int) -> Int {{ x + 1 }}\n  }}\n  let _ = f\n  0\n}}\n",
-    "closures",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _v = vec.from([f])\n}}\n",
-    "second-class",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _t = spawn {{ f(1) }}\n}}\n",
-    "second-class",
-  )
-  assert_tc_err(
-    "fn outer() -> Nil {{\n  let f = fn(s: &String) {{ str.as_view(s) }}\n  let _ = f\n}}\n",
-    "second-class",
-  )
+	assert_tc_err(
+		"fn outer(x: Int) -> Int {{\n  fn bad() -> Int {{ x }}\n  bad()\n}}\n",
+		"cannot capture outer variable",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  fn dup() -> Int {{ 1 }}\n  fn dup() -> Int {{ 2 }}\n  let _ = dup()\n}}\n",
+		"already defined",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  let mut f = fn(x: Int) -> Int {{ x }}\n  let _ = f(1)\n}}\n",
+		"cannot declare mutable closure binding",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let g = f\n  let _ = g(1)\n}}\n",
+		"second-class",
+	)
+	assert_tc_err(
+		"fn outer() -> Int {{\n  let f = {{\n    let g = fn(x: Int) -> Int {{ x }}\n    g\n  }}\n  let _ = f\n  0\n}}\n",
+		"cannot escape",
+	)
+	assert_tc_err(
+		"fn outer() -> Int {{\n  let f = case True {{\n    True -> fn(x: Int) -> Int {{ x }}\n    False -> fn(x: Int) -> Int {{ x + 1 }}\n  }}\n  let _ = f\n  0\n}}\n",
+		"closures",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _v = vec.from([f])\n}}\n",
+		"second-class",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _t = spawn {{ f(1) }}\n}}\n",
+		"second-class",
+	)
+	assert_tc_err(
+		"fn outer() -> Nil {{\n  let f = fn(s: &String) {{ str.as_view(s) }}\n  let _ = f\n}}\n",
+		"second-class",
+	)
 }
 
 test "flat vec unifier numeric propagation defaulting and compression" {
-  let mut u = unifier_new()
-  let sp = span.Span(0, 1)
-  assert_eq(&unifier_resolve(mut u, &types.TyInt), &types.TyInt)
-  assert_eq(&unifier_resolve(mut u, &types.TyAdt("Pt", vec.new())), &types.TyAdt("Pt", vec.new()))
-  assert(!unifier_is_int_var(mut u, &types.TyVar(99)))
-  assert(!unifier_is_float_var(mut u, &types.TyVar(99)))
+	let mut u = unifier_new()
+	let sp = span.Span(0, 1)
+	assert_eq(&unifier_resolve(mut u, &types.TyInt), &types.TyInt)
+	assert_eq(&unifier_resolve(mut u, &types.TyAdt("Pt", vec.new())), &types.TyAdt("Pt", vec.new()))
+	assert(!unifier_is_int_var(mut u, &types.TyVar(99)))
+	assert(!unifier_is_float_var(mut u, &types.TyVar(99)))
 
-  let iv = unifier_fresh_int_var(mut u)
-  let v1 = unifier_fresh_var(mut u)
-  let v2 = unifier_fresh_var(mut u)
-  let fv = unifier_fresh_float_var(mut u)
+	let iv = unifier_fresh_int_var(mut u)
+	let v1 = unifier_fresh_var(mut u)
+	let v2 = unifier_fresh_var(mut u)
+	let fv = unifier_fresh_float_var(mut u)
 
-  assert(result.is_ok(&unifier_unify(mut u, &iv, &v1, sp)))
-  assert(result.is_ok(&unifier_unify(mut u, &v1, &v2, sp)))
-  assert(unifier_is_int_var(mut u, &v2))
-  assert(!unifier_is_float_var(mut u, &v2))
-  assert(result.is_err(&unifier_unify(mut u, &v2, &fv, sp)))
-  assert(result.is_err(&unifier_unify(mut u, &v2, &types.TyString, sp)))
+	assert(result.is_ok(&unifier_unify(mut u, &iv, &v1, sp)))
+	assert(result.is_ok(&unifier_unify(mut u, &v1, &v2, sp)))
+	assert(unifier_is_int_var(mut u, &v2))
+	assert(!unifier_is_float_var(mut u, &v2))
+	assert(result.is_err(&unifier_unify(mut u, &v2, &fv, sp)))
+	assert(result.is_err(&unifier_unify(mut u, &v2, &types.TyString, sp)))
 
-  assert_eq(&unifier_resolve_defaulting_numeric_preview(mut u, &iv), &types.TyInt)
-  assert_eq(&unifier_resolve_defaulting_numeric_preview(mut u, &fv), &types.TyFloat)
-  unifier_default_numeric_vars(mut u)
-  assert_eq(&unifier_resolve(mut u, &iv), &types.TyInt)
-  assert_eq(&unifier_resolve(mut u, &v1), &types.TyInt)
-  assert_eq(&unifier_resolve(mut u, &v2), &types.TyInt)
-  assert_eq(&unifier_resolve(mut u, &fv), &types.TyFloat)
+	assert_eq(&unifier_resolve_defaulting_numeric_preview(mut u, &iv), &types.TyInt)
+	assert_eq(&unifier_resolve_defaulting_numeric_preview(mut u, &fv), &types.TyFloat)
+	unifier_default_numeric_vars(mut u)
+	assert_eq(&unifier_resolve(mut u, &iv), &types.TyInt)
+	assert_eq(&unifier_resolve(mut u, &v1), &types.TyInt)
+	assert_eq(&unifier_resolve(mut u, &v2), &types.TyInt)
+	assert_eq(&unifier_resolve(mut u, &fv), &types.TyFloat)
 
-  let c0 = unifier_fresh_var(mut u)
-  let c1 = unifier_fresh_var(mut u)
-  let c2 = unifier_fresh_var(mut u)
-  let c3 = types.TyVec(box.new(types.TyString))
-  assert(result.is_ok(&unifier_unify(mut u, &c0, &c1, sp)))
-  assert(result.is_ok(&unifier_unify(mut u, &c1, &c2, sp)))
-  assert(result.is_ok(&unifier_unify(mut u, &c2, &c3, sp)))
-  assert_eq(&unifier_resolve(mut u, &c0), &c3)
-  assert_eq(&unifier_resolve(mut u, &c0), &c3)
-  assert_eq(&unifier_resolve(mut u, &c1), &c3)
+	let c0 = unifier_fresh_var(mut u)
+	let c1 = unifier_fresh_var(mut u)
+	let c2 = unifier_fresh_var(mut u)
+	let c3 = types.TyVec(box.new(types.TyString))
+	assert(result.is_ok(&unifier_unify(mut u, &c0, &c1, sp)))
+	assert(result.is_ok(&unifier_unify(mut u, &c1, &c2, sp)))
+	assert(result.is_ok(&unifier_unify(mut u, &c2, &c3, sp)))
+	assert_eq(&unifier_resolve(mut u, &c0), &c3)
+	assert_eq(&unifier_resolve(mut u, &c0), &c3)
+	assert_eq(&unifier_resolve(mut u, &c1), &c3)
 }
 
 test "mut in owned destructuring patterns and vec.repeat_with" {
-  assert_tc_ok("type Pt {{ Pt(x: Int, y: Int) }}\nfn f() -> Int {{\n  let (a, mut b) = (1, 2)\n  b += a\n  let Pt(mut x:, y:) = Pt(3, 4)\n  x += y\n  let Pt(x: mut p, y: q) = Pt(5, 6)\n  p += q\n  b + x + p\n}}\n")
-  assert_tc_ok("fn f(opt: Option(Int)) -> Int {{\n  case opt {{\n    Some(mut x) if x > 0 -> {{\n      x += 10\n      x\n    }}\n    _ -> 0\n  }}\n}}\n")
-  assert_tc_ok("type AB {{ A(Int), B(Int) }}\nfn f(ab: AB) -> Int {{\n  case ab {{\n    A(mut x) | B(mut x) -> {{\n      x += 1\n      x\n    }}\n  }}\n}}\n")
-  assert_tc_ok("fn f() -> String {{\n  let a = \"hi\"\n  let b = \"!\"\n  case (&a, b) {{\n    (x, mut y) -> {{\n      str.push(mut y, x)\n      y\n    }}\n  }}\n}}\n")
-  assert_tc_ok("fn f() -> Vec(Option(Arena)) {{\n  vec.repeat_with(3, fn() {{ None }})\n}}\n")
-  assert_tc_ok("fn f() -> Vec(Int) {{\n  let mut i = 0\n  vec.repeat_with(4, fn() {{\n    let r = clone(&i)\n    i += 1\n    r\n  }})\n}}\n")
+	assert_tc_ok("type Pt {{ Pt(x: Int, y: Int) }}\nfn f() -> Int {{\n  let (a, mut b) = (1, 2)\n  b += a\n  let Pt(mut x:, y:) = Pt(3, 4)\n  x += y\n  let Pt(x: mut p, y: q) = Pt(5, 6)\n  p += q\n  b + x + p\n}}\n")
+	assert_tc_ok("fn f(opt: Option(Int)) -> Int {{\n  case opt {{\n    Some(mut x) if x > 0 -> {{\n      x += 10\n      x\n    }}\n    _ -> 0\n  }}\n}}\n")
+	assert_tc_ok("type AB {{ A(Int), B(Int) }}\nfn f(ab: AB) -> Int {{\n  case ab {{\n    A(mut x) | B(mut x) -> {{\n      x += 1\n      x\n    }}\n  }}\n}}\n")
+	assert_tc_ok("fn f() -> String {{\n  let a = \"hi\"\n  let b = \"!\"\n  case (&a, b) {{\n    (x, mut y) -> {{\n      str.push(mut y, x)\n      y\n    }}\n  }}\n}}\n")
+	assert_tc_ok("fn f() -> Vec(Option(Arena)) {{\n  vec.repeat_with(3, fn() {{ None }})\n}}\n")
+	assert_tc_ok("fn f() -> Vec(Int) {{\n  let mut i = 0\n  vec.repeat_with(4, fn() {{\n    let r = clone(&i)\n    i += 1\n    r\n  }})\n}}\n")
 
-  assert_tc_err(
-    "fn f(opt: Option(Int)) -> Int {{\n  case &opt {{\n    Some(mut x) -> {{\n      x += 1\n      x\n    }}\n    None -> 0\n  }}\n}}\n",
-    "borrowed pattern binding",
-  )
-  assert_tc_err(
-    "fn f(mut opt: Option(Int)) -> Int {{\n  case mut opt {{\n    Some(mut x) -> x\n    None -> 0\n  }}\n}}\n",
-    "case mut",
-  )
-  assert_tc_err(
-    "type AB {{ A(Int), B(Int) }}\nfn f(ab: AB) -> Int {{\n  case ab {{\n    A(mut x) | B(x) -> x\n  }}\n}}\n",
-    "consistent `mut`",
-  )
-  assert_tc_err(
-    "fn f() -> Int {{\n  let (mut _, x) = (1, 2)\n  x\n}}\n",
-    "wildcard",
-  )
-  assert_tc_err(
-    "fn f(s: StrView) -> Nil {{\n  let (mut v, _) = (s, 1)\n  let _ = v\n}}\n",
-    "second-class",
-  )
-  assert_tc_err(
-    "type Pt {{ Pt(x: Int, y: Int) }}\nfn f() -> Int {{\n  let Pt(mut x: a, y:) = Pt(1, 2)\n  a + y\n}}\n",
-    "put `mut` after `:`",
-  )
+	assert_tc_err(
+		"fn f(opt: Option(Int)) -> Int {{\n  case &opt {{\n    Some(mut x) -> {{\n      x += 1\n      x\n    }}\n    None -> 0\n  }}\n}}\n",
+		"borrowed pattern binding",
+	)
+	assert_tc_err(
+		"fn f(mut opt: Option(Int)) -> Int {{\n  case mut opt {{\n    Some(mut x) -> x\n    None -> 0\n  }}\n}}\n",
+		"case mut",
+	)
+	assert_tc_err(
+		"type AB {{ A(Int), B(Int) }}\nfn f(ab: AB) -> Int {{\n  case ab {{\n    A(mut x) | B(x) -> x\n  }}\n}}\n",
+		"consistent `mut`",
+	)
+	assert_tc_err(
+		"fn f() -> Int {{\n  let (mut _, x) = (1, 2)\n  x\n}}\n",
+		"wildcard",
+	)
+	assert_tc_err(
+		"fn f(s: StrView) -> Nil {{\n  let (mut v, _) = (s, 1)\n  let _ = v\n}}\n",
+		"second-class",
+	)
+	assert_tc_err(
+		"type Pt {{ Pt(x: Int, y: Int) }}\nfn f() -> Int {{\n  let Pt(mut x: a, y:) = Pt(1, 2)\n  a + y\n}}\n",
+		"put `mut` after `:`",
+	)
 }
 
 test "owned record update syntax positive and negative typecheck" {
-  assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: 100)\n}}\n")
-  assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: acc.balance + 10, owner: str.concat(&acc.owner, \"!\"))\n}}\n")
-  assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account, balance: Int) -> Account {{\n  Account(..acc, balance:)\n}}\n")
-  assert_tc_ok("type Pair(a, b) {{ Pair(first: a, second: b) }}\nfn f(p: Pair(Int, String)) -> Pair(Int, String) {{\n  Pair(..p, first: 9)\n}}\nfn g(p: Pair(Int, String)) -> Pair(Bool, String) {{\n  Pair(..p, first: True)\n}}\n")
-  assert_tc_ok("type Point {{ Point(x: Int, y: Int) }}\nfn f(p: &Point) -> Point {{\n  Point(..p, x: 5)\n}}\n")
-  assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn make_acc() -> Account {{ Account(\"a\", 1) }}\nfn f() -> Account {{\n  Account(..make_acc(), balance: 0)\n}}\n")
+	assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: 100)\n}}\n")
+	assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: acc.balance + 10, owner: str.concat(&acc.owner, \"!\"))\n}}\n")
+	assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account, balance: Int) -> Account {{\n  Account(..acc, balance:)\n}}\n")
+	assert_tc_ok("type Pair(a, b) {{ Pair(first: a, second: b) }}\nfn f(p: Pair(Int, String)) -> Pair(Int, String) {{\n  Pair(..p, first: 9)\n}}\nfn g(p: Pair(Int, String)) -> Pair(Bool, String) {{\n  Pair(..p, first: True)\n}}\n")
+	assert_tc_ok("type Point {{ Point(x: Int, y: Int) }}\nfn f(p: &Point) -> Point {{\n  Point(..p, x: 5)\n}}\n")
+	assert_tc_ok("type Account {{ Account(owner: String, balance: Int) }}\nfn make_acc() -> Account {{ Account(\"a\", 1) }}\nfn f() -> Account {{\n  Account(..make_acc(), balance: 0)\n}}\n")
 
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: &Account) -> Account {{\n  Account(..&acc, balance: 1)\n}}\n",
-    "not a borrow",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: mut Account) -> Account {{\n  Account(..mut acc, balance: 1)\n}}\n",
-    "not a borrow",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: &Account) -> Account {{\n  Account(..acc, balance: 1)\n}}\n",
-    "clone(&acc)",
-  )
-  assert_tc_err(
-    "type Color {{ Red, Rgb(r: Int, g: Int, b: Int) }}\nfn f(c: Color) -> Color {{\n  Rgb(..c, r: 1)\n}}\n",
-    "single-variant records",
-  )
-  assert_tc_err(
-    "type Pos {{ Pos(Int, Int) }}\nfn f(p: Pos) -> Pos {{\n  Pos(..p, a: 1)\n}}\n",
-    "named fields",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balnce: 1)\n}}\n",
-    "has no field `balnce`",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: 1, balance: 2)\n}}\n",
-    "duplicate field",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc)\n}}\n",
-    "at least one field",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, 1)\n}}\n",
-    "must be labeled",
-  )
-  assert_tc_err(
-    "type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(balance: 1, ..acc)\n}}\n",
-    "must be the first argument",
-  )
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: &Account) -> Account {{\n  Account(..&acc, balance: 1)\n}}\n",
+		"not a borrow",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: mut Account) -> Account {{\n  Account(..mut acc, balance: 1)\n}}\n",
+		"not a borrow",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: &Account) -> Account {{\n  Account(..acc, balance: 1)\n}}\n",
+		"clone(&acc)",
+	)
+	assert_tc_err(
+		"type Color {{ Red, Rgb(r: Int, g: Int, b: Int) }}\nfn f(c: Color) -> Color {{\n  Rgb(..c, r: 1)\n}}\n",
+		"single-variant records",
+	)
+	assert_tc_err(
+		"type Pos {{ Pos(Int, Int) }}\nfn f(p: Pos) -> Pos {{\n  Pos(..p, a: 1)\n}}\n",
+		"named fields",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balnce: 1)\n}}\n",
+		"has no field `balnce`",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, balance: 1, balance: 2)\n}}\n",
+		"duplicate field",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc)\n}}\n",
+		"at least one field",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, 1)\n}}\n",
+		"must be labeled",
+	)
+	assert_tc_err(
+		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Account {{\n  Account(balance: 1, ..acc)\n}}\n",
+		"must be the first argument",
+	)
 }

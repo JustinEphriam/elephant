@@ -1,473 +1,473 @@
 pub type JsonField {
-  JsonField(key: String, value: Json)
+	JsonField(key: String, value: Json)
 }
 
 pub type Json {
-  JNull
-  JBool(val: Bool)
-  JNum(val: Float)
-  JStr(val: String)
-  JArr(items: Vec(Json))
-  JObj(fields: Vec(JsonField))
+	JNull
+	JBool(val: Bool)
+	JNum(val: Float)
+	JStr(val: String)
+	JArr(items: Vec(Json))
+	JObj(fields: Vec(JsonField))
 }
 
 const MAX_DEPTH = 256
 
 fn is_ws(b: Int) -> Bool {
-  b == ' ' || b == '\t' || b == '\n' || b == '\r'
+	b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 fn is_digit(b: Int) -> Bool {
-  b >= '0' && b <= '9'
+	b >= '0' && b <= '9'
 }
 
 fn hex_val(b: Int) -> Option(Int) {
-  if b >= '0' && b <= '9' {
-    Some(b - '0')
-  } else if b >= 'a' && b <= 'f' {
-    Some(10 + (b - 'a'))
-  } else if b >= 'A' && b <= 'F' {
-    Some(10 + (b - 'A'))
-  } else {
-    None
-  }
+	if b >= '0' && b <= '9' {
+		Some(b - '0')
+	} else if b >= 'a' && b <= 'f' {
+		Some(10 + (b - 'a'))
+	} else if b >= 'A' && b <= 'F' {
+		Some(10 + (b - 'A'))
+	} else {
+		None
+	}
 }
 
 fn skip_ws(s: StrView, pos: mut Int) -> Nil {
-  let n = str.len(s)
-  while pos < n && is_ws(s[pos]) {
-    pos += 1
-  }
+	let n = str.len(s)
+	while pos < n && is_ws(s[pos]) {
+		pos += 1
+	}
 }
 
 fn push_utf8(out: mut String, cp: Int) -> Nil {
-  if cp <= 0x7F {
-    str.push_byte(mut out, cp)
-  } else if cp <= 0x7FF {
-    str.push_byte(mut out, bit.or(0xC0, bit.shr(cp, 6)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
-  } else if cp <= 0xFFFF {
-    str.push_byte(mut out, bit.or(0xE0, bit.shr(cp, 12)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 6), 0x3F)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
-  } else {
-    str.push_byte(mut out, bit.or(0xF0, bit.shr(cp, 18)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 12), 0x3F)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 6), 0x3F)))
-    str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
-  }
+	if cp <= 0x7F {
+		str.push_byte(mut out, cp)
+	} else if cp <= 0x7FF {
+		str.push_byte(mut out, bit.or(0xC0, bit.shr(cp, 6)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
+	} else if cp <= 0xFFFF {
+		str.push_byte(mut out, bit.or(0xE0, bit.shr(cp, 12)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 6), 0x3F)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
+	} else {
+		str.push_byte(mut out, bit.or(0xF0, bit.shr(cp, 18)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 12), 0x3F)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(bit.shr(cp, 6), 0x3F)))
+		str.push_byte(mut out, bit.or(0x80, bit.and(cp, 0x3F)))
+	}
 }
 
 fn parse_hex4(s: StrView, pos: mut Int) -> Result(Int, String) {
-  if pos + 4 > str.len(s) {
-    return Err(str.to_string("incomplete \\uXXXX escape"))
-  }
-  let mut val = 0
-  for _ in 0..<4 {
-    let d = case hex_val(s[pos]) {
-      Some(v) -> v
-      None -> return Err(str.to_string("invalid hex digit in \\u escape"))
-    }
-    val = bit.or(bit.shl(val, 4), d)
-    pos += 1
-  }
-  Ok(val)
+	if pos + 4 > str.len(s) {
+		return Err(str.to_string("incomplete \\uXXXX escape"))
+	}
+	let mut val = 0
+	for _ in 0..<4 {
+		let d = case hex_val(s[pos]) {
+			Some(v) -> v
+			None -> return Err(str.to_string("invalid hex digit in \\u escape"))
+		}
+		val = bit.or(bit.shl(val, 4), d)
+		pos += 1
+	}
+	Ok(val)
 }
 
 fn parse_string(s: StrView, pos: mut Int) -> Result(String, String) {
-  let n = str.len(s)
-  if pos >= n || s[pos] != '"' {
-    return Err(str.to_string("expected '\"'"))
-  }
-  pos += 1
-  let mut out = str.with_capacity(16)
-  while pos < n {
-    let b = s[pos]
-    if b == '"' {
-      pos += 1
-      return Ok(out)
-    }
-    if b < 0x20 {
-      return Err(str.to_string("unescaped control character in JSON string"))
-    }
-    if b != '\\' {
-      str.push_byte(mut out, b)
-      pos += 1
-      continue
-    }
-    pos += 1
-    if pos >= n {
-      return Err(str.to_string("unterminated escape sequence"))
-    }
-    let esc = s[pos]
-    pos += 1
-    case esc {
-      '"' -> str.push_byte(mut out, '"')
-      '\\' -> str.push_byte(mut out, '\\')
-      '/' -> str.push_byte(mut out, '/')
-      'b' -> str.push_byte(mut out, 8)
-      'f' -> str.push_byte(mut out, 12)
-      'n' -> str.push_byte(mut out, '\n')
-      'r' -> str.push_byte(mut out, '\r')
-      't' -> str.push_byte(mut out, '\t')
-      'u' -> {
-        let code = parse_hex4(s, mut pos)?
-        if code >= 0xD800 && code <= 0xDBFF {
-          if pos + 2 > n || s[pos] != '\\' || s[pos + 1] != 'u' {
-            return Err(str.to_string("unpaired high surrogate in JSON string"))
-          }
-          pos += 2
-          let low = parse_hex4(s, mut pos)?
-          if low < 0xDC00 || low > 0xDFFF {
-            return Err(str.to_string("invalid low surrogate in JSON string"))
-          }
-          let cp = 0x10000 + bit.or(bit.shl(code - 0xD800, 10), low - 0xDC00)
-          push_utf8(mut out, cp)
-        } else if code >= 0xDC00 && code <= 0xDFFF {
-          return Err(str.to_string("unpaired low surrogate in JSON string"))
-        } else {
-          push_utf8(mut out, code)
-        }
-      }
-      _ -> return Err(str.to_string("invalid escape character in JSON string"))
-    }
-  }
-  Err(str.to_string("unterminated JSON string"))
+	let n = str.len(s)
+	if pos >= n || s[pos] != '"' {
+		return Err(str.to_string("expected '\"'"))
+	}
+	pos += 1
+	let mut out = str.with_capacity(16)
+	while pos < n {
+		let b = s[pos]
+		if b == '"' {
+			pos += 1
+			return Ok(out)
+		}
+		if b < 0x20 {
+			return Err(str.to_string("unescaped control character in JSON string"))
+		}
+		if b != '\\' {
+			str.push_byte(mut out, b)
+			pos += 1
+			continue
+		}
+		pos += 1
+		if pos >= n {
+			return Err(str.to_string("unterminated escape sequence"))
+		}
+		let esc = s[pos]
+		pos += 1
+		case esc {
+			'"' -> str.push_byte(mut out, '"')
+			'\\' -> str.push_byte(mut out, '\\')
+			'/' -> str.push_byte(mut out, '/')
+			'b' -> str.push_byte(mut out, 8)
+			'f' -> str.push_byte(mut out, 12)
+			'n' -> str.push_byte(mut out, '\n')
+			'r' -> str.push_byte(mut out, '\r')
+			't' -> str.push_byte(mut out, '\t')
+			'u' -> {
+				let code = parse_hex4(s, mut pos)?
+				if code >= 0xD800 && code <= 0xDBFF {
+					if pos + 2 > n || s[pos] != '\\' || s[pos + 1] != 'u' {
+						return Err(str.to_string("unpaired high surrogate in JSON string"))
+					}
+					pos += 2
+					let low = parse_hex4(s, mut pos)?
+					if low < 0xDC00 || low > 0xDFFF {
+						return Err(str.to_string("invalid low surrogate in JSON string"))
+					}
+					let cp = 0x10000 + bit.or(bit.shl(code - 0xD800, 10), low - 0xDC00)
+					push_utf8(mut out, cp)
+				} else if code >= 0xDC00 && code <= 0xDFFF {
+					return Err(str.to_string("unpaired low surrogate in JSON string"))
+				} else {
+					push_utf8(mut out, code)
+				}
+			}
+			_ -> return Err(str.to_string("invalid escape character in JSON string"))
+		}
+	}
+	Err(str.to_string("unterminated JSON string"))
 }
 
 fn parse_number(s: StrView, pos: mut Int) -> Result(Json, String) {
-  let n = str.len(s)
-  let start = pos
-  if pos < n && s[pos] == '-' {
-    pos += 1
-  }
-  if pos >= n {
-    return Err(str.to_string("invalid JSON number"))
-  }
-  if s[pos] == '0' {
-    pos += 1
-    if pos < n && is_digit(s[pos]) {
-      return Err(str.to_string("leading zero in JSON number"))
-    }
-  } else if s[pos] >= '1' && s[pos] <= '9' {
-    while pos < n && is_digit(s[pos]) {
-      pos += 1
-    }
-  } else {
-    return Err(str.to_string("invalid JSON number"))
-  }
-  if pos < n && s[pos] == '.' {
-    pos += 1
-    if pos >= n || !is_digit(s[pos]) {
-      return Err(str.to_string("expected digit after decimal point"))
-    }
-    while pos < n && is_digit(s[pos]) {
-      pos += 1
-    }
-  }
-  if pos < n && (s[pos] == 'e' || s[pos] == 'E') {
-    pos += 1
-    if pos < n && (s[pos] == '+' || s[pos] == '-') {
-      pos += 1
-    }
-    if pos >= n || !is_digit(s[pos]) {
-      return Err(str.to_string("expected digit in exponent"))
-    }
-    while pos < n && is_digit(s[pos]) {
-      pos += 1
-    }
-  }
-  let num_view = str.view(s, start, pos)
-  case float.parse(num_view) {
-    Ok(v) -> Ok(JNum(v))
-    Err(_) -> Err("failed to parse JSON number `{num_view}`")
-  }
+	let n = str.len(s)
+	let start = pos
+	if pos < n && s[pos] == '-' {
+		pos += 1
+	}
+	if pos >= n {
+		return Err(str.to_string("invalid JSON number"))
+	}
+	if s[pos] == '0' {
+		pos += 1
+		if pos < n && is_digit(s[pos]) {
+			return Err(str.to_string("leading zero in JSON number"))
+		}
+	} else if s[pos] >= '1' && s[pos] <= '9' {
+		while pos < n && is_digit(s[pos]) {
+			pos += 1
+		}
+	} else {
+		return Err(str.to_string("invalid JSON number"))
+	}
+	if pos < n && s[pos] == '.' {
+		pos += 1
+		if pos >= n || !is_digit(s[pos]) {
+			return Err(str.to_string("expected digit after decimal point"))
+		}
+		while pos < n && is_digit(s[pos]) {
+			pos += 1
+		}
+	}
+	if pos < n && (s[pos] == 'e' || s[pos] == 'E') {
+		pos += 1
+		if pos < n && (s[pos] == '+' || s[pos] == '-') {
+			pos += 1
+		}
+		if pos >= n || !is_digit(s[pos]) {
+			return Err(str.to_string("expected digit in exponent"))
+		}
+		while pos < n && is_digit(s[pos]) {
+			pos += 1
+		}
+	}
+	let num_view = str.view(s, start, pos)
+	case float.parse(num_view) {
+		Ok(v) -> Ok(JNum(v))
+		Err(_) -> Err("failed to parse JSON number `{num_view}`")
+	}
 }
 
 fn parse_value(s: StrView, pos: mut Int, depth: Int) -> Result(Json, String) {
-  if depth > MAX_DEPTH {
-    return Err(str.to_string("maximum JSON nesting depth exceeded"))
-  }
-  skip_ws(s, mut pos)
-  let n = str.len(s)
-  if pos >= n {
-    return Err(str.to_string("unexpected end of JSON input"))
-  }
-  let ch = s[pos]
-  if ch == '"' {
-    return Ok(JStr(parse_string(s, mut pos)?))
-  }
-  if ch == '{' {
-    pos += 1
-    skip_ws(s, mut pos)
-    let mut fields: Vec(JsonField) = vec.new()
-    if pos < n && s[pos] == '}' {
-      pos += 1
-      return Ok(JObj(fields))
-    }
-    while True {
-      skip_ws(s, mut pos)
-      let key = parse_string(s, mut pos)?
-      skip_ws(s, mut pos)
-      if pos >= n || s[pos] != ':' {
-        return Err(str.to_string("expected ':' after object key"))
-      }
-      pos += 1
-      let val = parse_value(s, mut pos, depth + 1)?
-      vec.push(mut fields, JsonField(key, val))
-      skip_ws(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated JSON object"))
-      }
-      if s[pos] == '}' {
-        pos += 1
-        return Ok(JObj(fields))
-      }
-      if s[pos] != ',' {
-        return Err(str.to_string("expected ',' or '}}' in JSON object"))
-      }
-      pos += 1
-    }
-    return Err(str.to_string("unterminated JSON object"))
-  }
-  if ch == '[' {
-    pos += 1
-    skip_ws(s, mut pos)
-    let mut items: Vec(Json) = vec.new()
-    if pos < n && s[pos] == ']' {
-      pos += 1
-      return Ok(JArr(items))
-    }
-    while True {
-      let item = parse_value(s, mut pos, depth + 1)?
-      vec.push(mut items, item)
-      skip_ws(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated JSON array"))
-      }
-      if s[pos] == ']' {
-        pos += 1
-        return Ok(JArr(items))
-      }
-      if s[pos] != ',' {
-        return Err(str.to_string("expected ',' or ']' in JSON array"))
-      }
-      pos += 1
-    }
-    return Err(str.to_string("unterminated JSON array"))
-  }
-  if ch == 't' {
-    if pos + 4 <= n && str.eq(str.view(s, pos, pos + 4), "true") {
-      pos += 4
-      return Ok(JBool(True))
-    }
-    return Err(str.to_string("invalid JSON literal"))
-  }
-  if ch == 'f' {
-    if pos + 5 <= n && str.eq(str.view(s, pos, pos + 5), "false") {
-      pos += 5
-      return Ok(JBool(False))
-    }
-    return Err(str.to_string("invalid JSON literal"))
-  }
-  if ch == 'n' {
-    if pos + 4 <= n && str.eq(str.view(s, pos, pos + 4), "null") {
-      pos += 4
-      return Ok(JNull)
-    }
-    return Err(str.to_string("invalid JSON literal"))
-  }
-  if ch == '-' || is_digit(ch) {
-    return parse_number(s, mut pos)
-  }
-  Err(str.to_string("unexpected character in JSON input"))
+	if depth > MAX_DEPTH {
+		return Err(str.to_string("maximum JSON nesting depth exceeded"))
+	}
+	skip_ws(s, mut pos)
+	let n = str.len(s)
+	if pos >= n {
+		return Err(str.to_string("unexpected end of JSON input"))
+	}
+	let ch = s[pos]
+	if ch == '"' {
+		return Ok(JStr(parse_string(s, mut pos)?))
+	}
+	if ch == '{' {
+		pos += 1
+		skip_ws(s, mut pos)
+		let mut fields: Vec(JsonField) = vec.new()
+		if pos < n && s[pos] == '}' {
+			pos += 1
+			return Ok(JObj(fields))
+		}
+		while True {
+			skip_ws(s, mut pos)
+			let key = parse_string(s, mut pos)?
+			skip_ws(s, mut pos)
+			if pos >= n || s[pos] != ':' {
+				return Err(str.to_string("expected ':' after object key"))
+			}
+			pos += 1
+			let val = parse_value(s, mut pos, depth + 1)?
+			vec.push(mut fields, JsonField(key, val))
+			skip_ws(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated JSON object"))
+			}
+			if s[pos] == '}' {
+				pos += 1
+				return Ok(JObj(fields))
+			}
+			if s[pos] != ',' {
+				return Err(str.to_string("expected ',' or '}}' in JSON object"))
+			}
+			pos += 1
+		}
+		return Err(str.to_string("unterminated JSON object"))
+	}
+	if ch == '[' {
+		pos += 1
+		skip_ws(s, mut pos)
+		let mut items: Vec(Json) = vec.new()
+		if pos < n && s[pos] == ']' {
+			pos += 1
+			return Ok(JArr(items))
+		}
+		while True {
+			let item = parse_value(s, mut pos, depth + 1)?
+			vec.push(mut items, item)
+			skip_ws(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated JSON array"))
+			}
+			if s[pos] == ']' {
+				pos += 1
+				return Ok(JArr(items))
+			}
+			if s[pos] != ',' {
+				return Err(str.to_string("expected ',' or ']' in JSON array"))
+			}
+			pos += 1
+		}
+		return Err(str.to_string("unterminated JSON array"))
+	}
+	if ch == 't' {
+		if pos + 4 <= n && str.eq(str.view(s, pos, pos + 4), "true") {
+			pos += 4
+			return Ok(JBool(True))
+		}
+		return Err(str.to_string("invalid JSON literal"))
+	}
+	if ch == 'f' {
+		if pos + 5 <= n && str.eq(str.view(s, pos, pos + 5), "false") {
+			pos += 5
+			return Ok(JBool(False))
+		}
+		return Err(str.to_string("invalid JSON literal"))
+	}
+	if ch == 'n' {
+		if pos + 4 <= n && str.eq(str.view(s, pos, pos + 4), "null") {
+			pos += 4
+			return Ok(JNull)
+		}
+		return Err(str.to_string("invalid JSON literal"))
+	}
+	if ch == '-' || is_digit(ch) {
+		return parse_number(s, mut pos)
+	}
+	Err(str.to_string("unexpected character in JSON input"))
 }
 
 pub fn parse(s: StrView) -> Result(Json, String) {
-  let mut pos = 0
-  let val = parse_value(s, mut pos, 0)?
-  skip_ws(s, mut pos)
-  if pos < str.len(s) {
-    return Err(str.to_string("trailing characters after JSON value"))
-  }
-  Ok(val)
+	let mut pos = 0
+	let val = parse_value(s, mut pos, 0)?
+	skip_ws(s, mut pos)
+	if pos < str.len(s) {
+		return Err(str.to_string("trailing characters after JSON value"))
+	}
+	Ok(val)
 }
 
 fn hex_upper(v: Int) -> Int {
-  if v < 10 { '0' + v } else { 'a' + (v - 10) }
+	if v < 10 { '0' + v } else { 'a' + (v - 10) }
 }
 
 fn append_escaped_str(out: mut String, s: StrView) -> Nil {
-  str.push_byte(mut out, '"')
-  let n = str.len(s)
-  for i in 0..<n {
-    let b = s[i]
-    case b {
-      '"' -> str.push(mut out, "\\\"")
-      '\\' -> str.push(mut out, "\\\\")
-      8 -> str.push(mut out, "\\b")
-      12 -> str.push(mut out, "\\f")
-      '\n' -> str.push(mut out, "\\n")
-      '\r' -> str.push(mut out, "\\r")
-      '\t' -> str.push(mut out, "\\t")
-      _ -> {
-        if b < 0x20 {
-          str.push(mut out, "\\u00")
-          str.push_byte(mut out, hex_upper(bit.and(bit.shr(b, 4), 15)))
-          str.push_byte(mut out, hex_upper(bit.and(b, 15)))
-        } else {
-          str.push_byte(mut out, b)
-        }
-      }
-    }
-  }
-  str.push_byte(mut out, '"')
+	str.push_byte(mut out, '"')
+	let n = str.len(s)
+	for i in 0..<n {
+		let b = s[i]
+		case b {
+			'"' -> str.push(mut out, "\\\"")
+			'\\' -> str.push(mut out, "\\\\")
+			8 -> str.push(mut out, "\\b")
+			12 -> str.push(mut out, "\\f")
+			'\n' -> str.push(mut out, "\\n")
+			'\r' -> str.push(mut out, "\\r")
+			'\t' -> str.push(mut out, "\\t")
+			_ -> {
+				if b < 0x20 {
+					str.push(mut out, "\\u00")
+					str.push_byte(mut out, hex_upper(bit.and(bit.shr(b, 4), 15)))
+					str.push_byte(mut out, hex_upper(bit.and(b, 15)))
+				} else {
+					str.push_byte(mut out, b)
+				}
+			}
+		}
+	}
+	str.push_byte(mut out, '"')
 }
 
 fn push_indent(out: mut String, spaces: Int) -> Nil {
-  str.push_repeat(mut out, ' ', spaces)
+	str.push_repeat(mut out, ' ', spaces)
 }
 
 fn write_json(out: mut String, j: &Json, indent_step: Int, depth: Int) -> Nil {
-  case j {
-    JNull -> str.push(mut out, "null")
-    JBool(True) -> str.push(mut out, "true")
-    JBool(False) -> str.push(mut out, "false")
-    JNum(v) -> {
-      if v != v || v - v != 0.0 {
-        str.push(mut out, "null")
-      } else {
-        str.push_float(mut out, v)
-      }
-    }
-    JStr(s) -> append_escaped_str(mut out, s)
-    JArr(items) -> {
-      let n = vec.len(items)
-      if n == 0 {
-        str.push(mut out, "[]")
-        return Nil
-      }
-      str.push_byte(mut out, '[')
-      for i in 0..<n {
-        if i > 0 {
-          str.push_byte(mut out, ',')
-        }
-        if indent_step > 0 {
-          str.push_byte(mut out, '\n')
-          push_indent(mut out, (depth + 1) * indent_step)
-        }
-        write_json(mut out, &items[i], indent_step, depth + 1)
-      }
-      if indent_step > 0 {
-        str.push_byte(mut out, '\n')
-        push_indent(mut out, depth * indent_step)
-      }
-      str.push_byte(mut out, ']')
-    }
-    JObj(fields) -> {
-      let n = vec.len(fields)
-      if n == 0 {
-        str.push(mut out, "{{}}")
-        return Nil
-      }
-      str.push_byte(mut out, '{')
-      for i in 0..<n {
-        if i > 0 {
-          str.push_byte(mut out, ',')
-        }
-        if indent_step > 0 {
-          str.push_byte(mut out, '\n')
-          push_indent(mut out, (depth + 1) * indent_step)
-        }
-        append_escaped_str(mut out, &fields[i].key)
-        if indent_step > 0 {
-          str.push(mut out, ": ")
-        } else {
-          str.push_byte(mut out, ':')
-        }
-        write_json(mut out, &fields[i].value, indent_step, depth + 1)
-      }
-      if indent_step > 0 {
-        str.push_byte(mut out, '\n')
-        push_indent(mut out, depth * indent_step)
-      }
-      str.push_byte(mut out, '}')
-    }
-  }
+	case j {
+		JNull -> str.push(mut out, "null")
+		JBool(True) -> str.push(mut out, "true")
+		JBool(False) -> str.push(mut out, "false")
+		JNum(v) -> {
+			if v != v || v - v != 0.0 {
+				str.push(mut out, "null")
+			} else {
+				str.push_float(mut out, v)
+			}
+		}
+		JStr(s) -> append_escaped_str(mut out, s)
+		JArr(items) -> {
+			let n = vec.len(items)
+			if n == 0 {
+				str.push(mut out, "[]")
+				return Nil
+			}
+			str.push_byte(mut out, '[')
+			for i in 0..<n {
+				if i > 0 {
+					str.push_byte(mut out, ',')
+				}
+				if indent_step > 0 {
+					str.push_byte(mut out, '\n')
+					push_indent(mut out, (depth + 1) * indent_step)
+				}
+				write_json(mut out, &items[i], indent_step, depth + 1)
+			}
+			if indent_step > 0 {
+				str.push_byte(mut out, '\n')
+				push_indent(mut out, depth * indent_step)
+			}
+			str.push_byte(mut out, ']')
+		}
+		JObj(fields) -> {
+			let n = vec.len(fields)
+			if n == 0 {
+				str.push(mut out, "{{}}")
+				return Nil
+			}
+			str.push_byte(mut out, '{')
+			for i in 0..<n {
+				if i > 0 {
+					str.push_byte(mut out, ',')
+				}
+				if indent_step > 0 {
+					str.push_byte(mut out, '\n')
+					push_indent(mut out, (depth + 1) * indent_step)
+				}
+				append_escaped_str(mut out, &fields[i].key)
+				if indent_step > 0 {
+					str.push(mut out, ": ")
+				} else {
+					str.push_byte(mut out, ':')
+				}
+				write_json(mut out, &fields[i].value, indent_step, depth + 1)
+			}
+			if indent_step > 0 {
+				str.push_byte(mut out, '\n')
+				push_indent(mut out, depth * indent_step)
+			}
+			str.push_byte(mut out, '}')
+		}
+	}
 }
 
 pub fn stringify(j: &Json) -> String {
-  let mut out = str.with_capacity(64)
-  write_json(mut out, j, 0, 0)
-  out
+	let mut out = str.with_capacity(64)
+	write_json(mut out, j, 0, 0)
+	out
 }
 
 pub fn stringify_pretty(j: &Json, indent: Int) -> String {
-  let step = if indent <= 0 { 2 } else { indent }
-  let mut out = str.with_capacity(64)
-  write_json(mut out, j, step, 0)
-  out
+	let step = if indent <= 0 { 2 } else { indent }
+	let mut out = str.with_capacity(64)
+	write_json(mut out, j, step, 0)
+	out
 }
 
 pub fn is_null(j: &Json) -> Bool {
-  case j {
-    JNull -> True
-    _ -> False
-  }
+	case j {
+		JNull -> True
+		_ -> False
+	}
 }
 
 pub fn as_bool(j: &Json) -> Option(Bool) {
-  case j {
-    JBool(b) -> Some(b)
-    _ -> None
-  }
+	case j {
+		JBool(b) -> Some(b)
+		_ -> None
+	}
 }
 
 pub fn as_num(j: &Json) -> Option(Float) {
-  case j {
-    JNum(v) -> Some(v)
-    _ -> None
-  }
+	case j {
+		JNum(v) -> Some(v)
+		_ -> None
+	}
 }
 
 pub fn as_int(j: &Json) -> Option(Int) {
-  case j {
-    JNum(v) -> {
-      if v != v || v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
-        None
-      } else {
-        let iv = int(v)
-        if float(iv) == v { Some(iv) } else { None }
-      }
-    }
-    _ -> None
-  }
+	case j {
+		JNum(v) -> {
+			if v != v || v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
+				None
+			} else {
+				let iv = int(v)
+				if float(iv) == v { Some(iv) } else { None }
+			}
+		}
+		_ -> None
+	}
 }
 
 pub fn as_str(j: &Json) -> Option(String) {
-  case j {
-    JStr(s) -> Some(clone(s))
-    _ -> None
-  }
+	case j {
+		JStr(s) -> Some(clone(s))
+		_ -> None
+	}
 }
 
 pub fn get_field(j: &Json, key: StrView) -> Option(Json) {
-  case j {
-    JObj(fields) -> {
-      for f in fields {
-        if str.eq(&f.key, key) {
-          return Some(clone(&f.value))
-        }
-      }
-      None
-    }
-    _ -> None
-  }
+	case j {
+		JObj(fields) -> {
+			for f in fields {
+				if str.eq(&f.key, key) {
+					return Some(clone(&f.value))
+				}
+			}
+			None
+		}
+		_ -> None
+	}
 }
 
 pub fn get_index(j: &Json, idx: Int) -> Option(Json) {
-  case j {
-    JArr(items) -> vec.get_clone(items, idx)
-    _ -> None
-  }
+	case j {
+		JArr(items) -> vec.get_clone(items, idx)
+		_ -> None
+	}
 }

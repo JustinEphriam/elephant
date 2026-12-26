@@ -41,432 +41,432 @@ const POLLERR_MASK = 8
 const POLLHUP_MASK = 16
 
 pub type EnvVar {
-  EnvVar(name: String, value: String)
+	EnvVar(name: String, value: String)
 }
 
 pub type CmdOutput {
-  CmdOutput(status: Int, stdout: String, stderr: String)
+	CmdOutput(status: Int, stdout: String, stderr: String)
 }
 
 fn get_errno() -> I32 {
-  let p = c_errno_location()
-  let e: I32 = ffi.read(p)
-  e
+	let p = c_errno_location()
+	let e: I32 = ffi.read(p)
+	e
 }
 
 fn errno_string(err: I32) -> String {
-  let cs = c_strerror(err)
-  if ffi.is_null(cs) {
-    str.to_string("unknown error")
-  } else {
-    ffi.cstr_to_string(cs)
-  }
+	let cs = c_strerror(err)
+	if ffi.is_null(cs) {
+		str.to_string("unknown error")
+	} else {
+		ffi.cstr_to_string(cs)
+	}
 }
 
 fn has_nul(s: StrView) -> Bool {
-  let n = str.len(s)
-  for i in 0..<n {
-    if s[i] == 0 {
-      return True
-    }
-  }
-  False
+	let n = str.len(s)
+	for i in 0..<n {
+		if s[i] == 0 {
+			return True
+		}
+	}
+	False
 }
 
 fn decode_wait_status(status: I32) -> Result(Int, String) {
-  let st = int(status)
-  let sig = bit.and(st, 127)
-  if sig == 0 {
-    Ok(bit.and(bit.shr(st, 8), 255))
-  } else if sig != 127 {
-    Ok(128 + sig)
-  } else {
-    Err(str.to_string("process terminated abnormally"))
-  }
+	let st = int(status)
+	let sig = bit.and(st, 127)
+	if sig == 0 {
+		Ok(bit.and(bit.shr(st, 8), 255))
+	} else if sig != 127 {
+		Ok(128 + sig)
+	} else {
+		Err(str.to_string("process terminated abnormally"))
+	}
 }
 
 fn drain_fd(fd: I32, out: mut Vec(U8), chunk: mut Vec(U8)) -> Bool {
-  let mut open = True
-  while True {
-    let n = c_read(fd, ffi.vec_mut_ptr(mut chunk), 4096)
-    if n > 0 {
-      ffi.vec_set_len(mut chunk, n)
-      vec.extend_slice(mut out, &chunk)
-      ffi.vec_set_len(mut chunk, 4096)
-    } else if n == 0 {
-      open = False
-      break
-    } else {
-      let err = get_errno()
-      if err == ERR_EINTR {
-        continue
-      }
-      if err == ERR_EAGAIN {
-        break
-      }
-      open = False
-      break
-    }
-  }
-  open
+	let mut open = True
+	while True {
+		let n = c_read(fd, ffi.vec_mut_ptr(mut chunk), 4096)
+		if n > 0 {
+			ffi.vec_set_len(mut chunk, n)
+			vec.extend_slice(mut out, &chunk)
+			ffi.vec_set_len(mut chunk, 4096)
+		} else if n == 0 {
+			open = False
+			break
+		} else {
+			let err = get_errno()
+			if err == ERR_EINTR {
+				continue
+			}
+			if err == ERR_EAGAIN {
+				break
+			}
+			open = False
+			break
+		}
+	}
+	open
 }
 
 fn bytes_to_str(bs: &Vec(U8)) -> String {
-  let n = vec.len(bs)
-  if n == 0 {
-    str.to_string("")
-  } else {
-    ffi.bytes_to_string(ffi.vec_ptr(bs), n)
-  }
+	let n = vec.len(bs)
+	if n == 0 {
+		str.to_string("")
+	} else {
+		ffi.bytes_to_string(ffi.vec_ptr(bs), n)
+	}
 }
 
 fn prepare_argv(
-  cmd: StrView,
-  cmd_args: Slice(String),
-  arg_strs: mut Vec(String),
-  argv_ptrs: mut Vec(U64),
+	cmd: StrView,
+	cmd_args: Slice(String),
+	arg_strs: mut Vec(String),
+	argv_ptrs: mut Vec(U64),
 ) -> Result(String, String) {
-  if has_nul(cmd) {
-    return Err(str.to_string("path contains null byte"))
-  }
-  let cmd_s = str.to_string(cmd)
-  let n = slice.len(cmd_args)
-  for a in cmd_args {
-    if has_nul(&a) {
-      return Err(str.to_string("argument contains null byte"))
-    }
-    vec.push(mut arg_strs, clone(&a))
-  }
-  vec.push(mut argv_ptrs, ffi.ptr_to_u64(ffi.to_raw(ffi.as_cstr(&cmd_s))))
-  for i in 0..<n {
-    vec.push(mut argv_ptrs, ffi.ptr_to_u64(ffi.to_raw(ffi.as_cstr(&arg_strs[i]))))
-  }
-  vec.push(mut argv_ptrs, 0u64)
-  Ok(cmd_s)
+	if has_nul(cmd) {
+		return Err(str.to_string("path contains null byte"))
+	}
+	let cmd_s = str.to_string(cmd)
+	let n = slice.len(cmd_args)
+	for a in cmd_args {
+		if has_nul(&a) {
+			return Err(str.to_string("argument contains null byte"))
+		}
+		vec.push(mut arg_strs, clone(&a))
+	}
+	vec.push(mut argv_ptrs, ffi.ptr_to_u64(ffi.to_raw(ffi.as_cstr(&cmd_s))))
+	for i in 0..<n {
+		vec.push(mut argv_ptrs, ffi.ptr_to_u64(ffi.to_raw(ffi.as_cstr(&arg_strs[i]))))
+	}
+	vec.push(mut argv_ptrs, 0u64)
+	Ok(cmd_s)
 }
 
 pub fn args() -> Vec(String) {
-  let n = c_argc_get()
-  let mut out: Vec(String) = vec.with_capacity(n)
-  for i in 0..<n {
-    let cs = c_argv_get(i)
-    if !ffi.is_null(cs) {
-      vec.push(mut out, ffi.cstr_to_string(cs))
-    }
-  }
-  out
+	let n = c_argc_get()
+	let mut out: Vec(String) = vec.with_capacity(n)
+	for i in 0..<n {
+		let cs = c_argv_get(i)
+		if !ffi.is_null(cs) {
+			vec.push(mut out, ffi.cstr_to_string(cs))
+		}
+	}
+	out
 }
 
 pub type Command {
-  Command(program: String, args: Vec(String))
+	Command(program: String, args: Vec(String))
 }
 
 pub fn cmd(program: StrView) -> Command {
-  Command(str.to_string(program), vec.new())
+	Command(str.to_string(program), vec.new())
 }
 
 pub fn arg(c: Command, a: StrView) -> Command {
-  let mut out = c
-  vec.push(mut out.args, str.to_string(a))
-  out
+	let mut out = c
+	vec.push(mut out.args, str.to_string(a))
+	out
 }
 
 pub fn args_from(c: Command, xs: Slice(String)) -> Command {
-  let mut out = c
-  vec.extend_slice(mut out.args, xs)
-  out
+	let mut out = c
+	vec.extend_slice(mut out.args, xs)
+	out
 }
 
 pub fn run(c: Command) -> Result(Int, String) {
-  exec(&c.program, vec.as_slice(&c.args))
+	exec(&c.program, vec.as_slice(&c.args))
 }
 
 pub fn output(c: Command) -> Result(CmdOutput, String) {
-  exec_capture(&c.program, vec.as_slice(&c.args))
+	exec_capture(&c.program, vec.as_slice(&c.args))
 }
 
 pub fn exec(cmd: StrView, cmd_args: Slice(String)) -> Result(Int, String) {
-  let mut arg_strs: Vec(String) = vec.with_capacity(slice.len(cmd_args))
-  let mut argv_ptrs: Vec(U64) = vec.with_capacity(slice.len(cmd_args) + 2)
-  let cmd_s = prepare_argv(cmd, cmd_args, mut arg_strs, mut argv_ptrs)?
-  let mut st_buf: Vec(I32) = vec.repeat(0i32, 1)
-  let cmd_cs = ffi.as_cstr(&cmd_s)
-  let argv_raw = ffi.vec_mut_ptr(mut argv_ptrs)
-  let pid = c_fork()
-  if pid < 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  if pid == 0i32 {
-    let _ = c_execvp(cmd_cs, argv_raw)
-    c_uexit(127i32)
-  }
-  let mut wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
-  while wr < 0i32 && get_errno() == ERR_EINTR {
-    wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
-  }
-  if wr < 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  decode_wait_status(st_buf[0])
+	let mut arg_strs: Vec(String) = vec.with_capacity(slice.len(cmd_args))
+	let mut argv_ptrs: Vec(U64) = vec.with_capacity(slice.len(cmd_args) + 2)
+	let cmd_s = prepare_argv(cmd, cmd_args, mut arg_strs, mut argv_ptrs)?
+	let mut st_buf: Vec(I32) = vec.repeat(0i32, 1)
+	let cmd_cs = ffi.as_cstr(&cmd_s)
+	let argv_raw = ffi.vec_mut_ptr(mut argv_ptrs)
+	let pid = c_fork()
+	if pid < 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	if pid == 0i32 {
+		let _ = c_execvp(cmd_cs, argv_raw)
+		c_uexit(127i32)
+	}
+	let mut wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
+	while wr < 0i32 && get_errno() == ERR_EINTR {
+		wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
+	}
+	if wr < 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	decode_wait_status(st_buf[0])
 }
 
 pub fn exec_capture(cmd: StrView, cmd_args: Slice(String)) -> Result(CmdOutput, String) {
-  let mut arg_strs: Vec(String) = vec.with_capacity(slice.len(cmd_args))
-  let mut argv_ptrs: Vec(U64) = vec.with_capacity(slice.len(cmd_args) + 2)
-  let cmd_s = prepare_argv(cmd, cmd_args, mut arg_strs, mut argv_ptrs)?
-  let mut out_p: Vec(I32) = vec.repeat(-1i32, 2)
-  let mut err_p: Vec(I32) = vec.repeat(-1i32, 2)
-  let mut exec_p: Vec(I32) = vec.repeat(-1i32, 2)
-  if c_pipe(ffi.vec_mut_ptr(mut out_p)) != 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  if c_pipe(ffi.vec_mut_ptr(mut err_p)) != 0i32 {
-    let err = get_errno()
-    let _ = c_close(out_p[0])
-    let _ = c_close(out_p[1])
-    return Err(errno_string(err))
-  }
-  if c_pipe(ffi.vec_mut_ptr(mut exec_p)) != 0i32 {
-    let err = get_errno()
-    let _ = c_close(out_p[0])
-    let _ = c_close(out_p[1])
-    let _ = c_close(err_p[0])
-    let _ = c_close(err_p[1])
-    return Err(errno_string(err))
-  }
-  let _ = c_fcntl(exec_p[1], F_SETFD, FD_CLOEXEC)
+	let mut arg_strs: Vec(String) = vec.with_capacity(slice.len(cmd_args))
+	let mut argv_ptrs: Vec(U64) = vec.with_capacity(slice.len(cmd_args) + 2)
+	let cmd_s = prepare_argv(cmd, cmd_args, mut arg_strs, mut argv_ptrs)?
+	let mut out_p: Vec(I32) = vec.repeat(-1i32, 2)
+	let mut err_p: Vec(I32) = vec.repeat(-1i32, 2)
+	let mut exec_p: Vec(I32) = vec.repeat(-1i32, 2)
+	if c_pipe(ffi.vec_mut_ptr(mut out_p)) != 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	if c_pipe(ffi.vec_mut_ptr(mut err_p)) != 0i32 {
+		let err = get_errno()
+		let _ = c_close(out_p[0])
+		let _ = c_close(out_p[1])
+		return Err(errno_string(err))
+	}
+	if c_pipe(ffi.vec_mut_ptr(mut exec_p)) != 0i32 {
+		let err = get_errno()
+		let _ = c_close(out_p[0])
+		let _ = c_close(out_p[1])
+		let _ = c_close(err_p[0])
+		let _ = c_close(err_p[1])
+		return Err(errno_string(err))
+	}
+	let _ = c_fcntl(exec_p[1], F_SETFD, FD_CLOEXEC)
 
-  let mut err_word: Vec(I32) = vec.repeat(0i32, 1)
-  let mut st_buf: Vec(I32) = vec.repeat(0i32, 1)
-  let out_r = out_p[0]
-  let out_w = out_p[1]
-  let err_r = err_p[0]
-  let err_w = err_p[1]
-  let exec_r = exec_p[0]
-  let exec_w = exec_p[1]
-  let cmd_cs = ffi.as_cstr(&cmd_s)
-  let argv_raw = ffi.vec_mut_ptr(mut argv_ptrs)
-  let err_raw = ffi.vec_mut_ptr(mut err_word)
+	let mut err_word: Vec(I32) = vec.repeat(0i32, 1)
+	let mut st_buf: Vec(I32) = vec.repeat(0i32, 1)
+	let out_r = out_p[0]
+	let out_w = out_p[1]
+	let err_r = err_p[0]
+	let err_w = err_p[1]
+	let exec_r = exec_p[0]
+	let exec_w = exec_p[1]
+	let cmd_cs = ffi.as_cstr(&cmd_s)
+	let argv_raw = ffi.vec_mut_ptr(mut argv_ptrs)
+	let err_raw = ffi.vec_mut_ptr(mut err_word)
 
-  let pid = c_fork()
-  if pid < 0i32 {
-    let err = get_errno()
-    let _ = c_close(out_r)
-    let _ = c_close(out_w)
-    let _ = c_close(err_r)
-    let _ = c_close(err_w)
-    let _ = c_close(exec_r)
-    let _ = c_close(exec_w)
-    return Err(errno_string(err))
-  }
-  if pid == 0i32 {
-    let _ = c_close(out_r)
-    let _ = c_close(err_r)
-    let _ = c_close(exec_r)
-    let _ = c_dup2(out_w, 1i32)
-    let _ = c_dup2(err_w, 2i32)
-    let _ = c_close(out_w)
-    let _ = c_close(err_w)
-    let _ = c_execvp(cmd_cs, argv_raw)
-    let cerr = get_errno()
-    ffi.write(err_raw, cerr)
-    let _ = c_write(exec_w, err_raw, 4)
-    let _ = c_close(exec_w)
-    c_uexit(127i32)
-  }
+	let pid = c_fork()
+	if pid < 0i32 {
+		let err = get_errno()
+		let _ = c_close(out_r)
+		let _ = c_close(out_w)
+		let _ = c_close(err_r)
+		let _ = c_close(err_w)
+		let _ = c_close(exec_r)
+		let _ = c_close(exec_w)
+		return Err(errno_string(err))
+	}
+	if pid == 0i32 {
+		let _ = c_close(out_r)
+		let _ = c_close(err_r)
+		let _ = c_close(exec_r)
+		let _ = c_dup2(out_w, 1i32)
+		let _ = c_dup2(err_w, 2i32)
+		let _ = c_close(out_w)
+		let _ = c_close(err_w)
+		let _ = c_execvp(cmd_cs, argv_raw)
+		let cerr = get_errno()
+		ffi.write(err_raw, cerr)
+		let _ = c_write(exec_w, err_raw, 4)
+		let _ = c_close(exec_w)
+		c_uexit(127i32)
+	}
 
-  let _ = c_close(out_w)
-  let _ = c_close(err_w)
-  let _ = c_close(exec_w)
+	let _ = c_close(out_w)
+	let _ = c_close(err_w)
+	let _ = c_close(exec_w)
 
-  let en = c_read(exec_r, err_raw, 4)
-  let _ = c_close(exec_r)
-  if en == 4 {
-    let _ = c_close(out_r)
-    let _ = c_close(err_r)
-    let _ = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
-    return Err(errno_string(err_word[0]))
-  }
+	let en = c_read(exec_r, err_raw, 4)
+	let _ = c_close(exec_r)
+	if en == 4 {
+		let _ = c_close(out_r)
+		let _ = c_close(err_r)
+		let _ = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
+		return Err(errno_string(err_word[0]))
+	}
 
-  let _ = c_fcntl(out_r, F_SETFL, O_NONBLOCK)
-  let _ = c_fcntl(err_r, F_SETFL, O_NONBLOCK)
-  let mut ob: Vec(U8) = vec.with_capacity(4096)
-  let mut eb: Vec(U8) = vec.with_capacity(256)
-  let mut chunk: Vec(U8) = vec.repeat(0u8, 4096)
-  let mut pfds: Vec(U8) = vec.repeat(0u8, 16)
-  let mut out_open = True
-  let mut err_open = True
-  while out_open || err_open {
-    let mut nfds = 0
-    let mut out_slot = -1
-    let mut err_slot = -1
-    let pbase = ffi.vec_mut_ptr(mut pfds)
-    if out_open {
-      out_slot = nfds
-      let slot_p = ffi.ptr_add(pbase, nfds * 8)
-      ffi.write(slot_p, out_r)
-      ffi.write(ffi.ptr_add(slot_p, 4), 1i16)
-      ffi.write(ffi.ptr_add(slot_p, 6), 0i16)
-      nfds += 1
-    }
-    if err_open {
-      err_slot = nfds
-      let slot_p = ffi.ptr_add(pbase, nfds * 8)
-      ffi.write(slot_p, err_r)
-      ffi.write(ffi.ptr_add(slot_p, 4), 1i16)
-      ffi.write(ffi.ptr_add(slot_p, 6), 0i16)
-      nfds += 1
-    }
-    let pr = c_poll(pbase, u64(nfds), -1i32)
-    if pr < 0i32 {
-      if get_errno() == ERR_EINTR {
-        continue
-      }
-      break
-    }
-    let ready_mask = bit.or(POLLIN_MASK, bit.or(POLLHUP_MASK, POLLERR_MASK))
-    if out_slot >= 0 {
-      let rev: I16 = ffi.read(ffi.ptr_add(pbase, out_slot * 8 + 6))
-      if bit.and(int(rev), ready_mask) != 0 {
-        out_open = drain_fd(out_r, mut ob, mut chunk)
-      }
-    }
-    if err_slot >= 0 {
-      let rev: I16 = ffi.read(ffi.ptr_add(pbase, err_slot * 8 + 6))
-      if bit.and(int(rev), ready_mask) != 0 {
-        err_open = drain_fd(err_r, mut eb, mut chunk)
-      }
-    }
-  }
-  let _ = c_close(out_r)
-  let _ = c_close(err_r)
+	let _ = c_fcntl(out_r, F_SETFL, O_NONBLOCK)
+	let _ = c_fcntl(err_r, F_SETFL, O_NONBLOCK)
+	let mut ob: Vec(U8) = vec.with_capacity(4096)
+	let mut eb: Vec(U8) = vec.with_capacity(256)
+	let mut chunk: Vec(U8) = vec.repeat(0u8, 4096)
+	let mut pfds: Vec(U8) = vec.repeat(0u8, 16)
+	let mut out_open = True
+	let mut err_open = True
+	while out_open || err_open {
+		let mut nfds = 0
+		let mut out_slot = -1
+		let mut err_slot = -1
+		let pbase = ffi.vec_mut_ptr(mut pfds)
+		if out_open {
+			out_slot = nfds
+			let slot_p = ffi.ptr_add(pbase, nfds * 8)
+			ffi.write(slot_p, out_r)
+			ffi.write(ffi.ptr_add(slot_p, 4), 1i16)
+			ffi.write(ffi.ptr_add(slot_p, 6), 0i16)
+			nfds += 1
+		}
+		if err_open {
+			err_slot = nfds
+			let slot_p = ffi.ptr_add(pbase, nfds * 8)
+			ffi.write(slot_p, err_r)
+			ffi.write(ffi.ptr_add(slot_p, 4), 1i16)
+			ffi.write(ffi.ptr_add(slot_p, 6), 0i16)
+			nfds += 1
+		}
+		let pr = c_poll(pbase, u64(nfds), -1i32)
+		if pr < 0i32 {
+			if get_errno() == ERR_EINTR {
+				continue
+			}
+			break
+		}
+		let ready_mask = bit.or(POLLIN_MASK, bit.or(POLLHUP_MASK, POLLERR_MASK))
+		if out_slot >= 0 {
+			let rev: I16 = ffi.read(ffi.ptr_add(pbase, out_slot * 8 + 6))
+			if bit.and(int(rev), ready_mask) != 0 {
+				out_open = drain_fd(out_r, mut ob, mut chunk)
+			}
+		}
+		if err_slot >= 0 {
+			let rev: I16 = ffi.read(ffi.ptr_add(pbase, err_slot * 8 + 6))
+			if bit.and(int(rev), ready_mask) != 0 {
+				err_open = drain_fd(err_r, mut eb, mut chunk)
+			}
+		}
+	}
+	let _ = c_close(out_r)
+	let _ = c_close(err_r)
 
-  let mut wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
-  while wr < 0i32 && get_errno() == ERR_EINTR {
-    wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
-  }
-  if wr < 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  let code = decode_wait_status(st_buf[0])?
-  Ok(CmdOutput(code, bytes_to_str(&ob), bytes_to_str(&eb)))
+	let mut wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
+	while wr < 0i32 && get_errno() == ERR_EINTR {
+		wr = c_waitpid(pid, ffi.vec_mut_ptr(mut st_buf), 0i32)
+	}
+	if wr < 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	let code = decode_wait_status(st_buf[0])?
+	Ok(CmdOutput(code, bytes_to_str(&ob), bytes_to_str(&eb)))
 }
 
 pub fn env_get(name: StrView) -> Option(String) {
-  if has_nul(name) {
-    return None
-  }
-  let cs = str.to_string(name)
-  let val = c_getenv(ffi.as_cstr(&cs))
-  if ffi.is_null(val) {
-    None
-  } else {
-    Some(ffi.cstr_to_string(val))
-  }
+	if has_nul(name) {
+		return None
+	}
+	let cs = str.to_string(name)
+	let val = c_getenv(ffi.as_cstr(&cs))
+	if ffi.is_null(val) {
+		None
+	} else {
+		Some(ffi.cstr_to_string(val))
+	}
 }
 
 pub fn env_set(name: StrView, val: StrView) -> Result(Nil, String) {
-  if has_nul(name) {
-    return Err(str.to_string("env name contains null byte"))
-  }
-  if has_nul(val) {
-    return Err(str.to_string("env value contains null byte"))
-  }
-  let ks = str.to_string(name)
-  let vs = str.to_string(val)
-  if c_setenv(ffi.as_cstr(&ks), ffi.as_cstr(&vs), 1i32) != 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  Ok(Nil)
+	if has_nul(name) {
+		return Err(str.to_string("env name contains null byte"))
+	}
+	if has_nul(val) {
+		return Err(str.to_string("env value contains null byte"))
+	}
+	let ks = str.to_string(name)
+	let vs = str.to_string(val)
+	if c_setenv(ffi.as_cstr(&ks), ffi.as_cstr(&vs), 1i32) != 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	Ok(Nil)
 }
 
 pub fn env_remove(name: StrView) -> Result(Nil, String) {
-  if has_nul(name) {
-    return Err(str.to_string("env name contains null byte"))
-  }
-  let ks = str.to_string(name)
-  if c_unsetenv(ffi.as_cstr(&ks)) != 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  Ok(Nil)
+	if has_nul(name) {
+		return Err(str.to_string("env name contains null byte"))
+	}
+	let ks = str.to_string(name)
+	if c_unsetenv(ffi.as_cstr(&ks)) != 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	Ok(Nil)
 }
 
 pub fn cwd() -> Result(String, String) {
-  let mut cap = 512
-  while True {
-    let mut buf: Vec(U8) = vec.with_capacity(cap)
-    let res = c_getcwd(ffi.vec_mut_ptr(mut buf), cap)
-    if !ffi.is_null(res) {
-      return Ok(ffi.cstr_to_string(res))
-    }
-    let err = get_errno()
-    if err != ERR_ERANGE {
-      return Err(errno_string(err))
-    }
-    cap *= 2
-  }
-  Ok(str.to_string(""))
+	let mut cap = 512
+	while True {
+		let mut buf: Vec(U8) = vec.with_capacity(cap)
+		let res = c_getcwd(ffi.vec_mut_ptr(mut buf), cap)
+		if !ffi.is_null(res) {
+			return Ok(ffi.cstr_to_string(res))
+		}
+		let err = get_errno()
+		if err != ERR_ERANGE {
+			return Err(errno_string(err))
+		}
+		cap *= 2
+	}
+	Ok(str.to_string(""))
 }
 
 pub fn set_cwd(dir: StrView) -> Result(Nil, String) {
-  if has_nul(dir) {
-    return Err(str.to_string("path contains null byte"))
-  }
-  let cs = str.to_string(dir)
-  if c_chdir(ffi.as_cstr(&cs)) != 0i32 {
-    return Err(errno_string(get_errno()))
-  }
-  Ok(Nil)
+	if has_nul(dir) {
+		return Err(str.to_string("path contains null byte"))
+	}
+	let cs = str.to_string(dir)
+	if c_chdir(ffi.as_cstr(&cs)) != 0i32 {
+		return Err(errno_string(get_errno()))
+	}
+	Ok(Nil)
 }
 
 pub fn temp_dir() -> String {
-  case env_get("TMPDIR") {
-    Some(v) -> {
-      if str.len(&v) > 0 {
-        return v
-      }
-    }
-    None -> {}
-  }
-  str.to_string("/tmp")
+	case env_get("TMPDIR") {
+		Some(v) -> {
+			if str.len(&v) > 0 {
+				return v
+			}
+		}
+		None -> {}
+	}
+	str.to_string("/tmp")
 }
 
 pub fn pid() -> Int {
-  int(c_getpid())
+	int(c_getpid())
 }
 
 pub fn exit(code: Int) -> Never {
-  c_exit(i32(code))
-  while True {}
+	c_exit(i32(code))
+	while True {}
 }
 
 pub fn env_all() -> Vec(EnvVar) {
-  let envp = c_environ_ptr()
-  let mut out: Vec(EnvVar) = vec.new()
-  if ffi.is_null(envp) {
-    return out
-  }
-  let mut i = 0
-  while True {
-    let entry_raw: RawPtr = ffi.read(ffi.ptr_add(envp, i * 8))
-    if ffi.is_null(entry_raw) {
-      break
-    }
-    let entry = ffi.cstr_to_string(ffi.from_raw(entry_raw))
-    let ev = str.as_view(&entry)
-    case str.find_byte(ev, '=', 0) {
-      Some(eq) -> {
-        let k = str.to_string(str.view(ev, 0, eq))
-        let v = str.to_string(str.view(ev, eq + 1, str.len(ev)))
-        vec.push(mut out, EnvVar(k, v))
-      }
-      None -> vec.push(mut out, EnvVar(clone(&entry), str.to_string("")))
-    }
-    i += 1
-  }
-  out
+	let envp = c_environ_ptr()
+	let mut out: Vec(EnvVar) = vec.new()
+	if ffi.is_null(envp) {
+		return out
+	}
+	let mut i = 0
+	while True {
+		let entry_raw: RawPtr = ffi.read(ffi.ptr_add(envp, i * 8))
+		if ffi.is_null(entry_raw) {
+			break
+		}
+		let entry = ffi.cstr_to_string(ffi.from_raw(entry_raw))
+		let ev = str.as_view(&entry)
+		case str.find_byte(ev, '=', 0) {
+			Some(eq) -> {
+				let k = str.to_string(str.view(ev, 0, eq))
+				let v = str.to_string(str.view(ev, eq + 1, str.len(ev)))
+				vec.push(mut out, EnvVar(k, v))
+			}
+			None -> vec.push(mut out, EnvVar(clone(&entry), str.to_string("")))
+		}
+		i += 1
+	}
+	out
 }
 
 pub fn home_dir() -> Option(String) {
-  env_get("HOME")
+	env_get("HOME")
 }

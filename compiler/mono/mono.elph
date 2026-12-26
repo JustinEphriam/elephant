@@ -1,660 +1,674 @@
-import "../span"
 import "../ast"
-import "../types"
 import "../borrowcheck"
+import "../span"
+import "../types"
 
 fn grow_bool_vec_m(v: mut Vec(Bool), idx: Int) -> Nil {
-  while vec.len(&v) <= idx {
-    vec.push(mut v, False)
-  }
+	while vec.len(&v) <= idx {
+		vec.push(mut v, False)
+	}
 }
 
 fn validate_map_keys_in_type(
-  ty: &types.Type,
-  env: &types.TypeEnv,
-  sp: span.Span,
-  interner: mut types.TypeInterner,
-  validated: mut Vec(Bool),
+	ty: &types.Type,
+	env: &types.TypeEnv,
+	sp: span.Span,
+	interner: mut types.TypeInterner,
+	validated: mut Vec(Bool),
 ) -> Result(Nil, span.Diagnostic) {
-  let tid = types.type_intern(mut interner, ty)
-  grow_bool_vec_m(mut validated, tid.id)
-  if validated[tid.id] {
-    return Ok(Nil)
-  }
-  let mut visiting: Vec(Bool) = vec.repeat(False, vec.len(&validated))
-  let mut visiting_ids: Vec(Int) = vec.new()
-  validate_map_keys_in_type_inner(
-    ty,
-    env,
-    sp,
-    mut interner,
-    &validated,
-    mut visiting,
-    mut visiting_ids,
-  )?
-  for vid in &visiting_ids {
-    grow_bool_vec_m(mut validated, vid)
-    validated[vid] = True
-  }
-  validated[tid.id] = True
-  Ok(Nil)
+	let tid = types.type_intern(mut interner, ty)
+	grow_bool_vec_m(mut validated, tid.id)
+	if validated[tid.id] {
+		return Ok(Nil)
+	}
+	let mut visiting: Vec(Bool) = vec.repeat(False, vec.len(&validated))
+	let mut visiting_ids: Vec(Int) = vec.new()
+	validate_map_keys_in_type_inner(
+		ty,
+		env,
+		sp,
+		mut interner,
+		&validated,
+		mut visiting,
+		mut visiting_ids,
+	)?
+	for vid in &visiting_ids {
+		grow_bool_vec_m(mut validated, vid)
+		validated[vid] = True
+	}
+	validated[tid.id] = True
+	Ok(Nil)
 }
 
 fn validate_map_keys_in_type_inner(
-  ty: &types.Type,
-  env: &types.TypeEnv,
-  sp: span.Span,
-  interner: mut types.TypeInterner,
-  validated: &Vec(Bool),
-  visiting: mut Vec(Bool),
-  visiting_ids: mut Vec(Int),
+	ty: &types.Type,
+	env: &types.TypeEnv,
+	sp: span.Span,
+	interner: mut types.TypeInterner,
+	validated: &Vec(Bool),
+	visiting: mut Vec(Bool),
+	visiting_ids: mut Vec(Int),
 ) -> Result(Nil, span.Diagnostic) {
-  let tid = types.type_intern(mut interner, ty)
-  if tid.id < vec.len(validated) && validated[tid.id] {
-    return Ok(Nil)
-  }
-  grow_bool_vec_m(mut visiting, tid.id)
-  if visiting[tid.id] {
-    return Ok(Nil)
-  }
-  case ty {
-    types.TyMap(k, v) -> {
-      if !types.is_hashable_type(env, k) {
-        let disp = types.type_display(k)
-        return Err(span.diag_new("`Map` key type `{disp}` is not hashable", sp))
-      }
-      validate_map_keys_in_type_inner(k, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
-      validate_map_keys_in_type_inner(v, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
-    }
-    types.TyVec(inner)
-    | types.TySlice(inner)
-    | types.TyArray(inner, _)
-    | types.TyBox(inner)
-    | types.TyPool(inner)
-    | types.TyHandle(inner)
-    | types.TyArenaRef(inner)
-    | types.TyArenaSlice(inner)
-    | types.TyMutex(inner)
-    | types.TyThread(inner)
-    | types.TyChan(inner) -> {
-      validate_map_keys_in_type_inner(inner, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
-    }
-    types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
-      for fp in params {
-        validate_map_keys_in_type_inner(&fp.ty, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
-      }
-      validate_map_keys_in_type_inner(ret, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
-    }
-    types.TyAdt(name, args) -> {
-      if type_depth(ty) > 64 {
-        return Err(
-          span.diag_new(
-            "monomorphization depth limit exceeded; recursive generic type does not terminate",
-            sp,
-          ),
-        )
-      }
-      visiting[tid.id] = True
-      vec.push(mut visiting_ids, tid.id)
-      for a in args {
-        validate_map_keys_in_type_inner(a, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
-      }
-      let field_tys = case map.with(&env.types, name, fn(sig) {
-        let mut sub: Map(String, types.Type) = map.new()
-        let tp_len = vec.len(&sig.type_params)
-        let arg_len = vec.len(args)
-        let count = if tp_len < arg_len { tp_len } else { arg_len }
-        for i in 0..<count {
-          map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
-        }
-        let mut out: Vec(types.Type) = vec.new()
-        for v in &sig.variants {
-          for f in &v.fields {
-            vec.push(mut out, types.substitute_type(f, &sub))
-          }
-        }
-        out
-      }) {
-        Some(ftys) -> ftys
-        None -> vec.new()
-      }
-      for cf in &field_tys {
-        validate_map_keys_in_type_inner(cf, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
-      }
-      Ok(Nil)
-    }
-    _ -> Ok(Nil)
-  }
+	let tid = types.type_intern(mut interner, ty)
+	if tid.id < vec.len(validated) && validated[tid.id] {
+		return Ok(Nil)
+	}
+	grow_bool_vec_m(mut visiting, tid.id)
+	if visiting[tid.id] {
+		return Ok(Nil)
+	}
+	case ty {
+		types.TyMap(k, v) -> {
+			if !types.is_hashable_type(env, k) {
+				let disp = types.type_display(k)
+				return Err(span.diag_new("`Map` key type `{disp}` is not hashable", sp))
+			}
+			validate_map_keys_in_type_inner(k, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
+			validate_map_keys_in_type_inner(v, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
+		}
+		types.TyVec(inner)
+		| types.TySlice(inner)
+		| types.TyArray(inner, _)
+		| types.TyBox(inner)
+		| types.TyPool(inner)
+		| types.TyHandle(inner)
+		| types.TyArenaRef(inner)
+		| types.TyArenaSlice(inner)
+		| types.TyMutex(inner)
+		| types.TyThread(inner)
+		| types.TyChan(inner) -> {
+			validate_map_keys_in_type_inner(inner, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
+		}
+		types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+			for fp in params {
+				validate_map_keys_in_type_inner(&fp.ty, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
+			}
+			validate_map_keys_in_type_inner(ret, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
+		}
+		types.TyAdt(name, args) -> {
+			if type_depth(ty) > 64 {
+				return Err(
+					span.diag_new(
+						"monomorphization depth limit exceeded; recursive generic type does not terminate",
+						sp,
+					),
+				)
+			}
+			visiting[tid.id] = True
+			vec.push(mut visiting_ids, tid.id)
+			for a in args {
+				validate_map_keys_in_type_inner(a, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
+			}
+			let field_tys = case map.with(&env.types, name, fn(sig) {
+					let mut sub: Map(String, types.Type) = map.new()
+					let tp_len = vec.len(&sig.type_params)
+					let arg_len = vec.len(args)
+					let count = if tp_len < arg_len { tp_len } else { arg_len }
+					for i in 0..<count {
+						map.set(mut sub, clone(&sig.type_params[i]), clone(&args[i]))
+					}
+					let mut out: Vec(types.Type) = vec.new()
+					for v in &sig.variants {
+						for f in &v.fields {
+							vec.push(mut out, types.substitute_type(f, &sub))
+						}
+					}
+					out
+				},
+			) {
+				Some(ftys) -> ftys
+				None -> vec.new()
+			}
+			for cf in &field_tys {
+				validate_map_keys_in_type_inner(cf, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
+			}
+			Ok(Nil)
+		}
+		_ -> Ok(Nil)
+	}
 }
 
 fn validate_mono_drops(
-  drops: &Vec(borrowcheck.DropTarget),
-  env: &types.TypeEnv,
-  interner: mut types.TypeInterner,
-  validated: mut Vec(Bool),
+	drops: &Vec(borrowcheck.DropTarget),
+	env: &types.TypeEnv,
+	interner: mut types.TypeInterner,
+	validated: mut Vec(Bool),
 ) -> Result(Nil, span.Diagnostic) {
-  for d in drops {
-    case &d.kind {
-      borrowcheck.DkDefer(expr, _) -> validate_mono_expr(expr, env, mut interner, mut validated)?
-      _ -> {}
-    }
-  }
-  Ok(Nil)
+	for d in drops {
+		case &d.kind {
+			borrowcheck.DkDefer(expr, _) -> validate_mono_expr(expr, env, mut interner, mut validated)?
+			_ -> {}
+		}
+	}
+	Ok(Nil)
 }
 
 fn validate_mono_block(
-  block: &borrowcheck.CheckedBlock,
-  env: &types.TypeEnv,
-  interner: mut types.TypeInterner,
-  validated: mut Vec(Bool),
+	block: &borrowcheck.CheckedBlock,
+	env: &types.TypeEnv,
+	interner: mut types.TypeInterner,
+	validated: mut Vec(Bool),
 ) -> Result(Nil, span.Diagnostic) {
-  for s in &block.stmts {
-    case s {
-      borrowcheck.CsLet(_, _, _, _, ty, value, sp) -> {
-        validate_map_keys_in_type(ty, env, sp, mut interner, mut validated)?
-        validate_mono_expr(value, env, mut interner, mut validated)?
-      }
-      borrowcheck.CsAssign(_, _, _, steps, value, _, _, _, sp) -> {
-        for step in steps {
-          case step {
-            borrowcheck.CpsIndex(index, _, _, _, container_ty, elem_ty) -> {
-              validate_map_keys_in_type(container_ty, env, sp, mut interner, mut validated)?
-              validate_map_keys_in_type(elem_ty, env, sp, mut interner, mut validated)?
-              validate_mono_expr(index, env, mut interner, mut validated)?
-            }
-            borrowcheck.CpsField(_, _, _, _) -> {}
-          }
-        }
-        validate_mono_expr(value, env, mut interner, mut validated)?
-      }
-      borrowcheck.CsWhile(cond, body, _) -> {
-        validate_mono_expr(cond, env, mut interner, mut validated)?
-        validate_mono_block(body, env, mut interner, mut validated)?
-      }
-      borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
-        validate_mono_expr(start, env, mut interner, mut validated)?
-        validate_mono_expr(end, env, mut interner, mut validated)?
-        validate_mono_block(body, env, mut interner, mut validated)?
-      }
-      borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
-        validate_mono_expr(iter, env, mut interner, mut validated)?
-        validate_mono_block(body, env, mut interner, mut validated)?
-      }
-      borrowcheck.CsExpr(expr, _) -> validate_mono_expr(expr, env, mut interner, mut validated)?
-    }
-  }
-  case &block.tail {
-    Some(t) -> validate_mono_expr(t, env, mut interner, mut validated)?
-    None -> {}
-  }
-  validate_mono_drops(&block.end_drops, env, mut interner, mut validated)
+	for s in &block.stmts {
+		case s {
+			borrowcheck.CsLet(_, _, _, _, ty, value, sp) -> {
+				validate_map_keys_in_type(ty, env, sp, mut interner, mut validated)?
+				validate_mono_expr(value, env, mut interner, mut validated)?
+			}
+			borrowcheck.CsAssign(_, _, _, steps, value, _, _, _, sp) -> {
+				for step in steps {
+					case step {
+						borrowcheck.CpsIndex(index, _, _, _, container_ty, elem_ty) -> {
+							validate_map_keys_in_type(container_ty, env, sp, mut interner, mut validated)?
+							validate_map_keys_in_type(elem_ty, env, sp, mut interner, mut validated)?
+							validate_mono_expr(index, env, mut interner, mut validated)?
+						}
+						borrowcheck.CpsField(_, _, _, _) -> {}
+					}
+				}
+				validate_mono_expr(value, env, mut interner, mut validated)?
+			}
+			borrowcheck.CsWhile(cond, body, _) -> {
+				validate_mono_expr(cond, env, mut interner, mut validated)?
+				validate_mono_block(body, env, mut interner, mut validated)?
+			}
+			borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+				validate_mono_expr(start, env, mut interner, mut validated)?
+				validate_mono_expr(end, env, mut interner, mut validated)?
+				validate_mono_block(body, env, mut interner, mut validated)?
+			}
+			borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+				validate_mono_expr(iter, env, mut interner, mut validated)?
+				validate_mono_block(body, env, mut interner, mut validated)?
+			}
+			borrowcheck.CsExpr(expr, _) -> validate_mono_expr(expr, env, mut interner, mut validated)?
+		}
+	}
+	case &block.tail {
+		Some(t) -> validate_mono_expr(t, env, mut interner, mut validated)?
+		None -> {}
+	}
+	validate_mono_drops(&block.end_drops, env, mut interner, mut validated)
 }
 
 fn check_eq_type_from_expr(
-  lhs: &borrowcheck.CheckedExpr,
-  env: &types.TypeEnv,
-  sp: span.Span,
+	lhs: &borrowcheck.CheckedExpr,
+	env: &types.TypeEnv,
+	sp: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
-  if !types.is_eq_type(env, &lhs.ty) {
-    let disp = types.type_display(&lhs.ty)
-    return Err(span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp))
-  }
-  Ok(Nil)
+	if !types.is_eq_type(env, &lhs.ty) {
+		let disp = types.type_display(&lhs.ty)
+		return Err(span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp))
+	}
+	Ok(Nil)
 }
 
 fn validate_mono_expr(
-  expr: &borrowcheck.CheckedExpr,
-  env: &types.TypeEnv,
-  interner: mut types.TypeInterner,
-  validated: mut Vec(Bool),
+	expr: &borrowcheck.CheckedExpr,
+	env: &types.TypeEnv,
+	interner: mut types.TypeInterner,
+	validated: mut Vec(Bool),
 ) -> Result(Nil, span.Diagnostic) {
-  validate_map_keys_in_type(&expr.ty, env, expr.span, mut interner, mut validated)?
-  case &expr.kind {
-    borrowcheck.CekUnary(_, inner) -> validate_mono_expr(inner, env, mut interner, mut validated)
-    borrowcheck.CekTry(inner, _, ret_type, early_drops) -> {
-      validate_map_keys_in_type(ret_type, env, expr.span, mut interner, mut validated)?
-      validate_mono_expr(inner, env, mut interner, mut validated)?
-      validate_mono_drops(early_drops, env, mut interner, mut validated)
-    }
-    borrowcheck.CekBinary(op, lhs, rhs, _, _, _, _) -> {
-      if op == ast.BinEq || op == ast.BinNotEq {
-        check_eq_type_from_expr(lhs, env, expr.span)?
-      }
-      validate_mono_expr(lhs, env, mut interner, mut validated)?
-      validate_mono_expr(rhs, env, mut interner, mut validated)
-    }
-    borrowcheck.CekCall(callee, args) -> {
-      case callee {
-        types.CalleeBuiltin(kind, type_args) -> {
-          if (kind == types.BfAssertEq || kind == types.BfAssertNe || kind == types.BfVecContains)
-            && !vec.is_empty(type_args)
-          {
-            if !types.is_eq_type(env, &type_args[0]) {
-              let disp = types.type_display(&type_args[0])
-              return Err(span.diag_new(
-                "`==` / `vec.contains` / `assert_eq` is not supported for type `{disp}`",
-                expr.span,
-              ))
-            }
-          }
-          let is_map_bi = case kind {
-            types.BfMapNew
-            | types.BfMapSet
-            | types.BfMapHas
-            | types.BfMapGet
-            | types.BfMapGetClone
-            | types.BfMapRemove
-            | types.BfMapLen
-            | types.BfMapKeys
-            | types.BfMapValues
-            | types.BfMapEach
-            | types.BfMapAny
-            | types.BfMapAll
-            | types.BfMapFind
-            | types.BfMapFilter
-            | types.BfMapMapValues
-            | types.BfMapRetain
-            | types.BfMapFold
-            | types.BfMapCount
-            | types.BfMapUpdate
-            | types.BfMapWith
-            | types.BfMapWithMut -> True
-            _ -> False
-          }
-          if is_map_bi && !vec.is_empty(type_args) {
-            if !types.is_hashable_type(env, &type_args[0]) {
-              let disp = types.type_display(&type_args[0])
-              return Err(span.diag_new("`Map` key type `{disp}` is not hashable", expr.span))
-            }
-          }
-        }
-        _ -> {}
-      }
-      for a in args {
-        validate_mono_expr(&a.expr, env, mut interner, mut validated)?
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekArrayLit(_, elems) -> {
-      for e in elems {
-        validate_mono_expr(e, env, mut interner, mut validated)?
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekArrayRepeat(_, value, _) | borrowcheck.CekFieldAccess(value, _, _, _) -> {
-      validate_mono_expr(value, env, mut interner, mut validated)
-    }
-    borrowcheck.CekIndex(target, index, _, _, _, _) -> {
-      validate_mono_expr(target, env, mut interner, mut validated)?
-      validate_mono_expr(index, env, mut interner, mut validated)
-    }
-    borrowcheck.CekConstructor(_, _, _, _, args) -> {
-      for a in args {
-        validate_mono_expr(a, env, mut interner, mut validated)?
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekCase(scrutinee, _, _, _, arms) -> {
-      validate_mono_expr(scrutinee, env, mut interner, mut validated)?
-      for arm in arms {
-        validate_mono_expr(&arm.body, env, mut interner, mut validated)?
-        validate_mono_drops(&arm.end_drops, env, mut interner, mut validated)?
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekIf(cond, then_branch, else_branch) -> {
-      validate_mono_expr(cond, env, mut interner, mut validated)?
-      validate_mono_block(then_branch, env, mut interner, mut validated)?
-      case else_branch {
-        Some(eb) -> validate_mono_expr(eb, env, mut interner, mut validated)?
-        None -> {}
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> {
-      validate_mono_block(b, env, mut interner, mut validated)
-    }
-    borrowcheck.CekReturn(value, drops) -> {
-      case value {
-        Some(v) -> validate_mono_expr(v, env, mut interner, mut validated)?
-        None -> {}
-      }
-      validate_mono_drops(drops, env, mut interner, mut validated)
-    }
-    borrowcheck.CekOwnedClosure(_, captures, params, ret_type, body, param_end_drops, _) -> {
-      for c in captures {
-        validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
-      }
-      for p in params {
-        validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-      }
-      validate_map_keys_in_type(ret_type, env, body.span, mut interner, mut validated)?
-      validate_mono_block(body, env, mut interner, mut validated)?
-      validate_mono_drops(param_end_drops, env, mut interner, mut validated)
-    }
-    borrowcheck.CekOwnedClosureCall(callee, _, _, args) -> {
-      validate_mono_expr(callee, env, mut interner, mut validated)?
-      for a in args {
-        validate_mono_expr(&a.expr, env, mut interner, mut validated)?
-      }
-      Ok(Nil)
-    }
-    borrowcheck.CekBreak(drops) | borrowcheck.CekContinue(drops) -> {
-      validate_mono_drops(drops, env, mut interner, mut validated)
-    }
-    _ -> Ok(Nil)
-  }
+	validate_map_keys_in_type(&expr.ty, env, expr.span, mut interner, mut validated)?
+	case &expr.kind {
+		borrowcheck.CekUnary(_, inner) -> validate_mono_expr(inner, env, mut interner, mut validated)
+		borrowcheck.CekTry(inner, _, ret_type, early_drops) -> {
+			validate_map_keys_in_type(ret_type, env, expr.span, mut interner, mut validated)?
+			validate_mono_expr(inner, env, mut interner, mut validated)?
+			validate_mono_drops(early_drops, env, mut interner, mut validated)
+		}
+		borrowcheck.CekBinary(op, lhs, rhs, _, _, _, _) -> {
+			if op == ast.BinEq || op == ast.BinNotEq {
+				check_eq_type_from_expr(lhs, env, expr.span)?
+			}
+			validate_mono_expr(lhs, env, mut interner, mut validated)?
+			validate_mono_expr(rhs, env, mut interner, mut validated)
+		}
+		borrowcheck.CekCall(callee, args) -> {
+			case callee {
+				types.CalleeBuiltin(kind, type_args) -> {
+					if (kind == types.BfAssertEq || kind == types.BfAssertNe || kind == types.BfVecContains)
+						&& !vec.is_empty(type_args)
+					{
+						if !types.is_eq_type(env, &type_args[0]) {
+							let disp = types.type_display(&type_args[0])
+							return Err(span.diag_new(
+									"`==` / `vec.contains` / `assert_eq` is not supported for type `{disp}`",
+									expr.span,
+								),
+							)
+						}
+					}
+					let is_map_bi = case kind {
+						types.BfMapNew
+						| types.BfMapSet
+						| types.BfMapHas
+						| types.BfMapGet
+						| types.BfMapGetClone
+						| types.BfMapRemove
+						| types.BfMapLen
+						| types.BfMapKeys
+						| types.BfMapValues
+						| types.BfMapEach
+						| types.BfMapAny
+						| types.BfMapAll
+						| types.BfMapFind
+						| types.BfMapFilter
+						| types.BfMapMapValues
+						| types.BfMapRetain
+						| types.BfMapFold
+						| types.BfMapCount
+						| types.BfMapUpdate
+						| types.BfMapWith
+						| types.BfMapWithMut -> True
+						_ -> False
+					}
+					if is_map_bi && !vec.is_empty(type_args) {
+						if !types.is_hashable_type(env, &type_args[0]) {
+							let disp = types.type_display(&type_args[0])
+							return Err(span.diag_new("`Map` key type `{disp}` is not hashable", expr.span))
+						}
+					}
+				}
+				_ -> {}
+			}
+			for a in args {
+				validate_mono_expr(&a.expr, env, mut interner, mut validated)?
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekArrayLit(_, elems) -> {
+			for e in elems {
+				validate_mono_expr(e, env, mut interner, mut validated)?
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekArrayRepeat(_, value, _) | borrowcheck.CekFieldAccess(value, _, _, _) -> {
+			validate_mono_expr(value, env, mut interner, mut validated)
+		}
+		borrowcheck.CekIndex(target, index, _, _, _, _) -> {
+			validate_mono_expr(target, env, mut interner, mut validated)?
+			validate_mono_expr(index, env, mut interner, mut validated)
+		}
+		borrowcheck.CekConstructor(_, _, _, _, args) -> {
+			for a in args {
+				validate_mono_expr(a, env, mut interner, mut validated)?
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekCase(scrutinee, _, _, _, arms) -> {
+			validate_mono_expr(scrutinee, env, mut interner, mut validated)?
+			for arm in arms {
+				validate_mono_expr(&arm.body, env, mut interner, mut validated)?
+				validate_mono_drops(&arm.end_drops, env, mut interner, mut validated)?
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+			validate_mono_expr(cond, env, mut interner, mut validated)?
+			validate_mono_block(then_branch, env, mut interner, mut validated)?
+			case else_branch {
+				Some(eb) -> validate_mono_expr(eb, env, mut interner, mut validated)?
+				None -> {}
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> {
+			validate_mono_block(b, env, mut interner, mut validated)
+		}
+		borrowcheck.CekReturn(value, drops) -> {
+			case value {
+				Some(v) -> validate_mono_expr(v, env, mut interner, mut validated)?
+				None -> {}
+			}
+			validate_mono_drops(drops, env, mut interner, mut validated)
+		}
+		borrowcheck.CekOwnedClosure(_, captures, params, ret_type, body, param_end_drops, _) -> {
+			for c in captures {
+				validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
+			}
+			for p in params {
+				validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
+			}
+			validate_map_keys_in_type(ret_type, env, body.span, mut interner, mut validated)?
+			validate_mono_block(body, env, mut interner, mut validated)?
+			validate_mono_drops(param_end_drops, env, mut interner, mut validated)
+		}
+		borrowcheck.CekOwnedClosureCall(callee, _, _, args) -> {
+			validate_mono_expr(callee, env, mut interner, mut validated)?
+			for a in args {
+				validate_mono_expr(&a.expr, env, mut interner, mut validated)?
+			}
+			Ok(Nil)
+		}
+		borrowcheck.CekBreak(drops) | borrowcheck.CekContinue(drops) -> {
+			validate_mono_drops(drops, env, mut interner, mut validated)
+		}
+		_ -> Ok(Nil)
+	}
 }
 
 fn validate_mono_program(
-  fns: &Vec(MonoFn),
-  spawns: &Vec(MonoSpawn),
-  closures: &Vec(MonoClosure),
-  owned_closures: &Vec(MonoOwnedClosure),
-  seen_order: &Vec(types.TypeId),
-  interner: mut types.TypeInterner,
-  env: &types.TypeEnv,
+	fns: &Vec(MonoFn),
+	spawns: &Vec(MonoSpawn),
+	closures: &Vec(MonoClosure),
+	owned_closures: &Vec(MonoOwnedClosure),
+	seen_order: &Vec(types.TypeId),
+	interner: mut types.TypeInterner,
+	env: &types.TypeEnv,
 ) -> Result(Nil, span.Diagnostic) {
-  let mut validated: Vec(Bool) = vec.repeat(False, types.type_interner_len(&interner))
-  for f in fns {
-    for p in &f.params {
-      validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-    }
-    validate_map_keys_in_type(&f.ret_type, env, f.span, mut interner, mut validated)?
-    validate_mono_block(&f.body, env, mut interner, mut validated)?
-    validate_mono_drops(&f.param_end_drops, env, mut interner, mut validated)?
-  }
-  for sp in spawns {
-    validate_mono_block(&sp.body, env, mut interner, mut validated)?
-    validate_mono_drops(&sp.capture_end_drops, env, mut interner, mut validated)?
-  }
-  for cl in closures {
-    for p in &cl.params {
-      validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-    }
-    validate_map_keys_in_type(&cl.ret_type, env, cl.body.span, mut interner, mut validated)?
-    validate_mono_block(&cl.body, env, mut interner, mut validated)?
-    validate_mono_drops(&cl.param_end_drops, env, mut interner, mut validated)?
-  }
-  for oc in owned_closures {
-    for c in &oc.captures {
-      validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
-    }
-    for p in &oc.params {
-      validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-    }
-    validate_map_keys_in_type(&oc.ret_type, env, oc.body.span, mut interner, mut validated)?
-    validate_mono_block(&oc.body, env, mut interner, mut validated)?
-    validate_mono_drops(&oc.param_end_drops, env, mut interner, mut validated)?
-  }
-  for tid in seen_order {
-    let err_opt = types.type_with(&interner, tid, fn(ty: &types.Type) -> Option(span.Diagnostic) {
-      case ty {
-        types.TyMap(k, _) -> {
-          if !types.is_hashable_type(env, k) {
-            let disp = types.type_display(k)
-            return Some(span.diag_new("`Map` key type `{disp}` is not hashable", span.span_default()))
-          }
-          None
-        }
-        types.TyChan(inner) -> {
-          if types.contains_thread(env, inner) {
-            let disp = types.type_display(inner)
-            return Some(span.diag_new(
-              "`Chan` cannot hold values of type `{disp}` containing `Thread`",
-              span.span_default(),
-            ))
-          }
-          None
-        }
-        types.TyMutex(inner) -> {
-          if types.contains_thread(env, inner) {
-            let disp = types.type_display(inner)
-            return Some(span.diag_new(
-              "`Mutex` cannot hold values of type `{disp}` containing `Thread`",
-              span.span_default(),
-            ))
-          }
-          None
-        }
-        types.TyArenaRef(inner) | types.TyArenaSlice(inner) -> {
-          if types.contains_thread(env, inner) {
-            let disp = types.type_display(inner)
-            return Some(span.diag_new(
-              "`Arena` cannot hold values of type `{disp}` containing `Thread`",
-              span.span_default(),
-            ))
-          }
-          None
-        }
-        _ -> None
-      }
-    })
-    case err_opt {
-      Some(d) -> return Err(d)
-      None -> {}
-    }
-  }
-  Ok(Nil)
+	let mut validated: Vec(Bool) = vec.repeat(False, types.type_interner_len(&interner))
+	for f in fns {
+		for p in &f.params {
+			validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
+		}
+		validate_map_keys_in_type(&f.ret_type, env, f.span, mut interner, mut validated)?
+		validate_mono_block(&f.body, env, mut interner, mut validated)?
+		validate_mono_drops(&f.param_end_drops, env, mut interner, mut validated)?
+	}
+	for sp in spawns {
+		validate_mono_block(&sp.body, env, mut interner, mut validated)?
+		validate_mono_drops(&sp.capture_end_drops, env, mut interner, mut validated)?
+	}
+	for cl in closures {
+		for p in &cl.params {
+			validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
+		}
+		validate_map_keys_in_type(&cl.ret_type, env, cl.body.span, mut interner, mut validated)?
+		validate_mono_block(&cl.body, env, mut interner, mut validated)?
+		validate_mono_drops(&cl.param_end_drops, env, mut interner, mut validated)?
+	}
+	for oc in owned_closures {
+		for c in &oc.captures {
+			validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
+		}
+		for p in &oc.params {
+			validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
+		}
+		validate_map_keys_in_type(&oc.ret_type, env, oc.body.span, mut interner, mut validated)?
+		validate_mono_block(&oc.body, env, mut interner, mut validated)?
+		validate_mono_drops(&oc.param_end_drops, env, mut interner, mut validated)?
+	}
+	for tid in seen_order {
+		let err_opt = types.type_with(&interner, tid, fn(ty: &types.Type) -> Option(span.Diagnostic) {
+				case ty {
+					types.TyMap(k, _) -> {
+						if !types.is_hashable_type(env, k) {
+							let disp = types.type_display(k)
+							return Some(span.diag_new("`Map` key type `{disp}` is not hashable", span.span_default()))
+						}
+						None
+					}
+					types.TyChan(inner) -> {
+						if types.contains_thread(env, inner) {
+							let disp = types.type_display(inner)
+							return Some(span.diag_new(
+									"`Chan` cannot hold values of type `{disp}` containing `Thread`",
+									span.span_default(),
+								),
+							)
+						}
+						None
+					}
+					types.TyMutex(inner) -> {
+						if types.contains_thread(env, inner) {
+							let disp = types.type_display(inner)
+							return Some(span.diag_new(
+									"`Mutex` cannot hold values of type `{disp}` containing `Thread`",
+									span.span_default(),
+								),
+							)
+						}
+						None
+					}
+					types.TyArenaRef(inner) | types.TyArenaSlice(inner) -> {
+						if types.contains_thread(env, inner) {
+							let disp = types.type_display(inner)
+							return Some(span.diag_new(
+									"`Arena` cannot hold values of type `{disp}` containing `Thread`",
+									span.span_default(),
+								),
+							)
+						}
+						None
+					}
+					_ -> None
+				}
+			},
+		)
+		case err_opt {
+			Some(d) -> return Err(d)
+			None -> {}
+		}
+	}
+	Ok(Nil)
 }
 
 pub fn monomorphize(module: &borrowcheck.CheckedModule) -> Result(MonoProgram, span.Diagnostic) {
-  let mut found_idx = -1
-  let fn_len = vec.len(&module.functions)
-  for i in 0..<fn_len {
-    if str.eq(&module.functions[i].name, "main") {
-      found_idx = i
-      break
-    }
-  }
-  if found_idx < 0 {
-    return Err(span.diag_new(
-      "program has no `main` function; add `pub fn main() -> Nil {{ ... }}`",
-      span.span_default(),
-    ))
-  }
-  if !vec.is_empty(&module.functions[found_idx].params) {
-    return Err(span.diag_new(
-      "`main` function must take 0 parameters",
-      module.functions[found_idx].span,
-    ))
-  }
-  let mut roots: Vec(MonoFnKey) = vec.with_capacity(1)
-  vec.push(mut roots, MonoFnKey("main", vec.new()))
-  monomorphize_roots(module, &vec.new(), &roots, vec.new(), False)
+	let mut found_idx = -1
+	let fn_len = vec.len(&module.functions)
+	for i in 0..<fn_len {
+		if str.eq(&module.functions[i].name, "main") {
+			found_idx = i
+			break
+		}
+	}
+	if found_idx < 0 {
+		return Err(span.diag_new(
+				"program has no `main` function; add `pub fn main() -> Nil {{ ... }}`",
+				span.span_default(),
+			),
+		)
+	}
+	if !vec.is_empty(&module.functions[found_idx].params) {
+		return Err(span.diag_new(
+				"`main` function must take 0 parameters",
+				module.functions[found_idx].span,
+			),
+		)
+	}
+	let mut roots: Vec(MonoFnKey) = vec.with_capacity(1)
+	vec.push(mut roots, MonoFnKey("main", vec.new()))
+	monomorphize_roots(module, &vec.new(), &roots, vec.new(), False)
 }
 
 pub fn monomorphize_tests(
-  module: &borrowcheck.CheckedModule,
-  include_imports: Bool,
+	module: &borrowcheck.CheckedModule,
+	include_imports: Bool,
 ) -> Result(MonoProgram, span.Diagnostic) {
-  let mut extra_fns: Vec(borrowcheck.CheckedFn) = vec.new()
-  let mut roots: Vec(MonoFnKey) = vec.new()
-  let mut tests: Vec(MonoTest) = vec.new()
-  for t in &module.tests {
-    if t.is_root || include_imports {
-      vec.push(mut extra_fns, clone(&t.func))
-      vec.push(mut roots, MonoFnKey(clone(&t.func.name), vec.new()))
-      vec.push(
-        mut tests,
-        MonoTest(clone(&t.name), mangle_fn_name(&t.func.name, &vec.new())),
-      )
-    }
-  }
-  monomorphize_roots(module, &extra_fns, &roots, tests, True)
+	let mut extra_fns: Vec(borrowcheck.CheckedFn) = vec.new()
+	let mut roots: Vec(MonoFnKey) = vec.new()
+	let mut tests: Vec(MonoTest) = vec.new()
+	for t in &module.tests {
+		if t.is_root || include_imports {
+			vec.push(mut extra_fns, clone(&t.func))
+			vec.push(mut roots, MonoFnKey(clone(&t.func.name), vec.new()))
+			vec.push(
+				mut tests,
+				MonoTest(clone(&t.name), mangle_fn_name(&t.func.name, &vec.new())),
+			)
+		}
+	}
+	monomorphize_roots(module, &extra_fns, &roots, tests, True)
 }
 
 fn monomorphize_one_fn(
-  st: mut MonoState,
-  env: &types.TypeEnv,
-  f: &borrowcheck.CheckedFn,
-  fname: String,
-  type_args: Vec(types.Type),
+	st: mut MonoState,
+	env: &types.TypeEnv,
+	f: &borrowcheck.CheckedFn,
+	fname: String,
+	type_args: Vec(types.Type),
 ) -> MonoFn {
-  let mut sub: Map(String, types.Type) = map.new()
-  let tp_len = vec.len(&f.type_params)
-  let ta_len = vec.len(&type_args)
-  let count = if tp_len < ta_len { tp_len } else { ta_len }
-  for i in 0..<count {
-    map.set(mut sub, clone(&f.type_params[i]), clone(&type_args[i]))
-  }
+	let mut sub: Map(String, types.Type) = map.new()
+	let tp_len = vec.len(&f.type_params)
+	let ta_len = vec.len(&type_args)
+	let count = if tp_len < ta_len { tp_len } else { ta_len }
+	for i in 0..<count {
+		map.set(mut sub, clone(&f.type_params[i]), clone(&type_args[i]))
+	}
 
-  let params = subst_params(&f.params, &sub)
-  let ret_type = types.substitute_type(&f.ret_type, &sub)
-  let body0 = subst_block(&f.body, &sub)
-  let param_end_drops = subst_drops(&f.param_end_drops, &sub)
+	let params = subst_params(&f.params, &sub)
+	let ret_type = types.substitute_type(&f.ret_type, &sub)
+	let body0 = subst_block(&f.body, &sub)
+	let param_end_drops = subst_drops(&f.param_end_drops, &sub)
 
-  for p in &params {
-    collect_type(mut st, env, &p.ty)
-  }
-  collect_type(mut st, env, &ret_type)
-  let body = collect_from_block(mut st, env, body0)
+	for p in &params {
+		collect_type(mut st, env, &p.ty)
+	}
+	collect_type(mut st, env, &ret_type)
+	let body = collect_from_block(mut st, env, body0)
 
-  MonoFn(
-    mangle_fn_name(&fname, &type_args),
-    fname,
-    params,
-    ret_type,
-    body,
-    param_end_drops,
-    clone(&f.drop_flag_vars),
-    f.span,
-  )
+	MonoFn(
+		mangle_fn_name(&fname, &type_args),
+		fname,
+		params,
+		ret_type,
+		body,
+		param_end_drops,
+		clone(&f.drop_flag_vars),
+		f.span,
+	)
 }
 
 fn monomorphize_roots(
-  module: &borrowcheck.CheckedModule,
-  extra_fns: &Vec(borrowcheck.CheckedFn),
-  roots: &Vec(MonoFnKey),
-  tests: Vec(MonoTest),
-  test_mode: Bool,
+	module: &borrowcheck.CheckedModule,
+	extra_fns: &Vec(borrowcheck.CheckedFn),
+	roots: &Vec(MonoFnKey),
+	tests: Vec(MonoTest),
+	test_mode: Bool,
 ) -> Result(MonoProgram, span.Diagnostic) {
-  let mut fn_idx: Map(String, Int) = map.new()
-  let base_len = vec.len(&module.functions)
-  for i in 0..<base_len {
-    map.set(mut fn_idx, clone(&module.functions[i].name), i)
-  }
-  let extra_len = vec.len(extra_fns)
-  for i in 0..<extra_len {
-    map.set(mut fn_idx, clone(&extra_fns[i].name), base_len + i)
-  }
+	let mut fn_idx: Map(String, Int) = map.new()
+	let base_len = vec.len(&module.functions)
+	for i in 0..<base_len {
+		map.set(mut fn_idx, clone(&module.functions[i].name), i)
+	}
+	let extra_len = vec.len(extra_fns)
+	for i in 0..<extra_len {
+		map.set(mut fn_idx, clone(&extra_fns[i].name), base_len + i)
+	}
 
-  let mut st = mono_state_new()
-  let mut mono_fns: Vec(MonoFn) = vec.new()
+	let mut st = mono_state_new()
+	let mut mono_fns: Vec(MonoFn) = vec.new()
 
-  for r in roots {
-    enqueue_fn(mut st, clone(&r.name), clone(&r.type_args))
-  }
+	for r in roots {
+		enqueue_fn(mut st, clone(&r.name), clone(&r.type_args))
+	}
 
-  let mut fn_inst_counts: Map(String, Int) = map.new()
-  let mut q_head = 0
-  while q_head < vec.len(&st.queue) {
-    let MonoFnKey(fname, type_args) = clone(&st.queue[q_head])
-    q_head += 1
-    if !vec.is_empty(&type_args) {
-      for ta in &type_args {
-        if type_depth(ta) > 64 {
-          return Err(
-            span.diag_new(
-              "monomorphization depth limit exceeded while specializing `{fname}`; polymorphic recursion may not terminate",
-              span.span_default(),
-            ),
-          )
-        }
-      }
-      let prev_cnt = case map.get(&fn_inst_counts, &fname) {
-        Some(n) -> n
-        None -> 0
-      }
-      if prev_cnt >= 256 {
-        return Err(
-          span.diag_new(
-            "monomorphization specialization limit exceeded for `{fname}`; polymorphic recursion may not terminate",
-            span.span_default(),
-          ),
-        )
-      }
-      map.set(mut fn_inst_counts, clone(&fname), prev_cnt + 1)
-    }
-    let idx = case map.get_clone(&fn_idx, &fname) {
-      Some(found) -> found
-      None -> {
-        return Err(span.diag_new("missing function `{fname}`", span.span_default()))
-      }
-    }
-    let mf = if idx < base_len {
-      monomorphize_one_fn(mut st, &module.env, &module.functions[idx], fname, type_args)
-    } else {
-      monomorphize_one_fn(mut st, &module.env, &extra_fns[idx - base_len], fname, type_args)
-    }
-    case &st.depth_error {
-      Some(d) -> return Err(clone(d))
-      None -> {}
-    }
-    vec.push(mut mono_fns, mf)
-  }
+	let mut fn_inst_counts: Map(String, Int) = map.new()
+	let mut q_head = 0
+	while q_head < vec.len(&st.queue) {
+		let MonoFnKey(fname, type_args) = clone(&st.queue[q_head])
+		q_head += 1
+		if !vec.is_empty(&type_args) {
+			for ta in &type_args {
+				if type_depth(ta) > 64 {
+					return Err(
+						span.diag_new(
+							"monomorphization depth limit exceeded while specializing `{fname}`; polymorphic recursion may not terminate",
+							span.span_default(),
+						),
+					)
+				}
+			}
+			let prev_cnt = case map.get(&fn_inst_counts, &fname) {
+				Some(n) -> n
+				None -> 0
+			}
+			if prev_cnt >= 256 {
+				return Err(
+					span.diag_new(
+						"monomorphization specialization limit exceeded for `{fname}`; polymorphic recursion may not terminate",
+						span.span_default(),
+					),
+				)
+			}
+			map.set(mut fn_inst_counts, clone(&fname), prev_cnt + 1)
+		}
+		let idx = case map.get_clone(&fn_idx, &fname) {
+			Some(found) -> found
+			None -> {
+				return Err(span.diag_new("missing function `{fname}`", span.span_default()))
+			}
+		}
+		let mf = if idx < base_len {
+			monomorphize_one_fn(mut st, &module.env, &module.functions[idx], fname, type_args)
+		} else {
+			monomorphize_one_fn(mut st, &module.env, &extra_fns[idx - base_len], fname, type_args)
+		}
+		case &st.depth_error {
+			Some(d) -> return Err(clone(d))
+			None -> {}
+		}
+		vec.push(mut mono_fns, mf)
+	}
 
-  let mut box_types: Vec(types.Type) = vec.new()
-  let mut raw_value_types: Vec(types.Type) = vec.new()
-  for tid in &st.seen_order {
-    let ty = &st.interner.types[tid.id]
-    case ty {
-      types.TyBox(inner) -> vec.push(mut box_types, box.unbox(clone(inner)))
-      _ -> {
-        if is_value_struct_type(ty) {
-          vec.push(mut raw_value_types, clone(ty))
-        }
-      }
-    }
-  }
-  vec.sort_by(mut box_types, fn(a, b) {
-    let da = types.unwrap_box_depth(a)
-    let db = types.unwrap_box_depth(b)
-    if da < db {
-      -1
-    } else if da > db {
-      1
-    } else {
-      str.cmp(&mangle_type(a), &mangle_type(b))
-    }
-  })
-  vec.sort_by(mut raw_value_types, fn(a, b) {
-    str.cmp(&mangle_type(a), &mangle_type(b))
-  })
-  vec.sort_by(mut st.spawns, fn(a, b) {
-    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
-  })
-  vec.sort_by(mut st.closures, fn(a, b) {
-    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
-  })
-  vec.sort_by(mut st.owned_closures, fn(a, b) {
-    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
-  })
+	let mut box_types: Vec(types.Type) = vec.new()
+	let mut raw_value_types: Vec(types.Type) = vec.new()
+	for tid in &st.seen_order {
+		let ty = &st.interner.types[tid.id]
+		case ty {
+			types.TyBox(inner) -> vec.push(mut box_types, box.unbox(clone(inner)))
+			_ -> {
+				if is_value_struct_type(ty) {
+					vec.push(mut raw_value_types, clone(ty))
+				}
+			}
+		}
+	}
+	vec.sort_by(mut box_types, fn(a, b) {
+			let da = types.unwrap_box_depth(a)
+			let db = types.unwrap_box_depth(b)
+			if da < db {
+				-1
+			} else if da > db {
+				1
+			} else {
+				str.cmp(&mangle_type(a), &mangle_type(b))
+			}
+		},
+	)
+	vec.sort_by(mut raw_value_types, fn(a, b) {
+			str.cmp(&mangle_type(a), &mangle_type(b))
+		},
+	)
+	vec.sort_by(mut st.spawns, fn(a, b) {
+			if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+		},
+	)
+	vec.sort_by(mut st.closures, fn(a, b) {
+			if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+		},
+	)
+	vec.sort_by(mut st.owned_closures, fn(a, b) {
+			if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+		},
+	)
 
-  validate_mono_program(
-    &mono_fns,
-    &st.spawns,
-    &st.closures,
-    &st.owned_closures,
-    &st.seen_order,
-    mut st.interner,
-    &module.env,
-  )?
+	validate_mono_program(
+		&mono_fns,
+		&st.spawns,
+		&st.closures,
+		&st.owned_closures,
+		&st.seen_order,
+		mut st.interner,
+		&module.env,
+	)?
 
-  let value_types = topo_sort_value_types(&raw_value_types, &module.env, mut st.interner)
-  let MonoState(interner, _, _, _, _, spawns, _, closures, _, owned_closures, _, _) = st
+	let value_types = topo_sort_value_types(&raw_value_types, &module.env, mut st.interner)
+	let MonoState(interner, _, _, _, _, spawns, _, closures, _, owned_closures, _, _) = st
 
-  Ok(MonoProgram(
-    clone(&module.env),
-    interner,
-    value_types,
-    box_types,
-    mono_fns,
-    spawns,
-    closures,
-    owned_closures,
-    tests,
-    test_mode,
-    clone(&module.externs),
-  ))
+	Ok(MonoProgram(
+			clone(&module.env),
+			interner,
+			value_types,
+			box_types,
+			mono_fns,
+			spawns,
+			closures,
+			owned_closures,
+			tests,
+			test_mode,
+			clone(&module.externs),
+		),
+	)
 }

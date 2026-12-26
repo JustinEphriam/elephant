@@ -2,386 +2,390 @@ import "std:fs"
 import "std:math"
 import "std:os"
 import "std:path"
-import "../span"
+
 import "../ast"
+import "../span"
 import "../types"
 
 pub type FeCheckCacheCfg {
-  FeCheckCacheCfg(
-    cache_dir: String,
-    exe_fp: String,
-    pkg_src_hashes: Map(Int, String),
-    embeds_hash: String,
-  )
+	FeCheckCacheCfg(
+		cache_dir: String,
+		exe_fp: String,
+		pkg_src_hashes: Map(Int, String),
+		embeds_hash: String,
+	)
 }
 
 pub type FeCheckCacheResult {
-  FeCheckCacheResult(module: types.TypedModule, checked_pkg_files: Vec(String))
+	FeCheckCacheResult(module: types.TypedModule, checked_pkg_files: Vec(String))
 }
 
 type FeHash128 {
-  FeHash128(lo: U64, hi: U64)
+	FeHash128(lo: U64, hi: U64)
 }
 
 fn fe_rotl64(x: U64, k: Int) -> U64 {
-  bit.or(bit.shl(x, k), bit.shr(x, 64 - k))
+	bit.or(bit.shl(x, k), bit.shr(x, 64 - k))
 }
 
 fn fe_i64_to_u64(x: Int) -> U64 {
-  if x >= 0 {
-    u64(x)
-  } else {
-    bit.not(u64(-(x + 1)))
-  }
+	if x >= 0 {
+		u64(x)
+	} else {
+		bit.not(u64(-(x + 1)))
+	}
 }
 
 fn fe_h128_init() -> FeHash128 {
-  FeHash128(0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64)
+	FeHash128(0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64)
 }
 
 fn fe_h128_mix(lo: U64, hi: U64) -> FeHash128 {
-  let mut a = bit.xor(lo, bit.shr(hi, 17))
-  let mut b = bit.xor(hi, fe_rotl64(a, 29))
-  a = bit.xor(a, bit.shl(b, 13))
-  a = bit.xor(a, bit.shr(a, 7))
-  b = bit.xor(b, fe_rotl64(a, 43))
-  b = bit.xor(b, bit.shr(b, 19))
-  a = bit.xor(a, bit.shl(b, 11))
-  FeHash128(a, b)
+	let mut a = bit.xor(lo, bit.shr(hi, 17))
+	let mut b = bit.xor(hi, fe_rotl64(a, 29))
+	a = bit.xor(a, bit.shl(b, 13))
+	a = bit.xor(a, bit.shr(a, 7))
+	b = bit.xor(b, fe_rotl64(a, 43))
+	b = bit.xor(b, bit.shr(b, 19))
+	a = bit.xor(a, bit.shl(b, 11))
+	FeHash128(a, b)
 }
 
 fn fe_h128_u64(h: FeHash128, v: U64) -> FeHash128 {
-  let mut lo = bit.wrapping_add(bit.xor(h.lo, v), 0x9E3779B97F4A7C15u64)
-  lo = bit.xor(fe_rotl64(lo, 13), bit.shr(lo, 7))
-  let hi = bit.wrapping_mul(bit.xor(fe_rotl64(h.hi, 19), lo), 0xBF58476D1CE4E5B9u64)
-  FeHash128(lo, hi)
+	let mut lo = bit.wrapping_add(bit.xor(h.lo, v), 0x9E3779B97F4A7C15u64)
+	lo = bit.xor(fe_rotl64(lo, 13), bit.shr(lo, 7))
+	let hi = bit.wrapping_mul(bit.xor(fe_rotl64(h.hi, 19), lo), 0xBF58476D1CE4E5B9u64)
+	FeHash128(lo, hi)
 }
 
 fn fe_h128_int(h: FeHash128, v: Int) -> FeHash128 {
-  fe_h128_u64(h, fe_i64_to_u64(v))
+	fe_h128_u64(h, fe_i64_to_u64(v))
 }
 
 fn fe_h128_bool(h: FeHash128, v: Bool) -> FeHash128 {
-  fe_h128_u64(h, if v { 1u64 } else { 0u64 })
+	fe_h128_u64(h, if v { 1u64 } else { 0u64 })
 }
 
 fn fe_h128_str(h: FeHash128, s: StrView) -> FeHash128 {
-  let n = str.len(s)
-  let mut lo = h.lo
-  let mut hi = h.hi
-  for i in 0..<n {
-    lo = bit.xor(lo, u64(s[i] + 1))
-    lo = bit.xor(fe_rotl64(lo, 11), bit.shr(lo, 7))
-    hi = bit.xor(fe_rotl64(hi, 19), lo)
-  }
-  lo = bit.xor(lo, u64(n))
-  hi = bit.xor(hi, fe_rotl64(lo, 31))
-  fe_h128_mix(lo, hi)
+	let n = str.len(s)
+	let mut lo = h.lo
+	let mut hi = h.hi
+	for i in 0..<n {
+		lo = bit.xor(lo, u64(s[i] + 1))
+		lo = bit.xor(fe_rotl64(lo, 11), bit.shr(lo, 7))
+		hi = bit.xor(fe_rotl64(hi, 19), lo)
+	}
+	lo = bit.xor(lo, u64(n))
+	hi = bit.xor(hi, fe_rotl64(lo, 31))
+	fe_h128_mix(lo, hi)
 }
 
 fn fe_h128_opt_str(h: FeHash128, s: &Option(String)) -> FeHash128 {
-  case s {
-    Some(v) -> fe_h128_str(fe_h128_int(h, 1), v)
-    None -> fe_h128_int(h, 0)
-  }
+	case s {
+		Some(v) -> fe_h128_str(fe_h128_int(h, 1), v)
+		None -> fe_h128_int(h, 0)
+	}
 }
 
 fn fe_h128_mode(h: FeHash128, m: ast.ParamMode) -> FeHash128 {
-  case m {
-    ast.ModeOwned -> fe_h128_int(h, 1)
-    ast.ModeRef -> fe_h128_int(h, 2)
-    ast.ModeMut -> fe_h128_int(h, 3)
-  }
+	case m {
+		ast.ModeOwned -> fe_h128_int(h, 1)
+		ast.ModeRef -> fe_h128_int(h, 2)
+		ast.ModeMut -> fe_h128_int(h, 3)
+	}
 }
 
 fn fe_h128_type(h: FeHash128, ty: &types.Type) -> FeHash128 {
-  case ty {
-    types.TyInt -> fe_h128_int(h, 1)
-    types.TyI8 -> fe_h128_int(h, 2)
-    types.TyI16 -> fe_h128_int(h, 3)
-    types.TyI32 -> fe_h128_int(h, 4)
-    types.TyU8 -> fe_h128_int(h, 5)
-    types.TyU16 -> fe_h128_int(h, 6)
-    types.TyU32 -> fe_h128_int(h, 7)
-    types.TyU64 -> fe_h128_int(h, 8)
-    types.TyFloat -> fe_h128_int(h, 9)
-    types.TyF32 -> fe_h128_int(h, 10)
-    types.TyBool -> fe_h128_int(h, 11)
-    types.TyNil -> fe_h128_int(h, 12)
-    types.TyNever -> fe_h128_int(h, 13)
-    types.TyString -> fe_h128_int(h, 14)
-    types.TyStrView -> fe_h128_int(h, 15)
-    types.TyVec(inner) -> fe_h128_type(fe_h128_int(h, 16), inner)
-    types.TySlice(inner) -> fe_h128_type(fe_h128_int(h, 17), inner)
-    types.TyArray(inner, len) -> fe_h128_int(fe_h128_type(fe_h128_int(h, 18), inner), len)
-    types.TyBox(inner) -> fe_h128_type(fe_h128_int(h, 19), inner)
-    types.TyMap(k, v) -> fe_h128_type(fe_h128_type(fe_h128_int(h, 20), k), v)
-    types.TyPool(inner) -> fe_h128_type(fe_h128_int(h, 21), inner)
-    types.TyHandle(inner) -> fe_h128_type(fe_h128_int(h, 22), inner)
-    types.TyArena -> fe_h128_int(h, 23)
-    types.TyArenaRef(inner) -> fe_h128_type(fe_h128_int(h, 24), inner)
-    types.TyArenaSlice(inner) -> fe_h128_type(fe_h128_int(h, 25), inner)
-    types.TyArenaStr -> fe_h128_int(h, 26)
-    types.TyArenaMark -> fe_h128_int(h, 27)
-    types.TyMutex(inner) -> fe_h128_type(fe_h128_int(h, 28), inner)
-    types.TyThread(inner) -> fe_h128_type(fe_h128_int(h, 29), inner)
-    types.TyChan(inner) -> fe_h128_type(fe_h128_int(h, 30), inner)
-    types.TyFn(params, ret) -> {
-      let mut h1 = fe_h128_int(fe_h128_int(h, 31), vec.len(params))
-      for p in params {
-        h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
-      }
-      fe_h128_type(h1, ret)
-    }
-    types.TyOwnedFn(params, ret) -> {
-      let mut h1 = fe_h128_int(fe_h128_int(h, 32), vec.len(params))
-      for p in params {
-        h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
-      }
-      fe_h128_type(h1, ret)
-    }
-    types.TyWaitGroup -> fe_h128_int(h, 33)
-    types.TyRawPtr -> fe_h128_int(h, 34)
-    types.TyCStr -> fe_h128_int(h, 35)
-    types.TyExtern(name, cname) -> fe_h128_str(fe_h128_str(fe_h128_int(h, 36), name), cname)
-    types.TyAdt(name, args) -> {
-      let mut h1 = fe_h128_int(fe_h128_str(fe_h128_int(h, 37), name), vec.len(args))
-      for a in args {
-        h1 = fe_h128_type(h1, a)
-      }
-      h1
-    }
-    types.TyParam(name) -> fe_h128_str(fe_h128_int(h, 38), name)
-    types.TyVar(id) -> fe_h128_int(fe_h128_int(h, 39), id)
-  }
+	case ty {
+		types.TyInt -> fe_h128_int(h, 1)
+		types.TyI8 -> fe_h128_int(h, 2)
+		types.TyI16 -> fe_h128_int(h, 3)
+		types.TyI32 -> fe_h128_int(h, 4)
+		types.TyU8 -> fe_h128_int(h, 5)
+		types.TyU16 -> fe_h128_int(h, 6)
+		types.TyU32 -> fe_h128_int(h, 7)
+		types.TyU64 -> fe_h128_int(h, 8)
+		types.TyFloat -> fe_h128_int(h, 9)
+		types.TyF32 -> fe_h128_int(h, 10)
+		types.TyBool -> fe_h128_int(h, 11)
+		types.TyNil -> fe_h128_int(h, 12)
+		types.TyNever -> fe_h128_int(h, 13)
+		types.TyString -> fe_h128_int(h, 14)
+		types.TyStrView -> fe_h128_int(h, 15)
+		types.TyVec(inner) -> fe_h128_type(fe_h128_int(h, 16), inner)
+		types.TySlice(inner) -> fe_h128_type(fe_h128_int(h, 17), inner)
+		types.TyArray(inner, len) -> fe_h128_int(fe_h128_type(fe_h128_int(h, 18), inner), len)
+		types.TyBox(inner) -> fe_h128_type(fe_h128_int(h, 19), inner)
+		types.TyMap(k, v) -> fe_h128_type(fe_h128_type(fe_h128_int(h, 20), k), v)
+		types.TyPool(inner) -> fe_h128_type(fe_h128_int(h, 21), inner)
+		types.TyHandle(inner) -> fe_h128_type(fe_h128_int(h, 22), inner)
+		types.TyArena -> fe_h128_int(h, 23)
+		types.TyArenaRef(inner) -> fe_h128_type(fe_h128_int(h, 24), inner)
+		types.TyArenaSlice(inner) -> fe_h128_type(fe_h128_int(h, 25), inner)
+		types.TyArenaStr -> fe_h128_int(h, 26)
+		types.TyArenaMark -> fe_h128_int(h, 27)
+		types.TyMutex(inner) -> fe_h128_type(fe_h128_int(h, 28), inner)
+		types.TyThread(inner) -> fe_h128_type(fe_h128_int(h, 29), inner)
+		types.TyChan(inner) -> fe_h128_type(fe_h128_int(h, 30), inner)
+		types.TyFn(params, ret) -> {
+			let mut h1 = fe_h128_int(fe_h128_int(h, 31), vec.len(params))
+			for p in params {
+				h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
+			}
+			fe_h128_type(h1, ret)
+		}
+		types.TyOwnedFn(params, ret) -> {
+			let mut h1 = fe_h128_int(fe_h128_int(h, 32), vec.len(params))
+			for p in params {
+				h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
+			}
+			fe_h128_type(h1, ret)
+		}
+		types.TyWaitGroup -> fe_h128_int(h, 33)
+		types.TyRawPtr -> fe_h128_int(h, 34)
+		types.TyCStr -> fe_h128_int(h, 35)
+		types.TyExtern(name, cname) -> fe_h128_str(fe_h128_str(fe_h128_int(h, 36), name), cname)
+		types.TyAdt(name, args) -> {
+			let mut h1 = fe_h128_int(fe_h128_str(fe_h128_int(h, 37), name), vec.len(args))
+			for a in args {
+				h1 = fe_h128_type(h1, a)
+			}
+			h1
+		}
+		types.TyParam(name) -> fe_h128_str(fe_h128_int(h, 38), name)
+		types.TyVar(id) -> fe_h128_int(fe_h128_int(h, 39), id)
+	}
 }
 
 fn fe_h128_opt_type(h: FeHash128, ty: &Option(types.Type)) -> FeHash128 {
-  case ty {
-    Some(t) -> fe_h128_type(fe_h128_int(h, 1), t)
-    None -> fe_h128_int(h, 0)
-  }
+	case ty {
+		Some(t) -> fe_h128_type(fe_h128_int(h, 1), t)
+		None -> fe_h128_int(h, 0)
+	}
 }
 
 fn fe_h128_const_val(h: FeHash128, v: &ConstVal) -> FeHash128 {
-  case v {
-    CvInt(si, ty_opt) -> {
-      fe_h128_opt_type(fe_h128_u64(fe_h128_bool(fe_h128_int(h, 1), si.neg), si.mag), ty_opt)
-    }
-    CvFloat(fv, ty_opt) -> {
-      fe_h128_opt_type(fe_h128_u64(fe_h128_int(h, 2), math.f64_to_bits(fv)), ty_opt)
-    }
-    CvBool(b) -> fe_h128_bool(fe_h128_int(h, 3), b)
-    CvNil -> fe_h128_int(h, 4)
-    CvString(s) -> fe_h128_str(fe_h128_int(h, 5), s)
-    CvArray(elems, len) -> {
-      let mut h1 = fe_h128_int(fe_h128_int(fe_h128_int(h, 6), len), vec.len(elems))
-      for el in elems {
-        h1 = fe_h128_const_val(h1, el)
-      }
-      h1
-    }
-  }
+	case v {
+		CvInt(si, ty_opt) -> {
+			fe_h128_opt_type(fe_h128_u64(fe_h128_bool(fe_h128_int(h, 1), si.neg), si.mag), ty_opt)
+		}
+		CvFloat(fv, ty_opt) -> {
+			fe_h128_opt_type(fe_h128_u64(fe_h128_int(h, 2), math.f64_to_bits(fv)), ty_opt)
+		}
+		CvBool(b) -> fe_h128_bool(fe_h128_int(h, 3), b)
+		CvNil -> fe_h128_int(h, 4)
+		CvString(s) -> fe_h128_str(fe_h128_int(h, 5), s)
+		CvArray(elems, len) -> {
+			let mut h1 = fe_h128_int(fe_h128_int(fe_h128_int(h, 6), len), vec.len(elems))
+			for el in elems {
+				h1 = fe_h128_const_val(h1, el)
+			}
+			h1
+		}
+	}
 }
 
 fn fe_h128_finalize(h: FeHash128) -> FeHash128 {
-  let mut cur = h
-  for _ in 0..<4 {
-    cur = fe_h128_mix(cur.lo, cur.hi)
-  }
-  cur
+	let mut cur = h
+	for _ in 0..<4 {
+		cur = fe_h128_mix(cur.lo, cur.hi)
+	}
+	cur
 }
 
 fn fe_h128_hex(h: FeHash128) -> String {
-  let s1 = u64.to_string(h.lo)
-  let s2 = u64.to_string(h.hi)
-  "{s1}_{s2}"
+	let s1 = u64.to_string(h.lo)
+	let s2 = u64.to_string(h.hi)
+	"{s1}_{s2}"
 }
 
 pub fn resolve_tc_workers(n_items: Int) -> Int {
-  if n_items <= 1 {
-    return 1
-  }
-  case os.env_get("ELEPHANT_JOBS") {
-    Some(v) -> {
-      case int.parse(str.trim(&v)) {
-        Ok(j) -> {
-          if j > 0 {
-            return int.min(j, n_items)
-          }
-        }
-        Err(_) -> {}
-      }
-    }
-    None -> {}
-  }
-  let logical = int.max(1, thread.cpu_count())
-  let cap = int.min(logical, 16)
-  int.min(cap, n_items)
+	if n_items <= 1 {
+		return 1
+	}
+	case os.env_get("ELEPHANT_JOBS") {
+		Some(v) -> {
+			case int.parse(str.trim(&v)) {
+				Ok(j) -> {
+					if j > 0 {
+						return int.min(j, n_items)
+					}
+				}
+				Err(_) -> {}
+			}
+		}
+		None -> {}
+	}
+	let logical = int.max(1, thread.cpu_count())
+	let cap = int.min(logical, 16)
+	int.min(cap, n_items)
 }
 
 pub fn fn_name_pkg_id(name: StrView) -> Int {
-  if !str.starts_with(name, "p") {
-    return 0
-  }
-  let n = str.len(name)
-  let mut i = 1
-  let mut val = 0
-  while i < n && name[i] >= '0' && name[i] <= '9' {
-    val = val * 10 + (name[i] - '0')
-    i += 1
-  }
-  if i > 1 && i < n && name[i] == '_' {
-    val
-  } else {
-    0
-  }
+	if !str.starts_with(name, "p") {
+		return 0
+	}
+	let n = str.len(name)
+	let mut i = 1
+	let mut val = 0
+	while i < n && name[i] >= '0' && name[i] <= '9' {
+		val = val * 10 + (name[i] - '0')
+		i += 1
+	}
+	if i > 1 && i < n && name[i] == '_' {
+		val
+	} else {
+		0
+	}
 }
 
 pub fn compute_global_dep_hash(
-  exe_fp: StrView,
-  allow_ffi: Bool,
-  embeds_hash: StrView,
-  env: &types.TypeEnv,
-  fns: &Map(String, FnSig),
-  consts: &Map(String, ConstEntry),
-  extern_types: &Vec(types.ExternTypeInfo),
-  extern_fns: &Vec(types.ExternFnInfo),
-  generic_pkgs: &Map(Int, Nil),
-  pkg_src_hashes: &Map(Int, String),
+	exe_fp: StrView,
+	allow_ffi: Bool,
+	embeds_hash: StrView,
+	env: &types.TypeEnv,
+	fns: &Map(String, FnSig),
+	consts: &Map(String, ConstEntry),
+	extern_types: &Vec(types.ExternTypeInfo),
+	extern_fns: &Vec(types.ExternFnInfo),
+	generic_pkgs: &Map(Int, Nil),
+	pkg_src_hashes: &Map(Int, String),
 ) -> String {
-  let mut h = fe_h128_init()
-  h = fe_h128_str(h, "elph-fe-dep-v1")
-  h = fe_h128_str(h, exe_fp)
-  h = fe_h128_bool(h, allow_ffi)
-  h = fe_h128_str(h, embeds_hash)
+	let mut h = fe_h128_init()
+	h = fe_h128_str(h, "elph-fe-dep-v1")
+	h = fe_h128_str(h, exe_fp)
+	h = fe_h128_bool(h, allow_ffi)
+	h = fe_h128_str(h, embeds_hash)
 
-  let mut type_keys = map.keys(&env.types)
-  vec.sort_by(mut type_keys, fn(a, b) { str.cmp(a, b) })
-  h = fe_h128_int(h, vec.len(&type_keys))
-  for tk in &type_keys {
-    h = fe_h128_str(h, tk)
-    h = case map.with(&env.types, tk, fn(sig) {
-      let mut h1 = fe_h128_int(fe_h128_str(h, &sig.name), vec.len(&sig.type_params))
-      for tp in &sig.type_params {
-        h1 = fe_h128_str(h1, tp)
-      }
-      h1 = fe_h128_int(h1, vec.len(&sig.variants))
-      for v in &sig.variants {
-        h1 = fe_h128_int(fe_h128_str(h1, &v.name), vec.len(&v.fields))
-        for fnm in &v.field_names {
-          h1 = fe_h128_opt_str(h1, fnm)
-        }
-        for ft in &v.fields {
-          h1 = fe_h128_type(h1, ft)
-        }
-      }
-      h1
-    }) {
-      Some(nh) -> nh
-      None -> h
-    }
-  }
+	let mut type_keys = map.keys(&env.types)
+	vec.sort_by(mut type_keys, fn(a, b) { str.cmp(a, b) })
+	h = fe_h128_int(h, vec.len(&type_keys))
+	for tk in &type_keys {
+		h = fe_h128_str(h, tk)
+		h = case map.with(&env.types, tk, fn(sig) {
+				let mut h1 = fe_h128_int(fe_h128_str(h, &sig.name), vec.len(&sig.type_params))
+				for tp in &sig.type_params {
+					h1 = fe_h128_str(h1, tp)
+				}
+				h1 = fe_h128_int(h1, vec.len(&sig.variants))
+				for v in &sig.variants {
+					h1 = fe_h128_int(fe_h128_str(h1, &v.name), vec.len(&v.fields))
+					for fnm in &v.field_names {
+						h1 = fe_h128_opt_str(h1, fnm)
+					}
+					for ft in &v.fields {
+						h1 = fe_h128_type(h1, ft)
+					}
+				}
+				h1
+			},
+		) {
+			Some(nh) -> nh
+			None -> h
+		}
+	}
 
-  h = fe_h128_int(h, vec.len(extern_types))
-  for et in extern_types {
-    h = fe_h128_str(fe_h128_str(h, &et.name), &et.c_name)
-  }
+	h = fe_h128_int(h, vec.len(extern_types))
+	for et in extern_types {
+		h = fe_h128_str(fe_h128_str(h, &et.name), &et.c_name)
+	}
 
-  let mut const_keys = map.keys(consts)
-  vec.sort_by(mut const_keys, fn(a, b) { str.cmp(a, b) })
-  h = fe_h128_int(h, vec.len(&const_keys))
-  for ck in &const_keys {
-    h = fe_h128_str(h, ck)
-    h = case map.with(consts, ck, fn(ce) {
-      fe_h128_const_val(fe_h128_type(h, &ce.ty), &ce.val)
-    }) {
-      Some(nh) -> nh
-      None -> h
-    }
-  }
+	let mut const_keys = map.keys(consts)
+	vec.sort_by(mut const_keys, fn(a, b) { str.cmp(a, b) })
+	h = fe_h128_int(h, vec.len(&const_keys))
+	for ck in &const_keys {
+		h = fe_h128_str(h, ck)
+		h = case map.with(consts, ck, fn(ce) {
+				fe_h128_const_val(fe_h128_type(h, &ce.ty), &ce.val)
+			},
+		) {
+			Some(nh) -> nh
+			None -> h
+		}
+	}
 
-  let mut fn_keys = map.keys(fns)
-  vec.sort_by(mut fn_keys, fn(a, b) { str.cmp(a, b) })
-  let mut non_bi_cnt = 0
-  for fk in &fn_keys {
-    let is_bi = case map.with(fns, fk, fn(sig) { option.is_some(&sig.builtin) }) {
-      Some(b) -> b
-      None -> False
-    }
-    if !is_bi {
-      non_bi_cnt += 1
-    }
-  }
-  h = fe_h128_int(h, non_bi_cnt)
-  for fk in &fn_keys {
-    h = case map.with(fns, fk, fn(sig) {
-      if option.is_some(&sig.builtin) {
-        return h
-      }
-      let mut h1 = fe_h128_int(fe_h128_str(h, fk), vec.len(&sig.type_params))
-      for tp in &sig.type_params {
-        h1 = fe_h128_str(h1, tp)
-      }
-      h1 = fe_h128_int(h1, vec.len(&sig.params))
-      for pn in &sig.param_names {
-        h1 = fe_h128_str(h1, pn)
-      }
-      for p in &sig.params {
-        h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
-      }
-      for pd in &sig.param_defaults {
-        h1 = fe_h128_bool(h1, option.is_some(pd))
-      }
-      h1 = fe_h128_type(h1, &sig.ret_type)
-      fe_h128_opt_str(h1, &sig.extern_c_name)
-    }) {
-      Some(nh) -> nh
-      None -> h
-    }
-  }
+	let mut fn_keys = map.keys(fns)
+	vec.sort_by(mut fn_keys, fn(a, b) { str.cmp(a, b) })
+	let mut non_bi_cnt = 0
+	for fk in &fn_keys {
+		let is_bi = case map.with(fns, fk, fn(sig) { option.is_some(&sig.builtin) }) {
+			Some(b) -> b
+			None -> False
+		}
+		if !is_bi {
+			non_bi_cnt += 1
+		}
+	}
+	h = fe_h128_int(h, non_bi_cnt)
+	for fk in &fn_keys {
+		h = case map.with(fns, fk, fn(sig) {
+				if option.is_some(&sig.builtin) {
+					return h
+				}
+				let mut h1 = fe_h128_int(fe_h128_str(h, fk), vec.len(&sig.type_params))
+				for tp in &sig.type_params {
+					h1 = fe_h128_str(h1, tp)
+				}
+				h1 = fe_h128_int(h1, vec.len(&sig.params))
+				for pn in &sig.param_names {
+					h1 = fe_h128_str(h1, pn)
+				}
+				for p in &sig.params {
+					h1 = fe_h128_type(fe_h128_mode(h1, p.mode), &p.ty)
+				}
+				for pd in &sig.param_defaults {
+					h1 = fe_h128_bool(h1, option.is_some(pd))
+				}
+				h1 = fe_h128_type(h1, &sig.ret_type)
+				fe_h128_opt_str(h1, &sig.extern_c_name)
+			},
+		) {
+			Some(nh) -> nh
+			None -> h
+		}
+	}
 
-  h = fe_h128_int(h, vec.len(extern_fns))
-  for ef in extern_fns {
-    h = fe_h128_bool(fe_h128_str(fe_h128_str(h, &ef.name), &ef.c_name), ef.has_include)
-    h = fe_h128_int(h, vec.len(&ef.params))
-    for p in &ef.params {
-      h = fe_h128_type(fe_h128_mode(fe_h128_str(h, &p.name), p.mode), &p.ty)
-    }
-    h = fe_h128_type(h, &ef.ret_type)
-  }
+	h = fe_h128_int(h, vec.len(extern_fns))
+	for ef in extern_fns {
+		h = fe_h128_bool(fe_h128_str(fe_h128_str(h, &ef.name), &ef.c_name), ef.has_include)
+		h = fe_h128_int(h, vec.len(&ef.params))
+		for p in &ef.params {
+			h = fe_h128_type(fe_h128_mode(fe_h128_str(h, &p.name), p.mode), &p.ty)
+		}
+		h = fe_h128_type(h, &ef.ret_type)
+	}
 
-  let mut gp_ids = map.keys(generic_pkgs)
-  vec.sort_by(mut gp_ids, fn(a, b) { a - b })
-  h = fe_h128_int(h, vec.len(&gp_ids))
-  for pid in &gp_ids {
-    h = fe_h128_int(h, pid)
-    case map.with(pkg_src_hashes, pid, fn(s) { fe_h128_str(h, s) }) {
-      Some(nh) -> h = nh
-      None -> {}
-    }
-  }
+	let mut gp_ids = map.keys(generic_pkgs)
+	vec.sort_by(mut gp_ids, fn(a, b) { a - b })
+	h = fe_h128_int(h, vec.len(&gp_ids))
+	for pid in &gp_ids {
+		h = fe_h128_int(h, pid)
+		case map.with(pkg_src_hashes, pid, fn(s) { fe_h128_str(h, s) }) {
+			Some(nh) -> h = nh
+			None -> {}
+		}
+	}
 
-  fe_h128_hex(fe_h128_finalize(h))
+	fe_h128_hex(fe_h128_finalize(h))
 }
 
 pub fn compute_pkg_check_key(
-  global_dep_hash: StrView,
-  pkg_id: Int,
-  pkg_src_hash: StrView,
+	global_dep_hash: StrView,
+	pkg_id: Int,
+	pkg_src_hash: StrView,
 ) -> String {
-  let mut h = fe_h128_init()
-  h = fe_h128_str(h, "elph-fe-pkg-v1")
-  h = fe_h128_str(h, global_dep_hash)
-  h = fe_h128_int(h, pkg_id)
-  h = fe_h128_str(h, pkg_src_hash)
-  fe_h128_hex(fe_h128_finalize(h))
+	let mut h = fe_h128_init()
+	h = fe_h128_str(h, "elph-fe-pkg-v1")
+	h = fe_h128_str(h, global_dep_hash)
+	h = fe_h128_int(h, pkg_id)
+	h = fe_h128_str(h, pkg_src_hash)
+	fe_h128_hex(fe_h128_finalize(h))
 }
 
 pub fn fe_ok_path(cfg: &FeCheckCacheCfg, key: StrView) -> String {
-  path.join(&cfg.cache_dir, "{key}.ok")
+	path.join(&cfg.cache_dir, "{key}.ok")
 }
 
 pub fn fe_ok_exists(ok_path: StrView) -> Bool {
-  fs.exists(ok_path)
+	fs.exists(ok_path)
 }

@@ -1,536 +1,536 @@
 pub type Match {
-  Match(start: Int, end: Int, text: String)
+	Match(start: Int, end: Int, text: String)
 }
 
 pub type CharRange {
-  CharRange(lo: Int, hi: Int)
+	CharRange(lo: Int, hi: Int)
 }
 
 pub type Inst {
-  InstChar(ch: Int, next: Int)
-  InstAny(next: Int)
-  InstClass(neg: Bool, ranges: Vec(CharRange), next: Int)
-  InstSplit(a: Int, b: Int)
-  InstJmp(target: Int)
-  InstStartAnchor(next: Int)
-  InstEndAnchor(next: Int)
-  InstMatch
+	InstChar(ch: Int, next: Int)
+	InstAny(next: Int)
+	InstClass(neg: Bool, ranges: Vec(CharRange), next: Int)
+	InstSplit(a: Int, b: Int)
+	InstJmp(target: Int)
+	InstStartAnchor(next: Int)
+	InstEndAnchor(next: Int)
+	InstMatch
 }
 
 pub type Regex {
-  Regex(prog: Vec(Inst))
+	Regex(prog: Vec(Inst))
 }
 
 type OutSlot {
-  OutSlot(pc: Int, branch: Int)
+	OutSlot(pc: Int, branch: Int)
 }
 
 type Frag {
-  Frag(start: Int, outs: Vec(OutSlot))
+	Frag(start: Int, outs: Vec(OutSlot))
 }
 
 fn patch_slot(prog: mut Vec(Inst), slot: OutSlot, target: Int) -> Nil {
-  case mut prog[slot.pc] {
-    InstChar(_, nx) -> nx = target
-    InstAny(nx) -> nx = target
-    InstClass(_, _, nx) -> nx = target
-    InstSplit(a, b) -> {
-      if slot.branch == 0 {
-        a = target
-      } else {
-        b = target
-      }
-    }
-    InstJmp(t) -> t = target
-    InstStartAnchor(nx) -> nx = target
-    InstEndAnchor(nx) -> nx = target
-    InstMatch -> {}
-  }
+	case mut prog[slot.pc] {
+		InstChar(_, nx) -> nx = target
+		InstAny(nx) -> nx = target
+		InstClass(_, _, nx) -> nx = target
+		InstSplit(a, b) -> {
+			if slot.branch == 0 {
+				a = target
+			} else {
+				b = target
+			}
+		}
+		InstJmp(t) -> t = target
+		InstStartAnchor(nx) -> nx = target
+		InstEndAnchor(nx) -> nx = target
+		InstMatch -> {}
+	}
 }
 
 fn patch_all(prog: mut Vec(Inst), outs: &Vec(OutSlot), target: Int) -> Nil {
-  for s in outs {
-    patch_slot(mut prog, s, target)
-  }
+	for s in outs {
+		patch_slot(mut prog, s, target)
+	}
 }
 
 fn append_outs(dst: mut Vec(OutSlot), src: &Vec(OutSlot)) -> Nil {
-  for s in src {
-    vec.push(mut dst, s)
-  }
+	for s in src {
+		vec.push(mut dst, s)
+	}
 }
 
 fn emit(prog: mut Vec(Inst), inst: Inst) -> Int {
-  let pc = vec.len(&prog)
-  vec.push(mut prog, inst)
-  pc
+	let pc = vec.len(&prog)
+	vec.push(mut prog, inst)
+	pc
 }
 
 fn push_range(ranges: mut Vec(CharRange), lo: Int, hi: Int) -> Nil {
-  vec.push(mut ranges, CharRange(lo, hi))
+	vec.push(mut ranges, CharRange(lo, hi))
 }
 
 fn shorthand_ranges(ch: Int) -> Option([Vec(CharRange); 1]) {
-  let mut r: Vec(CharRange) = vec.new()
-  case ch {
-    'd' | 'D' -> {
-      push_range(mut r, '0', '9')
-      Some([r])
-    }
-    'w' | 'W' -> {
-      push_range(mut r, '0', '9')
-      push_range(mut r, 'A', 'Z')
-      push_range(mut r, '_', '_')
-      push_range(mut r, 'a', 'z')
-      Some([r])
-    }
-    's' | 'S' -> {
-      push_range(mut r, ' ', ' ')
-      push_range(mut r, '\t', '\t')
-      push_range(mut r, '\n', '\n')
-      push_range(mut r, '\r', '\r')
-      push_range(mut r, 11, 12)
-      Some([r])
-    }
-    _ -> None
-  }
+	let mut r: Vec(CharRange) = vec.new()
+	case ch {
+		'd' | 'D' -> {
+			push_range(mut r, '0', '9')
+			Some([r])
+		}
+		'w' | 'W' -> {
+			push_range(mut r, '0', '9')
+			push_range(mut r, 'A', 'Z')
+			push_range(mut r, '_', '_')
+			push_range(mut r, 'a', 'z')
+			Some([r])
+		}
+		's' | 'S' -> {
+			push_range(mut r, ' ', ' ')
+			push_range(mut r, '\t', '\t')
+			push_range(mut r, '\n', '\n')
+			push_range(mut r, '\r', '\r')
+			push_range(mut r, 11, 12)
+			Some([r])
+		}
+		_ -> None
+	}
 }
 
 fn escaped_single_char(ch: Int) -> Int {
-  case ch {
-    'n' -> '\n'
-    'r' -> '\r'
-    't' -> '\t'
-    _ -> ch
-  }
+	case ch {
+		'n' -> '\n'
+		'r' -> '\r'
+		't' -> '\t'
+		_ -> ch
+	}
 }
 
 fn parse_class(pat: StrView, pos: mut Int, prog: mut Vec(Inst)) -> Result(Frag, String) {
-  let n = str.len(pat)
-  pos += 1
-  let mut neg = False
-  if pos < n && pat[pos] == '^' {
-    neg = True
-    pos += 1
-  }
-  let mut ranges: Vec(CharRange) = vec.new()
-  let mut first = True
-  while pos < n {
-    let ch = pat[pos]
-    if ch == ']' && !first {
-      pos += 1
-      let pc = emit(mut prog, InstClass(neg, ranges, -1))
-      let mut outs: Vec(OutSlot) = vec.new()
-      vec.push(mut outs, OutSlot(pc, 0))
-      return Ok(Frag(pc, outs))
-    }
-    first = False
-    let mut item_char = ch
-    let mut is_shorthand = False
-    if ch == '\\' {
-      pos += 1
-      if pos >= n {
-        return Err(str.to_string("trailing backslash in character class"))
-      }
-      let esc = pat[pos]
-      pos += 1
-      case shorthand_ranges(esc) {
-        Some(rs) -> {
-          if esc == 'D' || esc == 'W' || esc == 'S' {
-            return Err(str.to_string("negated shorthand escape inside character class is unsupported"))
-          }
-          for rng in &rs[0] {
-            vec.push(mut ranges, rng)
-          }
-          is_shorthand = True
-        }
-        None -> {
-          item_char = escaped_single_char(esc)
-        }
-      }
-    } else {
-      pos += 1
-    }
-    if is_shorthand {
-      continue
-    }
-    if pos + 1 < n && pat[pos] == '-' && pat[pos + 1] != ']' {
-      pos += 1
-      let hi = if pat[pos] == '\\' {
-        pos += 1
-        if pos >= n {
-          return Err(str.to_string("trailing backslash in character range"))
-        }
-        let c = escaped_single_char(pat[pos])
-        pos += 1
-        c
-      } else {
-        let c = pat[pos]
-        pos += 1
-        c
-      }
-      if item_char > hi {
-        return Err(str.to_string("reversed character range in `[...]`"))
-      }
-      push_range(mut ranges, item_char, hi)
-    } else {
-      push_range(mut ranges, item_char, item_char)
-    }
-  }
-  Err(str.to_string("unclosed character class `[`"))
+	let n = str.len(pat)
+	pos += 1
+	let mut neg = False
+	if pos < n && pat[pos] == '^' {
+		neg = True
+		pos += 1
+	}
+	let mut ranges: Vec(CharRange) = vec.new()
+	let mut first = True
+	while pos < n {
+		let ch = pat[pos]
+		if ch == ']' && !first {
+			pos += 1
+			let pc = emit(mut prog, InstClass(neg, ranges, -1))
+			let mut outs: Vec(OutSlot) = vec.new()
+			vec.push(mut outs, OutSlot(pc, 0))
+			return Ok(Frag(pc, outs))
+		}
+		first = False
+		let mut item_char = ch
+		let mut is_shorthand = False
+		if ch == '\\' {
+			pos += 1
+			if pos >= n {
+				return Err(str.to_string("trailing backslash in character class"))
+			}
+			let esc = pat[pos]
+			pos += 1
+			case shorthand_ranges(esc) {
+				Some(rs) -> {
+					if esc == 'D' || esc == 'W' || esc == 'S' {
+						return Err(str.to_string("negated shorthand escape inside character class is unsupported"))
+					}
+					for rng in &rs[0] {
+						vec.push(mut ranges, rng)
+					}
+					is_shorthand = True
+				}
+				None -> {
+					item_char = escaped_single_char(esc)
+				}
+			}
+		} else {
+			pos += 1
+		}
+		if is_shorthand {
+			continue
+		}
+		if pos + 1 < n && pat[pos] == '-' && pat[pos + 1] != ']' {
+			pos += 1
+			let hi = if pat[pos] == '\\' {
+				pos += 1
+				if pos >= n {
+					return Err(str.to_string("trailing backslash in character range"))
+				}
+				let c = escaped_single_char(pat[pos])
+				pos += 1
+				c
+			} else {
+				let c = pat[pos]
+				pos += 1
+				c
+			}
+			if item_char > hi {
+				return Err(str.to_string("reversed character range in `[...]`"))
+			}
+			push_range(mut ranges, item_char, hi)
+		} else {
+			push_range(mut ranges, item_char, item_char)
+		}
+	}
+	Err(str.to_string("unclosed character class `[`"))
 }
 
 fn parse_atom(pat: StrView, pos: mut Int, prog: mut Vec(Inst)) -> Result(Frag, String) {
-  let n = str.len(pat)
-  if pos >= n {
-    return Err(str.to_string("unexpected end of pattern"))
-  }
-  let ch = pat[pos]
-  if ch == '*' || ch == '+' || ch == '?' {
-    return Err(str.to_string("quantifier has nothing to repeat"))
-  }
-  if ch == '(' {
-    pos += 1
-    let inner = parse_alt(pat, mut pos, mut prog)?
-    if pos >= n || pat[pos] != ')' {
-      return Err(str.to_string("unclosed group `(`"))
-    }
-    pos += 1
-    return Ok(inner)
-  }
-  if ch == '[' {
-    return parse_class(pat, mut pos, mut prog)
-  }
-  if ch == '.' {
-    pos += 1
-    let pc = emit(mut prog, InstAny(-1))
-    let mut outs: Vec(OutSlot) = vec.new()
-    vec.push(mut outs, OutSlot(pc, 0))
-    return Ok(Frag(pc, outs))
-  }
-  if ch == '^' {
-    pos += 1
-    let pc = emit(mut prog, InstStartAnchor(-1))
-    let mut outs: Vec(OutSlot) = vec.new()
-    vec.push(mut outs, OutSlot(pc, 0))
-    return Ok(Frag(pc, outs))
-  }
-  if ch == '$' {
-    pos += 1
-    let pc = emit(mut prog, InstEndAnchor(-1))
-    let mut outs: Vec(OutSlot) = vec.new()
-    vec.push(mut outs, OutSlot(pc, 0))
-    return Ok(Frag(pc, outs))
-  }
-  if ch == '\\' {
-    pos += 1
-    if pos >= n {
-      return Err(str.to_string("trailing backslash in regex pattern"))
-    }
-    let esc = pat[pos]
-    pos += 1
-    case shorthand_ranges(esc) {
-      Some(rs) -> {
-        let neg = esc == 'D' || esc == 'W' || esc == 'S'
-        let pc = emit(mut prog, InstClass(neg, clone(&rs[0]), -1))
-        let mut outs: Vec(OutSlot) = vec.new()
-        vec.push(mut outs, OutSlot(pc, 0))
-        return Ok(Frag(pc, outs))
-      }
-      None -> {
-        let lit = escaped_single_char(esc)
-        let pc = emit(mut prog, InstChar(lit, -1))
-        let mut outs: Vec(OutSlot) = vec.new()
-        vec.push(mut outs, OutSlot(pc, 0))
-        return Ok(Frag(pc, outs))
-      }
-    }
-  }
-  pos += 1
-  let pc = emit(mut prog, InstChar(ch, -1))
-  let mut outs: Vec(OutSlot) = vec.new()
-  vec.push(mut outs, OutSlot(pc, 0))
-  Ok(Frag(pc, outs))
+	let n = str.len(pat)
+	if pos >= n {
+		return Err(str.to_string("unexpected end of pattern"))
+	}
+	let ch = pat[pos]
+	if ch == '*' || ch == '+' || ch == '?' {
+		return Err(str.to_string("quantifier has nothing to repeat"))
+	}
+	if ch == '(' {
+		pos += 1
+		let inner = parse_alt(pat, mut pos, mut prog)?
+		if pos >= n || pat[pos] != ')' {
+			return Err(str.to_string("unclosed group `(`"))
+		}
+		pos += 1
+		return Ok(inner)
+	}
+	if ch == '[' {
+		return parse_class(pat, mut pos, mut prog)
+	}
+	if ch == '.' {
+		pos += 1
+		let pc = emit(mut prog, InstAny(-1))
+		let mut outs: Vec(OutSlot) = vec.new()
+		vec.push(mut outs, OutSlot(pc, 0))
+		return Ok(Frag(pc, outs))
+	}
+	if ch == '^' {
+		pos += 1
+		let pc = emit(mut prog, InstStartAnchor(-1))
+		let mut outs: Vec(OutSlot) = vec.new()
+		vec.push(mut outs, OutSlot(pc, 0))
+		return Ok(Frag(pc, outs))
+	}
+	if ch == '$' {
+		pos += 1
+		let pc = emit(mut prog, InstEndAnchor(-1))
+		let mut outs: Vec(OutSlot) = vec.new()
+		vec.push(mut outs, OutSlot(pc, 0))
+		return Ok(Frag(pc, outs))
+	}
+	if ch == '\\' {
+		pos += 1
+		if pos >= n {
+			return Err(str.to_string("trailing backslash in regex pattern"))
+		}
+		let esc = pat[pos]
+		pos += 1
+		case shorthand_ranges(esc) {
+			Some(rs) -> {
+				let neg = esc == 'D' || esc == 'W' || esc == 'S'
+				let pc = emit(mut prog, InstClass(neg, clone(&rs[0]), -1))
+				let mut outs: Vec(OutSlot) = vec.new()
+				vec.push(mut outs, OutSlot(pc, 0))
+				return Ok(Frag(pc, outs))
+			}
+			None -> {
+				let lit = escaped_single_char(esc)
+				let pc = emit(mut prog, InstChar(lit, -1))
+				let mut outs: Vec(OutSlot) = vec.new()
+				vec.push(mut outs, OutSlot(pc, 0))
+				return Ok(Frag(pc, outs))
+			}
+		}
+	}
+	pos += 1
+	let pc = emit(mut prog, InstChar(ch, -1))
+	let mut outs: Vec(OutSlot) = vec.new()
+	vec.push(mut outs, OutSlot(pc, 0))
+	Ok(Frag(pc, outs))
 }
 
 fn parse_repeat(pat: StrView, pos: mut Int, prog: mut Vec(Inst)) -> Result(Frag, String) {
-  let mut frag = parse_atom(pat, mut pos, mut prog)?
-  let n = str.len(pat)
-  while pos < n {
-    let q = pat[pos]
-    if q == '?' {
-      pos += 1
-      let Frag(fstart, fouts_raw) = frag
-      let mut fouts = fouts_raw
-      let split = emit(mut prog, InstSplit(fstart, -1))
-      vec.push(mut fouts, OutSlot(split, 1))
-      frag = Frag(split, fouts)
-    } else if q == '*' {
-      pos += 1
-      let Frag(fstart, fouts) = frag
-      let split = emit(mut prog, InstSplit(fstart, -1))
-      patch_all(mut prog, &fouts, split)
-      let mut outs: Vec(OutSlot) = vec.new()
-      vec.push(mut outs, OutSlot(split, 1))
-      frag = Frag(split, outs)
-    } else if q == '+' {
-      pos += 1
-      let Frag(fstart, fouts) = frag
-      let split = emit(mut prog, InstSplit(fstart, -1))
-      patch_all(mut prog, &fouts, split)
-      let mut outs: Vec(OutSlot) = vec.new()
-      vec.push(mut outs, OutSlot(split, 1))
-      frag = Frag(fstart, outs)
-    } else {
-      break
-    }
-  }
-  Ok(frag)
+	let mut frag = parse_atom(pat, mut pos, mut prog)?
+	let n = str.len(pat)
+	while pos < n {
+		let q = pat[pos]
+		if q == '?' {
+			pos += 1
+			let Frag(fstart, fouts_raw) = frag
+			let mut fouts = fouts_raw
+			let split = emit(mut prog, InstSplit(fstart, -1))
+			vec.push(mut fouts, OutSlot(split, 1))
+			frag = Frag(split, fouts)
+		} else if q == '*' {
+			pos += 1
+			let Frag(fstart, fouts) = frag
+			let split = emit(mut prog, InstSplit(fstart, -1))
+			patch_all(mut prog, &fouts, split)
+			let mut outs: Vec(OutSlot) = vec.new()
+			vec.push(mut outs, OutSlot(split, 1))
+			frag = Frag(split, outs)
+		} else if q == '+' {
+			pos += 1
+			let Frag(fstart, fouts) = frag
+			let split = emit(mut prog, InstSplit(fstart, -1))
+			patch_all(mut prog, &fouts, split)
+			let mut outs: Vec(OutSlot) = vec.new()
+			vec.push(mut outs, OutSlot(split, 1))
+			frag = Frag(fstart, outs)
+		} else {
+			break
+		}
+	}
+	Ok(frag)
 }
 
 fn parse_concat(pat: StrView, pos: mut Int, prog: mut Vec(Inst)) -> Result(Frag, String) {
-  let n = str.len(pat)
-  if pos >= n || pat[pos] == '|' || pat[pos] == ')' {
-    let pc = emit(mut prog, InstJmp(-1))
-    let mut outs: Vec(OutSlot) = vec.new()
-    vec.push(mut outs, OutSlot(pc, 0))
-    return Ok(Frag(pc, outs))
-  }
-  let Frag(start, outs_raw) = parse_repeat(pat, mut pos, mut prog)?
-  let mut outs = outs_raw
-  while pos < n && pat[pos] != '|' && pat[pos] != ')' {
-    let Frag(nstart, nouts) = parse_repeat(pat, mut pos, mut prog)?
-    patch_all(mut prog, &outs, nstart)
-    outs = nouts
-  }
-  Ok(Frag(start, outs))
+	let n = str.len(pat)
+	if pos >= n || pat[pos] == '|' || pat[pos] == ')' {
+		let pc = emit(mut prog, InstJmp(-1))
+		let mut outs: Vec(OutSlot) = vec.new()
+		vec.push(mut outs, OutSlot(pc, 0))
+		return Ok(Frag(pc, outs))
+	}
+	let Frag(start, outs_raw) = parse_repeat(pat, mut pos, mut prog)?
+	let mut outs = outs_raw
+	while pos < n && pat[pos] != '|' && pat[pos] != ')' {
+		let Frag(nstart, nouts) = parse_repeat(pat, mut pos, mut prog)?
+		patch_all(mut prog, &outs, nstart)
+		outs = nouts
+	}
+	Ok(Frag(start, outs))
 }
 
 fn parse_alt(pat: StrView, pos: mut Int, prog: mut Vec(Inst)) -> Result(Frag, String) {
-  let first = parse_concat(pat, mut pos, mut prog)?
-  let mut cur = first
-  let n = str.len(pat)
-  while pos < n && pat[pos] == '|' {
-    pos += 1
-    let rhs = parse_concat(pat, mut pos, mut prog)?
-    let Frag(cstart, couts_raw) = cur
-    let mut couts = couts_raw
-    let split = emit(mut prog, InstSplit(cstart, rhs.start))
-    append_outs(mut couts, &rhs.outs)
-    cur = Frag(split, couts)
-  }
-  Ok(cur)
+	let first = parse_concat(pat, mut pos, mut prog)?
+	let mut cur = first
+	let n = str.len(pat)
+	while pos < n && pat[pos] == '|' {
+		pos += 1
+		let rhs = parse_concat(pat, mut pos, mut prog)?
+		let Frag(cstart, couts_raw) = cur
+		let mut couts = couts_raw
+		let split = emit(mut prog, InstSplit(cstart, rhs.start))
+		append_outs(mut couts, &rhs.outs)
+		cur = Frag(split, couts)
+	}
+	Ok(cur)
 }
 
 pub fn compile(pattern: StrView) -> Result(Regex, String) {
-  let mut prog: Vec(Inst) = vec.new()
-  let entry_pc = emit(mut prog, InstJmp(-1))
-  let mut pos = 0
-  let root = parse_alt(pattern, mut pos, mut prog)?
-  if pos < str.len(pattern) {
-    return Err(str.to_string("unexpected `)` in regex pattern"))
-  }
-  let match_pc = emit(mut prog, InstMatch)
-  prog[entry_pc] = InstJmp(root.start)
-  patch_all(mut prog, &root.outs, match_pc)
-  Ok(Regex(prog))
+	let mut prog: Vec(Inst) = vec.new()
+	let entry_pc = emit(mut prog, InstJmp(-1))
+	let mut pos = 0
+	let root = parse_alt(pattern, mut pos, mut prog)?
+	if pos < str.len(pattern) {
+		return Err(str.to_string("unexpected `)` in regex pattern"))
+	}
+	let match_pc = emit(mut prog, InstMatch)
+	prog[entry_pc] = InstJmp(root.start)
+	patch_all(mut prog, &root.outs, match_pc)
+	Ok(Regex(prog))
 }
 
 fn add_thread(
-  prog: &Vec(Inst),
-  start_pc: Int,
-  text: StrView,
-  pos: Int,
-  list: mut Vec(Int),
-  vis: mut Vec(Int),
-  gen: Int,
+	prog: &Vec(Inst),
+	start_pc: Int,
+	text: StrView,
+	pos: Int,
+	list: mut Vec(Int),
+	vis: mut Vec(Int),
+	gen: Int,
 ) -> Nil {
-  let mut stack: Vec(Int) = vec.new()
-  vec.push(mut stack, start_pc)
-  let tlen = str.len(text)
-  while !vec.is_empty(&stack) {
-    let pc = case vec.pop(mut stack) {
-      Some(v) -> v
-      None -> break
-    }
-    if pc < 0 || pc >= vec.len(prog) {
-      continue
-    }
-    if vis[pc] == gen {
-      continue
-    }
-    vis[pc] = gen
-    case &prog[pc] {
-      InstJmp(t) -> vec.push(mut stack, t)
-      InstSplit(a, b) -> {
-        vec.push(mut stack, b)
-        vec.push(mut stack, a)
-      }
-      InstStartAnchor(nx) -> {
-        if pos == 0 {
-          vec.push(mut stack, nx)
-        }
-      }
-      InstEndAnchor(nx) -> {
-        if pos == tlen {
-          vec.push(mut stack, nx)
-        }
-      }
-      InstChar(_, _) | InstAny(_) | InstClass(_, _, _) | InstMatch -> {
-        vec.push(mut list, pc)
-      }
-    }
-  }
+	let mut stack: Vec(Int) = vec.new()
+	vec.push(mut stack, start_pc)
+	let tlen = str.len(text)
+	while !vec.is_empty(&stack) {
+		let pc = case vec.pop(mut stack) {
+			Some(v) -> v
+			None -> break
+		}
+		if pc < 0 || pc >= vec.len(prog) {
+			continue
+		}
+		if vis[pc] == gen {
+			continue
+		}
+		vis[pc] = gen
+		case &prog[pc] {
+			InstJmp(t) -> vec.push(mut stack, t)
+			InstSplit(a, b) -> {
+				vec.push(mut stack, b)
+				vec.push(mut stack, a)
+			}
+			InstStartAnchor(nx) -> {
+				if pos == 0 {
+					vec.push(mut stack, nx)
+				}
+			}
+			InstEndAnchor(nx) -> {
+				if pos == tlen {
+					vec.push(mut stack, nx)
+				}
+			}
+			InstChar(_, _) | InstAny(_) | InstClass(_, _, _) | InstMatch -> {
+				vec.push(mut list, pc)
+			}
+		}
+	}
 }
 
 fn class_matches(neg: Bool, ranges: &Vec(CharRange), ch: Int) -> Bool {
-  let mut hit = False
-  for r in ranges {
-    if ch >= r.lo && ch <= r.hi {
-      hit = True
-      break
-    }
-  }
-  if neg { !hit } else { hit }
+	let mut hit = False
+	for r in ranges {
+		if ch >= r.lo && ch <= r.hi {
+			hit = True
+			break
+		}
+	}
+	if neg { !hit } else { hit }
 }
 
 fn run_from(re: &Regex, text: StrView, start_pos: Int) -> Option(Int) {
-  let ninst = vec.len(&re.prog)
-  let mut vis: Vec(Int) = vec.with_capacity(ninst)
-  for _ in 0..<ninst {
-    vec.push(mut vis, 0)
-  }
-  let mut cur: Vec(Int) = vec.new()
-  let mut next: Vec(Int) = vec.new()
-  let mut gen = 1
-  add_thread(&re.prog, 0, text, start_pos, mut cur, mut vis, gen)
+	let ninst = vec.len(&re.prog)
+	let mut vis: Vec(Int) = vec.with_capacity(ninst)
+	for _ in 0..<ninst {
+		vec.push(mut vis, 0)
+	}
+	let mut cur: Vec(Int) = vec.new()
+	let mut next: Vec(Int) = vec.new()
+	let mut gen = 1
+	add_thread(&re.prog, 0, text, start_pos, mut cur, mut vis, gen)
 
-  let tlen = str.len(text)
-  let mut best: Option(Int) = None
-  let mut pos = start_pos
-  while True {
-    for pc in &cur {
-      case &re.prog[pc] {
-        InstMatch -> {
-          best = Some(pos)
-          break
-        }
-        _ -> {}
-      }
-    }
-    if pos >= tlen || vec.is_empty(&cur) {
-      break
-    }
-    let ch = text[pos]
-    gen += 1
-    vec.clear(mut next)
-    for pc in &cur {
-      case &re.prog[pc] {
-        InstChar(want, nx) -> {
-          if ch == want {
-            add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
-          }
-        }
-        InstAny(nx) -> {
-          if ch != '\n' {
-            add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
-          }
-        }
-        InstClass(neg, ranges, nx) -> {
-          if class_matches(neg, ranges, ch) {
-            add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
-          }
-        }
-        _ -> {}
-      }
-    }
-    mem.swap(mut cur, mut next)
-    pos += 1
-  }
-  best
+	let tlen = str.len(text)
+	let mut best: Option(Int) = None
+	let mut pos = start_pos
+	while True {
+		for pc in &cur {
+			case &re.prog[pc] {
+				InstMatch -> {
+					best = Some(pos)
+					break
+				}
+				_ -> {}
+			}
+		}
+		if pos >= tlen || vec.is_empty(&cur) {
+			break
+		}
+		let ch = text[pos]
+		gen += 1
+		vec.clear(mut next)
+		for pc in &cur {
+			case &re.prog[pc] {
+				InstChar(want, nx) -> {
+					if ch == want {
+						add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
+					}
+				}
+				InstAny(nx) -> {
+					if ch != '\n' {
+						add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
+					}
+				}
+				InstClass(neg, ranges, nx) -> {
+					if class_matches(neg, ranges, ch) {
+						add_thread(&re.prog, nx, text, pos + 1, mut next, mut vis, gen)
+					}
+				}
+				_ -> {}
+			}
+		}
+		mem.swap(mut cur, mut next)
+		pos += 1
+	}
+	best
 }
 
 pub fn find(re: &Regex, text: StrView) -> Option(Match) {
-  let n = str.len(text)
-  for pos in 0..=n {
-    case run_from(re, text, pos) {
-      Some(end_pos) -> {
-        let txt = str.to_string(str.view(text, pos, end_pos))
-        return Some(Match(pos, end_pos, txt))
-      }
-      None -> {}
-    }
-  }
-  None
+	let n = str.len(text)
+	for pos in 0..=n {
+		case run_from(re, text, pos) {
+			Some(end_pos) -> {
+				let txt = str.to_string(str.view(text, pos, end_pos))
+				return Some(Match(pos, end_pos, txt))
+			}
+			None -> {}
+		}
+	}
+	None
 }
 
 pub fn is_match(re: &Regex, text: StrView) -> Bool {
-  option.is_some(&find(re, text))
+	option.is_some(&find(re, text))
 }
 
 pub fn find_all(re: &Regex, text: StrView) -> Vec(Match) {
-  let mut out: Vec(Match) = vec.new()
-  let n = str.len(text)
-  let mut pos = 0
-  while pos <= n {
-    case run_from(re, text, pos) {
-      Some(end_pos) -> {
-        let txt = str.to_string(str.view(text, pos, end_pos))
-        vec.push(mut out, Match(pos, end_pos, txt))
-        if end_pos > pos {
-          pos = end_pos
-        } else {
-          pos += 1
-        }
-      }
-      None -> pos += 1
-    }
-  }
-  out
+	let mut out: Vec(Match) = vec.new()
+	let n = str.len(text)
+	let mut pos = 0
+	while pos <= n {
+		case run_from(re, text, pos) {
+			Some(end_pos) -> {
+				let txt = str.to_string(str.view(text, pos, end_pos))
+				vec.push(mut out, Match(pos, end_pos, txt))
+				if end_pos > pos {
+					pos = end_pos
+				} else {
+					pos += 1
+				}
+			}
+			None -> pos += 1
+		}
+	}
+	out
 }
 
 pub fn replace(re: &Regex, text: StrView, repl: StrView) -> String {
-  case find(re, text) {
-    Some(m) -> {
-      let mut out = str.with_capacity(str.len(text) + str.len(repl))
-      str.push(mut out, str.view(text, 0, m.start))
-      str.push(mut out, repl)
-      str.push(mut out, str.view(text, m.end, str.len(text)))
-      out
-    }
-    None -> str.to_string(text)
-  }
+	case find(re, text) {
+		Some(m) -> {
+			let mut out = str.with_capacity(str.len(text) + str.len(repl))
+			str.push(mut out, str.view(text, 0, m.start))
+			str.push(mut out, repl)
+			str.push(mut out, str.view(text, m.end, str.len(text)))
+			out
+		}
+		None -> str.to_string(text)
+	}
 }
 
 pub fn replace_all(re: &Regex, text: StrView, repl: StrView) -> String {
-  let matches = find_all(re, text)
-  if vec.is_empty(&matches) {
-    return str.to_string(text)
-  }
-  let mut out = str.with_capacity(str.len(text))
-  let mut cursor = 0
-  for m in &matches {
-    if m.start > cursor {
-      str.push(mut out, str.view(text, cursor, m.start))
-    }
-    str.push(mut out, repl)
-    cursor = m.end
-  }
-  let n = str.len(text)
-  if cursor < n {
-    str.push(mut out, str.view(text, cursor, n))
-  }
-  out
+	let matches = find_all(re, text)
+	if vec.is_empty(&matches) {
+		return str.to_string(text)
+	}
+	let mut out = str.with_capacity(str.len(text))
+	let mut cursor = 0
+	for m in &matches {
+		if m.start > cursor {
+			str.push(mut out, str.view(text, cursor, m.start))
+		}
+		str.push(mut out, repl)
+		cursor = m.end
+	}
+	let n = str.len(text)
+	if cursor < n {
+		str.push(mut out, str.view(text, cursor, n))
+	}
+	out
 }
 
 pub fn split(re: &Regex, text: StrView) -> Vec(String) {
-  let matches = find_all(re, text)
-  let mut out: Vec(String) = vec.new()
-  let mut cursor = 0
-  for m in &matches {
-    vec.push(mut out, str.to_string(str.view(text, cursor, m.start)))
-    cursor = m.end
-  }
-  vec.push(mut out, str.to_string(str.view(text, cursor, str.len(text))))
-  out
+	let matches = find_all(re, text)
+	let mut out: Vec(String) = vec.new()
+	let mut cursor = 0
+	for m in &matches {
+		vec.push(mut out, str.to_string(str.view(text, cursor, m.start)))
+		cursor = m.end
+	}
+	vec.push(mut out, str.to_string(str.view(text, cursor, str.len(text))))
+	out
 }

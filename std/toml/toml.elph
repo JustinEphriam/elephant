@@ -2,505 +2,505 @@ import "std:char"
 import "std:utf8"
 
 pub type TomlField {
-  TomlField(key: String, value: TomlValue)
+	TomlField(key: String, value: TomlValue)
 }
 
 pub type TomlValue {
-  TBool(val: Bool)
-  TInt(val: Int)
-  TFloat(val: Float)
-  TStr(val: String)
-  TArr(items: Vec(TomlValue))
-  TTable(fields: Vec(TomlField))
+	TBool(val: Bool)
+	TInt(val: Int)
+	TFloat(val: Float)
+	TStr(val: String)
+	TArr(items: Vec(TomlValue))
+	TTable(fields: Vec(TomlField))
 }
 
 fn is_bare_key_char(b: Int) -> Bool {
-  char.is_alnum(b) || b == '-' || b == '_'
+	char.is_alnum(b) || b == '-' || b == '_'
 }
 
 fn skip_horiz_ws(s: StrView, pos: mut Int) -> Nil {
-  let n = str.len(s)
-  while pos < n && (s[pos] == ' ' || s[pos] == '\t') {
-    pos += 1
-  }
+	let n = str.len(s)
+	while pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+		pos += 1
+	}
 }
 
 fn skip_line_end_or_comment(s: StrView, pos: mut Int) -> Result(Nil, String) {
-  let n = str.len(s)
-  skip_horiz_ws(s, mut pos)
-  if pos < n && s[pos] == '#' {
-    while pos < n && s[pos] != '\n' && s[pos] != '\r' {
-      pos += 1
-    }
-  }
-  if pos >= n {
-    return Ok(Nil)
-  }
-  if s[pos] == '\r' {
-    pos += 1
-    if pos < n && s[pos] == '\n' {
-      pos += 1
-    }
-    return Ok(Nil)
-  }
-  if s[pos] == '\n' {
-    pos += 1
-    return Ok(Nil)
-  }
-  Err(str.to_string("expected end of line or comment"))
+	let n = str.len(s)
+	skip_horiz_ws(s, mut pos)
+	if pos < n && s[pos] == '#' {
+		while pos < n && s[pos] != '\n' && s[pos] != '\r' {
+			pos += 1
+		}
+	}
+	if pos >= n {
+		return Ok(Nil)
+	}
+	if s[pos] == '\r' {
+		pos += 1
+		if pos < n && s[pos] == '\n' {
+			pos += 1
+		}
+		return Ok(Nil)
+	}
+	if s[pos] == '\n' {
+		pos += 1
+		return Ok(Nil)
+	}
+	Err(str.to_string("expected end of line or comment"))
 }
 
 fn skip_ws_and_comments(s: StrView, pos: mut Int) -> Nil {
-  let n = str.len(s)
-  while pos < n {
-    let b = s[pos]
-    if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-      pos += 1
-    } else if b == '#' {
-      while pos < n && s[pos] != '\n' && s[pos] != '\r' {
-        pos += 1
-      }
-    } else {
-      break
-    }
-  }
+	let n = str.len(s)
+	while pos < n {
+		let b = s[pos]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			pos += 1
+		} else if b == '#' {
+			while pos < n && s[pos] != '\n' && s[pos] != '\r' {
+				pos += 1
+			}
+		} else {
+			break
+		}
+	}
 }
 
 fn parse_hex4(s: StrView, pos: mut Int) -> Result(Int, String) {
-  if pos + 4 > str.len(s) {
-    return Err(str.to_string("incomplete \\uXXXX escape in TOML string"))
-  }
-  let mut acc = 0
-  for _ in 0..<4 {
-    let d = case char.hex_value(s[pos]) {
-      Some(v) -> v
-      None -> return Err(str.to_string("invalid hex digit in \\u escape"))
-    }
-    acc = bit.or(bit.shl(acc, 4), d)
-    pos += 1
-  }
-  Ok(acc)
+	if pos + 4 > str.len(s) {
+		return Err(str.to_string("incomplete \\uXXXX escape in TOML string"))
+	}
+	let mut acc = 0
+	for _ in 0..<4 {
+		let d = case char.hex_value(s[pos]) {
+			Some(v) -> v
+			None -> return Err(str.to_string("invalid hex digit in \\u escape"))
+		}
+		acc = bit.or(bit.shl(acc, 4), d)
+		pos += 1
+	}
+	Ok(acc)
 }
 
 fn parse_basic_string(s: StrView, pos: mut Int) -> Result(String, String) {
-  let n = str.len(s)
-  if pos >= n || s[pos] != '"' {
-    return Err(str.to_string("expected '\"'"))
-  }
-  pos += 1
-  let mut out = str.with_capacity(16)
-  while pos < n {
-    let b = s[pos]
-    if b == '"' {
-      pos += 1
-      return Ok(out)
-    }
-    if b == '\n' || b == '\r' {
-      return Err(str.to_string("newline in single-line TOML basic string"))
-    }
-    if b != '\\' {
-      str.push_byte(mut out, b)
-      pos += 1
-      continue
-    }
-    pos += 1
-    if pos >= n {
-      return Err(str.to_string("unterminated escape in TOML string"))
-    }
-    let esc = s[pos]
-    pos += 1
-    case esc {
-      '"' -> str.push_byte(mut out, '"')
-      '\\' -> str.push_byte(mut out, '\\')
-      'b' -> str.push_byte(mut out, 8)
-      'f' -> str.push_byte(mut out, 12)
-      'n' -> str.push_byte(mut out, '\n')
-      'r' -> str.push_byte(mut out, '\r')
-      't' -> str.push_byte(mut out, '\t')
-      'u' -> {
-        let cp = parse_hex4(s, mut pos)?
-        if !utf8.push_char(mut out, cp) {
-          return Err(str.to_string("invalid Unicode scalar value in \\u escape"))
-        }
-      }
-      _ -> return Err(str.to_string("invalid escape in TOML string"))
-    }
-  }
-  Err(str.to_string("unterminated TOML basic string"))
+	let n = str.len(s)
+	if pos >= n || s[pos] != '"' {
+		return Err(str.to_string("expected '\"'"))
+	}
+	pos += 1
+	let mut out = str.with_capacity(16)
+	while pos < n {
+		let b = s[pos]
+		if b == '"' {
+			pos += 1
+			return Ok(out)
+		}
+		if b == '\n' || b == '\r' {
+			return Err(str.to_string("newline in single-line TOML basic string"))
+		}
+		if b != '\\' {
+			str.push_byte(mut out, b)
+			pos += 1
+			continue
+		}
+		pos += 1
+		if pos >= n {
+			return Err(str.to_string("unterminated escape in TOML string"))
+		}
+		let esc = s[pos]
+		pos += 1
+		case esc {
+			'"' -> str.push_byte(mut out, '"')
+			'\\' -> str.push_byte(mut out, '\\')
+			'b' -> str.push_byte(mut out, 8)
+			'f' -> str.push_byte(mut out, 12)
+			'n' -> str.push_byte(mut out, '\n')
+			'r' -> str.push_byte(mut out, '\r')
+			't' -> str.push_byte(mut out, '\t')
+			'u' -> {
+				let cp = parse_hex4(s, mut pos)?
+				if !utf8.push_char(mut out, cp) {
+					return Err(str.to_string("invalid Unicode scalar value in \\u escape"))
+				}
+			}
+			_ -> return Err(str.to_string("invalid escape in TOML string"))
+		}
+	}
+	Err(str.to_string("unterminated TOML basic string"))
 }
 
 fn parse_literal_string(s: StrView, pos: mut Int) -> Result(String, String) {
-  let n = str.len(s)
-  if pos >= n || s[pos] != '\'' {
-    return Err(str.to_string("expected `'`"))
-  }
-  pos += 1
-  let start = pos
-  while pos < n {
-    let b = s[pos]
-    if b == '\'' {
-      let out = str.to_string(str.view(s, start, pos))
-      pos += 1
-      return Ok(out)
-    }
-    if b == '\n' || b == '\r' {
-      return Err(str.to_string("newline in TOML literal string"))
-    }
-    pos += 1
-  }
-  Err(str.to_string("unterminated TOML literal string"))
+	let n = str.len(s)
+	if pos >= n || s[pos] != '\'' {
+		return Err(str.to_string("expected `'`"))
+	}
+	pos += 1
+	let start = pos
+	while pos < n {
+		let b = s[pos]
+		if b == '\'' {
+			let out = str.to_string(str.view(s, start, pos))
+			pos += 1
+			return Ok(out)
+		}
+		if b == '\n' || b == '\r' {
+			return Err(str.to_string("newline in TOML literal string"))
+		}
+		pos += 1
+	}
+	Err(str.to_string("unterminated TOML literal string"))
 }
 
 fn parse_key_part(s: StrView, pos: mut Int) -> Result(String, String) {
-  skip_horiz_ws(s, mut pos)
-  let n = str.len(s)
-  if pos >= n {
-    return Err(str.to_string("expected TOML key"))
-  }
-  if s[pos] == '"' {
-    return parse_basic_string(s, mut pos)
-  }
-  if s[pos] == '\'' {
-    return parse_literal_string(s, mut pos)
-  }
-  let start = pos
-  while pos < n && is_bare_key_char(s[pos]) {
-    pos += 1
-  }
-  if pos == start {
-    return Err(str.to_string("invalid TOML bare key"))
-  }
-  Ok(str.to_string(str.view(s, start, pos)))
+	skip_horiz_ws(s, mut pos)
+	let n = str.len(s)
+	if pos >= n {
+		return Err(str.to_string("expected TOML key"))
+	}
+	if s[pos] == '"' {
+		return parse_basic_string(s, mut pos)
+	}
+	if s[pos] == '\'' {
+		return parse_literal_string(s, mut pos)
+	}
+	let start = pos
+	while pos < n && is_bare_key_char(s[pos]) {
+		pos += 1
+	}
+	if pos == start {
+		return Err(str.to_string("invalid TOML bare key"))
+	}
+	Ok(str.to_string(str.view(s, start, pos)))
 }
 
 fn parse_dotted_key(s: StrView, pos: mut Int) -> Result(Vec(String), String) {
-  let mut parts: Vec(String) = vec.new()
-  let first = parse_key_part(s, mut pos)?
-  vec.push(mut parts, first)
-  let n = str.len(s)
-  while True {
-    skip_horiz_ws(s, mut pos)
-    if pos < n && s[pos] == '.' {
-      pos += 1
-      let nxt = parse_key_part(s, mut pos)?
-      vec.push(mut parts, nxt)
-    } else {
-      break
-    }
-  }
-  Ok(parts)
+	let mut parts: Vec(String) = vec.new()
+	let first = parse_key_part(s, mut pos)?
+	vec.push(mut parts, first)
+	let n = str.len(s)
+	while True {
+		skip_horiz_ws(s, mut pos)
+		if pos < n && s[pos] == '.' {
+			pos += 1
+			let nxt = parse_key_part(s, mut pos)?
+			vec.push(mut parts, nxt)
+		} else {
+			break
+		}
+	}
+	Ok(parts)
 }
 
 fn strip_underscores(s: StrView) -> Result(String, String) {
-  let n = str.len(s)
-  let mut out = str.with_capacity(n)
-  let mut prev_under = False
-  for i in 0..<n {
-    let b = s[i]
-    if b == '_' {
-      if i == 0 || i == n - 1 || prev_under {
-        return Err(str.to_string("invalid underscore placement in TOML number"))
-      }
-      prev_under = True
-    } else {
-      prev_under = False
-      str.push_byte(mut out, b)
-    }
-  }
-  Ok(out)
+	let n = str.len(s)
+	let mut out = str.with_capacity(n)
+	let mut prev_under = False
+	for i in 0..<n {
+		let b = s[i]
+		if b == '_' {
+			if i == 0 || i == n - 1 || prev_under {
+				return Err(str.to_string("invalid underscore placement in TOML number"))
+			}
+			prev_under = True
+		} else {
+			prev_under = False
+			str.push_byte(mut out, b)
+		}
+	}
+	Ok(out)
 }
 
 fn parse_number_or_bool(s: StrView, pos: mut Int) -> Result(TomlValue, String) {
-  let n = str.len(s)
-  let start = pos
-  while pos < n {
-    let b = s[pos]
-    if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}' {
-      break
-    }
-    pos += 1
-  }
-  let tok = str.view(s, start, pos)
-  if str.eq(tok, "true") {
-    return Ok(TBool(True))
-  }
-  if str.eq(tok, "false") {
-    return Ok(TBool(False))
-  }
-  if str.eq(tok, "inf") || str.eq(tok, "+inf") {
-    return Ok(TFloat(1.0 / 0.0))
-  }
-  if str.eq(tok, "-inf") {
-    return Ok(TFloat(-1.0 / 0.0))
-  }
-  if str.eq(tok, "nan") || str.eq(tok, "+nan") || str.eq(tok, "-nan") {
-    return Ok(TFloat(0.0 / 0.0))
-  }
-  if str.starts_with(tok, "0x") {
-    let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
-    let v = int.parse_hex(&clean)?
-    return Ok(TInt(v))
-  }
-  if str.starts_with(tok, "0o") {
-    let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
-    let v = int.parse_radix(&clean, 8)?
-    return Ok(TInt(v))
-  }
-  if str.starts_with(tok, "0b") {
-    let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
-    let v = int.parse_radix(&clean, 2)?
-    return Ok(TInt(v))
-  }
-  let is_float = str.contains(tok, ".") || str.contains(tok, "e") || str.contains(tok, "E")
-  let no_plus = if str.starts_with(tok, "+") { str.view(tok, 1, str.len(tok)) } else { tok }
-  let clean = strip_underscores(no_plus)?
-  if is_float {
-    let f = float.parse(&clean)?
-    Ok(TFloat(f))
-  } else {
-    let iv = int.parse(&clean)?
-    Ok(TInt(iv))
-  }
+	let n = str.len(s)
+	let start = pos
+	while pos < n {
+		let b = s[pos]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}' {
+			break
+		}
+		pos += 1
+	}
+	let tok = str.view(s, start, pos)
+	if str.eq(tok, "true") {
+		return Ok(TBool(True))
+	}
+	if str.eq(tok, "false") {
+		return Ok(TBool(False))
+	}
+	if str.eq(tok, "inf") || str.eq(tok, "+inf") {
+		return Ok(TFloat(1.0 / 0.0))
+	}
+	if str.eq(tok, "-inf") {
+		return Ok(TFloat(-1.0 / 0.0))
+	}
+	if str.eq(tok, "nan") || str.eq(tok, "+nan") || str.eq(tok, "-nan") {
+		return Ok(TFloat(0.0 / 0.0))
+	}
+	if str.starts_with(tok, "0x") {
+		let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
+		let v = int.parse_hex(&clean)?
+		return Ok(TInt(v))
+	}
+	if str.starts_with(tok, "0o") {
+		let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
+		let v = int.parse_radix(&clean, 8)?
+		return Ok(TInt(v))
+	}
+	if str.starts_with(tok, "0b") {
+		let clean = strip_underscores(str.view(tok, 2, str.len(tok)))?
+		let v = int.parse_radix(&clean, 2)?
+		return Ok(TInt(v))
+	}
+	let is_float = str.contains(tok, ".") || str.contains(tok, "e") || str.contains(tok, "E")
+	let no_plus = if str.starts_with(tok, "+") { str.view(tok, 1, str.len(tok)) } else { tok }
+	let clean = strip_underscores(no_plus)?
+	if is_float {
+		let f = float.parse(&clean)?
+		Ok(TFloat(f))
+	} else {
+		let iv = int.parse(&clean)?
+		Ok(TInt(iv))
+	}
 }
 
 fn find_field_idx(fields: &Vec(TomlField), key: StrView) -> Option(Int) {
-  let n = vec.len(fields)
-  for i in 0..<n {
-    if str.eq(&fields[i].key, key) {
-      return Some(i)
-    }
-  }
-  None
+	let n = vec.len(fields)
+	for i in 0..<n {
+		if str.eq(&fields[i].key, key) {
+			return Some(i)
+		}
+	}
+	None
 }
 
 fn insert_path(
-  fields: mut Vec(TomlField),
-  path: Slice(String),
-  idx: Int,
-  leaf: TomlValue,
-  is_header: Bool,
+	fields: mut Vec(TomlField),
+	path: Slice(String),
+	idx: Int,
+	leaf: TomlValue,
+	is_header: Bool,
 ) -> Result(Nil, String) {
-  let plen = slice.len(path)
-  let key = &path[idx]
-  if idx + 1 == plen {
-    case find_field_idx(&fields, key) {
-      Some(fi) -> {
-        if is_header {
-          case &fields[fi].value {
-            TTable(_) -> return Ok(Nil)
-            _ -> return Err("cannot redefine non-table `{key}` as table")
-          }
-        }
-        return Err("duplicate TOML key `{key}`")
-      }
-      None -> {
-        vec.push(mut fields, TomlField(clone(key), leaf))
-        return Ok(Nil)
-      }
-    }
-  }
-  case find_field_idx(&fields, key) {
-    Some(fi) -> {
-      case mut fields[fi].value {
-        TTable(sub) -> return insert_path(mut sub, path, idx + 1, leaf, is_header)
-        _ -> return Err("TOML key `{key}` is not a table")
-      }
-    }
-    None -> {
-      let mut sub: Vec(TomlField) = vec.new()
-      insert_path(mut sub, path, idx + 1, leaf, is_header)?
-      vec.push(mut fields, TomlField(clone(key), TTable(sub)))
-      Ok(Nil)
-    }
-  }
+	let plen = slice.len(path)
+	let key = &path[idx]
+	if idx + 1 == plen {
+		case find_field_idx(&fields, key) {
+			Some(fi) -> {
+				if is_header {
+					case &fields[fi].value {
+						TTable(_) -> return Ok(Nil)
+						_ -> return Err("cannot redefine non-table `{key}` as table")
+					}
+				}
+				return Err("duplicate TOML key `{key}`")
+			}
+			None -> {
+				vec.push(mut fields, TomlField(clone(key), leaf))
+				return Ok(Nil)
+			}
+		}
+	}
+	case find_field_idx(&fields, key) {
+		Some(fi) -> {
+			case mut fields[fi].value {
+				TTable(sub) -> return insert_path(mut sub, path, idx + 1, leaf, is_header)
+				_ -> return Err("TOML key `{key}` is not a table")
+			}
+		}
+		None -> {
+			let mut sub: Vec(TomlField) = vec.new()
+			insert_path(mut sub, path, idx + 1, leaf, is_header)?
+			vec.push(mut fields, TomlField(clone(key), TTable(sub)))
+			Ok(Nil)
+		}
+	}
 }
 
 fn parse_value(s: StrView, pos: mut Int) -> Result(TomlValue, String) {
-  skip_horiz_ws(s, mut pos)
-  let n = str.len(s)
-  if pos >= n {
-    return Err(str.to_string("expected TOML value"))
-  }
-  let ch = s[pos]
-  if ch == '"' {
-    return Ok(TStr(parse_basic_string(s, mut pos)?))
-  }
-  if ch == '\'' {
-    return Ok(TStr(parse_literal_string(s, mut pos)?))
-  }
-  if ch == '[' {
-    pos += 1
-    let mut items: Vec(TomlValue) = vec.new()
-    while True {
-      skip_ws_and_comments(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated TOML array"))
-      }
-      if s[pos] == ']' {
-        pos += 1
-        return Ok(TArr(items))
-      }
-      let elem = parse_value(s, mut pos)?
-      vec.push(mut items, elem)
-      skip_ws_and_comments(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated TOML array"))
-      }
-      if s[pos] == ',' {
-        pos += 1
-        continue
-      }
-      if s[pos] == ']' {
-        pos += 1
-        return Ok(TArr(items))
-      }
-      return Err(str.to_string("expected `,` or `]` in TOML array"))
-    }
-    return Err(str.to_string("unterminated TOML array"))
-  }
-  if ch == '{' {
-    pos += 1
-    let mut tfields: Vec(TomlField) = vec.new()
-    while True {
-      skip_horiz_ws(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated TOML inline table"))
-      }
-      if s[pos] == '}' {
-        pos += 1
-        return Ok(TTable(tfields))
-      }
-      let kpath = parse_dotted_key(s, mut pos)?
-      skip_horiz_ws(s, mut pos)
-      if pos >= n || s[pos] != '=' {
-        return Err(str.to_string("expected `=` in TOML inline table"))
-      }
-      pos += 1
-      let val = parse_value(s, mut pos)?
-      insert_path(mut tfields, &kpath, 0, val, False)?
-      skip_horiz_ws(s, mut pos)
-      if pos >= n {
-        return Err(str.to_string("unterminated TOML inline table"))
-      }
-      if s[pos] == ',' {
-        pos += 1
-        continue
-      }
-      if s[pos] == '}' {
-        pos += 1
-        return Ok(TTable(tfields))
-      }
-      return Err(str.to_string("expected `,` or `}}` in TOML inline table"))
-    }
-    return Err(str.to_string("unterminated TOML inline table"))
-  }
-  parse_number_or_bool(s, mut pos)
+	skip_horiz_ws(s, mut pos)
+	let n = str.len(s)
+	if pos >= n {
+		return Err(str.to_string("expected TOML value"))
+	}
+	let ch = s[pos]
+	if ch == '"' {
+		return Ok(TStr(parse_basic_string(s, mut pos)?))
+	}
+	if ch == '\'' {
+		return Ok(TStr(parse_literal_string(s, mut pos)?))
+	}
+	if ch == '[' {
+		pos += 1
+		let mut items: Vec(TomlValue) = vec.new()
+		while True {
+			skip_ws_and_comments(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated TOML array"))
+			}
+			if s[pos] == ']' {
+				pos += 1
+				return Ok(TArr(items))
+			}
+			let elem = parse_value(s, mut pos)?
+			vec.push(mut items, elem)
+			skip_ws_and_comments(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated TOML array"))
+			}
+			if s[pos] == ',' {
+				pos += 1
+				continue
+			}
+			if s[pos] == ']' {
+				pos += 1
+				return Ok(TArr(items))
+			}
+			return Err(str.to_string("expected `,` or `]` in TOML array"))
+		}
+		return Err(str.to_string("unterminated TOML array"))
+	}
+	if ch == '{' {
+		pos += 1
+		let mut tfields: Vec(TomlField) = vec.new()
+		while True {
+			skip_horiz_ws(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated TOML inline table"))
+			}
+			if s[pos] == '}' {
+				pos += 1
+				return Ok(TTable(tfields))
+			}
+			let kpath = parse_dotted_key(s, mut pos)?
+			skip_horiz_ws(s, mut pos)
+			if pos >= n || s[pos] != '=' {
+				return Err(str.to_string("expected `=` in TOML inline table"))
+			}
+			pos += 1
+			let val = parse_value(s, mut pos)?
+			insert_path(mut tfields, &kpath, 0, val, False)?
+			skip_horiz_ws(s, mut pos)
+			if pos >= n {
+				return Err(str.to_string("unterminated TOML inline table"))
+			}
+			if s[pos] == ',' {
+				pos += 1
+				continue
+			}
+			if s[pos] == '}' {
+				pos += 1
+				return Ok(TTable(tfields))
+			}
+			return Err(str.to_string("expected `,` or `}}` in TOML inline table"))
+		}
+		return Err(str.to_string("unterminated TOML inline table"))
+	}
+	parse_number_or_bool(s, mut pos)
 }
 
 pub fn parse(s: StrView) -> Result(TomlValue, String) {
-  let mut root: Vec(TomlField) = vec.new()
-  let mut section: Vec(String) = vec.new()
-  let mut pos = 0
-  let n = str.len(s)
-  while True {
-    skip_ws_and_comments(s, mut pos)
-    if pos >= n {
-      break
-    }
-    if s[pos] == '[' {
-      pos += 1
-      let hpath = parse_dotted_key(s, mut pos)?
-      skip_horiz_ws(s, mut pos)
-      if pos >= n || s[pos] != ']' {
-        return Err(str.to_string("expected `]` after TOML table header"))
-      }
-      pos += 1
-      skip_line_end_or_comment(s, mut pos)?
-      insert_path(mut root, &hpath, 0, TTable(vec.new()), True)?
-      section = hpath
-      continue
-    }
-    let kpath = parse_dotted_key(s, mut pos)?
-    skip_horiz_ws(s, mut pos)
-    if pos >= n || s[pos] != '=' {
-      return Err(str.to_string("expected `=` after TOML key"))
-    }
-    pos += 1
-    let val = parse_value(s, mut pos)?
-    skip_line_end_or_comment(s, mut pos)?
-    let mut full_path = clone(&section)
-    for kp in kpath {
-      vec.push(mut full_path, kp)
-    }
-    insert_path(mut root, &full_path, 0, val, False)?
-  }
-  Ok(TTable(root))
+	let mut root: Vec(TomlField) = vec.new()
+	let mut section: Vec(String) = vec.new()
+	let mut pos = 0
+	let n = str.len(s)
+	while True {
+		skip_ws_and_comments(s, mut pos)
+		if pos >= n {
+			break
+		}
+		if s[pos] == '[' {
+			pos += 1
+			let hpath = parse_dotted_key(s, mut pos)?
+			skip_horiz_ws(s, mut pos)
+			if pos >= n || s[pos] != ']' {
+				return Err(str.to_string("expected `]` after TOML table header"))
+			}
+			pos += 1
+			skip_line_end_or_comment(s, mut pos)?
+			insert_path(mut root, &hpath, 0, TTable(vec.new()), True)?
+			section = hpath
+			continue
+		}
+		let kpath = parse_dotted_key(s, mut pos)?
+		skip_horiz_ws(s, mut pos)
+		if pos >= n || s[pos] != '=' {
+			return Err(str.to_string("expected `=` after TOML key"))
+		}
+		pos += 1
+		let val = parse_value(s, mut pos)?
+		skip_line_end_or_comment(s, mut pos)?
+		let mut full_path = clone(&section)
+		for kp in kpath {
+			vec.push(mut full_path, kp)
+		}
+		insert_path(mut root, &full_path, 0, val, False)?
+	}
+	Ok(TTable(root))
 }
 
 pub fn get(v: &TomlValue, key: StrView) -> Option(TomlValue) {
-  case v {
-    TTable(fields) -> {
-      for f in fields {
-        if str.eq(&f.key, key) {
-          return Some(clone(&f.value))
-        }
-      }
-      None
-    }
-    _ -> None
-  }
+	case v {
+		TTable(fields) -> {
+			for f in fields {
+				if str.eq(&f.key, key) {
+					return Some(clone(&f.value))
+				}
+			}
+			None
+		}
+		_ -> None
+	}
 }
 
 pub fn get_path(v: &TomlValue, dotted: StrView) -> Option(TomlValue) {
-  let parts = str.split(dotted, ".")
-  let mut cur = clone(v)
-  for part in &parts {
-    case get(&cur, part) {
-      Some(next) -> cur = next
-      None -> return None
-    }
-  }
-  Some(cur)
+	let parts = str.split(dotted, ".")
+	let mut cur = clone(v)
+	for part in &parts {
+		case get(&cur, part) {
+			Some(next) -> cur = next
+			None -> return None
+		}
+	}
+	Some(cur)
 }
 
 pub fn as_str(v: &TomlValue) -> Option(String) {
-  case v {
-    TStr(s) -> Some(clone(s))
-    _ -> None
-  }
+	case v {
+		TStr(s) -> Some(clone(s))
+		_ -> None
+	}
 }
 
 pub fn as_int(v: &TomlValue) -> Option(Int) {
-  case v {
-    TInt(n) -> Some(n)
-    _ -> None
-  }
+	case v {
+		TInt(n) -> Some(n)
+		_ -> None
+	}
 }
 
 pub fn as_float(v: &TomlValue) -> Option(Float) {
-  case v {
-    TFloat(f) -> Some(f)
-    _ -> None
-  }
+	case v {
+		TFloat(f) -> Some(f)
+		_ -> None
+	}
 }
 
 pub fn as_bool(v: &TomlValue) -> Option(Bool) {
-  case v {
-    TBool(b) -> Some(b)
-    _ -> None
-  }
+	case v {
+		TBool(b) -> Some(b)
+		_ -> None
+	}
 }
 
 pub fn as_arr(v: &TomlValue) -> Option(Vec(TomlValue)) {
-  case v {
-    TArr(items) -> Some(clone(items))
-    _ -> None
-  }
+	case v {
+		TArr(items) -> Some(clone(items))
+		_ -> None
+	}
 }
 
 pub fn as_table(v: &TomlValue) -> Option(Vec(TomlField)) {
-  case v {
-    TTable(fields) -> Some(clone(fields))
-    _ -> None
-  }
+	case v {
+		TTable(fields) -> Some(clone(fields))
+		_ -> None
+	}
 }
