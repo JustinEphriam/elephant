@@ -2206,3 +2206,87 @@ test "cli check cache and per-package incremental frontend cache" {
   let r5 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
   assert(r5.status == 0, "fixed caller check failed:\n{r5.stderr}")
 }
+
+test "cli fmt stdout check write idempotency and invalid syntax" {
+  let repo = cli_repo_base()
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_fmt_cli_{pid}")
+  let good_file = path.join(&work_dir, "sample.elph")
+  let bad_file = path.join(&work_dir, "bad.elph")
+  let _ = fs.remove_all(&work_dir)
+  assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+
+  let messy = r#"import "std:path"
+import "std:io"
+pub fn add(
+  a:Int,
+  b:Int
+)->Int
+{
+  if a<b
+  {
+    a+b
+  }
+  else
+  {
+    a-b
+  }
+}
+pub fn main()->Nil
+{
+  let _=path.join("a","b")
+  io.println("ok")
+}
+"#
+  assert(result.is_ok(&fs.write_file(&good_file, messy)))
+
+  let mut stdout_args: Vec(String) = vec.new()
+  vec.push(mut stdout_args, str.to_string("fmt"))
+  vec.push(mut stdout_args, clone(&good_file))
+  let r_out = cli_exec_elephant(&repo, &stdout_args)
+  assert(r_out.status == 0, "fmt stdout failed:\n{r_out.stderr}")
+  assert(str.contains(&r_out.stdout, "import \"std:io\"\nimport \"std:path\"\n"))
+  assert(str.contains(&r_out.stdout, "\ta: Int,\n\tb: Int,\n) -> Int {{"))
+  assert(str.contains(&r_out.stdout, "\t}} else {{"))
+
+  let mut chk_args: Vec(String) = vec.new()
+  vec.push(mut chk_args, str.to_string("fmt"))
+  vec.push(mut chk_args, str.to_string("--check"))
+  vec.push(mut chk_args, clone(&work_dir))
+  let r_chk1 = cli_exec_elephant(&repo, &chk_args)
+  assert(r_chk1.status != 0, "expected --check to fail on unformatted file")
+  assert(str.contains(&r_chk1.stdout, "sample.elph"), "expected filename in --check output: {r_chk1.stdout}")
+
+  let mut w_args: Vec(String) = vec.new()
+  vec.push(mut w_args, str.to_string("fmt"))
+  vec.push(mut w_args, str.to_string("-w"))
+  vec.push(mut w_args, clone(&work_dir))
+  let r_w = cli_exec_elephant(&repo, &w_args)
+  assert(r_w.status == 0, "fmt -w failed:\n{r_w.stderr}")
+
+  let r_chk2 = cli_exec_elephant(&repo, &chk_args)
+  assert(r_chk2.status == 0, "expected --check to succeed after -w:\n{r_chk2.stdout}\n{r_chk2.stderr}")
+  assert_eq(&r_chk2.stdout, &"")
+
+  let mut tc_args: Vec(String) = vec.new()
+  vec.push(mut tc_args, str.to_string("check"))
+  vec.push(mut tc_args, clone(&good_file))
+  let r_tc = cli_exec_elephant(&repo, &tc_args)
+  assert(r_tc.status == 0, "elephant check failed on formatted file:\n{r_tc.stderr}")
+
+  let bad_src = r"fn broken( -> Int {"
+  assert(result.is_ok(&fs.write_file(&bad_file, bad_src)))
+  let mut bad_args: Vec(String) = vec.new()
+  vec.push(mut bad_args, str.to_string("fmt"))
+  vec.push(mut bad_args, str.to_string("-w"))
+  vec.push(mut bad_args, clone(&bad_file))
+  let r_bad = cli_exec_elephant(&repo, &bad_args)
+  assert(r_bad.status != 0, "expected fmt to fail on invalid syntax")
+  case fs.read_file(&bad_file) {
+    Ok(after) -> assert_eq(&after, &bad_src)
+    Err(_) -> assert(False)
+  }
+}

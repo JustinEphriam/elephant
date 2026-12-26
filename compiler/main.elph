@@ -12,6 +12,7 @@ import "./mono"
 import "./codegen_c"
 import "./ir"
 import "./codegen_x64"
+import "./fmt"
 
 type Backend {
   BackendC
@@ -481,6 +482,7 @@ fn print_usage() -> Nil {
   io.eprintln("")
   io.eprintln("Usage:")
   io.eprintln("  elephant check <file.elph | dir> [--allow-ffi]")
+  io.eprintln("  elephant fmt [-w] [--check] [file.elph | dir ...]")
   io.eprintln("  elephant build <file.elph | dir> [-o <out>] [--backend <c|native>] [--emit-c] [--emit-ir] [--emit-asm] [--checked | --release] [--allow-ffi] [-I <dir>] [-L <dir>] [-l <lib>]")
   io.eprintln("  elephant run <file.elph | dir> [--backend <c|native>] [--checked | --release] [--allow-ffi] [-I <dir>] [-L <dir>] [-l <lib>] [-- <args>...]")
   io.eprintln("  elephant test [file.elph | dir] [--backend <c|native>] [--asan] [--all] [--checked | --release] [--allow-ffi] [--filter <pattern>] [-I <dir>] [-L <dir>] [-l <lib>]")
@@ -2697,6 +2699,131 @@ fn run_check_cmd(args: &Vec(String)) -> Nil {
   }
 }
 
+fn collect_elph_files_in_dir(dir: StrView, out: mut Vec(String)) -> Result(Nil, String) {
+  let entries = fs.list_dir(dir)?
+  for ent in &entries {
+    if str.starts_with(ent, ".") {
+      continue
+    }
+    let full = path.join(dir, ent)
+    if fs.is_dir(&full) {
+      collect_elph_files_in_dir(&full, mut out)?
+    } else if str.ends_with(&full, ".elph") {
+      vec.push(mut out, full)
+    }
+  }
+  Ok(Nil)
+}
+
+fn run_fmt_cmd(args: &Vec(String)) -> Nil {
+  let mut write_in_place = False
+  let mut check_only = False
+  let mut targets: Vec(String) = vec.new()
+  let nargs = vec.len(args)
+  let mut i = 2
+  while i < nargs {
+    let a = &args[i]
+    if str.eq(a, "-w") {
+      write_in_place = True
+    } else if str.eq(a, "--check") {
+      check_only = True
+    } else if str.starts_with(a, "-") && str.len(a) > 1 {
+      io.eprintln("error: unknown flag `{a}` for `fmt`")
+      print_usage()
+      os.exit(1)
+    } else {
+      vec.push(mut targets, clone(a))
+    }
+    i += 1
+  }
+  if write_in_place && check_only {
+    io.eprintln("error: cannot combine `-w` and `--check`")
+    os.exit(1)
+  }
+  if vec.is_empty(&targets) {
+    if !write_in_place && !check_only {
+      let src = case io.read_all_stdin() {
+        Ok(s) -> s
+        Err(e) -> {
+          io.eprintln("error: failed to read stdin: {e}")
+          os.exit(1)
+          return Nil
+        }
+      }
+      case fmt.format_source(&src) {
+        Ok(formatted) -> io.print(&formatted)
+        Err(diag) -> {
+          io.eprint(&span.format_diagnostic(&src, "<stdin>", &diag))
+          os.exit(1)
+        }
+      }
+      return Nil
+    }
+    vec.push(mut targets, str.to_string("."))
+  }
+
+  let mut files: Vec(String) = vec.new()
+  for t in &targets {
+    if !fs.exists(t) {
+      io.eprintln("error: path does not exist: {t}")
+      os.exit(1)
+    }
+    if fs.is_dir(t) {
+      case collect_elph_files_in_dir(t, mut files) {
+        Ok(_) -> {}
+        Err(e) -> {
+          io.eprintln("error: failed listing `{t}`: {e}")
+          os.exit(1)
+        }
+      }
+    } else {
+      vec.push(mut files, clone(t))
+    }
+  }
+  vec.sort_by(mut files, fn(a, b) { str.cmp(a, b) })
+
+  let mut any_unformatted = False
+  for fpath in &files {
+    let src = case fs.read_file(fpath) {
+      Ok(s) -> s
+      Err(e) -> {
+        io.eprintln("error: failed reading `{fpath}`: {e}")
+        os.exit(1)
+        return Nil
+      }
+    }
+    let formatted = case fmt.format_source(&src) {
+      Ok(s) -> s
+      Err(diag) -> {
+        io.eprint(&span.format_diagnostic(&src, fpath, &diag))
+        os.exit(1)
+        return Nil
+      }
+    }
+    if check_only {
+      if !str.eq(&formatted, &src) {
+        io.println(fpath)
+        any_unformatted = True
+      }
+    } else if write_in_place {
+      if !str.eq(&formatted, &src) {
+        case fs.write_file(fpath, &formatted) {
+          Ok(_) -> {}
+          Err(e) -> {
+            io.eprintln("error: failed writing `{fpath}`: {e}")
+            os.exit(1)
+          }
+        }
+      }
+    } else {
+      io.print(&formatted)
+    }
+  }
+  if any_unformatted {
+    os.exit(1)
+  }
+}
+
 pub fn main() -> Nil {
   let args = os.args()
   let nargs = vec.len(&args)
@@ -2709,6 +2836,8 @@ pub fn main() -> Nil {
     run_test_cmd(&args)
   } else if str.eq(&args[1], "check") {
     run_check_cmd(&args)
+  } else if str.eq(&args[1], "fmt") {
+    run_fmt_cmd(&args)
   } else if str.eq(&args[1], "build") {
     run_build_cmd(&args)
   } else if str.eq(&args[1], "run") {

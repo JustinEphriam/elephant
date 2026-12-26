@@ -68,6 +68,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 ## Tooling
 
 - `#line` directives in emitted C for `gdb`/`lldb`/ASan source mapping.
+- **`elephant fmt` (`gofmt`-style canonical formatter)** — added `compiler/fmt/fmt.elph` and wired `elephant fmt [-w] [--check] [file.elph | dir ...]` (and stdin-to-stdout) in `compiler/main.elph`; zero-config, parse-gated, idempotent formatter using tabs for indentation (updated `editors/nvim/ftplugin/elephant.lua` accordingly), K&R same-line braces (`} else {`, `} else if ... {`), single-line `{ ... }` spacing, canonical operator/keyword/colon/arrow/pipe/range/unary/punning/record-update spacing, sorted & deduplicated grouped `import` blocks (`std:*` first, then local/relative), normalized multiline trailing commas (skipped on grouping parens, `[T; N]`, and index brackets), collapsed blank lines, preserved author line breaks and `//` comments, and single trailing newline. Verified 100% parse-validity and idempotency across the entire ~90k LoC repository corpus (`examples/`, `std/`, `tests/`, `compiler/`), byte-identical 3-stage bootstrap (`stage2 == stage3` and `parallel == serial`), and full ASan suites (`compiler/fmt`: 5/5, `tests`: 63/63, `codegen_c --all`: 61/61, `ir`: 19/19, `codegen_x64`: 35/35).
 
 ## Native x86_64 Backend Optimization (Waves 1–6)
 
