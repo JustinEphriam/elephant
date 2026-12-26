@@ -1627,3 +1627,230 @@ test "wave 10 tail ret copy elide, zero slot memcpy fold, dom cond thread, and e
   assert_eq(first_ext_lane, 1)
   assert_eq(second_ext_lane, 0)
 }
+
+test "wave 13 tre, mutual-rec inline cap, dead stores, and loop mem promotion" {
+  let mut m_tre = ir_module_new("w13_tre_acc")
+  let mut f_tre = ir_fn_new("sum_tree", True, IrI64)
+  let tr_n = ir_add_scalar_param(mut f_tre, "n", IrI64)
+  let tb0 = ir_add_block(mut f_tre, "entry")
+  let tb1 = ir_add_block(mut f_tre, "base")
+  let tb2 = ir_add_block(mut f_tre, "rec")
+  let tz = ir_emit(mut f_tre, tb0, IrI64, OpConstInt(0u64))
+  let t1 = ir_emit(mut f_tre, tb0, IrI64, OpConstInt(1u64))
+  let tc = ir_emit(mut f_tre, tb0, IrI8, OpICmp(CmpSle, tr_n, tz, IrI64))
+  ir_set_term(mut f_tre, tb0, TermCondBr(tc, tb1, vec.new(), tb2, vec.new()))
+  ir_set_term(mut f_tre, tb1, TermRet(Some(t1)))
+  let tm1 = ir_emit(mut f_tre, tb2, IrI64, OpSub(tr_n, t1, True, False))
+  let cl = ir_emit(mut f_tre, tb2, IrI64, OpCall("sum_tree", vec.from([tm1]), vec.from([IrI64]), IrI64, None))
+  let partial = ir_emit(mut f_tre, tb2, IrI64, OpAdd(t1, cl, True, False))
+  let cr = ir_emit(mut f_tre, tb2, IrI64, OpCall("sum_tree", vec.from([tm1]), vec.from([IrI64]), IrI64, None))
+  let total = ir_emit(mut f_tre, tb2, IrI64, OpAdd(partial, cr, True, False))
+  ir_set_term(mut f_tre, tb2, TermRet(Some(total)))
+  vec.push(mut m_tre.functions, f_tre)
+  assert(tail_rec_elim_fn(mut m_tre.functions[0]), "expected accumulator tre")
+  assert(result.is_ok(&verify_module(&m_tre)), "w13_tre_acc verify failed")
+  let mut tre_calls = 0
+  for b in &m_tre.functions[0].blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(cn, _, _, _, _) -> {
+          if str.eq(cn, "sum_tree") {
+            tre_calls += 1
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  assert_eq(tre_calls, 1)
+
+  let mut m_trs = ir_module_new("w13_tre_stub")
+  let mut f_trs = ir_fn_new("sum_tree_stub", True, IrI64)
+  let ts_n = ir_add_scalar_param(mut f_trs, "n", IrI64)
+  let sb0 = ir_add_block(mut f_trs, "entry")
+  let sb1 = ir_add_block(mut f_trs, "rec")
+  let sb2 = ir_add_block(mut f_trs, "ret_stub")
+  let sb3 = ir_add_block(mut f_trs, "base")
+  let s_res_p = ir_add_block_param(mut f_trs, sb2, IrI64)
+  ir_set_term(mut f_trs, sb2, TermRet(Some(s_res_p)))
+  let sz = ir_emit(mut f_trs, sb0, IrI64, OpConstInt(0u64))
+  let s1 = ir_emit(mut f_trs, sb0, IrI64, OpConstInt(1u64))
+  let sc = ir_emit(mut f_trs, sb0, IrI8, OpICmp(CmpSle, ts_n, sz, IrI64))
+  ir_set_term(mut f_trs, sb0, TermCondBr(sc, sb3, vec.new(), sb1, vec.new()))
+  let sm1 = ir_emit(mut f_trs, sb1, IrI64, OpSub(ts_n, s1, True, False))
+  let scl = ir_emit(mut f_trs, sb1, IrI64, OpCall("sum_tree_stub", vec.from([sm1]), vec.from([IrI64]), IrI64, None))
+  let spart = ir_emit(mut f_trs, sb1, IrI64, OpAdd(scl, s1, True, False))
+  let scr = ir_emit(mut f_trs, sb1, IrI64, OpCall("sum_tree_stub", vec.from([sm1]), vec.from([IrI64]), IrI64, None))
+  let stot = ir_emit(mut f_trs, sb1, IrI64, OpAdd(spart, scr, True, False))
+  ir_set_term(mut f_trs, sb1, TermBr(sb2, vec.from([stot])))
+  let sbase = ir_emit(mut f_trs, sb3, IrI64, OpConstInt(0u64))
+  ir_set_term(mut f_trs, sb3, TermBr(sb2, vec.from([sbase])))
+  vec.push(mut m_trs.functions, f_trs)
+  assert(tail_rec_elim_fn(mut m_trs.functions[0]), "expected accumulator tre through return stub")
+  let _ = dce_fn(mut m_trs.functions[0])
+  let _ = cfg_cleanup_fn(mut m_trs.functions[0])
+  assert(result.is_ok(&verify_module(&m_trs)), "w13_tre_stub verify failed")
+  let mut tre_stub_calls = 0
+  for b in &m_trs.functions[0].blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(cn, _, _, _, _) -> {
+          if str.eq(cn, "sum_tree_stub") {
+            tre_stub_calls += 1
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  assert_eq(tre_stub_calls, 1)
+
+  let mut m_tchk = ir_module_new("w13_tre_chk")
+  let mut f_tchk = ir_fn_new("sum_chk", True, IrI64)
+  let ck_n = ir_add_scalar_param(mut f_tchk, "n", IrI64)
+  let cb0 = ir_add_block(mut f_tchk, "entry")
+  let cb1 = ir_add_block(mut f_tchk, "base")
+  let cb2 = ir_add_block(mut f_tchk, "rec")
+  let cz = ir_emit(mut f_tchk, cb0, IrI64, OpConstInt(0u64))
+  let c1 = ir_emit(mut f_tchk, cb0, IrI64, OpConstInt(1u64))
+  let cc = ir_emit(mut f_tchk, cb0, IrI8, OpICmp(CmpSle, ck_n, cz, IrI64))
+  ir_set_term(mut f_tchk, cb0, TermCondBr(cc, cb1, vec.new(), cb2, vec.new()))
+  ir_set_term(mut f_tchk, cb1, TermRet(Some(c1)))
+  let cm1 = ir_emit(mut f_tchk, cb2, IrI64, OpSub(ck_n, c1, True, False))
+  let ccr = ir_emit(mut f_tchk, cb2, IrI64, OpCall("sum_chk", vec.from([cm1]), vec.from([IrI64]), IrI64, None))
+  let ctot = ir_emit(mut f_tchk, cb2, IrI64, OpAdd(c1, ccr, True, True))
+  ir_set_term(mut f_tchk, cb2, TermRet(Some(ctot)))
+  vec.push(mut m_tchk.functions, f_tchk)
+  assert(!tail_rec_elim_fn(mut m_tchk.functions[0]), "checked OpAdd must block accumulator tre")
+
+  let mut m_mr = ir_module_new("w13_mut_rec")
+  let mut f_dt = ir_fn_new("el_ir_drop__T", False, IrVoid)
+  let dt_p = ir_add_scalar_param(mut f_dt, "p", IrPtr)
+  let dt_b = ir_add_block(mut f_dt, "entry")
+  let dt_p1 = ir_emit(mut f_dt, dt_b, IrPtr, OpPtrAddImm(dt_p, 8))
+  let dt_p2 = ir_emit(mut f_dt, dt_b, IrPtr, OpPtrAddImm(dt_p, 16))
+  ir_emit_void(mut f_dt, dt_b, OpCall("el_ir_drop__Box__T", vec.from([dt_p]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_dt, dt_b, OpCall("el_ir_drop__Box__T", vec.from([dt_p1]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_dt, dt_b, OpCall("el_ir_drop__Box__T", vec.from([dt_p2]), vec.from([IrPtr]), IrVoid, None))
+  ir_set_term(mut f_dt, dt_b, TermRet(None))
+  let mut f_db = ir_fn_new("el_ir_drop__Box__T", False, IrVoid)
+  let db_p = ir_add_scalar_param(mut f_db, "p", IrPtr)
+  let db_b = ir_add_block(mut f_db, "entry")
+  let db_ld = ir_emit(mut f_db, db_b, IrPtr, OpLoad(db_p, IrPtr))
+  ir_emit_void(mut f_db, db_b, OpCall("el_ir_drop__T", vec.from([db_ld]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_db, db_b, OpCall("free", vec.from([db_ld]), vec.from([IrPtr]), IrVoid, None))
+  ir_set_term(mut f_db, db_b, TermRet(None))
+  vec.push(mut m_mr.functions, f_dt)
+  vec.push(mut m_mr.functions, f_db)
+  let _ = inline_small_fns(mut m_mr)
+  assert(fn_total_insts(&m_mr.functions[0]) <= 30, "mutual-rec inlining should be capped")
+  assert(result.is_ok(&verify_module(&m_mr)), "w13_mut_rec verify failed")
+
+  let mut m_mr2 = ir_module_new("w13_mut_rec_rev")
+  let mut f_db2 = ir_fn_new("el_ir_drop__Box__T", False, IrVoid)
+  let db2_p = ir_add_scalar_param(mut f_db2, "p", IrPtr)
+  let db2_b = ir_add_block(mut f_db2, "entry")
+  let db2_ld = ir_emit(mut f_db2, db2_b, IrPtr, OpLoad(db2_p, IrPtr))
+  ir_emit_void(mut f_db2, db2_b, OpCall("el_ir_drop__T", vec.from([db2_ld]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_db2, db2_b, OpCall("free", vec.from([db2_ld]), vec.from([IrPtr]), IrVoid, None))
+  ir_set_term(mut f_db2, db2_b, TermRet(None))
+  let mut f_dt2 = ir_fn_new("el_ir_drop__T", False, IrVoid)
+  let dt2_p = ir_add_scalar_param(mut f_dt2, "p", IrPtr)
+  let dt2_b = ir_add_block(mut f_dt2, "entry")
+  let dt2_p1 = ir_emit(mut f_dt2, dt2_b, IrPtr, OpPtrAddImm(dt2_p, 8))
+  let dt2_p2 = ir_emit(mut f_dt2, dt2_b, IrPtr, OpPtrAddImm(dt2_p, 16))
+  ir_emit_void(mut f_dt2, dt2_b, OpCall("el_ir_drop__Box__T", vec.from([dt2_p]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_dt2, dt2_b, OpCall("el_ir_drop__Box__T", vec.from([dt2_p1]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_dt2, dt2_b, OpCall("el_ir_drop__Box__T", vec.from([dt2_p2]), vec.from([IrPtr]), IrVoid, None))
+  ir_set_term(mut f_dt2, dt2_b, TermRet(None))
+  vec.push(mut m_mr2.functions, f_db2)
+  vec.push(mut m_mr2.functions, f_dt2)
+  let _ = inline_small_fns(mut m_mr2)
+  assert(fn_total_insts(&m_mr2.functions[0]) <= 30, "reverse mutual-rec callee inlining should be capped")
+  assert(fn_total_insts(&m_mr2.functions[1]) <= 30, "reverse mutual-rec caller inlining should be capped")
+  assert(result.is_ok(&verify_module(&m_mr2)), "w13_mut_rec_rev verify failed")
+
+  let mut m_dse = ir_module_new("w13_dse")
+  let mut f_dse = ir_fn_new("dse_free", True, IrVoid)
+  let dp = ir_add_scalar_param(mut f_dse, "p", IrPtr)
+  let db_s = ir_add_block(mut f_dse, "entry")
+  let dz = ir_emit(mut f_dse, db_s, IrI64, OpConstInt(0u64))
+  let dp8 = ir_emit(mut f_dse, db_s, IrPtr, OpPtrAddImm(dp, 8))
+  ir_emit_void(mut f_dse, db_s, OpStore(dp, dz, IrI64))
+  ir_emit_void(mut f_dse, db_s, OpStore(dp8, dz, IrI64))
+  ir_emit_void(mut f_dse, db_s, OpCall("free", vec.from([dp]), vec.from([IrPtr]), IrVoid, None))
+  ir_set_term(mut f_dse, db_s, TermRet(None))
+  vec.push(mut m_dse.functions, f_dse)
+  assert(elim_dead_stores_fn(mut m_dse.functions[0]), "expected dead stores before free eliminated")
+  assert(result.is_ok(&verify_module(&m_dse)), "w13_dse verify failed")
+  for inst in &m_dse.functions[0].blocks[0].insts {
+    case &inst.op {
+      OpStore(_, _, _) -> assert(False, "expected dead store before free dropped")
+      _ -> {}
+    }
+  }
+
+  let mut m_mz = ir_module_new("w13_mz_call")
+  let mut f_mz = ir_fn_new("mz_call", True, IrVoid)
+  let mp_arg = ir_add_scalar_param(mut f_mz, "ext_p", IrPtr)
+  let ms_s = ir_add_slot(mut f_mz, "local", 16, 8)
+  let mb_s = ir_add_block(mut f_mz, "entry")
+  let mp_s = ir_emit(mut f_mz, mb_s, IrPtr, OpSlotAddr(ms_s))
+  let mp_s8 = ir_emit(mut f_mz, mb_s, IrPtr, OpPtrAddImm(mp_s, 8))
+  let mval = ir_emit(mut f_mz, mb_s, IrI64, OpConstInt(7u64))
+  ir_emit_void(mut f_mz, mb_s, OpMemzero(mp_s, 16))
+  ir_emit_void(mut f_mz, mb_s, OpCall("el_fn_other", vec.from([mp_arg]), vec.from([IrPtr]), IrVoid, None))
+  ir_emit_void(mut f_mz, mb_s, OpStore(mp_s, mval, IrI64))
+  ir_emit_void(mut f_mz, mb_s, OpStore(mp_s8, mval, IrI64))
+  ir_set_term(mut f_mz, mb_s, TermRet(None))
+  vec.push(mut m_mz.functions, f_mz)
+  assert(elim_dead_memzero_fn(mut m_mz.functions[0]), "expected dead memzero across non-aliasing call eliminated")
+  assert(result.is_ok(&verify_module(&m_mz)), "w13_mz_call verify failed")
+
+  let mut m_plm = ir_module_new("w13_plm")
+  let mut f_plm = ir_fn_new("plm_nested", True, IrVoid)
+  let pl_base = ir_add_scalar_param(mut f_plm, "base", IrPtr)
+  let pl_n = ir_add_scalar_param(mut f_plm, "n", IrI64)
+  let pb0 = ir_add_block(mut f_plm, "entry")
+  let pb1 = ir_add_block(mut f_plm, "outer")
+  let pb2 = ir_add_block(mut f_plm, "pre")
+  let pb3 = ir_add_block(mut f_plm, "inner")
+  let pb4 = ir_add_block(mut f_plm, "exit")
+  let p_c0 = ir_emit(mut f_plm, pb0, IrI64, OpConstInt(0u64))
+  let p_c1 = ir_emit(mut f_plm, pb0, IrI64, OpConstInt(1u64))
+  let p_cs = ir_emit(mut f_plm, pb0, IrI64, OpConstInt(16u64))
+  ir_set_term(mut f_plm, pb0, TermBr(pb1, vec.from([p_c0, pl_base])))
+  let oi = ir_add_block_param(mut f_plm, pb1, IrI64)
+  let op_p = ir_add_block_param(mut f_plm, pb1, IrPtr)
+  let oi_next = ir_emit(mut f_plm, pb1, IrI64, OpAdd(oi, p_c1, True, False))
+  let op_next = ir_emit(mut f_plm, pb1, IrPtr, OpPtrAddImm(op_p, 16))
+  let oc = ir_emit(mut f_plm, pb1, IrI8, OpICmp(CmpSlt, oi_next, pl_n, IrI64))
+  ir_set_term(mut f_plm, pb1, TermCondBr(oc, pb2, vec.new(), pb4, vec.new()))
+  let p_vi = ir_emit(mut f_plm, pb2, IrPtr, OpPtrAddImm(op_p, 8))
+  let p_off = ir_emit(mut f_plm, pb2, IrI64, OpMul(oi_next, p_cs, True, False))
+  let p_jinit = ir_emit(mut f_plm, pb2, IrPtr, OpPtrAdd(pl_base, p_off))
+  ir_set_term(mut f_plm, pb2, TermBr(pb3, vec.from([oi_next, p_jinit])))
+  let ji = ir_add_block_param(mut f_plm, pb3, IrI64)
+  let jp_p = ir_add_block_param(mut f_plm, pb3, IrPtr)
+  let j_field = ir_emit(mut f_plm, pb3, IrPtr, OpPtrAddImm(jp_p, 8))
+  let j_val = ir_emit(mut f_plm, pb3, IrF64, OpLoad(j_field, IrF64))
+  let i_val = ir_emit(mut f_plm, pb3, IrF64, OpLoad(p_vi, IrF64))
+  let sum_v = ir_emit(mut f_plm, pb3, IrF64, OpFAdd(i_val, j_val))
+  ir_emit_void(mut f_plm, pb3, OpStore(p_vi, sum_v, IrF64))
+  ir_emit_void(mut f_plm, pb3, OpStore(j_field, j_val, IrF64))
+  let ji_next = ir_emit(mut f_plm, pb3, IrI64, OpAdd(ji, p_c1, True, False))
+  let jp_next = ir_emit(mut f_plm, pb3, IrPtr, OpPtrAddImm(jp_p, 16))
+  let jc = ir_emit(mut f_plm, pb3, IrI8, OpICmp(CmpSlt, ji_next, pl_n, IrI64))
+  ir_set_term(mut f_plm, pb3, TermCondBr(jc, pb3, vec.from([ji_next, jp_next]), pb1, vec.from([oi_next, op_next])))
+  ir_set_term(mut f_plm, pb4, TermRet(None))
+  vec.push(mut m_plm.functions, f_plm)
+  assert(promote_loop_mem_fn(mut m_plm.functions[0]), "expected disjoint nested loop mem promotion")
+  assert(result.is_ok(&verify_module(&m_plm)), "w13_plm verify failed")
+  for inst in &m_plm.functions[0].blocks[pb3.id].insts {
+    case &inst.op {
+      OpLoad(lp, _) -> assert(lp.id != p_vi.id, "expected load of p_vi hoisted out of inner loop")
+      OpStore(sp, _, _) -> assert(sp.id != p_vi.id, "expected store of p_vi sunk out of inner loop")
+      _ -> {}
+    }
+  }
+}

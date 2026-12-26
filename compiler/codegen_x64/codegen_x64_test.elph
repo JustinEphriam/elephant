@@ -2560,8 +2560,8 @@ test "wave 11 nrvo, loop alignment, epilogue, float casts, and cmp mem imm foldi
   ir.ir_set_term(mut f_fc, fb0, ir.TermRet(Some(fi2)))
   vec.push(mut m_fc.functions, f_fc)
   let asm_fc = emit_module(&m_fc)
-  assert(str.contains(&asm_fc, "cvtsi2sd xmm2, rdi"), "expected direct cvtsi2sd xmm2, rdi:\n{asm_fc}")
-  assert(str.contains(&asm_fc, "cvttsd2si rdi, xmm2"), "expected direct cvttsd2si rdi, xmm2:\n{asm_fc}")
+  assert(str.contains(&asm_fc, "cvtsi2sd xmm1, rdi"), "expected direct cvtsi2sd xmm1, rdi:\n{asm_fc}")
+  assert(str.contains(&asm_fc, "cvttsd2si rdi, xmm1"), "expected direct cvttsd2si rdi, xmm1:\n{asm_fc}")
   assert(!str.contains(&asm_fc, "mov rax, rdi\n    cvtsi2sd"), "did not expect mov rax, rdi before cvtsi2sd:\n{asm_fc}")
 
   let mut m_cm = ir.ir_module_new("w11_cmp_mem")
@@ -2841,4 +2841,82 @@ test "wave 12 rel8 forward relaxation, sret call rslot, inplace add, and cmp mem
   vec.push(mut m_sel.functions, f_sel)
   let ra_sel = allocate_regs(&m_sel.functions[0])
   assert(ra_sel.folded_fload_ptr[sl_ld.id] < 0, "OpSelect-folded OpICmp must not fold memory load")
+}
+
+test "wave 13 15-reg xmm allocation, tre, and loop mem promotion execution" {
+  let mut m_x15 = ir.ir_module_new("w13_xmm15")
+  let mut f_x15 = ir.ir_fn_new("xmm15_leaf", True, ir.IrF64)
+  let fa = ir.ir_add_scalar_param(mut f_x15, "a", ir.IrF64)
+  let fb = ir.ir_add_scalar_param(mut f_x15, "b", ir.IrF64)
+  let xb0 = ir.ir_add_block(mut f_x15, "entry")
+  let xf1 = ir.ir_emit(mut f_x15, xb0, ir.IrF64, ir.OpFMul(fa, fb))
+  let xf2 = ir.ir_emit(mut f_x15, xb0, ir.IrF64, ir.OpFAdd(xf1, fa))
+  ir.ir_set_term(mut f_x15, xb0, ir.TermRet(Some(xf2)))
+  vec.push(mut m_x15.functions, f_x15)
+  let ra_x15 = allocate_regs(&m_x15.functions[0])
+  assert_eq(ra_x15.xmm_base, 1)
+
+  let mut m_xfb = ir.ir_module_new("w13_xmm_fallback")
+  let mut f_xfb = ir.ir_fn_new("xmm_spill_fn", True, ir.IrF64)
+  let pa = ir.ir_add_scalar_param(mut f_xfb, "a", ir.IrF64)
+  let pb = ir.ir_add_scalar_param(mut f_xfb, "b", ir.IrF64)
+  let sb0 = ir.ir_add_block(mut f_xfb, "entry")
+  let s_sum = ir.ir_emit(mut f_xfb, sb0, ir.IrF64, ir.OpFAdd(pa, pb))
+  let s_ext = ir.ir_emit(mut f_xfb, sb0, ir.IrF64, ir.OpCall("ext_f", vec.new(), vec.new(), ir.IrF64, None))
+  let s_res = ir.ir_emit(mut f_xfb, sb0, ir.IrF64, ir.OpFAdd(s_sum, s_ext))
+  ir.ir_set_term(mut f_xfb, sb0, ir.TermRet(Some(s_res)))
+  vec.push(mut m_xfb.functions, f_xfb)
+  let ra_xfb = allocate_regs(&m_xfb.functions[0])
+  assert_eq(ra_xfb.xmm_base, 2)
+
+  let src = "import \"std:io\"
+
+fn sum_ones(n: Int) -> Int {{
+  if n <= 0 {{
+    1
+  }} else {{
+    1 + sum_ones(n - 1) + sum_ones(n - 1)
+  }}
+}}
+
+fn float_mix(a: Float, b: Float, c: Float, d: Float, n: Int) -> Float {{
+  let mut x = a
+  let mut y = b
+  let mut z = c
+  let mut w = d
+  let mut i = 0
+  while i < n {{
+    let nx = x * 1.001 + y * 0.002 - z * 0.001
+    let ny = y * 1.001 + z * 0.002 - w * 0.001
+    let nz = z * 1.001 + w * 0.002 - x * 0.001
+    let nw = w * 1.001 + x * 0.002 - y * 0.001
+    x = nx
+    y = ny
+    z = nz
+    w = nw
+    i += 1
+  }}
+  x + y + z + w
+}}
+
+pub fn main() -> Nil {{
+  let t = sum_ones(10)
+  let f = float_mix(1.0, 2.0, 3.0, 4.0, 20)
+  io.println(\"{{t}}|{{f}}\")
+}}
+"
+  compile_and_run_diff_src(
+    "w13_rel",
+    src,
+    False,
+    0,
+    "2047|",
+  )
+  compile_and_run_diff_src(
+    "w13_chk",
+    src,
+    True,
+    0,
+    "2047|",
+  )
 }

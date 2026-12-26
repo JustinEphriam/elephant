@@ -2042,3 +2042,367 @@ pub fn compact_fn(f: mut IrFn) -> Nil {
   }
   f.next_val = next_v
 }
+
+fn tre_is_int_ret(ty: &IrType) -> Bool {
+  case ty {
+    IrI64 | IrI32 | IrI16 | IrI8 -> True
+    _ -> False
+  }
+}
+
+fn tre_remap_target_zero(term: mut IrTerm, hdr_id: Int) -> Nil {
+  case mut term {
+    TermBr(t, _) -> {
+      if t.id == 0 {
+        t = BlockId(hdr_id)
+      }
+    }
+    TermCondBr(_, tb, _, eb, _) -> {
+      if tb.id == 0 {
+        tb = BlockId(hdr_id)
+      }
+      if eb.id == 0 {
+        eb = BlockId(hdr_id)
+      }
+    }
+    TermSwitch(_, _, cases, def_bb) -> {
+      let nc = vec.len(&cases)
+      for i in 0..<nc {
+        if cases[i].target.id == 0 {
+          cases[i].target = BlockId(hdr_id)
+        }
+      }
+      if def_bb.id == 0 {
+        def_bb = BlockId(hdr_id)
+      }
+    }
+    TermRet(_) | TermUnreachable -> {}
+  }
+}
+
+fn tre_is_ret_stub(blk: &IrBlock, is_void_ret: Bool) -> Bool {
+  if !vec.is_empty(&blk.insts) {
+    return False
+  }
+  if is_void_ret {
+    vec.is_empty(&blk.params) && case &blk.term {
+      TermRet(None) -> True
+      _ -> False
+    }
+  } else {
+    vec.len(&blk.params) == 1 && case &blk.term {
+      TermRet(Some(rv)) -> rv.id == blk.params[0].val.id
+      _ -> False
+    }
+  }
+}
+
+fn tre_block_ret_target(f: &IrFn, bi: Int, is_void_ret: Bool) -> Option(Option(ValueId)) {
+  let nb = vec.len(&f.blocks)
+  case &f.blocks[bi].term {
+    TermRet(ro) -> Some(clone(ro))
+    TermBr(tb, args) -> {
+      if tb.id >= 0 && tb.id < nb && tb.id != bi && tre_is_ret_stub(&f.blocks[tb.id], is_void_ret) {
+        if is_void_ret {
+          if vec.is_empty(args) { Some(None) } else { None }
+        } else {
+          if vec.len(args) == 1 { Some(Some(args[0])) } else { None }
+        }
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+pub fn tail_rec_elim_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb < 1 {
+    return False
+  }
+  case &f.ret_ty {
+    IrAgg(_, _, _) -> return False
+    _ -> {}
+  }
+  let np = vec.len(&f.params)
+  for p in &f.params {
+    if option.is_some(&p.slot) || option.is_none(&p.val) {
+      return False
+    }
+  }
+  let nv = f.next_val
+  let mut use_count = vec.repeat(0, nv)
+  let mut is_const_zero = vec.repeat(False, nv)
+  let mut u_tmp: Vec(Int) = vec.new()
+  for blk in &f.blocks {
+    for inst in &blk.insts {
+      case &inst.op {
+        OpSlotAddr(_) -> return False
+        OpConstInt(v) -> {
+          if v == 0u64 {
+            case inst.dst {
+              Some(dv) -> {
+                if dv.id >= 0 && dv.id < nv {
+                  is_const_zero[dv.id] = True
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+        _ -> {}
+      }
+      vec.clear(mut u_tmp)
+      opt_collect_op_uses(&inst.op, mut u_tmp)
+      for u in &u_tmp {
+        if u >= 0 && u < nv {
+          use_count[u] = use_count[u] + 1
+        }
+      }
+    }
+    vec.clear(mut u_tmp)
+    opt_collect_term_uses(&blk.term, mut u_tmp)
+    for u in &u_tmp {
+      if u >= 0 && u < nv {
+        use_count[u] = use_count[u] + 1
+      }
+    }
+  }
+
+  let is_int_ret = tre_is_int_ret(&f.ret_ty)
+  let is_void_ret = f.ret_ty == IrVoid
+  let mut cand_kind = vec.repeat(0, nb)
+  let mut cand_ci = vec.repeat(-1, nb)
+  let mut cand_ai = vec.repeat(-1, nb)
+  let mut cand_other = vec.repeat(-1, nb)
+  let mut cand_signed = vec.repeat(True, nb)
+  let mut found_any = False
+  let mut needs_acc = False
+
+  for bi in 0..<nb {
+    let blk = &f.blocks[bi]
+    let ni = vec.len(&blk.insts)
+    if ni == 0 {
+      continue
+    }
+    case tre_block_ret_target(f, bi, is_void_ret) {
+      Some(ret_opt) -> {
+        let last_i = ni - 1
+        let mut matched_direct = False
+        case &blk.insts[last_i].op {
+          OpCall(cname, cargs, _, cret_ty, rslot) -> {
+            if option.is_none(rslot) && str.eq(cname, &f.name) && vec.len(cargs) == np && cret_ty == f.ret_ty {
+              let ret_ok = if is_void_ret {
+                option.is_none(&ret_opt)
+              } else {
+                case (&ret_opt, &blk.insts[last_i].dst) {
+                  (Some(rv), Some(dv)) -> rv.id == dv.id
+                  _ -> False
+                }
+              }
+              if ret_ok {
+                cand_kind[bi] = 1
+                cand_ci[bi] = last_i
+                found_any = True
+                matched_direct = True
+              }
+            }
+          }
+          _ -> {}
+        }
+        if !matched_direct && is_int_ret && ni >= 2 {
+          case &ret_opt {
+            Some(rv) -> {
+              if blk.insts[last_i].ty == f.ret_ty {
+                let dst_ok = case blk.insts[last_i].dst {
+                  Some(dv) -> dv.id == rv.id
+                  None -> False
+                }
+                if dst_ok {
+                  case &blk.insts[last_i].op {
+                    OpAdd(lhs, rhs, signed, checked) -> {
+                      if !checked {
+                        let mut ci = last_i
+                        while ci > 0 {
+                          ci -= 1
+                          let mut matched_acc = False
+                          case &blk.insts[ci].op {
+                            OpCall(cname, cargs, _, cret_ty, rslot) -> {
+                              if option.is_none(rslot) && str.eq(cname, &f.name) && vec.len(cargs) == np && cret_ty == f.ret_ty {
+                                case blk.insts[ci].dst {
+                                  Some(cr) -> {
+                                    if cr.id >= 0 && cr.id < nv && use_count[cr.id] == 1 {
+                                      if lhs.id == cr.id {
+                                        cand_kind[bi] = 2
+                                        cand_ci[bi] = ci
+                                        cand_ai[bi] = last_i
+                                        cand_other[bi] = rhs.id
+                                        cand_signed[bi] = signed
+                                        found_any = True
+                                        needs_acc = True
+                                        matched_acc = True
+                                      } else if rhs.id == cr.id {
+                                        cand_kind[bi] = 2
+                                        cand_ci[bi] = ci
+                                        cand_ai[bi] = last_i
+                                        cand_other[bi] = lhs.id
+                                        cand_signed[bi] = signed
+                                        found_any = True
+                                        needs_acc = True
+                                        matched_acc = True
+                                      }
+                                    }
+                                  }
+                                  None -> {}
+                                }
+                              }
+                            }
+                            _ -> {}
+                          }
+                          if matched_acc {
+                            break
+                          }
+                          if !opt_op_is_hoistable(&blk.insts[ci].op) {
+                            break
+                          }
+                        }
+                      }
+                    }
+                    _ -> {}
+                  }
+                }
+              }
+            }
+            None -> {}
+          }
+        }
+      }
+      None -> {}
+    }
+  }
+
+  if !found_any {
+    return False
+  }
+
+  let hdr_id = nb
+  let mut cloned_entry = clone(&f.blocks[0])
+  cloned_entry.id = BlockId(hdr_id)
+  vec.push(mut f.blocks, cloned_entry)
+
+  let mut entry_args: Vec(ValueId) = vec.with_capacity(np + 1)
+  let mut new_param_vals: Vec(ValueId) = vec.with_capacity(np)
+  for pi in 0..<np {
+    let old_pv = case f.params[pi].val {
+      Some(v) -> v
+      None -> ValueId(-1)
+    }
+    vec.push(mut entry_args, old_pv)
+    let npv = ir_fresh_val(mut f)
+    vec.push(mut new_param_vals, npv)
+    vec.push(mut f.blocks[hdr_id].params, IrBlockParam(npv, clone(&f.params[pi].ty)))
+  }
+
+  let mut entry_insts: Vec(IrInst) = vec.new()
+  let mut acc_v = ValueId(-1)
+  if needs_acc {
+    let init_z = ir_fresh_val(mut f)
+    vec.push(mut entry_insts, IrInst(Some(init_z), clone(&f.ret_ty), OpConstInt(0u64)))
+    vec.push(mut entry_args, init_z)
+    acc_v = ir_fresh_val(mut f)
+    vec.push(mut f.blocks[hdr_id].params, IrBlockParam(acc_v, clone(&f.ret_ty)))
+  }
+
+  f.blocks[0].params = vec.new()
+  f.blocks[0].insts = entry_insts
+  f.blocks[0].term = TermBr(BlockId(hdr_id), entry_args)
+
+  let mut vmap = opt_make_ident_repl(f.next_val)
+  for pi in 0..<np {
+    case f.params[pi].val {
+      Some(old_pv) -> {
+        if old_pv.id >= 0 && old_pv.id < vec.len(&vmap) {
+          vmap[old_pv.id] = new_param_vals[pi].id
+        }
+      }
+      None -> {}
+    }
+  }
+
+  let total_b = vec.len(&f.blocks)
+  for bi in 1..<total_b {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      opt_remap_op(mut f.blocks[bi].insts[ii].op, &vmap, True)
+    }
+    opt_remap_term(mut f.blocks[bi].term, &vmap, True)
+    tre_remap_target_zero(mut f.blocks[bi].term, hdr_id)
+  }
+
+  for orig_bi in 0..<nb {
+    let target_bi = if orig_bi == 0 { hdr_id } else { orig_bi }
+    let kind = cand_kind[orig_bi]
+    if kind == 1 {
+      let ci = cand_ci[orig_bi]
+      let mut br_args = case &f.blocks[target_bi].insts[ci].op {
+        OpCall(_, cargs, _, _, _) -> clone(cargs)
+        _ -> vec.new()
+      }
+      if needs_acc {
+        vec.push(mut br_args, acc_v)
+      }
+      let _ = vec.pop(mut f.blocks[target_bi].insts)
+      f.blocks[target_bi].term = TermBr(BlockId(hdr_id), br_args)
+    } else if kind == 2 {
+      let ci = cand_ci[orig_bi]
+      let ai = cand_ai[orig_bi]
+      let other_orig = cand_other[orig_bi]
+      let other_id = opt_resolve_val(&vmap, other_orig)
+      let add_signed = cand_signed[orig_bi]
+      let mut br_args = case &f.blocks[target_bi].insts[ci].op {
+        OpCall(_, cargs, _, _, _) -> clone(cargs)
+        _ -> vec.new()
+      }
+      let ni = vec.len(&f.blocks[target_bi].insts)
+      let mut kept: Vec(IrInst) = vec.with_capacity(ni)
+      for ii in 0..<ni {
+        if ii != ci && ii != ai {
+          vec.push(mut kept, clone(&f.blocks[target_bi].insts[ii]))
+        }
+      }
+      let next_acc = ir_fresh_val(mut f)
+      vec.push(mut kept, IrInst(Some(next_acc), clone(&f.ret_ty), OpAdd(acc_v, ValueId(other_id), add_signed, False)))
+      f.blocks[target_bi].insts = kept
+      vec.push(mut br_args, next_acc)
+      f.blocks[target_bi].term = TermBr(BlockId(hdr_id), br_args)
+    }
+  }
+
+  if needs_acc {
+    for orig_bi in 0..<nb {
+      if cand_kind[orig_bi] != 0 {
+        continue
+      }
+      let target_bi = if orig_bi == 0 { hdr_id } else { orig_bi }
+      let base_opt = case tre_block_ret_target(f, target_bi, is_void_ret) {
+        Some(ro) -> ro
+        None -> None
+      }
+      case base_opt {
+        Some(base_v) -> {
+          if base_v.id >= 0 && base_v.id < nv && is_const_zero[base_v.id] {
+            f.blocks[target_bi].term = TermRet(Some(acc_v))
+          } else {
+            let final_v = ir_fresh_val(mut f)
+            vec.push(mut f.blocks[target_bi].insts, IrInst(Some(final_v), clone(&f.ret_ty), OpAdd(acc_v, base_v, True, False)))
+            f.blocks[target_bi].term = TermRet(Some(final_v))
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
+  True
+}

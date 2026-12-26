@@ -2922,6 +2922,22 @@ pub fn specialize_fn_ptr_calls(m: mut IrModule) -> Bool {
   any_changed
 }
 
+fn fn_calls_name(f: &IrFn, target: &String) -> Bool {
+  for b in &f.blocks {
+    for inst in &b.insts {
+      case &inst.op {
+        OpCall(cname, _, _, _, _) -> {
+          if str.eq(cname, target) {
+            return True
+          }
+        }
+        _ -> {}
+      }
+    }
+  }
+  False
+}
+
 pub fn inline_small_fns(m: mut IrModule) -> Bool {
   let nf = vec.len(&m.functions)
   let mut fn_map: Map(String, Int) = map.new()
@@ -2936,6 +2952,7 @@ pub fn inline_small_fns(m: mut IrModule) -> Bool {
     if fn_total_insts(&m.functions[fi]) > 3500 {
       continue
     }
+    let mut mut_rec_inlined: Map(String, Bool) = map.new()
     let mut inlined_in_fn = 0
     let mut progressed = True
     while progressed && inlined_in_fn < 48 {
@@ -2961,8 +2978,19 @@ pub fn inline_small_fns(m: mut IrModule) -> Bool {
           }
           case target_idx_opt {
             Some(ci) -> {
+              let is_mut_rec = fn_calls_name(&m.functions[ci], &m.functions[fi].name)
+              if is_mut_rec {
+                if map.has(&mut_rec_inlined, &m.functions[ci].name) || fn_total_insts(&m.functions[fi]) > 100 {
+                  ii += 1
+                  continue
+                }
+              }
               let callee_copy = clone(&m.functions[ci])
               if inline_call_site(mut m.functions[fi], &callee_copy, bi, ii) {
+                eligible[fi] = is_inline_candidate(&m.functions[fi])
+                if is_mut_rec {
+                  map.set(mut mut_rec_inlined, clone(&m.functions[ci].name), True)
+                }
                 inlined_in_fn += 1
                 any_inlined = True
                 progressed = True
@@ -4039,6 +4067,62 @@ pub fn fold_zero_slot_memcpy_fn(f: mut IrFn) -> Bool {
   True
 }
 
+fn val_may_ref_slot(ai: &AliasInfo, vid: Int, sid: Int) -> Bool {
+  let nv = vec.len(&ai.bases)
+  if vid < 0 || vid >= nv {
+    return True
+  }
+  case &ai.bases[vid] {
+    PbSlot(osid, _, _) -> osid == sid
+    PbParam(_, _, _) | PbDeref(_, _) -> False
+    PbIndexed(_, _, _) | PbUnknown -> True
+  }
+}
+
+fn call_safe_for_unescaped_slot(ai: &AliasInfo, op: &IrOp, sid: Int) -> Bool {
+  if ai.slot_escaped[sid] {
+    return False
+  }
+  case op {
+    OpCall(_, args, _, _, rslot) -> {
+      case rslot {
+        Some(rs) -> {
+          if rs.id == sid {
+            return False
+          }
+        }
+        None -> {}
+      }
+      for a in args {
+        if val_may_ref_slot(ai, a.id, sid) {
+          return False
+        }
+      }
+      True
+    }
+    OpCallIndirect(fp, args, _, _, rslot) -> {
+      case rslot {
+        Some(rs) -> {
+          if rs.id == sid {
+            return False
+          }
+        }
+        None -> {}
+      }
+      if val_may_ref_slot(ai, fp.id, sid) {
+        return False
+      }
+      for a in args {
+        if val_may_ref_slot(ai, a.id, sid) {
+          return False
+        }
+      }
+      True
+    }
+    _ -> False
+  }
+}
+
 pub fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
   let ai = build_alias_info(f)
   let nv = vec.len(&ai.bases)
@@ -4100,7 +4184,22 @@ pub fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
                             }
                           }
                         }
+                        PbParam(_, _, _) | PbDeref(_, _) -> {
+                          if ai.slot_escaped[sid] {
+                            break
+                          }
+                        }
                         _ -> break
+                      }
+                    }
+                    OpLoad(lp, _) -> {
+                      if ai.slot_escaped[sid] || val_may_ref_slot(&ai, lp.id, sid) {
+                        break
+                      }
+                    }
+                    OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> {
+                      if !call_safe_for_unescaped_slot(&ai, sop, sid) {
+                        break
                       }
                     }
                     _ -> {
@@ -4139,6 +4238,982 @@ pub fn elim_dead_memzero_fn(f: mut IrFn) -> Bool {
   changed
 }
 
+fn dse_ranges_overlap(off1: Int, sz1: Int, off2: Int, sz2: Int) -> Bool {
+  off1 < off2 + sz2 && off2 < off1 + sz1
+}
+
+fn dse_ptr_may_alias_slot(ai: &AliasInfo, vid: Int, sid: Int, off: Int, sz: Int, qsz: Int) -> Bool {
+  let nv = vec.len(&ai.bases)
+  if vid < 0 || vid >= nv {
+    return True
+  }
+  case &ai.bases[vid] {
+    PbSlot(osid, ooff, exact) -> {
+      if osid != sid {
+        False
+      } else if !exact {
+        True
+      } else {
+        dse_ranges_overlap(off, sz, ooff, qsz)
+      }
+    }
+    PbParam(_, _, _) | PbDeref(_, _) -> ai.slot_escaped[sid]
+    PbIndexed(_, _, _) | PbUnknown -> True
+  }
+}
+
+fn dse_ptr_may_alias_param(ai: &AliasInfo, vid: Int, pid: Int, off: Int, sz: Int, qsz: Int) -> Bool {
+  let nv = vec.len(&ai.bases)
+  if vid < 0 || vid >= nv {
+    return True
+  }
+  case &ai.bases[vid] {
+    PbSlot(osid, _, _) -> ai.slot_escaped[osid]
+    PbParam(opid, ooff, exact) -> {
+      if opid != pid {
+        True
+      } else if !exact {
+        True
+      } else {
+        dse_ranges_overlap(off, sz, ooff, qsz)
+      }
+    }
+    PbIndexed(_, _, _) | PbDeref(_, _) | PbUnknown -> True
+  }
+}
+
+fn dse_root_and_off(f: &IrFn, def_blk: &Vec(Int), def_idx: &Vec(Int), vid: Int) -> (Int, Int) {
+  let nv = vec.len(def_blk)
+  let mut cur = vid
+  let mut off = 0
+  let mut steps = 0
+  while cur >= 0 && cur < nv && steps < 16 {
+    let db = def_blk[cur]
+    let di = def_idx[cur]
+    if db < 0 || di < 0 {
+      break
+    }
+    case &f.blocks[db].insts[di].op {
+      OpPtrAddImm(base, delta) -> {
+        off += delta
+        cur = base.id
+        steps += 1
+      }
+      _ -> break
+    }
+  }
+  (cur, off)
+}
+
+pub fn elim_dead_stores_fn(f: mut IrFn) -> Bool {
+  let nb = vec.len(&f.blocks)
+  if nb == 0 {
+    return False
+  }
+  let ai = build_alias_info(f)
+  let nv = f.next_val
+  let mut def_blk = vec.repeat(-1, nv)
+  let mut def_idx = vec.repeat(-1, nv)
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    for ii in 0..<ni {
+      case f.blocks[bi].insts[ii].dst {
+        Some(dv) -> {
+          if dv.id >= 0 && dv.id < nv {
+            def_blk[dv.id] = bi
+            def_idx[dv.id] = ii
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
+  let mut changed = False
+  for bi in 0..<nb {
+    let ni = vec.len(&f.blocks[bi].insts)
+    let mut dead = vec.repeat(False, ni)
+    let mut any_dead = False
+    for ii in 0..<ni {
+      let store_info = case &f.blocks[bi].insts[ii].op {
+        OpStore(p, _, sty) -> {
+          let ssz = memzero_store_bytes(sty)
+          if ssz > 0 && p.id >= 0 && p.id < vec.len(&ai.bases) {
+            Some((p.id, ssz))
+          } else {
+            None
+          }
+        }
+        _ -> None
+      }
+      case store_info {
+        Some((pid, ssz)) -> {
+          let (sroot, soff) = dse_root_and_off(f, &def_blk, &def_idx, pid)
+          let base_info = clone(&ai.bases[pid])
+          let is_slot = case &base_info {
+            PbSlot(_, _, _) -> True
+            _ -> False
+          }
+          let mut jj = ii + 1
+          let mut killed_dse = False
+          while jj < ni {
+            let sop = &f.blocks[bi].insts[jj].op
+            let mut killed = False
+            let mut stop = False
+            case &base_info {
+              PbSlot(sid, off0, True) -> {
+                case sop {
+                  OpStore(p2, _, ty2) -> {
+                    let sz2 = memzero_store_bytes(ty2)
+                    if sz2 <= 0 {
+                      stop = True
+                    } else if p2.id >= 0 && p2.id < vec.len(&ai.bases) {
+                      case &ai.bases[p2.id] {
+                        PbSlot(sid2, off2, True) -> {
+                          if sid2 == sid && off2 == off0 && sz2 == ssz {
+                            killed = True
+                          }
+                        }
+                        _ -> {
+                          if dse_ptr_may_alias_slot(&ai, p2.id, sid, off0, ssz, sz2) {
+                            stop = True
+                          }
+                        }
+                      }
+                    } else {
+                      stop = True
+                    }
+                  }
+                  OpLoad(lp, lty) -> {
+                    let lsz = memzero_store_bytes(lty)
+                    let qsz = if lsz > 0 { lsz } else { 64 }
+                    if dse_ptr_may_alias_slot(&ai, lp.id, sid, off0, ssz, qsz) {
+                      stop = True
+                    }
+                  }
+                  OpCall(_, _, _, _, _) | OpCallIndirect(_, _, _, _, _) -> {
+                    if !call_safe_for_unescaped_slot(&ai, sop, sid) {
+                      stop = True
+                    }
+                  }
+                  _ -> {
+                    if !op_safe_for_memzero_scan(sop) {
+                      stop = True
+                    }
+                  }
+                }
+              }
+              PbParam(ppid, off0, True) -> {
+                case sop {
+                  OpStore(p2, _, ty2) -> {
+                    let sz2 = memzero_store_bytes(ty2)
+                    if sz2 <= 0 {
+                      stop = True
+                    } else if p2.id >= 0 && p2.id < vec.len(&ai.bases) {
+                      case &ai.bases[p2.id] {
+                        PbParam(ppid2, off2, True) -> {
+                          if ppid2 == ppid && off2 == off0 && sz2 == ssz {
+                            killed = True
+                          }
+                        }
+                        _ -> {
+                          if dse_ptr_may_alias_param(&ai, p2.id, ppid, off0, ssz, sz2) {
+                            stop = True
+                          }
+                        }
+                      }
+                    } else {
+                      stop = True
+                    }
+                  }
+                  OpLoad(lp, lty) -> {
+                    let lsz = memzero_store_bytes(lty)
+                    let qsz = if lsz > 0 { lsz } else { 64 }
+                    if dse_ptr_may_alias_param(&ai, lp.id, ppid, off0, ssz, qsz) {
+                      stop = True
+                    }
+                  }
+                  _ -> {
+                    if !op_safe_for_memzero_scan(sop) {
+                      stop = True
+                    }
+                  }
+                }
+              }
+              _ -> {
+                stop = True
+              }
+            }
+            if killed {
+              dead[ii] = True
+              any_dead = True
+              killed_dse = True
+              break
+            }
+            if stop {
+              break
+            }
+            jj += 1
+          }
+          if !killed_dse && !is_slot && soff >= 0 {
+            let mut jf = ii + 1
+            while jf < ni {
+              let fop = &f.blocks[bi].insts[jf].op
+              case fop {
+                OpCall(cname, cargs, _, _, _) -> {
+                  if str.eq(cname, "free") && vec.len(cargs) == 1 && cargs[0].id == sroot {
+                    dead[ii] = True
+                    any_dead = True
+                  }
+                  break
+                }
+                OpStore(_, _, _) -> {}
+                OpLoad(lp, lty) -> {
+                  let (lroot, loff) = dse_root_and_off(f, &def_blk, &def_idx, lp.id)
+                  let lsz = memzero_store_bytes(lty)
+                  if lroot == sroot && loff >= 0 && lsz > 0 && !dse_ranges_overlap(soff, ssz, loff, lsz) {
+                  } else {
+                    let non_alias_slot = lp.id >= 0 && lp.id < vec.len(&ai.bases) && case &ai.bases[lp.id] {
+                      PbSlot(lsid, _, _) -> !ai.slot_escaped[lsid]
+                      _ -> False
+                    }
+                    if !non_alias_slot {
+                      break
+                    }
+                  }
+                }
+                _ -> {
+                  if !op_safe_for_memzero_scan(fop) {
+                    break
+                  }
+                }
+              }
+              jf += 1
+            }
+          }
+        }
+        None -> {}
+      }
+    }
+    if any_dead {
+      let mut kept: Vec(IrInst) = vec.with_capacity(ni)
+      for ii in 0..<ni {
+        if !dead[ii] {
+          vec.push(mut kept, clone(&f.blocks[bi].insts[ii]))
+        }
+      }
+      f.blocks[bi].insts = kept
+      changed = True
+    }
+  }
+  changed
+}
+
+fn plm_is_promotable_ty(ty: &IrType) -> Bool {
+  case ty {
+    IrI8 | IrI16 | IrI32 | IrI64 | IrF32 | IrF64 | IrV2F64 | IrPtr -> True
+    _ -> False
+  }
+}
+
+fn plm_val_strict_dom(cfg: &CfgInfo, def_blk: &Vec(Int), vid: Int, h: Int) -> Bool {
+  if vid < 0 || vid >= vec.len(def_blk) {
+    return False
+  }
+  let db = def_blk[vid]
+  if db == -1 {
+    True
+  } else {
+    db != h && cfg_dominates(cfg, db, h)
+  }
+}
+
+fn plm_match_add_const(f: &IrFn, def_blk: &Vec(Int), def_idx: &Vec(Int), const_ints: &Vec(Option(U64)), vid: Int) -> Option((Int, Int)) {
+  if vid < 0 || vid >= vec.len(def_blk) {
+    return None
+  }
+  let db = def_blk[vid]
+  let di = def_idx[vid]
+  if db < 0 || di < 0 {
+    return None
+  }
+  case &f.blocks[db].insts[di].op {
+    OpAdd(l, r, _, _) -> {
+      if r.id >= 0 && r.id < vec.len(const_ints) {
+        case const_ints[r.id] {
+          Some(c) -> {
+            if c >= 1u64 && c <= 1024u64 {
+              return Some((l.id, int(c)))
+            }
+          }
+          None -> {}
+        }
+      }
+      if l.id >= 0 && l.id < vec.len(const_ints) {
+        case const_ints[l.id] {
+          Some(c) -> {
+            if c >= 1u64 && c <= 1024u64 {
+              return Some((r.id, int(c)))
+            }
+          }
+          None -> {}
+        }
+      }
+      None
+    }
+    _ -> None
+  }
+}
+
+fn plm_match_mul_const(f: &IrFn, def_blk: &Vec(Int), def_idx: &Vec(Int), const_ints: &Vec(Option(U64)), vid: Int) -> Option((Int, Int)) {
+  if vid < 0 || vid >= vec.len(def_blk) {
+    return None
+  }
+  let db = def_blk[vid]
+  let di = def_idx[vid]
+  if db < 0 || di < 0 {
+    return None
+  }
+  case &f.blocks[db].insts[di].op {
+    OpMul(l, r, _, _) -> {
+      if r.id >= 0 && r.id < vec.len(const_ints) {
+        case const_ints[r.id] {
+          Some(c) -> {
+            if c >= 1u64 && c <= 4096u64 {
+              return Some((l.id, int(c)))
+            }
+          }
+          None -> {}
+        }
+      }
+      if l.id >= 0 && l.id < vec.len(const_ints) {
+        case const_ints[l.id] {
+          Some(c) -> {
+            if c >= 1u64 && c <= 4096u64 {
+              return Some((r.id, int(c)))
+            }
+          }
+          None -> {}
+        }
+      }
+      None
+    }
+    OpShl(l, r, _) -> {
+      if r.id >= 0 && r.id < vec.len(const_ints) {
+        case const_ints[r.id] {
+          Some(sh) -> {
+            if sh >= 1u64 && sh <= 12u64 {
+              return Some((l.id, int(bit.shl(1u64, int(sh)))))
+            }
+          }
+          None -> {}
+        }
+      }
+      None
+    }
+    _ -> None
+  }
+}
+
+fn plm_edge_args(f: &IrFn, from_bb: Int, to_bb: Int) -> Option(Vec(ValueId)) {
+  case &f.blocks[from_bb].term {
+    TermBr(t, args) -> {
+      if t.id == to_bb {
+        Some(clone(args))
+      } else {
+        None
+      }
+    }
+    TermCondBr(_, tb, ta, eb, ea) -> {
+      if tb.id == to_bb && eb.id != to_bb {
+        Some(clone(ta))
+      } else if eb.id == to_bb && tb.id != to_bb {
+        Some(clone(ea))
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn plm_find_block_param_idx(blk: &IrBlock, vid: Int) -> Int {
+  let n = vec.len(&blk.params)
+  for k in 0..<n {
+    if blk.params[k].val.id == vid {
+      return k
+    }
+  }
+  -1
+}
+
+fn plm_is_ptr_step(f: &IrFn, def_blk: &Vec(Int), def_idx: &Vec(Int), vid: Int, base_vid: Int, stride: Int) -> Bool {
+  if vid < 0 || vid >= vec.len(def_blk) {
+    return False
+  }
+  let db = def_blk[vid]
+  let di = def_idx[vid]
+  if db < 0 || di < 0 {
+    return False
+  }
+  case &f.blocks[db].insts[di].op {
+    OpPtrAddImm(b, delta) -> b.id == base_vid && delta == stride
+    _ -> False
+  }
+}
+
+fn plm_disjoint_from_other(
+  f: &IrFn,
+  cfg: &CfgInfo,
+  ai: &AliasInfo,
+  def_blk: &Vec(Int),
+  def_idx: &Vec(Int),
+  const_ints: &Vec(Option(U64)),
+  h: Int,
+  pre_args: &Vec(ValueId),
+  back_args: &Vec(ValueId),
+  p_cand: Int,
+  sz_cand: Int,
+  p_other: Int,
+  sz_other: Int,
+) -> Bool {
+  let (rc, off_c) = dse_root_and_off(f, def_blk, def_idx, p_cand)
+  let (ro, off_o) = dse_root_and_off(f, def_blk, def_idx, p_other)
+  if rc == ro {
+    return off_c >= 0 && off_o >= 0 && !dse_ranges_overlap(off_c, sz_cand, off_o, sz_other)
+  }
+  if p_cand >= 0 && p_cand < vec.len(&ai.bases) && p_other >= 0 && p_other < vec.len(&ai.bases) {
+    case (&ai.bases[p_cand], &ai.bases[p_other]) {
+      (PbSlot(sc, _, _), PbSlot(so, _, _)) -> {
+        if sc != so {
+          return True
+        }
+      }
+      (PbSlot(sc, _, _), PbParam(_, _, _)) | (PbSlot(sc, _, _), PbDeref(_, _)) -> {
+        if !ai.slot_escaped[sc] {
+          return True
+        }
+      }
+      (PbParam(_, _, _), PbSlot(so, _, _)) | (PbDeref(_, _), PbSlot(so, _, _)) -> {
+        if !ai.slot_escaped[so] {
+          return True
+        }
+      }
+      _ -> {}
+    }
+  }
+  let kj = plm_find_block_param_idx(&f.blocks[h], ro)
+  if kj < 0 || kj >= vec.len(back_args) || kj >= vec.len(pre_args) {
+    return False
+  }
+  let pj_next = back_args[kj].id
+  if pj_next < 0 || pj_next >= vec.len(def_blk) {
+    return False
+  }
+  let db_n = def_blk[pj_next]
+  let di_n = def_idx[pj_next]
+  if db_n < 0 || di_n < 0 {
+    return False
+  }
+  let stride = case &f.blocks[db_n].insts[di_n].op {
+    OpPtrAddImm(b, delta) -> {
+      if b.id == ro && delta > 0 { delta } else { -1 }
+    }
+    _ -> -1
+  }
+  if stride <= 0 {
+    return False
+  }
+  if off_c < 0 || off_o < 0 || off_c + sz_cand > stride || off_o + sz_other > stride {
+    return False
+  }
+  let pj_init = pre_args[kj].id
+  if pj_init < 0 || pj_init >= vec.len(def_blk) {
+    return False
+  }
+  let db_i = def_blk[pj_init]
+  let di_i = def_idx[pj_init]
+  if db_i >= 0 && di_i >= 0 {
+    case &f.blocks[db_i].insts[di_i].op {
+      OpPtrAddImm(b, delta) -> {
+        if b.id == rc && delta >= stride {
+          return True
+        }
+      }
+      _ -> {}
+    }
+  }
+  if db_i < 0 || di_i < 0 {
+    return False
+  }
+  let (base_p, off_v) = case &f.blocks[db_i].insts[di_i].op {
+    OpPtrAdd(bp, ov) -> (bp.id, ov.id)
+    _ -> return False
+  }
+  let (j_init, mul_s) = case plm_match_mul_const(f, def_blk, def_idx, const_ints, off_v) {
+    Some(pair) -> pair
+    None -> return False
+  }
+  if mul_s != stride {
+    return False
+  }
+  let (i_val, c_diff) = case plm_match_add_const(f, def_blk, def_idx, const_ints, j_init) {
+    Some(pair) -> pair
+    None -> return False
+  }
+  if c_diff < 1 {
+    return False
+  }
+  let oh = def_blk[rc]
+  if oh < 0 || oh == h || !cfg_dominates(cfg, oh, h) {
+    return False
+  }
+  let oi_ptr = plm_find_block_param_idx(&f.blocks[oh], rc)
+  let oi_idx = plm_find_block_param_idx(&f.blocks[oh], i_val)
+  if oi_ptr < 0 || oi_idx < 0 {
+    return False
+  }
+  let mut h_j_next_id = -1
+  let n_hp = vec.len(&f.blocks[h].params)
+  for ki in 0..<n_hp {
+    if pre_args[ki].id == j_init {
+      case plm_match_add_const(f, def_blk, def_idx, const_ints, back_args[ki].id) {
+        Some((bv, step)) -> {
+          if bv == f.blocks[h].params[ki].val.id && step == 1 {
+            h_j_next_id = back_args[ki].id
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  if h_j_next_id < 0 {
+    return False
+  }
+  let h_limit_opt = case &f.blocks[h].term {
+    TermCondBr(cond, tb, _, eb, _) -> {
+      if tb.id == h && eb.id != h && cond.id >= 0 && cond.id < vec.len(def_blk) {
+        let db_c = def_blk[cond.id]
+        let di_c = def_idx[cond.id]
+        if db_c >= 0 && di_c >= 0 {
+          case &f.blocks[db_c].insts[di_c].op {
+            OpICmp(CmpSlt, lhs, rhs, _) -> {
+              if lhs.id == h_j_next_id { Some(rhs.id) } else { None }
+            }
+            _ -> None
+          }
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+  let h_limit = case h_limit_opt {
+    Some(l) -> l
+    None -> return False
+  }
+  let mut saw_back = False
+  let mut saw_entry = False
+  for p in &cfg.preds[oh] {
+    let eargs = case plm_edge_args(f, p, oh) {
+      Some(a) -> a
+      None -> return False
+    }
+    if oi_ptr >= vec.len(&eargs) || oi_idx >= vec.len(&eargs) {
+      return False
+    }
+    if cfg_dominates(cfg, oh, p) {
+      saw_back = True
+      if !plm_is_ptr_step(f, def_blk, def_idx, eargs[oi_ptr].id, rc, stride) {
+        return False
+      }
+      case plm_match_add_const(f, def_blk, def_idx, const_ints, eargs[oi_idx].id) {
+        Some((iv, step)) -> {
+          if iv != i_val || step != 1 {
+            return False
+          }
+        }
+        None -> return False
+      }
+    } else {
+      saw_entry = True
+      if eargs[oi_ptr].id != base_p {
+        return False
+      }
+      let iv_init = eargs[oi_idx].id
+      let is_z = iv_init >= 0 && iv_init < vec.len(const_ints) && case const_ints[iv_init] {
+        Some(cv) -> cv == 0u64
+        None -> False
+      }
+      if !is_z {
+        return False
+      }
+    }
+  }
+  if !saw_back || !saw_entry {
+    return False
+  }
+  let oh_limit_opt = case &f.blocks[oh].term {
+    TermCondBr(cond, tb, _, eb, _) -> {
+      if cond.id >= 0 && cond.id < vec.len(def_blk) {
+        let db_c = def_blk[cond.id]
+        let di_c = def_idx[cond.id]
+        if db_c >= 0 && di_c >= 0 && cfg_dominates(cfg, tb.id, h) && !cfg_dominates(cfg, eb.id, h) {
+          case &f.blocks[db_c].insts[di_c].op {
+            OpICmp(CmpSlt, lhs, rhs, _) -> {
+              if lhs.id == j_init { Some(rhs.id) } else { None }
+            }
+            _ -> None
+          }
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+  case oh_limit_opt {
+    Some(ol) -> ol == h_limit
+    None -> False
+  }
+}
+
+pub fn promote_loop_mem_fn(f: mut IrFn) -> Bool {
+  let mut any_changed = False
+  for _ in 0..<4 {
+    let nb = vec.len(&f.blocks)
+    if nb < 2 {
+      return any_changed
+    }
+    let cfg = build_cfg_info(f)
+    let ai = build_alias_info(f)
+    let nv = f.next_val
+    let mut def_blk = vec.repeat(-1, nv)
+    let mut def_idx = vec.repeat(-1, nv)
+    let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+    for bi in 0..<nb {
+      for bp in &f.blocks[bi].params {
+        if bp.val.id >= 0 && bp.val.id < nv {
+          def_blk[bp.val.id] = bi
+        }
+      }
+      let ni = vec.len(&f.blocks[bi].insts)
+      for ii in 0..<ni {
+        case f.blocks[bi].insts[ii].dst {
+          Some(dv) -> {
+            if dv.id >= 0 && dv.id < nv {
+              def_blk[dv.id] = bi
+              def_idx[dv.id] = ii
+              case &f.blocks[bi].insts[ii].op {
+                OpConstInt(cv) -> const_ints[dv.id] = Some(cv)
+                _ -> {}
+              }
+            }
+          }
+          None -> {}
+        }
+      }
+    }
+
+    let mut did_promote = False
+    for h in 1..<nb {
+      if vec.len(&cfg.preds[h]) != 2 {
+        continue
+      }
+      let p0 = cfg.preds[h][0]
+      let p1 = cfg.preds[h][1]
+      let pre = if p0 == h && p1 != h {
+        p1
+      } else if p1 == h && p0 != h {
+        p0
+      } else {
+        continue
+      }
+      let pre_args = case plm_edge_args(f, pre, h) {
+        Some(a) -> a
+        None -> continue
+      }
+      let (is_then_back, back_args, exit_bb, exit_args) = case &f.blocks[h].term {
+        TermCondBr(_, tb, ta, eb, ea) -> {
+          if tb.id == h && eb.id != h {
+            (True, clone(ta), eb.id, clone(ea))
+          } else if eb.id == h && tb.id != h {
+            (False, clone(ea), tb.id, clone(ta))
+          } else {
+            continue
+          }
+        }
+        _ -> continue
+      }
+      if vec.len(&f.blocks[h].params) != vec.len(&back_args) || vec.len(&f.blocks[h].params) != vec.len(&pre_args) {
+        continue
+      }
+      let ni = vec.len(&f.blocks[h].insts)
+      let mut has_barrier = False
+      for ii in 0..<ni {
+        case &f.blocks[h].insts[ii].op {
+          OpCall(_, _, _, _, _)
+          | OpCallIndirect(_, _, _, _, _)
+          | OpMemcpy(_, _, _)
+          | OpMemzero(_, _)
+          | OpPanic(_) -> {
+            has_barrier = True
+            break
+          }
+          _ -> {}
+        }
+      }
+      if has_barrier {
+        continue
+      }
+
+      let mut cand_ptrs: Vec(Int) = vec.new()
+      let mut cand_tys: Vec(IrType) = vec.new()
+      for ii in 0..<ni {
+        case &f.blocks[h].insts[ii].op {
+          OpLoad(lp, lty) -> {
+            if plm_is_promotable_ty(lty) && plm_val_strict_dom(&cfg, &def_blk, lp.id, h) {
+              let mut seen = False
+              for cp in &cand_ptrs {
+                if cp == lp.id {
+                  seen = True
+                  break
+                }
+              }
+              if !seen {
+                vec.push(mut cand_ptrs, lp.id)
+                vec.push(mut cand_tys, clone(lty))
+              }
+            }
+          }
+          _ -> {}
+        }
+      }
+      if vec.is_empty(&cand_ptrs) {
+        continue
+      }
+
+      let mut promo_ptrs: Vec(Int) = vec.new()
+      let mut promo_tys: Vec(IrType) = vec.new()
+      let n_cand = vec.len(&cand_ptrs)
+      for ci in 0..<n_cand {
+        if vec.len(&promo_ptrs) >= 4 {
+          break
+        }
+        let cp = cand_ptrs[ci]
+        let cty = &cand_tys[ci]
+        let csz = opt_type_bytes(cty)
+        if csz <= 0 {
+          continue
+        }
+        let mut n_loads = 0
+        let mut n_stores = 0
+        let mut ok = True
+        for ii in 0..<ni {
+          case &f.blocks[h].insts[ii].op {
+            OpLoad(lp, lty) -> {
+              if lp.id == cp {
+                if lty != cty {
+                  ok = False
+                  break
+                }
+                n_loads += 1
+              } else {
+                let lsz = opt_type_bytes(lty)
+                if lsz <= 0 || !plm_disjoint_from_other(f, &cfg, &ai, &def_blk, &def_idx, &const_ints, h, &pre_args, &back_args, cp, csz, lp.id, lsz) {
+                  ok = False
+                  break
+                }
+              }
+            }
+            OpStore(sp, _, sty) -> {
+              if sp.id == cp {
+                if sty != cty {
+                  ok = False
+                  break
+                }
+                n_stores += 1
+              } else {
+                let ssz = opt_type_bytes(sty)
+                if ssz <= 0 || !plm_disjoint_from_other(f, &cfg, &ai, &def_blk, &def_idx, &const_ints, h, &pre_args, &back_args, cp, csz, sp.id, ssz) {
+                  ok = False
+                  break
+                }
+              }
+            }
+            _ -> {}
+          }
+        }
+        if !ok || n_loads == 0 || n_stores == 0 {
+          continue
+        }
+        let mut used_outside = False
+        let mut u_tmp: Vec(Int) = vec.new()
+        for ii in 0..<ni {
+          case &f.blocks[h].insts[ii].op {
+            OpLoad(lp, _) -> {
+              if lp.id == cp {
+                case f.blocks[h].insts[ii].dst {
+                  Some(dv) -> {
+                    for ob in 0..<nb {
+                      if ob == h {
+                        continue
+                      }
+                      for oinst in &f.blocks[ob].insts {
+                        vec.clear(mut u_tmp)
+                        opt_collect_op_uses(&oinst.op, mut u_tmp)
+                        for u in &u_tmp {
+                          if u == dv.id {
+                            used_outside = True
+                            break
+                          }
+                        }
+                        if used_outside {
+                          break
+                        }
+                      }
+                      if used_outside {
+                        break
+                      }
+                      vec.clear(mut u_tmp)
+                      opt_collect_term_uses(&f.blocks[ob].term, mut u_tmp)
+                      for u in &u_tmp {
+                        if u == dv.id {
+                          used_outside = True
+                          break
+                        }
+                      }
+                      if used_outside {
+                        break
+                      }
+                    }
+                  }
+                  None -> {}
+                }
+              }
+            }
+            _ -> {}
+          }
+          if used_outside {
+            break
+          }
+        }
+        if !used_outside {
+          vec.push(mut promo_ptrs, cp)
+          vec.push(mut promo_tys, clone(cty))
+        }
+      }
+
+      if vec.is_empty(&promo_ptrs) {
+        continue
+      }
+
+      let real_pre = case licm_split_cond_preheader(mut f, pre, h) {
+        Some(ph) -> ph
+        None -> pre
+      }
+      let np = vec.len(&promo_ptrs)
+      let mut cur_vals: Vec(Int) = vec.with_capacity(np)
+      let mut pre_init_args: Vec(ValueId) = vec.with_capacity(np)
+      for k in 0..<np {
+        let init_v = ir_fresh_val(mut f)
+        vec.push(mut f.blocks[real_pre].insts, IrInst(Some(init_v), clone(&promo_tys[k]), OpLoad(ValueId(promo_ptrs[k]), clone(&promo_tys[k]))))
+        vec.push(mut pre_init_args, init_v)
+        let pv = ir_fresh_val(mut f)
+        vec.push(mut f.blocks[h].params, IrBlockParam(pv, clone(&promo_tys[k])))
+        vec.push(mut cur_vals, pv.id)
+      }
+      case mut f.blocks[real_pre].term {
+        TermBr(_, args) -> {
+          for a in &pre_init_args {
+            vec.push(mut args, a)
+          }
+        }
+        _ -> {}
+      }
+
+      let mut vmap = opt_make_ident_repl(f.next_val)
+      let mut kept_insts: Vec(IrInst) = vec.with_capacity(ni)
+      for ii in 0..<ni {
+        let inst = &f.blocks[h].insts[ii]
+        let mut drop = False
+        case &inst.op {
+          OpLoad(lp, _) -> {
+            for k in 0..<np {
+              if lp.id == promo_ptrs[k] {
+                case inst.dst {
+                  Some(dv) -> {
+                    if dv.id >= 0 && dv.id < vec.len(&vmap) {
+                      vmap[dv.id] = cur_vals[k]
+                    }
+                  }
+                  None -> {}
+                }
+                drop = True
+                break
+              }
+            }
+          }
+          OpStore(sp, sv, _) -> {
+            for k in 0..<np {
+              if sp.id == promo_ptrs[k] {
+                cur_vals[k] = opt_resolve_val(&vmap, sv.id)
+                drop = True
+                break
+              }
+            }
+          }
+          _ -> {}
+        }
+        if !drop {
+          vec.push(mut kept_insts, clone(inst))
+        }
+      }
+      f.blocks[h].insts = kept_insts
+
+      let store_bb = ir_add_block(mut f, "lpm_exit")
+      for k in 0..<np {
+        vec.push(mut f.blocks[store_bb.id].insts, IrInst(None, IrVoid, OpStore(ValueId(promo_ptrs[k]), ValueId(cur_vals[k]), clone(&promo_tys[k]))))
+      }
+      f.blocks[store_bb.id].term = TermBr(BlockId(exit_bb), exit_args)
+
+      case mut f.blocks[h].term {
+        TermCondBr(_, tb, ta, eb, ea) -> {
+          if is_then_back {
+            for k in 0..<np {
+              vec.push(mut ta, ValueId(cur_vals[k]))
+            }
+            eb = store_bb
+            ea = vec.new()
+          } else {
+            for k in 0..<np {
+              vec.push(mut ea, ValueId(cur_vals[k]))
+            }
+            tb = store_bb
+            ta = vec.new()
+          }
+        }
+        _ -> {}
+      }
+      opt_apply_repl(mut f, &vmap)
+      any_changed = True
+      did_promote = True
+      break
+    }
+    if !did_promote {
+      break
+    }
+    let _ = dce_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
+  }
+  any_changed
+}
+
 fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = cfg_cleanup_fn(mut f)
   let _ = copy_slot_elide_fn(mut f)
@@ -4151,6 +5226,10 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
   let _ = cfg_cleanup_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
+  if tail_rec_elim_fn(mut f) {
+    let _ = dce_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
+  }
   let _ = gvn_cse_fn(mut f)
   let _ = licm_fn(mut f)
   if rotate_loops_fn(mut f) {
@@ -4184,9 +5263,14 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
     let _ = dce_fn(mut f)
     let _ = cfg_cleanup_fn(mut f)
   }
+  if promote_loop_mem_fn(mut f) {
+    let _ = dce_fn(mut f)
+    let _ = cfg_cleanup_fn(mut f)
+  }
   let _ = copy_slot_elide_fn(mut f)
   let _ = fold_zero_slot_memcpy_fn(mut f)
   let _ = elim_dead_memzero_fn(mut f)
+  let _ = elim_dead_stores_fn(mut f)
   let _ = dce_fn(mut f)
   let _ = cfg_cleanup_fn(mut f)
   let _ = split_loop_live_ranges_fn(mut f)

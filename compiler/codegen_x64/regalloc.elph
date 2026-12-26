@@ -35,6 +35,7 @@ pub type RegAllocResult {
     latch_fold: Vec(Option(LatchFold)),
     nrvo_slot: Vec(Bool),
     nrvo_ret_val: Vec(Bool),
+    xmm_base: Int,
   )
 }
 
@@ -302,6 +303,7 @@ fn alloc_from_pool(
   hi_r: Int,
   xmm_hot_thresh: Int,
   spill_weight: &Vec(Int),
+  xmm_base: Int,
 ) -> Option(Int) {
   let av = avoid_val[iv.vid]
   let avoid_r = if av >= 0 && av < vec.len(locs) {
@@ -328,7 +330,7 @@ fn alloc_from_pool(
         if !is_gp && r >= lo_r && r <= hi_r && r != avoid_r && !reg_busy[r] {
           let skip_cold_hi = xmm_hot_thresh > 0
             && iv.weight >= xmm_hot_thresh
-            && r >= 6
+            && r >= (8 - xmm_base)
             && spill_weight[pv] < xmm_hot_thresh
           if !skip_cold_hi {
             return Some(r)
@@ -406,6 +408,7 @@ fn run_linear_scan(
   spill_is_16: mut Vec(Bool),
   xmm_hot_thresh: Int,
   spill_weight: &Vec(Int),
+  xmm_base: Int,
 ) -> Nil {
   let mut active: Vec(LiveInterval) = vec.new()
   let mut active_reg: Vec(Int) = vec.new()
@@ -444,11 +447,11 @@ fn run_linear_scan(
     let lo_r = if is_gp {
       if iv.crosses_call || iv.used_at_call { 5 } else { 0 }
     } else {
-      if iv.used_at_call { 6 } else { 0 }
+      if iv.used_at_call { 8 - xmm_base } else { 0 }
     }
     let hi_r = n_regs - 1
 
-    case alloc_from_pool(&iv, hint_reg, partners, avoid_val, &locs, &reg_busy, is_gp, lo_r, hi_r, xmm_hot_thresh, spill_weight) {
+    case alloc_from_pool(&iv, hint_reg, partners, avoid_val, &locs, &reg_busy, is_gp, lo_r, hi_r, xmm_hot_thresh, spill_weight, xmm_base) {
       Some(r) -> {
         reg_busy[r] = True
         locs[iv.vid] = if is_gp { LocGp(r) } else { LocXmm(r) }
@@ -2595,11 +2598,83 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
   sort_intervals(mut gp_ivs)
   sort_intervals(mut xmm_ivs)
 
+  let mut has_vec_pack = False
+  for blk in &f.blocks {
+    for inst in &blk.insts {
+      case &inst.op {
+        ir.OpVecPack(_, _) -> {
+          has_vec_pack = True
+          break
+        }
+        _ -> {}
+      }
+    }
+    if has_vec_pack {
+      break
+    }
+  }
+
   let xmm_hot_thresh = if max_xmm_blk_weight > 1 { max_xmm_blk_weight } else { 0 }
   let mut n_spills = 0
   let mut spill_is_16: Vec(Bool) = vec.new()
-  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, 0, &spill_weight)
-  run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, xmm_hot_thresh, &spill_weight)
+  run_linear_scan(&gp_ivs, True, 10, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, 0, &spill_weight, 2)
+  let gp_n_spills = n_spills
+  let gp_spill_is_16 = clone(&spill_is_16)
+  let mut xmm_base = if !has_vec_pack { 1 } else { 2 }
+  let mut xmm_hint = clone(&hint_reg)
+  if xmm_base == 1 {
+    let mut ps = 0
+    for p in &f.params {
+      case &p.ty {
+        ir.IrF32 | ir.IrF64 -> {
+          case p.val {
+            Some(pv) -> {
+              if ps >= 1 && ps < 8 {
+                xmm_hint[pv.id] = ps - 1
+              }
+            }
+            None -> {}
+          }
+          ps += 1
+        }
+        ir.IrAgg(_, _, abi) -> {
+          case abi {
+            ir.AbiOneReg(rc) -> {
+              if rc == ir.RcSse { ps += 1 }
+            }
+            ir.AbiTwoReg(lo, hi) -> {
+              if lo == ir.RcSse { ps += 1 }
+              if hi == ir.RcSse { ps += 1 }
+            }
+            ir.AbiMemory -> {}
+          }
+        }
+        _ -> {}
+      }
+    }
+    run_linear_scan(&xmm_ivs, False, 15, &xmm_hint, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, xmm_hot_thresh, &spill_weight, 1)
+    let mut any_xmm_spill = False
+    for iv in &xmm_ivs {
+      case locs[iv.vid] {
+        LocSpill(_) -> {
+          any_xmm_spill = True
+          break
+        }
+        _ -> {}
+      }
+    }
+    if any_xmm_spill {
+      for iv in &xmm_ivs {
+        locs[iv.vid] = LocNone
+      }
+      n_spills = gp_n_spills
+      spill_is_16 = gp_spill_is_16
+      xmm_base = 2
+      run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, xmm_hot_thresh, &spill_weight, 2)
+    }
+  } else {
+    run_linear_scan(&xmm_ivs, False, 14, &hint_reg, &partners, &avoid_val, mut locs, mut n_spills, mut spill_is_16, xmm_hot_thresh, &spill_weight, 2)
+  }
   while vec.len(&spill_is_16) < n_spills {
     vec.push(mut spill_is_16, False)
   }
@@ -2831,5 +2906,6 @@ pub fn allocate_regs(f: &ir.IrFn) -> RegAllocResult {
     latch_fold,
     nrvo_slot,
     nrvo_ret_val,
+    xmm_base,
   )
 }
