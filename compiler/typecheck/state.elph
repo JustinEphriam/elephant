@@ -58,11 +58,19 @@ pub type OwnedClosureFrame {
   )
 }
 
-pub type Checker {
-  Checker(
+pub type SharedCheckEnv {
+  SharedCheckEnv(
     env: types.TypeEnv,
     fns: Map(String, FnSig),
     consts: Map(String, ConstEntry),
+    allow_ffi: Bool,
+    trusted_ffi_ranges: Vec(span.Span),
+  )
+}
+
+pub type Checker {
+  Checker(
+    local_fns: Map(String, FnSig),
     unifier: Unifier,
     next_var_id: Int,
     scopes: Vec(Map(String, BindingInfo)),
@@ -98,8 +106,6 @@ pub type Checker {
     no_chan_thread_checks: Vec(TypeSpanCheck),
     c_ptr_checks: Vec(TypeSpanMsgCheck),
     ffi_value_checks: Vec(TypeSpanMsgCheck),
-    allow_ffi: Bool,
-    trusted_ffi_ranges: Vec(span.Span),
     local_fn_scopes: Vec(Map(String, LocalFnBinding)),
     hoisted_fns: Vec(types.TypedFn),
     next_local_fn_id: Int,
@@ -133,17 +139,20 @@ pub fn record_error(c: mut Checker, diag: span.Diagnostic) -> Nil {
   vec.push(mut c.errors, diag)
 }
 
-pub fn checker_new(
-  env: types.TypeEnv,
-  fns: Map(String, FnSig),
-  consts: Map(String, ConstEntry),
-  allow_ffi: Bool,
-  trusted_ffi_ranges: Vec(span.Span),
-) -> Checker {
+pub fn lookup_fn_sig(c: &Checker, shared: &SharedCheckEnv, name: &String) -> Option(FnSig) {
+  case map.get_clone(&c.local_fns, name) {
+    Some(s) -> Some(s)
+    None -> map.get_clone(&shared.fns, name)
+  }
+}
+
+pub fn has_fn_sig(c: &Checker, shared: &SharedCheckEnv, name: &String) -> Bool {
+  map.has(&c.local_fns, name) || map.has(&shared.fns, name)
+}
+
+pub fn checker_new() -> Checker {
   Checker(
-    env,
-    fns,
-    consts,
+    map.new(),
     unifier_new(),
     1,
     vec.new(),
@@ -179,8 +188,6 @@ pub fn checker_new(
     vec.new(),
     vec.new(),
     vec.new(),
-    allow_ffi,
-    trusted_ffi_ranges,
     vec.new(),
     vec.new(),
     0,
@@ -252,7 +259,7 @@ pub fn lookup_local_fn(c: &Checker, name: &String) -> Option(LocalFnBinding) {
 }
 
 pub fn lookup_or_capture_binding(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   name: &String,
   sp: span.Span,
 ) -> Option(BindingInfo) {
@@ -311,7 +318,7 @@ pub fn lookup_or_capture_binding(
         None -> {}
       }
       let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
-      let is_cp = types.is_copy(&c.env, &resolved_ty)
+      let is_cp = types.is_copy(&shared.env, &resolved_ty)
       let can_ref = case c.spawn_frames[si].enclosing_thread_scope_depth {
         Some(tsd) -> cur_origin_depth < tsd
         None -> False
@@ -372,7 +379,7 @@ pub fn lookup_or_capture_binding(
       let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
       let can_move = c.closure_frames[ci].allow_once_move
         && cur_info.mode == ast.ModeOwned
-        && !types.is_copy(&c.env, &resolved_ty)
+        && !types.is_copy(&shared.env, &resolved_ty)
         && !types.is_second_class(&resolved_ty)
         && map.has(&c.closure_frames[ci].moved_names, name)
       let is_mut = types.is_fn(&resolved_ty)
@@ -431,7 +438,7 @@ pub fn lookup_or_capture_binding(
         None -> {}
       }
       let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
-      let is_cp = types.is_copy(&c.env, &resolved_ty)
+      let is_cp = types.is_copy(&shared.env, &resolved_ty)
       let cap_mode = if is_cp { types.CapCopy } else { types.CapMove }
       let inner_mode = if cur_info.mutable { ast.ModeMut } else { ast.ModeRef }
       let inner_id = fresh_var_id(mut c)
@@ -488,7 +495,7 @@ pub fn cannot_infer_diag(
   span.diag_with_help(diag, help)
 }
 
-pub fn suggest_var(c: &Checker, name: StrView) -> Option(String) {
+pub fn suggest_var(c: &Checker, shared: &SharedCheckEnv, name: StrView) -> Option(String) {
   let mut cands: Vec(String) = vec.new()
   for sc in &c.scopes {
     let ks = map.keys(sc)
@@ -496,15 +503,15 @@ pub fn suggest_var(c: &Checker, name: StrView) -> Option(String) {
       vec.push(mut cands, k)
     }
   }
-  let cks = map.keys(&c.consts)
+  let cks = map.keys(&shared.consts)
   for ck in cks {
     vec.push(mut cands, ck)
   }
   span.suggest_closest(name, &cands)
 }
 
-pub fn suggest_fn(c: &Checker, name: StrView) -> Option(String) {
-  let raw_keys = map.keys(&c.fns)
+pub fn suggest_fn(c: &Checker, shared: &SharedCheckEnv, name: StrView) -> Option(String) {
+  let raw_keys = map.keys(&shared.fns)
   let mut cands: Vec(String) = vec.with_capacity(vec.len(&raw_keys) + 32)
   for k in raw_keys {
     if !str.contains(&k, "__local_") {
@@ -614,12 +621,12 @@ pub fn cap_holds(env: &types.TypeEnv, ty: &types.Type, cap: Cap) -> Bool {
   }
 }
 
-pub fn check_capabilities_all(c: mut Checker) -> Nil {
+pub fn check_capabilities_all(c: mut Checker, shared: &SharedCheckEnv) -> Nil {
   let edges = clone(&c.call_edges)
   while True {
     let mut changed = False
     for edge in &edges {
-      let sig = case map.get_clone(&c.fns, &edge.callee) {
+      let sig = case lookup_fn_sig(&c, shared, &edge.callee) {
         Some(s) -> s
         None -> continue
       }
@@ -672,7 +679,7 @@ pub fn check_capabilities_all(c: mut Checker) -> Nil {
     }
   }
   for edge in &edges {
-    let sig = case map.get_clone(&c.fns, &edge.callee) {
+    let sig = case lookup_fn_sig(&c, shared, &edge.callee) {
       Some(s) -> s
       None -> continue
     }
@@ -689,7 +696,7 @@ pub fn check_capabilities_all(c: mut Checker) -> Nil {
         None -> continue
       }
       for req in &reqs {
-        if !cap_holds(&c.env, &edge.inst[idx], req.cap) {
+        if !cap_holds(&shared.env, &edge.inst[idx], req.cap) {
           let via = case &req.via {
             Some(v) -> " (via `{v}`)"
             None -> ""
@@ -716,9 +723,9 @@ pub fn check_capabilities_all(c: mut Checker) -> Nil {
   }
 }
 
-pub fn check_capabilities(c: mut Checker) -> Result(Nil, span.Diagnostic) {
+pub fn check_capabilities(c: mut Checker, shared: &SharedCheckEnv) -> Result(Nil, span.Diagnostic) {
   let before = vec.len(&c.errors)
-  check_capabilities_all(mut c)
+  check_capabilities_all(mut c, shared)
   if vec.len(&c.errors) > before {
     Err(clone(&c.errors[before]))
   } else {

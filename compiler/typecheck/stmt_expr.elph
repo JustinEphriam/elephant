@@ -26,13 +26,13 @@ type ForIterResult {
 }
 
 pub fn check_block(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   block: &ast.Block,
   expected: &Option(types.Type),
 ) -> Result(types.TypedBlock, span.Diagnostic) {
   push_local_fn_scope(mut c)
-  check_local_fns_in_block(mut c, &block.stmts)
-  let res = check_block_slice(mut c, &block.stmts, 0, &block.tail, block.span, expected)
+  check_local_fns_in_block(mut c, shared, &block.stmts)
+  let res = check_block_slice(mut c, shared, &block.stmts, 0, &block.tail, block.span, expected)
   pop_local_fn_scope(mut c)
   res
 }
@@ -50,13 +50,13 @@ fn is_builtin_call_te(expr: &types.TypedExpr) -> Bool {
 }
 
 fn check_let_pat_scrut(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   value: &ast.Expr,
 ) -> Result(ScrutineeResult, span.Diagnostic) {
   let needs_borrow = case &value.kind {
     ast.EkVar(v) -> {
       if str.starts_with(v, "__destruct_param_") {
-        case lookup_or_capture_binding(mut c, v, value.span) {
+        case lookup_or_capture_binding(mut c, shared, v, value.span) {
           Some(info) -> info.mode == ast.ModeRef
           None -> False
         }
@@ -68,23 +68,23 @@ fn check_let_pat_scrut(
   }
   if needs_borrow {
     let eff = ast.Expr(ast.EkBorrow(False, box.new(clone(value))), value.span)
-    check_case_scrutinee(mut c, &eff, "`let` destructuring")
+    check_case_scrutinee(mut c, shared, &eff, "`let` destructuring")
   } else {
-    check_case_scrutinee(mut c, value, "`let` destructuring")
+    check_case_scrutinee(mut c, shared, value, "`let` destructuring")
   }
 }
 
 fn reject_block_tail_raw_borrow(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   block: &types.TypedBlock,
 ) -> Result(Nil, span.Diagnostic) {
   case &block.tail {
-    Some(te) -> reject_raw_borrow_expr(mut c, te)
+    Some(te) -> reject_raw_borrow_expr(mut c, shared, te)
     None -> Ok(Nil)
   }
 }
 
-fn recover_failed_stmt(c: mut Checker, stmt: &ast.Stmt) -> Nil {
+fn recover_failed_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> Nil {
   case stmt {
     ast.StmtLet(name, mutable, ty_opt, _, _) -> {
       let n_sc = vec.len(&c.scopes)
@@ -93,7 +93,7 @@ fn recover_failed_stmt(c: mut Checker, stmt: &ast.Stmt) -> Nil {
       }
       let rec_ty = case ty_opt {
         Some(te) -> {
-          case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+          case resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params) {
             Ok(ann) -> ann
             Err(_) -> types.TyNever
           }
@@ -112,7 +112,7 @@ fn recover_failed_stmt(c: mut Checker, stmt: &ast.Stmt) -> Nil {
 }
 
 pub fn check_block_slice(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   stmts: &Vec(ast.Stmt),
   start_idx: Int,
   tail: &Option(Box(ast.Expr)),
@@ -127,10 +127,10 @@ pub fn check_block_slice(
   for idx in start_idx..<n_stmts {
     case &stmts[idx] {
       ast.StmtLetPat(pat, value, sp) -> {
-        let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_let_pat_scrut(mut c, value)?
+        let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_let_pat_scrut(mut c, shared, value)?
         let scrut_ty = clone(&scrut_t.ty)
         push_scope(mut c)
-        let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_ty, scrut_mode, &tup_modes)?
+        let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &scrut_ty, scrut_mode, &tup_modes)?
         let check_arm = types.TypedCaseArm(
           clone(&typed_pat),
           None,
@@ -140,7 +140,7 @@ pub fn check_block_slice(
         )
         let mut check_arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
         vec.push(mut check_arms, check_arm)
-        case check_exhaustiveness(mut c, &scrut_ty, &check_arms, sp) {
+        case check_exhaustiveness(mut c, shared, &scrut_ty, &check_arms, sp) {
           Ok(_) -> {}
           Err(err) -> {
             let diag = span.diag_new(
@@ -156,9 +156,9 @@ pub fn check_block_slice(
             )
           }
         }
-        let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
+        let rest_block = check_block_slice(mut c, shared, stmts, idx + 1, tail, block_span, expected)?
         pop_scope(mut c)
-        case reject_block_tail_raw_borrow(mut c, &rest_block) {
+        case reject_block_tail_raw_borrow(mut c, shared, &rest_block) {
           Ok(_) -> {}
           Err(d) -> record_error(mut c, d)
         }
@@ -202,13 +202,13 @@ pub fn check_block_slice(
       }
       ast.StmtLetElse(pat, value, else_body, sp) -> {
         let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
-          mut c,
+          mut c, shared,
           value,
           "`let ... else`",
         )?
         let scrut_ty = clone(&scrut_t.ty)
         let no_exp: Option(types.Type) = None
-        let else_typed = case check_block(mut c, else_body, &no_exp) {
+        let else_typed = case check_block(mut c, shared, else_body, &no_exp) {
           Ok(eb) -> {
             if !typed_block_diverges(&eb) {
               record_error(
@@ -227,10 +227,10 @@ pub fn check_block_slice(
           }
         }
         push_scope(mut c)
-        let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_ty, scrut_mode, &tup_modes)?
-        let rest_block = check_block_slice(mut c, stmts, idx + 1, tail, block_span, expected)?
+        let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &scrut_ty, scrut_mode, &tup_modes)?
+        let rest_block = check_block_slice(mut c, shared, stmts, idx + 1, tail, block_span, expected)?
         pop_scope(mut c)
-        case reject_block_tail_raw_borrow(mut c, &rest_block) {
+        case reject_block_tail_raw_borrow(mut c, shared, &rest_block) {
           Ok(_) -> {}
           Err(d) -> record_error(mut c, d)
         }
@@ -291,7 +291,7 @@ pub fn check_block_slice(
         continue
       }
       stmt -> {
-        case check_stmt(mut c, stmt) {
+        case check_stmt(mut c, shared, stmt) {
           Ok(ts) -> {
             if typed_stmt_diverges(&ts) {
               stmts_diverge = True
@@ -300,7 +300,7 @@ pub fn check_block_slice(
           }
           Err(d) -> {
             record_error(mut c, d)
-            recover_failed_stmt(mut c, stmt)
+            recover_failed_stmt(mut c, shared, stmt)
           }
         }
       }
@@ -309,7 +309,7 @@ pub fn check_block_slice(
 
   case tail {
     Some(tail_expr) -> {
-      let te = case check_expr_expected(mut c, tail_expr, expected) {
+      let te = case check_expr_expected(mut c, shared, tail_expr, expected) {
         Ok(e) -> e
         Err(d) -> {
           record_error(mut c, d)
@@ -380,12 +380,12 @@ pub fn check_block_slice(
   }
 }
 
-fn owned_closure_captures_non_clonable(c: mut Checker, expr: &types.TypedExpr) -> Bool {
+fn owned_closure_captures_non_clonable(c: mut Checker, shared: &SharedCheckEnv, expr: &types.TypedExpr) -> Bool {
   case &expr.kind {
     types.TekOwnedClosure(caps, _, _, _) -> {
       for cap in caps {
         let r = unifier_resolve(mut c.unifier, &cap.ty)
-        if types.contains_thread(&c.env, &r) || types.contains_arena(&c.env, &r) {
+        if types.contains_thread(&shared.env, &r) || types.contains_arena(&shared.env, &r) {
           return True
         }
       }
@@ -396,12 +396,12 @@ fn owned_closure_captures_non_clonable(c: mut Checker, expr: &types.TypedExpr) -
   }
 }
 
-pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, span.Diagnostic) {
+pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> Result(types.TypedStmt, span.Diagnostic) {
   case stmt {
     ast.StmtLet(name, mutable, ty_opt, value, sp) -> {
       let ann_opt: Option(types.Type) = case ty_opt {
         Some(te) -> {
-          Some(resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params)?)
+          Some(resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params)?)
         }
         None -> None
       }
@@ -413,7 +413,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
             )
           }
           let mut val = check_let_closure_expr(
-            mut c,
+            mut c, shared,
             params,
             ret_type,
             body,
@@ -444,7 +444,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
               span.diag_new("cannot declare mutable `&` alias `{name}`; remove `mut`", sp),
             )
           }
-          let mut val = check_expr_expected(mut c, inner, &ann_opt)?
+          let mut val = check_expr_expected(mut c, shared, inner, &ann_opt)?
           case &ann_opt {
             Some(ann) -> unifier_unify(mut c.unifier, ann, &val.ty, sp)?
             None -> {}
@@ -469,7 +469,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
               )
             }
           }
-          check_no_chan_of_thread(&val.ty, &c.env, sp)?
+          check_no_chan_of_thread(&val.ty, &shared.env, sp)?
       vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
           let id = fresh_var_id(mut c)
           insert_binding(
@@ -482,12 +482,12 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         }
         _ -> {}
       }
-      let mut val = check_expr_expected(mut c, value, &ann_opt)?
+      let mut val = check_expr_expected(mut c, shared, value, &ann_opt)?
       let is_plain_str_lit = case &val.kind {
         types.TekString(_) -> True
         _ -> False
       }
-      reject_raw_borrow_expr(mut c, &val)?
+      reject_raw_borrow_expr(mut c, shared, &val)?
       case &ann_opt {
         Some(ann) -> {
           if ann == types.TyStrView {
@@ -532,13 +532,13 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
           span.diag_new("cannot declare mutable binding of second-class type `{disp}`", sp),
         )
       }
-      check_no_chan_of_thread(&val.ty, &c.env, sp)?
+      check_no_chan_of_thread(&val.ty, &shared.env, sp)?
       vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
       let id = fresh_var_id(mut c)
       if !mutable && is_plain_str_lit && val.ty == types.TyString {
         map.set(mut c.str_lit_vars, id.id, Nil)
       }
-      if owned_closure_captures_non_clonable(mut c, &val) {
+      if owned_closure_captures_non_clonable(mut c, shared, &val) {
         map.set(mut c.non_clonable_fn_vars, id.id, Nil)
       }
       insert_binding(
@@ -550,7 +550,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       Ok(types.TsLet(id, clone(name), mutable, False, stored_ty, val, sp))
     }
     ast.StmtAssign(target, value, sp) -> {
-      let info = case lookup_or_capture_binding(mut c, &target.root, target.span) {
+      let info = case lookup_or_capture_binding(mut c, shared, &target.root, target.span) {
         Some(bi) -> bi
         None -> {
           if map.has(&c.outer_unaccessible_vars, &target.root) {
@@ -565,7 +565,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
             )
           }
           let mut diag = span.diag_new("undefined variable `{target.root}`", target.span)
-          case suggest_var(&c, &target.root) {
+          case suggest_var(&c, shared, &target.root) {
             Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
             None -> {}
           }
@@ -584,7 +584,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
           ast.StepField(field_name) -> {
             let box_derefs = types.unwrap_box_depth(&cur_ty)
             let types.FieldLookup(field_idx, field_ty) = types.lookup_record_field(
-              &c.env,
+              &shared.env,
               &cur_ty,
               field_name,
               target.span,
@@ -599,7 +599,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
           ast.StepIndex(idx_expr) -> {
             let container_ty = unifier_resolve(mut c.unifier, &cur_ty)
             let IndexOpResult(index_t, index_borrow, kind, elem_ty) = check_index_op(
-              mut c,
+              mut c, shared,
               &container_ty,
               idx_expr,
               target.span,
@@ -628,8 +628,8 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         }
       }
       let exp_cur: Option(types.Type) = Some(clone(&cur_ty))
-      let val = check_expr_expected(mut c, value, &exp_cur)?
-      reject_raw_borrow_expr(mut c, &val)?
+      let val = check_expr_expected(mut c, shared, value, &exp_cur)?
+      reject_raw_borrow_expr(mut c, shared, &val)?
       unifier_unify(mut c.unifier, &cur_ty, &val.ty, val.span)?
       Ok(types.TsAssign(info.id, clone(&target.root), info.mode, steps, val, sp))
     }
@@ -640,28 +640,28 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       Ok(types.TsExpr(types.TypedExpr(types.TekNil, types.TyNil, span.span_default())))
     }
     ast.StmtWhile(cond, body, sp) -> {
-      let cond_t = check_expr(mut c, cond)?
+      let cond_t = check_expr(mut c, shared, cond)?
       unifier_unify(mut c.unifier, &types.TyBool, &cond_t.ty, cond_t.span)?
       c.loop_depth += 1
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let body_res = check_block(mut c, body, &nil_exp)
+      let body_res = check_block(mut c, shared, body, &nil_exp)
       c.loop_depth -= 1
       let body_t = body_res?
       Ok(types.TsWhile(cond_t, body_t, sp))
     }
     ast.StmtWhileLet(pat, scrutinee, body, sp) -> {
       let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
-        mut c,
+        mut c, shared,
         scrutinee,
         "`while let`",
       )?
       let scrut_ty = clone(&scrut_t.ty)
       let scrut_span = scrutinee.span
       push_scope(mut c)
-      let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_ty, scrut_mode, &tup_modes)?
+      let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &scrut_ty, scrut_mode, &tup_modes)?
       c.loop_depth += 1
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let body_res = check_block(mut c, body, &nil_exp)
+      let body_res = check_block(mut c, shared, body, &nil_exp)
       c.loop_depth -= 1
       pop_scope(mut c)
       let typed_body = body_res?
@@ -709,7 +709,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
     }
     ast.StmtWhileChain(conds, body, sp) -> {
       push_scope(mut c)
-      let typed_conds = case check_if_chain_conds(mut c, conds, "`while let`") {
+      let typed_conds = case check_if_chain_conds(mut c, shared, conds, "`while let`") {
         Ok(tc) -> tc
         Err(d) -> {
           pop_scope(mut c)
@@ -718,7 +718,7 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       }
       c.loop_depth += 1
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let body_res = check_block(mut c, body, &nil_exp)
+      let body_res = check_block(mut c, shared, body, &nil_exp)
       c.loop_depth -= 1
       pop_scope(mut c)
       let typed_body = body_res?
@@ -741,29 +741,29 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         ),
       )
     }
-    ast.StmtFor(pat, iter, body, sp) -> check_for(mut c, pat, iter, body, sp)
+    ast.StmtFor(pat, iter, body, sp) -> check_for(mut c, shared, pat, iter, body, sp)
     ast.StmtDefer(expr, sp) -> {
       let prev_in_defer = c.in_defer
       let prev_loop_depth = c.loop_depth
       c.in_defer = True
       c.loop_depth = 0
-      let expr_res = check_expr(mut c, expr)
+      let expr_res = check_expr(mut c, shared, expr)
       c.in_defer = prev_in_defer
       c.loop_depth = prev_loop_depth
       let expr_t = expr_res?
-      reject_raw_borrow_expr(mut c, &expr_t)?
+      reject_raw_borrow_expr(mut c, shared, &expr_t)?
       Ok(types.TsDefer(expr_t, sp))
     }
-    ast.StmtExpr(expr) -> Ok(types.TsExpr(check_expr(mut c, expr)?))
+    ast.StmtExpr(expr) -> Ok(types.TsExpr(check_expr(mut c, shared, expr)?))
   }
 }
 
 pub fn reject_raw_borrow_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   expr: &types.TypedExpr,
 ) -> Result(Nil, span.Diagnostic) {
   let resolved = unifier_resolve(mut c.unifier, &expr.ty)
-  if types.is_copy(&c.env, &resolved) {
+  if types.is_copy(&shared.env, &resolved) {
     return Ok(Nil)
   }
   case &expr.kind {
@@ -880,7 +880,7 @@ pub fn coerce_str_lit_to_view_expr(expr: types.TypedExpr) -> types.TypedExpr {
 }
 
 pub fn check_expr_expected(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   expr: &ast.Expr,
   expected: &Option(types.Type),
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -907,7 +907,7 @@ pub fn check_expr_expected(
           None -> {}
         }
       }
-      check_expr(mut c, expr)
+      check_expr(mut c, shared, expr)
     }
     ast.EkBorrow(mutable, inner) -> {
       if !mutable {
@@ -938,7 +938,7 @@ pub fn check_expr_expected(
           _ -> {}
         }
       }
-      check_expr(mut c, expr)
+      check_expr(mut c, shared, expr)
     }
     ast.EkString(s) -> {
       case expected {
@@ -953,10 +953,10 @@ pub fn check_expr_expected(
         }
         None -> {}
       }
-      check_expr(mut c, expr)
+      check_expr(mut c, shared, expr)
     }
     ast.EkVar(_) | ast.EkConstructor(_, _, _) -> {
-      let te = check_expr(mut c, expr)?
+      let te = check_expr(mut c, shared, expr)?
       case expected {
         Some(exp) -> {
           let rexp = unifier_resolve(mut c.unifier, exp)
@@ -982,26 +982,26 @@ pub fn check_expr_expected(
       Ok(te)
     }
     ast.EkOwnedClosure(params, ret_type, body) -> {
-      check_owned_closure_expr(mut c, params, ret_type, body, expected, expr.span)
+      check_owned_closure_expr(mut c, shared, params, ret_type, body, expected, expr.span)
     }
     ast.EkBlock(block) -> {
-      let tb = check_block(mut c, block, expected)?
+      let tb = check_block(mut c, shared, block, expected)?
       let ty = clone(&tb.ty)
       Ok(types.TypedExpr(types.TekBlock(tb), ty, expr.span))
     }
     ast.EkIf(cond, then_b, else_b) -> {
-      check_if_expected(mut c, cond, then_b, else_b, expected, expr.span)
+      check_if_expected(mut c, shared, cond, then_b, else_b, expected, expr.span)
     }
     ast.EkIfChain(conds, then_b, else_b) -> {
-      check_if_chain_expected(mut c, conds, then_b, else_b, expected, expr.span)
+      check_if_chain_expected(mut c, shared, conds, then_b, else_b, expected, expr.span)
     }
     ast.EkCase(scrutinee, arms) -> {
-      check_case_expected(mut c, scrutinee, arms, expected, expr.span)
+      check_case_expected(mut c, shared, scrutinee, arms, expected, expr.span)
     }
     ast.EkIs(scrutinee, pat) -> {
-      check_is_expr(mut c, scrutinee, pat, expr.span)
+      check_is_expr(mut c, shared, scrutinee, pat, expr.span)
     }
-    _ -> check_expr(mut c, expr)
+    _ -> check_expr(mut c, shared, expr)
   }
 }
 
@@ -1037,7 +1037,7 @@ fn try_check_neg_int_lit_expr(
 }
 
 pub fn check_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   expr: &ast.Expr,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   case &expr.kind {
@@ -1070,7 +1070,7 @@ pub fn check_expr(
       Ok(types.TypedExpr(types.TekString(clone(s)), types.TyString, expr.span))
     }
     ast.EkVar(name) -> {
-      case lookup_or_capture_binding(mut c, name, expr.span) {
+      case lookup_or_capture_binding(mut c, shared, name, expr.span) {
         Some(info) -> {
           let BindingInfo(bid, bty, bmode, _) = info
           Ok(
@@ -1082,7 +1082,7 @@ pub fn check_expr(
           )
         }
         None -> {
-          case map.get_clone(&c.consts, name) {
+          case map.get_clone(&shared.consts, name) {
             Some(ConstEntry(_, val)) -> Ok(const_val_to_typed_expr(&val, expr.span))
             None -> {
               if map.has(&c.outer_unaccessible_vars, name) {
@@ -1097,7 +1097,7 @@ pub fn check_expr(
                 )
               }
               let mut diag = span.diag_new("undefined variable `{name}`", expr.span)
-              case suggest_var(&c, name) {
+              case suggest_var(&c, shared, name) {
                 Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
                 None -> {}
               }
@@ -1122,7 +1122,7 @@ pub fn check_expr(
           None -> {}
         }
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       case op {
         ast.UnNot -> {
           unifier_unify(mut c.unifier, &types.TyBool, &inner_t.ty, inner_t.span)?
@@ -1147,13 +1147,13 @@ pub fn check_expr(
         }
       }
     }
-    ast.EkBinary(op, lhs, rhs) -> check_binary(mut c, op, lhs, rhs, expr.span)
-    ast.EkStringInterp(parts) -> check_string_interp(mut c, parts, expr.span)
-    ast.EkArrayLit(elems) -> check_array_lit(mut c, elems, expr.span)
-    ast.EkArrayRepeat(val, len) -> check_array_repeat(mut c, val, len, expr.span)
-    ast.EkIndex(target, index) -> check_index_expr(mut c, target, index, expr.span)
-    ast.EkCall(callee, args) -> check_call(mut c, callee, args, expr.span)
-    ast.EkFieldAccess(target, field) -> check_field_access(mut c, target, field, expr.span)
+    ast.EkBinary(op, lhs, rhs) -> check_binary(mut c, shared, op, lhs, rhs, expr.span)
+    ast.EkStringInterp(parts) -> check_string_interp(mut c, shared, parts, expr.span)
+    ast.EkArrayLit(elems) -> check_array_lit(mut c, shared, elems, expr.span)
+    ast.EkArrayRepeat(val, len) -> check_array_repeat(mut c, shared, val, len, expr.span)
+    ast.EkIndex(target, index) -> check_index_expr(mut c, shared, target, index, expr.span)
+    ast.EkCall(callee, args) -> check_call(mut c, shared, callee, args, expr.span)
+    ast.EkFieldAccess(target, field) -> check_field_access(mut c, shared, target, field, expr.span)
     ast.EkConstructor(mod_opt, name, args) -> {
       case mod_opt {
         Some(pkg) -> {
@@ -1162,31 +1162,31 @@ pub fn check_expr(
         None -> {}
       }
       if vec.is_empty(args) {
-        case map.get_clone(&c.consts, name) {
+        case map.get_clone(&shared.consts, name) {
           Some(ConstEntry(_, val)) -> return Ok(const_val_to_typed_expr(&val, expr.span))
           None -> {}
         }
       }
-      check_constructor(mut c, name, args, expr.span)
+      check_constructor(mut c, shared, name, args, expr.span)
     }
-    ast.EkCase(scrutinee, arms) -> check_case(mut c, scrutinee, arms, expr.span)
-    ast.EkIs(scrutinee, pat) -> check_is_expr(mut c, scrutinee, pat, expr.span)
-    ast.EkTry(inner) -> check_try(mut c, inner, expr.span)
+    ast.EkCase(scrutinee, arms) -> check_case(mut c, shared, scrutinee, arms, expr.span)
+    ast.EkIs(scrutinee, pat) -> check_is_expr(mut c, shared, scrutinee, pat, expr.span)
+    ast.EkTry(inner) -> check_try(mut c, shared, inner, expr.span)
     ast.EkIf(cond, then_b, else_b) -> {
       let no_exp: Option(types.Type) = None
-      check_if_expected(mut c, cond, then_b, else_b, &no_exp, expr.span)
+      check_if_expected(mut c, shared, cond, then_b, else_b, &no_exp, expr.span)
     }
     ast.EkIfChain(conds, then_b, else_b) -> {
       let no_exp: Option(types.Type) = None
-      check_if_chain_expected(mut c, conds, then_b, else_b, &no_exp, expr.span)
+      check_if_chain_expected(mut c, shared, conds, then_b, else_b, &no_exp, expr.span)
     }
     ast.EkBlock(block) -> {
       let no_exp: Option(types.Type) = None
-      let tb = check_block(mut c, block, &no_exp)?
+      let tb = check_block(mut c, shared, block, &no_exp)?
       let ty = clone(&tb.ty)
       Ok(types.TypedExpr(types.TekBlock(tb), ty, expr.span))
     }
-    ast.EkSpawn(block) -> check_spawn_expr(mut c, block, expr.span)
+    ast.EkSpawn(block) -> check_spawn_expr(mut c, shared, block, expr.span)
     ast.EkClosure(_, _, _) -> {
       Err(
         span.diag_new("closures can only be passed directly as function call arguments", expr.span),
@@ -1194,9 +1194,9 @@ pub fn check_expr(
     }
     ast.EkOwnedClosure(params, ret_type, body) -> {
       let no_exp: Option(types.Type) = None
-      check_owned_closure_expr(mut c, params, ret_type, body, &no_exp, expr.span)
+      check_owned_closure_expr(mut c, shared, params, ret_type, body, &no_exp, expr.span)
     }
-    ast.EkThreadScope(block) -> check_thread_scope_expr(mut c, block, expr.span)
+    ast.EkThreadScope(block) -> check_thread_scope_expr(mut c, shared, block, expr.span)
     ast.EkBreak -> {
       if c.loop_depth == 0 {
         return Err(span.diag_new("`break` can only be used inside a loop", expr.span))
@@ -1209,12 +1209,12 @@ pub fn check_expr(
       }
       Ok(types.TypedExpr(types.TekContinue, types.TyNever, expr.span))
     }
-    ast.EkReturn(val) -> check_return_expr(mut c, val, expr.span)
+    ast.EkReturn(val) -> check_return_expr(mut c, shared, val, expr.span)
   }
 }
 
 pub fn check_array_lit(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   elems: &Vec(ast.Expr),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1224,8 +1224,8 @@ pub fn check_array_lit(
   let elem_ty = unifier_fresh_var(mut c.unifier)
   let mut typed_elems: Vec(types.TypedExpr) = vec.with_capacity(vec.len(elems))
   for e in elems {
-    let te = check_expr(mut c, e)?
-    reject_raw_borrow_expr(mut c, &te)?
+    let te = check_expr(mut c, shared, e)?
+    reject_raw_borrow_expr(mut c, shared, &te)?
     unifier_unify(mut c.unifier, &elem_ty, &te.ty, te.span)?
     vec.push(mut typed_elems, te)
   }
@@ -1245,14 +1245,14 @@ pub fn check_array_lit(
 }
 
 pub fn check_array_repeat(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   value: &ast.Expr,
   len: &ast.ArrayLen,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let count = resolve_array_len(len, &c.consts, sp)?
-  let val_t = check_expr(mut c, value)?
-  reject_raw_borrow_expr(mut c, &val_t)?
+  let count = resolve_array_len(len, &shared.consts, sp)?
+  let val_t = check_expr(mut c, shared, value)?
+  reject_raw_borrow_expr(mut c, shared, &val_t)?
   let elem_ty = unifier_resolve(mut c.unifier, &val_t.ty)
   vec.push(
     mut c.no_view_checks,
@@ -1272,14 +1272,14 @@ pub fn check_array_repeat(
 }
 
 pub fn check_index_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   target: &ast.Expr,
   index: &ast.Expr,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let target_t = check_expr(mut c, target)?
+  let target_t = check_expr(mut c, shared, target)?
   let IndexOpResult(index_t, index_borrow, kind, elem_ty) = check_index_op(
-    mut c,
+    mut c, shared,
     &target_t.ty,
     index,
     sp,
@@ -1294,15 +1294,15 @@ pub fn check_index_expr(
 }
 
 pub fn check_field_access(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   target: &ast.Expr,
   field: StrView,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let target_t = check_expr(mut c, target)?
+  let target_t = check_expr(mut c, shared, target)?
   let resolved_target = unifier_resolve(mut c.unifier, &target_t.ty)
   let types.FieldLookup(field_idx, field_ty) = types.lookup_record_field(
-    &c.env,
+    &shared.env,
     &resolved_target,
     field,
     sp,
@@ -1317,7 +1317,7 @@ pub fn check_field_access(
 }
 
 pub fn check_spawn_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   block: &ast.Block,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1335,7 +1335,7 @@ pub fn check_spawn_expr(
     SpawnFrame(vec.len(&c.scopes), prev_ts, vec.new(), map.new()),
   )
   let exp_ret: Option(types.Type) = Some(clone(&spawn_ret))
-  let body_res = check_block(mut c, block, &exp_ret)
+  let body_res = check_block(mut c, shared, block, &exp_ret)
   let frame = case vec.pop(mut c.spawn_frames) {
     Some(f) -> f
     None -> SpawnFrame(0, None, vec.new(), map.new())
@@ -1361,14 +1361,14 @@ pub fn check_spawn_expr(
 }
 
 pub fn check_thread_scope_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   block: &ast.Block,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   let prev_ts = c.thread_scope_depth
   c.thread_scope_depth = Some(vec.len(&c.scopes))
   let no_exp: Option(types.Type) = None
-  let body_res = check_block(mut c, block, &no_exp)
+  let body_res = check_block(mut c, shared, block, &no_exp)
   c.thread_scope_depth = prev_ts
   let tb = body_res?
   let ty = clone(&tb.ty)
@@ -1380,7 +1380,7 @@ pub fn check_thread_scope_expr(
 }
 
 pub fn check_return_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   value: &Option(Box(ast.Expr)),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1397,8 +1397,8 @@ pub fn check_return_expr(
   let val_t = case value {
     Some(val_expr) -> {
       let exp_opt: Option(types.Type) = Some(clone(&expected))
-      let e = check_expr_expected(mut c, val_expr, &exp_opt)?
-      reject_raw_borrow_expr(mut c, &e)?
+      let e = check_expr_expected(mut c, shared, val_expr, &exp_opt)?
+      reject_raw_borrow_expr(mut c, shared, &e)?
       unifier_unify(mut c.unifier, &expected, &e.ty, e.span)?
       Some(box.new(e))
     }
@@ -1411,7 +1411,7 @@ pub fn check_return_expr(
 }
 
 pub fn check_index_op(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   target_ty: &types.Type,
   index: &ast.Expr,
   sp: span.Span,
@@ -1419,48 +1419,48 @@ pub fn check_index_op(
   let resolved = unifier_resolve(mut c.unifier, target_ty)
   case resolved {
     types.TyVec(elem) -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxVec, box.unbox(elem)))
     }
     types.TyArray(elem, n) -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxArray(n), box.unbox(elem)))
     }
     types.TyString -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxStringByte, types.TyInt))
     }
     types.TyStrView -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxStrViewByte, types.TyInt))
     }
     types.TySlice(elem) -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       unifier_unify(mut c.unifier, &types.TyInt, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxSlice, box.unbox(elem)))
     }
     types.TyMap(k, v) -> {
       let k_ty = box.unbox(k)
       let types.TypedCallArg(arg_e, pass_mode, _, _, _, _) = check_map_key_ref_arg(
-        mut c,
+        mut c, shared,
         index,
         &k_ty,
       )?
       Ok(IndexOpResult(arg_e, Some(pass_mode), types.IdxMap, box.unbox(v)))
     }
     types.TyPool(elem) -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       let elem_ty = box.unbox(elem)
       let expected_handle = types.TyHandle(box.new(clone(&elem_ty)))
       unifier_unify(mut c.unifier, &expected_handle, &idx_t.ty, idx_t.span)?
       Ok(IndexOpResult(idx_t, None, types.IdxPool, elem_ty))
     }
     types.TyArena -> {
-      let idx_t = check_expr(mut c, index)?
+      let idx_t = check_expr(mut c, shared, index)?
       let elem = unifier_fresh_var(mut c.unifier)
       let expected_ref = types.TyArenaRef(box.new(clone(&elem)))
       unifier_unify(mut c.unifier, &expected_ref, &idx_t.ty, idx_t.span)?
@@ -1474,21 +1474,21 @@ pub fn check_index_op(
   }
 }
 
-fn check_interp_inner_expr(c: mut Checker, e: &ast.Expr) -> Result(types.TypedExpr, span.Diagnostic) {
+fn check_interp_inner_expr(c: mut Checker, shared: &SharedCheckEnv, e: &ast.Expr) -> Result(types.TypedExpr, span.Diagnostic) {
   case &e.kind {
     ast.EkBorrow(mutable, inner) -> {
       if mutable {
         Err(span.diag_new("cannot use `mut` borrow inside string interpolation", e.span))
       } else {
-        check_expr(mut c, inner)
+        check_expr(mut c, shared, inner)
       }
     }
-    _ -> check_expr(mut c, e)
+    _ -> check_expr(mut c, shared, e)
   }
 }
 
 pub fn check_string_interp(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   parts: &Vec(ast.InterpPart),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1507,7 +1507,7 @@ pub fn check_string_interp(
         }
       }
       ast.InterpExpr(e) -> {
-        let inner_t = check_interp_inner_expr(mut c, e)?
+        let inner_t = check_interp_inner_expr(mut c, shared, e)?
         let arg_ty = unifier_fresh_var(mut c.unifier)
         let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(mut c, &inner_t.ty, &arg_ty)
         let r_eff = unifier_resolve(mut c.unifier, &effective_ty)
@@ -1600,7 +1600,7 @@ pub fn check_concat_operand(
   Ok(ConcatOperandResult(expr, Some(mode)))
 }
 
-fn check_eq_operand(c: mut Checker, e: &ast.Expr) -> Result(types.TypedExpr, span.Diagnostic) {
+fn check_eq_operand(c: mut Checker, shared: &SharedCheckEnv, e: &ast.Expr) -> Result(types.TypedExpr, span.Diagnostic) {
   case &e.kind {
     ast.EkBorrow(is_mut, inner) -> {
       if is_mut {
@@ -1611,28 +1611,28 @@ fn check_eq_operand(c: mut Checker, e: &ast.Expr) -> Result(types.TypedExpr, spa
           ),
         )
       }
-      check_expr(mut c, inner)
+      check_expr(mut c, shared, inner)
     }
-    _ -> check_expr(mut c, e)
+    _ -> check_expr(mut c, shared, e)
   }
 }
 
 pub fn check_binary(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   op: ast.BinaryOp,
   lhs: &ast.Expr,
   rhs: &ast.Expr,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   let lhs_t = if op == ast.BinEq || op == ast.BinNotEq {
-    check_eq_operand(mut c, lhs)?
+    check_eq_operand(mut c, shared, lhs)?
   } else {
-    check_expr(mut c, lhs)?
+    check_expr(mut c, shared, lhs)?
   }
   let rhs_t = if op == ast.BinEq || op == ast.BinNotEq {
-    check_eq_operand(mut c, rhs)?
+    check_eq_operand(mut c, shared, rhs)?
   } else {
-    check_expr(mut c, rhs)?
+    check_expr(mut c, shared, rhs)?
   }
 
   case op {
@@ -1692,7 +1692,7 @@ pub fn check_binary(
             sp,
           ),
         )
-      } else if types.is_eq_type_pending(&c.env, &r) {
+      } else if types.is_eq_type_pending(&shared.env, &r) {
         vec.push(mut c.eq_checks, TypeSpanCheck(r, sp))
         let lhs_mode = classify_auto_borrow(&lhs_t)
         let rhs_mode = classify_auto_borrow(&rhs_t)
@@ -1831,15 +1831,15 @@ pub fn require_int_type(
 }
 
 pub fn check_try(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   inner: &ast.Expr,
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   if c.in_defer {
     return Err(span.diag_new("cannot use `?` inside `defer`", sp))
   }
-  let inner_t = check_expr(mut c, inner)?
-  reject_raw_borrow_expr(mut c, &inner_t)?
+  let inner_t = check_expr(mut c, shared, inner)?
+  reject_raw_borrow_expr(mut c, shared, &inner_t)?
   let inner_ty = unifier_resolve(mut c.unifier, &inner_t.ty)
   case &inner_ty {
     types.TyAdt(name, args) -> {
@@ -1939,14 +1939,14 @@ pub fn check_try(
 
 fn simple_for_var_name(pat: &ast.Pattern) -> Option(String) {
   case &pat.kind {
-    ast.PkVar(name) -> Some(clone(name))
+    ast.PkVar(name, mutable) -> if mutable { None } else { Some(clone(name)) }
     ast.PkWildcard -> Some(str.to_string("_"))
     _ -> None
   }
 }
 
 fn check_for_pat_body(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   elem_id: types.VarId,
   elem_ty: &types.Type,
   var_mode: ast.ParamMode,
@@ -1960,7 +1960,7 @@ fn check_for_pat_body(
     BindingInfo(elem_id, clone(elem_ty), var_mode, False),
   )
   push_scope(mut c)
-  let typed_pat = check_pattern(mut c, pat, elem_ty, var_mode)?
+  let typed_pat = check_pattern(mut c, shared, pat, elem_ty, var_mode)?
   let check_arm = types.TypedCaseArm(
     clone(&typed_pat),
     None,
@@ -1970,7 +1970,7 @@ fn check_for_pat_body(
   )
   let mut check_arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
   vec.push(mut check_arms, check_arm)
-  case check_exhaustiveness(mut c, elem_ty, &check_arms, pat.span) {
+  case check_exhaustiveness(mut c, shared, elem_ty, &check_arms, pat.span) {
     Ok(_) -> {}
     Err(err) -> {
       let diag = span.diag_new("refutable pattern in `for` loop ({err.message})", pat.span)
@@ -1985,7 +1985,7 @@ fn check_for_pat_body(
   }
   c.loop_depth += 1
   let nil_exp: Option(types.Type) = Some(types.TyNil)
-  let body_res = check_block(mut c, body, &nil_exp)
+  let body_res = check_block(mut c, shared, body, &nil_exp)
   c.loop_depth -= 1
   pop_scope(mut c)
   pop_scope(mut c)
@@ -2024,7 +2024,7 @@ fn check_for_pat_body(
 }
 
 pub fn check_for(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   pat: &ast.Pattern,
   iter: &ast.ForIter,
   body: &ast.Block,
@@ -2032,9 +2032,9 @@ pub fn check_for(
 ) -> Result(types.TypedStmt, span.Diagnostic) {
   case iter {
     ast.IterRange(start, end, inclusive, reversed) -> {
-      let start_t = check_expr(mut c, start)?
+      let start_t = check_expr(mut c, shared, start)?
       unifier_unify(mut c.unifier, &types.TyInt, &start_t.ty, start_t.span)?
-      let end_t = check_expr(mut c, end)?
+      let end_t = check_expr(mut c, shared, end)?
       unifier_unify(mut c.unifier, &types.TyInt, &end_t.ty, end_t.span)?
       let var_id = fresh_var_id(mut c)
       case simple_for_var_name(pat) {
@@ -2045,14 +2045,14 @@ pub fn check_for(
           }
           c.loop_depth += 1
           let nil_exp: Option(types.Type) = Some(types.TyNil)
-          let body_res = check_block(mut c, body, &nil_exp)
+          let body_res = check_block(mut c, shared, body, &nil_exp)
           c.loop_depth -= 1
           pop_scope(mut c)
           let body_t = body_res?
           Ok(types.TsForRange(var_id, var, start_t, end_t, inclusive, reversed, body_t, sp))
         }
         None -> {
-          let body_t = check_for_pat_body(mut c, var_id, &types.TyInt, ast.ModeOwned, pat, body)?
+          let body_t = check_for_pat_body(mut c, shared, var_id, &types.TyInt, ast.ModeOwned, pat, body)?
           Ok(types.TsForRange(var_id, str.to_string("__for_elem"), start_t, end_t, inclusive, reversed, body_t, sp))
         }
       }
@@ -2074,7 +2074,7 @@ pub fn check_for(
               ),
             )
           }
-          let it = check_expr(mut c, inner)?
+          let it = check_expr(mut c, shared, inner)?
           let resolved_it = unifier_resolve(mut c.unifier, &it.ty)
           let mut out_elem = clone(&init_elem_ty)
           let ik = case resolved_it {
@@ -2106,7 +2106,7 @@ pub fn check_for(
           ForIterResult(it, out_elem, True, ik, iv)
         }
         _ -> {
-          let it = check_expr(mut c, iter_expr)?
+          let it = check_expr(mut c, shared, iter_expr)?
           let resolved_it = unifier_resolve(mut c.unifier, &it.ty)
           let borrowed_var: Option(types.VarId) = case types.extract_typed_place(&it) {
             Some(pl) -> {
@@ -2157,7 +2157,7 @@ pub fn check_for(
 
       let resolved_elem = unifier_resolve(mut c.unifier, &elem_ty)
       let copy_preview = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &resolved_elem)
-      let var_mode = if borrowed && !types.is_copy(&c.env, &copy_preview) {
+      let var_mode = if borrowed && !types.is_copy(&shared.env, &copy_preview) {
         ast.ModeRef
       } else {
         ast.ModeOwned
@@ -2175,7 +2175,7 @@ pub fn check_for(
           }
           c.loop_depth += 1
           let nil_exp: Option(types.Type) = Some(types.TyNil)
-          let body_res = check_block(mut c, body, &nil_exp)
+          let body_res = check_block(mut c, shared, body, &nil_exp)
           c.loop_depth -= 1
           pop_scope(mut c)
           let body_t = body_res?
@@ -2196,7 +2196,7 @@ pub fn check_for(
           )
         }
         None -> {
-          let body_t = check_for_pat_body(mut c, var_id, &resolved_elem, var_mode, pat, body)?
+          let body_t = check_for_pat_body(mut c, shared, var_id, &resolved_elem, var_mode, pat, body)?
           Ok(
             types.TsForVec(
               var_id,
@@ -2226,14 +2226,14 @@ fn then_tail_is_discardable_bool(c: mut Checker, block: &types.TypedBlock) -> Bo
 }
 
 pub fn check_if_expected(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   cond: &ast.Expr,
   then_branch: &ast.Block,
   else_branch: &Option(Box(ast.Expr)),
   expected: &Option(types.Type),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let cond_t = case check_expr(mut c, cond) {
+  let cond_t = case check_expr(mut c, shared, cond) {
     Ok(ct) -> {
       case unifier_unify(mut c.unifier, &types.TyBool, &ct.ty, ct.span) {
         Ok(_) -> {}
@@ -2259,9 +2259,9 @@ pub fn check_if_expected(
         None -> None
       }
       let res_ty = unifier_fresh_var(mut c.unifier)
-      let mut then_t = case check_block(mut c, then_branch, &prop_exp) {
+      let mut then_t = case check_block(mut c, shared, then_branch, &prop_exp) {
         Ok(tb) -> {
-          case reject_block_tail_raw_borrow(mut c, &tb) {
+          case reject_block_tail_raw_borrow(mut c, shared, &tb) {
             Ok(_) -> {}
             Err(d) -> record_error(mut c, d)
           }
@@ -2272,9 +2272,9 @@ pub fn check_if_expected(
           types.TypedBlock(vec.new(), None, types.TyNever, then_branch.span)
         }
       }
-      let mut else_t = case check_expr_expected(mut c, eb, &prop_exp) {
+      let mut else_t = case check_expr_expected(mut c, shared, eb, &prop_exp) {
         Ok(ee) -> {
-          case reject_raw_borrow_expr(mut c, &ee) {
+          case reject_raw_borrow_expr(mut c, shared, &ee) {
             Ok(_) -> {}
             Err(d) -> record_error(mut c, d)
           }
@@ -2319,7 +2319,7 @@ pub fn check_if_expected(
     }
     None -> {
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let then_t = case check_block(mut c, then_branch, &nil_exp) {
+      let then_t = case check_block(mut c, shared, then_branch, &nil_exp) {
         Ok(tb) -> tb
         Err(d) -> {
           record_error(mut c, d)
@@ -2332,7 +2332,7 @@ pub fn check_if_expected(
 }
 
 fn check_if_chain_conds(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   conds: &Vec(ast.IfCond),
   ctx_label: StrView,
 ) -> Result(Vec(types.TypedIfCond), span.Diagnostic) {
@@ -2340,7 +2340,7 @@ fn check_if_chain_conds(
   for cl in conds {
     case cl {
       ast.IfCondExpr(e) -> {
-        let ct = case check_expr(mut c, e) {
+        let ct = case check_expr(mut c, shared, e) {
           Ok(t) -> {
             case unifier_unify(mut c.unifier, &types.TyBool, &t.ty, t.span) {
               Ok(_) -> {}
@@ -2357,11 +2357,11 @@ fn check_if_chain_conds(
       }
       ast.IfCondLet(pat, scrut, csp) -> {
         let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
-          mut c,
+          mut c, shared,
           scrut,
           ctx_label,
         )?
-        let typed_pat = check_pattern_with_tuple_modes(mut c, pat, &scrut_t.ty, scrut_mode, &tup_modes)?
+        let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &scrut_t.ty, scrut_mode, &tup_modes)?
         vec.push(
           mut typed_conds,
           types.TicLet(typed_pat, scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars, csp),
@@ -2373,7 +2373,7 @@ fn check_if_chain_conds(
 }
 
 pub fn check_if_chain_expected(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   conds: &Vec(ast.IfCond),
   then_branch: &ast.Block,
   else_branch: &Option(Box(ast.Expr)),
@@ -2381,7 +2381,7 @@ pub fn check_if_chain_expected(
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   push_scope(mut c)
-  let typed_conds = case check_if_chain_conds(mut c, conds, "`if let`") {
+  let typed_conds = case check_if_chain_conds(mut c, shared, conds, "`if let`") {
     Ok(tc) -> tc
     Err(d) -> {
       pop_scope(mut c)
@@ -2409,9 +2409,9 @@ pub fn check_if_chain_expected(
         None -> None
       }
       let res_ty = unifier_fresh_var(mut c.unifier)
-      let mut then_t = case check_block(mut c, then_branch, &prop_exp) {
+      let mut then_t = case check_block(mut c, shared, then_branch, &prop_exp) {
         Ok(tb) -> {
-          case reject_block_tail_raw_borrow(mut c, &tb) {
+          case reject_block_tail_raw_borrow(mut c, shared, &tb) {
             Ok(_) -> {}
             Err(d) -> record_error(mut c, d)
           }
@@ -2423,9 +2423,9 @@ pub fn check_if_chain_expected(
         }
       }
       pop_scope(mut c)
-      let mut else_t = case check_expr_expected(mut c, eb, &prop_exp) {
+      let mut else_t = case check_expr_expected(mut c, shared, eb, &prop_exp) {
         Ok(ee) -> {
-          case reject_raw_borrow_expr(mut c, &ee) {
+          case reject_raw_borrow_expr(mut c, shared, &ee) {
             Ok(_) -> {}
             Err(d) -> record_error(mut c, d)
           }
@@ -2470,7 +2470,7 @@ pub fn check_if_chain_expected(
     }
     None -> {
       let nil_exp: Option(types.Type) = Some(types.TyNil)
-      let then_t = case check_block(mut c, then_branch, &nil_exp) {
+      let then_t = case check_block(mut c, shared, then_branch, &nil_exp) {
         Ok(tb) -> tb
         Err(d) -> {
           record_error(mut c, d)

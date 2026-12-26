@@ -44,24 +44,24 @@ fn resolve_type_vec(
 }
 
 fn resolve_expr_vec(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   exprs: Vec(types.TypedExpr),
 ) -> Result(Vec(types.TypedExpr), span.Diagnostic) {
   let mut out: Vec(types.TypedExpr) = vec.with_capacity(vec.len(&exprs))
   for e in exprs {
-    vec.push(mut out, resolve_expr(mut c, e)?)
+    vec.push(mut out, resolve_expr(mut c, shared, e)?)
   }
   Ok(out)
 }
 
 fn resolve_call_args(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   args: Vec(types.TypedCallArg),
 ) -> Result(Vec(types.TypedCallArg), span.Diagnostic) {
   let mut out: Vec(types.TypedCallArg) = vec.with_capacity(vec.len(&args))
   for a in args {
     let types.TypedCallArg(aexpr, pass_mode, deref_box, vc, param_mode, asp) = a
-    let rexpr = resolve_expr(mut c, aexpr)?
+    let rexpr = resolve_expr(mut c, shared, aexpr)?
     vec.push(mut out, types.TypedCallArg(rexpr, pass_mode, deref_box, vc, param_mode, asp))
   }
   Ok(out)
@@ -81,16 +81,16 @@ fn resolve_fn_param_vec(
 }
 
 pub fn resolve_block(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   block: types.TypedBlock,
 ) -> Result(types.TypedBlock, span.Diagnostic) {
   let types.TypedBlock(stmts, tail, bty, bsp) = block
   let mut out_stmts: Vec(types.TypedStmt) = vec.with_capacity(vec.len(&stmts))
   for s in stmts {
-    vec.push(mut out_stmts, resolve_stmt(mut c, s)?)
+    vec.push(mut out_stmts, resolve_stmt(mut c, shared, s)?)
   }
   let out_tail = case tail {
-    Some(bt) -> Some(box.new(resolve_expr(mut c, box.unbox(bt))?))
+    Some(bt) -> Some(box.new(resolve_expr(mut c, shared, box.unbox(bt))?))
     None -> None
   }
   let rty = resolve_ty_strict(mut c, &bty, bsp)?
@@ -98,12 +98,12 @@ pub fn resolve_block(
 }
 
 pub fn resolve_stmt(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   stmt: types.TypedStmt,
 ) -> Result(types.TypedStmt, span.Diagnostic) {
   case stmt {
     types.TsLet(id, name, mutable, is_ref, ty, value, sp) -> {
-      let rval = resolve_expr(mut c, value)?
+      let rval = resolve_expr(mut c, shared, value)?
       let rty = resolve_ty_strict(mut c, &ty, sp)?
       Ok(types.TsLet(id, name, mutable, is_ref, rty, rval, sp))
     }
@@ -116,7 +116,7 @@ pub fn resolve_stmt(
             vec.push(mut out_steps, types.TpsField(fidx, fname, rfty, bd))
           }
           types.TpsIndex(idx_box, idx_borrow, kind, cty, ety) -> {
-            let ridx = resolve_expr(mut c, box.unbox(idx_box))?
+            let ridx = resolve_expr(mut c, shared, box.unbox(idx_box))?
             let rcty = resolve_ty_strict(mut c, &cty, sp)?
             let rety = resolve_ty_strict(mut c, &ety, sp)?
             vec.push(
@@ -126,26 +126,26 @@ pub fn resolve_stmt(
           }
         }
       }
-      let rval = resolve_expr(mut c, value)?
+      let rval = resolve_expr(mut c, shared, value)?
       Ok(types.TsAssign(target_id, target_name, root_mode, out_steps, rval, sp))
     }
     types.TsWhile(cond, body, sp) -> {
-      let rcond = resolve_expr(mut c, cond)?
-      let rbody = resolve_block(mut c, body)?
+      let rcond = resolve_expr(mut c, shared, cond)?
+      let rbody = resolve_block(mut c, shared, body)?
       Ok(types.TsWhile(rcond, rbody, sp))
     }
     types.TsForRange(var_id, var_name, start, end, inclusive, reversed, body, sp) -> {
-      let rstart = resolve_expr(mut c, start)?
-      let rend = resolve_expr(mut c, end)?
-      let rbody = resolve_block(mut c, body)?
+      let rstart = resolve_expr(mut c, shared, start)?
+      let rend = resolve_expr(mut c, shared, end)?
+      let rbody = resolve_block(mut c, shared, body)?
       Ok(types.TsForRange(var_id, var_name, rstart, rend, inclusive, reversed, rbody, sp))
     }
     types.TsForVec(var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, reversed, body, sp) -> {
-      let riter = resolve_expr(mut c, iter)?
+      let riter = resolve_expr(mut c, shared, iter)?
       let relem = resolve_ty_strict(mut c, &elem_ty, sp)?
-      let mut rbody = resolve_block(mut c, body)?
+      let mut rbody = resolve_block(mut c, shared, body)?
       let mut final_mode = var_mode
-      if borrowed && types.is_copy(&c.env, &relem) && var_mode == ast.ModeRef {
+      if borrowed && types.is_copy(&shared.env, &relem) && var_mode == ast.ModeRef {
         final_mode = ast.ModeOwned
         let mut to_owned: Map(Int, Nil) = map.new()
         map.set(mut to_owned, var_id.id, Nil)
@@ -168,16 +168,16 @@ pub fn resolve_stmt(
       )
     }
     types.TsDefer(expr, sp) -> {
-      Ok(types.TsDefer(resolve_expr(mut c, expr)?, sp))
+      Ok(types.TsDefer(resolve_expr(mut c, shared, expr)?, sp))
     }
     types.TsExpr(e) -> {
-      Ok(types.TsExpr(resolve_expr(mut c, e)?))
+      Ok(types.TsExpr(resolve_expr(mut c, shared, e)?))
     }
   }
 }
 
 pub fn resolve_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   expr: types.TypedExpr,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   let types.TypedExpr(kind, ty, sp) = expr
@@ -194,20 +194,20 @@ pub fn resolve_expr(
     types.TekBreak -> types.TekBreak
     types.TekContinue -> types.TekContinue
     types.TekUnary(op, inner) -> {
-      types.TekUnary(op, box.new(resolve_expr(mut c, box.unbox(inner))?))
+      types.TekUnary(op, box.new(resolve_expr(mut c, shared, box.unbox(inner))?))
     }
     types.TekTry(inner, try_kind, ret_type) -> {
-      let rinner = resolve_expr(mut c, box.unbox(inner))?
+      let rinner = resolve_expr(mut c, shared, box.unbox(inner))?
       let rret = resolve_ty_strict(mut c, &ret_type, sp)?
       types.TekTry(box.new(rinner), try_kind, rret)
     }
     types.TekBinary(op, lhs, rhs, lb, rb) -> {
-      let rlhs = resolve_expr(mut c, box.unbox(lhs))?
-      let rrhs = resolve_expr(mut c, box.unbox(rhs))?
+      let rlhs = resolve_expr(mut c, shared, box.unbox(lhs))?
+      let rrhs = resolve_expr(mut c, shared, box.unbox(rhs))?
       types.TekBinary(op, box.new(rlhs), box.new(rrhs), lb, rb)
     }
     types.TekCall(callee, args) -> {
-      let rargs = resolve_call_args(mut c, args)?
+      let rargs = resolve_call_args(mut c, shared, args)?
       expr_ty = resolve_ty_strict(mut c, &expr_ty, sp)?
       let rcallee = case callee {
         types.CalleeUser(cname, targs) -> {
@@ -225,31 +225,31 @@ pub fn resolve_expr(
     }
     types.TekArrayLit(elem_ty, elems) -> {
       let relem = resolve_ty_strict(mut c, &elem_ty, sp)?
-      let relems = resolve_expr_vec(mut c, elems)?
+      let relems = resolve_expr_vec(mut c, shared, elems)?
       types.TekArrayLit(relem, relems)
     }
     types.TekArrayRepeat(elem_ty, value, len) -> {
       let relem = resolve_ty_strict(mut c, &elem_ty, sp)?
-      let rval = resolve_expr(mut c, box.unbox(value))?
+      let rval = resolve_expr(mut c, shared, box.unbox(value))?
       types.TekArrayRepeat(relem, box.new(rval), len)
     }
     types.TekIndex(target, index, idx_borrow, idx_kind) -> {
-      let rtarget = resolve_expr(mut c, box.unbox(target))?
-      let ridx = resolve_expr(mut c, box.unbox(index))?
+      let rtarget = resolve_expr(mut c, shared, box.unbox(target))?
+      let ridx = resolve_expr(mut c, shared, box.unbox(index))?
       types.TekIndex(box.new(rtarget), box.new(ridx), idx_borrow, idx_kind)
     }
     types.TekFieldAccess(target, fidx, fname) -> {
-      let rtarget = resolve_expr(mut c, box.unbox(target))?
+      let rtarget = resolve_expr(mut c, shared, box.unbox(target))?
       types.TekFieldAccess(box.new(rtarget), fidx, fname)
     }
     types.TekConstructor(tname, targs, vidx, vname, args) -> {
-      let rargs = resolve_expr_vec(mut c, args)?
+      let rargs = resolve_expr_vec(mut c, shared, args)?
       expr_ty = resolve_ty_strict(mut c, &expr_ty, sp)?
       let rtargs = resolve_type_vec(mut c, targs, sp)?
       types.TekConstructor(tname, rtargs, vidx, vname, rargs)
     }
     types.TekCase(scrutinee, scrut_mode, scrut_var, tup_modes, tup_vars, arms) -> {
-      let rscrut = resolve_expr(mut c, box.unbox(scrutinee))?
+      let rscrut = resolve_expr(mut c, shared, box.unbox(scrutinee))?
       let mut out_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&arms))
       for arm in arms {
         let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
@@ -259,7 +259,7 @@ pub fn resolve_expr(
           Some(gp) -> {
             let mut gp_res = resolve_pattern(mut c, gp)?
             let mut g_to_owned: Map(Int, Nil) = map.new()
-            gp_res = fix_copy_pattern_vars(gp_res, &c.env, mut g_to_owned)
+            gp_res = fix_copy_pattern_vars(gp_res, &shared.env, mut g_to_owned)
             rgpat = Some(gp_res)
             case agu {
               Some(g) -> {
@@ -267,14 +267,14 @@ pub fn resolve_expr(
                 if !map.is_empty(&g_to_owned) {
                   mg = fix_owned_modes_in_expr(mg, &g_to_owned)
                 }
-                rguard = Some(resolve_expr(mut c, mg)?)
+                rguard = Some(resolve_expr(mut c, shared, mg)?)
               }
               None -> {}
             }
           }
           None -> {
             case agu {
-              Some(g) -> rguard = Some(resolve_expr(mut c, g)?)
+              Some(g) -> rguard = Some(resolve_expr(mut c, shared, g)?)
               None -> {}
             }
           }
@@ -283,21 +283,21 @@ pub fn resolve_expr(
         let mut mbody = abody
         if scrut_mode == ast.ModeRef {
           let mut to_owned: Map(Int, Nil) = map.new()
-          rpat = fix_copy_pattern_vars(rpat, &c.env, mut to_owned)
+          rpat = fix_copy_pattern_vars(rpat, &shared.env, mut to_owned)
           if !map.is_empty(&to_owned) {
             mbody = fix_owned_modes_in_expr(mbody, &to_owned)
           }
         }
-        let rbody = resolve_expr(mut c, mbody)?
+        let rbody = resolve_expr(mut c, shared, mbody)?
         vec.push(mut out_arms, types.TypedCaseArm(rpat, rgpat, rguard, rbody, asp))
       }
       types.TekCase(box.new(rscrut), scrut_mode, scrut_var, tup_modes, tup_vars, out_arms)
     }
     types.TekIf(cond, then_b, else_b) -> {
-      let rcond = resolve_expr(mut c, box.unbox(cond))?
-      let rthen = resolve_block(mut c, then_b)?
+      let rcond = resolve_expr(mut c, shared, box.unbox(cond))?
+      let rthen = resolve_block(mut c, shared, then_b)?
       let relse = case else_b {
-        Some(eb) -> Some(box.new(resolve_expr(mut c, box.unbox(eb))?))
+        Some(eb) -> Some(box.new(resolve_expr(mut c, shared, box.unbox(eb))?))
         None -> None
       }
       types.TekIf(box.new(rcond), rthen, relse)
@@ -313,7 +313,7 @@ pub fn resolve_expr(
             } else {
               e
             }
-            vec.push(mut out_conds, types.TicExpr(resolve_expr(mut c, me)?))
+            vec.push(mut out_conds, types.TicExpr(resolve_expr(mut c, shared, me)?))
           }
           types.TicLet(pat, scrut, smode, svar, tmodes, tvars, csp) -> {
             let ms = if !map.is_empty(&chain_to_owned) {
@@ -321,10 +321,10 @@ pub fn resolve_expr(
             } else {
               scrut
             }
-            let rscrut = resolve_expr(mut c, ms)?
+            let rscrut = resolve_expr(mut c, shared, ms)?
             let mut rpat = resolve_pattern(mut c, pat)?
             if smode == ast.ModeRef {
-              rpat = fix_copy_pattern_vars(rpat, &c.env, mut chain_to_owned)
+              rpat = fix_copy_pattern_vars(rpat, &shared.env, mut chain_to_owned)
             }
             vec.push(mut out_conds, types.TicLet(rpat, rscrut, smode, svar, tmodes, tvars, csp))
           }
@@ -335,18 +335,18 @@ pub fn resolve_expr(
       } else {
         then_b
       }
-      let rthen = resolve_block(mut c, mthen)?
+      let rthen = resolve_block(mut c, shared, mthen)?
       let relse = case else_b {
-        Some(eb) -> Some(box.new(resolve_expr(mut c, box.unbox(eb))?))
+        Some(eb) -> Some(box.new(resolve_expr(mut c, shared, box.unbox(eb))?))
         None -> None
       }
       types.TekIfChain(out_conds, rthen, relse)
     }
     types.TekBlock(b) -> {
-      types.TekBlock(resolve_block(mut c, b)?)
+      types.TekBlock(resolve_block(mut c, shared, b)?)
     }
     types.TekSpawn(captures, body) -> {
-      let mut rbody = resolve_block(mut c, body)?
+      let mut rbody = resolve_block(mut c, shared, body)?
       let mut to_owned: Map(Int, Nil) = map.new()
       let mut out_caps: Vec(types.TypedSpawnCapture) = vec.with_capacity(vec.len(&captures))
       for cap in captures {
@@ -355,7 +355,7 @@ pub fn resolve_expr(
         if types.contains_view(&rcty) {
           return Err(span.diag_new("cannot capture second-class view `{cname}` in `spawn`", csp))
         }
-        let final_mode = if types.is_copy(&c.env, &rcty) && cmode != types.CapCopy {
+        let final_mode = if types.is_copy(&shared.env, &rcty) && cmode != types.CapCopy {
           map.set(mut to_owned, iid.id, Nil)
           types.CapCopy
         } else {
@@ -383,7 +383,7 @@ pub fn resolve_expr(
       }
       let rparams = resolve_fn_param_vec(mut c, params)?
       let rret = resolve_ty_strict(mut c, &ret_type, sp)?
-      let rbody = resolve_block(mut c, body)?
+      let rbody = resolve_block(mut c, shared, body)?
       types.TekClosure(out_caps, rparams, rret, rbody)
     }
     types.TekOwnedClosure(captures, params, ret_type, body) -> {
@@ -404,7 +404,7 @@ pub fn resolve_expr(
             ),
           )
         }
-        if !types.is_copy(&c.env, &rcty) && omode != ast.ModeOwned {
+        if !types.is_copy(&shared.env, &rcty) && omode != ast.ModeOwned {
           let diag = span.diag_new(
             "escaping `Fn` closure cannot capture borrowed value `{cname}` by move",
             csp,
@@ -423,20 +423,20 @@ pub fn resolve_expr(
       }
       let rparams = resolve_fn_param_vec(mut c, params)?
       let rret = resolve_ty_strict(mut c, &ret_type, sp)?
-      let rbody = resolve_block(mut c, body)?
+      let rbody = resolve_block(mut c, shared, body)?
       types.TekOwnedClosure(out_caps, rparams, rret, rbody)
     }
     types.TekOwnedClosureCall(callee, is_place, args) -> {
-      let rcallee = resolve_expr(mut c, box.unbox(callee))?
-      let rargs = resolve_call_args(mut c, args)?
+      let rcallee = resolve_expr(mut c, shared, box.unbox(callee))?
+      let rargs = resolve_call_args(mut c, shared, args)?
       types.TekOwnedClosureCall(box.new(rcallee), is_place, rargs)
     }
     types.TekThreadScope(b) -> {
-      types.TekThreadScope(resolve_block(mut c, b)?)
+      types.TekThreadScope(resolve_block(mut c, shared, b)?)
     }
     types.TekReturn(val_opt) -> {
       let rval = case val_opt {
-        Some(v) -> Some(box.new(resolve_expr(mut c, box.unbox(v))?))
+        Some(v) -> Some(box.new(resolve_expr(mut c, shared, box.unbox(v))?))
         None -> None
       }
       types.TekReturn(rval)
@@ -469,7 +469,7 @@ pub fn resolve_pattern(
       types.TpkOr(out_alts)
     }
     types.TpkWildcard -> types.TpkWildcard
-    types.TpkVar(id, name, mode) -> types.TpkVar(id, name, mode)
+    types.TpkVar(id, name, mode, mutable) -> types.TpkVar(id, name, mode, mutable)
     types.TpkInt(v) -> types.TpkInt(v)
     types.TpkIntRange(s, e, inc) -> types.TpkIntRange(s, e, inc)
     types.TpkBool(v) -> types.TpkBool(v)
@@ -1254,7 +1254,7 @@ pub fn collect_mutated_vars_in_block(
 
 pub fn collect_pattern_bound_names(pat: &ast.Pattern, out: mut Map(String, Nil)) -> Nil {
   case &pat.kind {
-    ast.PkVar(name) -> map.set(mut out, clone(name), Nil)
+    ast.PkVar(name, _) -> map.set(mut out, clone(name), Nil)
     ast.PkConstructor(_, _, args, _) -> {
       for a in args {
         collect_pattern_bound_names(&a.pattern, mut out)
@@ -1865,10 +1865,10 @@ pub fn remap_typed_pattern_vars(
 ) -> types.TypedPattern {
   let types.TypedPattern(kind, ty, sp) = pat
   let nkind = case kind {
-    types.TpkVar(id, name, mode) -> {
+    types.TpkVar(id, name, mode, mutable) -> {
       case map.get_clone(remap, &id.id) {
-        Some(VarRemap(tid, tmode)) -> types.TpkVar(tid, name, tmode)
-        None -> types.TpkVar(id, name, mode)
+        Some(VarRemap(tid, tmode)) -> types.TpkVar(tid, name, tmode, mutable)
+        None -> types.TpkVar(id, name, mode, mutable)
       }
     }
     types.TpkConstructor(tn, ta, vi, vn, args, borrowed) -> {
@@ -1902,12 +1902,12 @@ pub fn fix_copy_pattern_vars(
 ) -> types.TypedPattern {
   let types.TypedPattern(kind, ty, sp) = pat
   let nkind = case kind {
-    types.TpkVar(id, name, mode) -> {
+    types.TpkVar(id, name, mode, mutable) -> {
       if mode == ast.ModeRef && types.is_copy(env, &ty) {
         map.set(mut to_owned, id.id, Nil)
-        types.TpkVar(id, name, ast.ModeOwned)
+        types.TpkVar(id, name, ast.ModeOwned, mutable)
       } else {
-        types.TpkVar(id, name, mode)
+        types.TpkVar(id, name, mode, mutable)
       }
     }
     types.TpkConstructor(tn, ta, vi, vn, args, borrowed) -> {
@@ -1996,7 +1996,7 @@ pub fn mark_covered_adt(
 
 pub fn is_irrefutable_pattern(pat: &types.TypedPattern, env: &types.TypeEnv) -> Bool {
   case &pat.kind {
-    types.TpkWildcard | types.TpkVar(_, _, _) | types.TpkNil -> True
+    types.TpkWildcard | types.TpkVar(_, _, _, _) | types.TpkNil -> True
     types.TpkOr(alts) -> {
       for alt in alts {
         if is_irrefutable_pattern(alt, env) {

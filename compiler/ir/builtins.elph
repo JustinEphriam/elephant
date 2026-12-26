@@ -1095,6 +1095,41 @@ fn lower_builtin_call_m2(
       cur_bb = done
       Ok(LvScalar(ir_emit(mut f, cur_bb, IrI8, OpConstInt(0u64)), IrI8))
     }
+    types.BfVecRepeatWith -> {
+      let cnt = lv_to_scalar(mut f, cur_bb, &arg_lvs[0])
+      let fp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[1], &args[1].expr.ty)
+      let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+      let is_neg = ir_emit(mut f, cur_bb, IrI8, OpICmp(CmpSlt, cnt, zero, IrI64))
+      emit_cond_panic(mut ctx, mut f, mut cur_bb, is_neg, "vec.repeat_with count cannot be negative")
+      let out_lv = emit_vec_with_capacity(mut ctx, prog, mut f, mut cur_bb, &type_args[0], ret_ty, cnt)
+      let out_vp = lv_to_ptr(&prog.env, mut f, cur_bb, &out_lv, ret_ty)
+      let pmodes: Vec(ast.ParamMode) = vec.new()
+      let ptys: Vec(types.Type) = vec.new()
+      let cargs: Vec(LoweredVal) = vec.new()
+
+      let hdr = ir_add_block(mut f, "vrw_hdr")
+      let iv = ir_add_block_param(mut f, hdr, IrI64)
+      let bdy = ir_add_block(mut f, "vrw_bdy")
+      let done = ir_add_block(mut f, "vrw_done")
+      let mut ia: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut ia, zero)
+      ir_set_term(mut f, cur_bb, TermBr(hdr, ia))
+
+      let c = ir_emit(mut f, hdr, IrI8, OpICmp(CmpSlt, iv, cnt, IrI64))
+      ir_set_term(mut f, hdr, TermCondBr(c, bdy, vec.new(), done, vec.new()))
+
+      let mut bbb = bdy
+      let elem = emit_call_fn_val(&prog.env, mut f, bbb, fp, &pmodes, &ptys, &cargs, &type_args[0])
+      emit_vec_push(mut ctx, prog, mut f, mut bbb, &type_args[0], out_vp, &elem)
+      let one = ir_emit(mut f, bbb, IrI64, OpConstInt(1u64))
+      let ni = ir_emit(mut f, bbb, IrI64, OpAdd(iv, one, True, False))
+      let mut na: Vec(ValueId) = vec.with_capacity(1)
+      vec.push(mut na, ni)
+      ir_set_term(mut f, bbb, TermBr(hdr, na))
+
+      cur_bb = done
+      Ok(out_lv)
+    }
     types.BfVecMap -> {
       let sp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[0], &args[0].expr.ty)
       let fp = lv_to_ptr(&prog.env, mut f, cur_bb, &arg_lvs[1], &args[1].expr.ty)

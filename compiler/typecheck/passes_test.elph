@@ -3,15 +3,20 @@ import "../ast"
 import "../types"
 import "../parser"
 
-fn make_test_checker() -> Checker {
+fn make_test_shared() -> SharedCheckEnv {
   let env = types.type_env_new()
   let mut fns: Map(String, FnSig) = map.new()
   register_builtins(mut fns)
   let consts: Map(String, ConstEntry) = map.new()
-  checker_new(env, fns, consts, True, vec.new())
+  SharedCheckEnv(env, fns, consts, True, vec.new())
+}
+
+fn make_test_checker() -> Checker {
+  checker_new()
 }
 
 test "scopes and nested capture resolution across closure spawn and owned fn" {
+  let shared = make_test_shared()
   let mut c = make_test_checker()
   push_scope(mut c)
   let sp = span.Span(1, 4)
@@ -32,7 +37,7 @@ test "scopes and nested capture resolution across closure spawn and owned fn" {
   vec.push(mut c.closure_frames, ClosureFrame(1, True, mutated, moved, vec.new(), map.new()))
   push_scope(mut c)
 
-  case lookup_or_capture_binding(mut c, &"s", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"s", sp) {
     Some(bi) -> {
       assert_eq(bi.mode, ast.ModeMut)
       assert(bi.mutable)
@@ -40,22 +45,22 @@ test "scopes and nested capture resolution across closure spawn and owned fn" {
     }
     None -> assert(False, "expected s")
   }
-  case lookup_or_capture_binding(mut c, &"mv", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"mv", sp) {
     Some(bi) -> assert_eq(bi.mode, ast.ModeOwned)
     None -> assert(False, "expected mv")
   }
-  case lookup_or_capture_binding(mut c, &"n", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"n", sp) {
     Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
     None -> assert(False, "expected n")
   }
 
   vec.push(mut c.spawn_frames, SpawnFrame(2, Some(2), vec.new(), map.new()))
   push_scope(mut c)
-  case lookup_or_capture_binding(mut c, &"s", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"s", sp) {
     Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
     None -> assert(False, "expected spawn s")
   }
-  case lookup_or_capture_binding(mut c, &"n", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"n", sp) {
     Some(bi) -> assert_eq(bi.mode, ast.ModeOwned)
     None -> assert(False, "expected spawn n")
   }
@@ -73,14 +78,14 @@ test "scopes and nested capture resolution across closure spawn and owned fn" {
 
   vec.push(mut c.owned_closure_frames, OwnedClosureFrame(2, vec.new(), map.new()))
   push_scope(mut c)
-  case lookup_or_capture_binding(mut c, &"s", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"s", sp) {
     Some(bi) -> {
       assert_eq(bi.mode, ast.ModeMut)
       assert(bi.mutable)
     }
     None -> assert(False, "expected owned fn s")
   }
-  case lookup_or_capture_binding(mut c, &"n", sp) {
+  case lookup_or_capture_binding(mut c, &shared, &"n", sp) {
     Some(bi) -> assert_eq(bi.mode, ast.ModeRef)
     None -> assert(False, "expected owned fn n")
   }
@@ -109,7 +114,7 @@ test "scopes and nested capture resolution across closure spawn and owned fn" {
   assert_eq(cf.captures[1].capture_mode, types.ClCapMove)
   assert_eq(cf.captures[2].capture_mode, types.ClCapRef)
 
-  assert_eq(suggest_fn(&c, "assrt_eq"), Some("assert_eq"))
+  assert_eq(suggest_fn(&c, &shared, "assrt_eq"), Some("assert_eq"))
   pop_scope(mut c)
 }
 
@@ -130,7 +135,8 @@ test "capability propagation fixpoint across generic calls" {
     FnSig(tp_a, vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None),
   )
 
-  let mut c = checker_new(env, fns, map.new(), True, vec.new())
+  let shared = SharedCheckEnv(env, fns, map.new(), True, vec.new())
+  let mut c = checker_new()
   c.current_fn = "g"
   note_cap_reqs(mut c, &types.TyParam("a"), CapHash, span.Span(10, 20), "use as `Map` key")
 
@@ -142,7 +148,7 @@ test "capability propagation fixpoint across generic calls" {
   vec.push(mut inst_float, types.TyFloat)
   vec.push(mut c.call_edges, CallEdge("main", "f", inst_float, span.Span(50, 55)))
 
-  case check_capabilities(mut c) {
+  case check_capabilities(mut c, &shared) {
     Ok(_) -> assert(False, "expected hashability error for Float")
     Err(d) -> {
       assert(str.contains(&d.message, "not hashable"))
@@ -152,11 +158,12 @@ test "capability propagation fixpoint across generic calls" {
     }
   }
 
+  let mut sh_ok = make_test_shared()
   let mut c_ok = make_test_checker()
   let mut tp_a2: Vec(String) = vec.new()
   vec.push(mut tp_a2, "a")
   map.set(
-    mut c_ok.fns,
+    mut sh_ok.fns,
     "g",
     FnSig(tp_a2, vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None),
   )
@@ -165,7 +172,7 @@ test "capability propagation fixpoint across generic calls" {
   let mut inst_int: Vec(types.Type) = vec.new()
   vec.push(mut inst_int, types.TyInt)
   vec.push(mut c_ok.call_edges, CallEdge("main", "g", inst_int, span.Span(3, 4)))
-  assert(result.is_ok(&check_capabilities(mut c_ok)))
+  assert(result.is_ok(&check_capabilities(mut c_ok, &sh_ok)))
 }
 
 test "chan of thread validation and ast move mutation analysis" {
@@ -231,6 +238,7 @@ test "chan of thread validation and ast move mutation analysis" {
 }
 
 test "resolve passes divergence discardable bool and pattern helpers" {
+  let shared = make_test_shared()
   let mut c = make_test_checker()
   let sp = span.Span(1, 5)
   let tv = unifier_fresh_var_with_origin(mut c.unifier, "inferred from call", span.Span(0, 1))
@@ -240,7 +248,7 @@ test "resolve passes divergence discardable bool and pattern helpers" {
     types.TsLet(types.VarId(1), "x", False, False, clone(&tv), types.TypedExpr(types.TekNil, types.TyNil, sp), sp),
   )
   let bad_blk = types.TypedBlock(bad_stmts, None, types.TyNil, sp)
-  case resolve_block(mut c, bad_blk) {
+  case resolve_block(mut c, &shared, bad_blk) {
     Ok(_) -> assert(False, "expected cannot infer error")
     Err(d) -> {
       assert(str.contains(&d.message, "cannot infer"))
@@ -271,7 +279,7 @@ test "resolve passes divergence discardable bool and pattern helpers" {
       sp,
     ),
   )
-  case resolve_block(mut c, types.TypedBlock(fv_top, None, types.TyNil, sp)) {
+  case resolve_block(mut c, &shared, types.TypedBlock(fv_top, None, types.TyNil, sp)) {
     Err(d) -> assert(False, "unexpected resolve error: {d.message}")
     Ok(rb) -> {
       case &rb.stmts[0] {
@@ -321,17 +329,18 @@ test "resolve passes divergence discardable bool and pattern helpers" {
   vec.push(mut opt_int_args, types.TyInt)
   let opt_int = types.TyAdt("Option", clone(&opt_int_args))
   let mut some_sub: Vec(types.TypedPattern) = vec.new()
-  vec.push(mut some_sub, types.TypedPattern(types.TpkVar(types.VarId(9), "v", ast.ModeOwned), types.TyInt, sp))
+  vec.push(mut some_sub, types.TypedPattern(types.TpkVar(types.VarId(9), "v", ast.ModeOwned, False), types.TyInt, sp))
   let some_pat = types.TypedPattern(
     types.TpkConstructor("Option", opt_int_args, 0, "Some", some_sub, False),
     clone(&opt_int),
     sp,
   )
-  assert(!is_irrefutable_pattern(&some_pat, &c.env))
+  let shared = make_test_shared()
+  assert(!is_irrefutable_pattern(&some_pat, &shared.env))
   let mut adt_cov: Vec(Bool) = vec.new()
   vec.push(mut adt_cov, False)
   vec.push(mut adt_cov, False)
-  mark_covered_adt(&some_pat, &c.env, mut adt_cov)
+  mark_covered_adt(&some_pat, &shared.env, mut adt_cov)
   assert(adt_cov[0] && !adt_cov[1])
   assert_eq(
     classify_auto_borrow(&types.TypedExpr(types.TekVar(vid, "v", ast.ModeOwned), types.TyInt, sp)),
@@ -344,8 +353,9 @@ test "resolve passes divergence discardable bool and pattern helpers" {
 }
 
 test "suggest_fn prefers same module over unrelated module" {
+  let shared = make_test_shared()
   let c = make_test_checker()
-  assert_eq(suggest_fn(&c, "str.unbox"), None)
-  assert_eq(suggest_fn(&c, "str.slit"), Some(str.to_string("str.split")))
-  assert_eq(suggest_fn(&c, "sr.len"), Some(str.to_string("str.len")))
+  assert_eq(suggest_fn(&c, &shared, "str.unbox"), None)
+  assert_eq(suggest_fn(&c, &shared, "str.slit"), Some(str.to_string("str.split")))
+  assert_eq(suggest_fn(&c, &shared, "sr.len"), Some(str.to_string("str.len")))
 }

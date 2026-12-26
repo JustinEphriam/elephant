@@ -165,7 +165,7 @@ pub fn resolve_user_call_args(
 }
 
 pub fn check_bit_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   fn_name: StrView,
   args: &Vec(ast.CallArg),
   sp: span.Span,
@@ -200,7 +200,7 @@ pub fn check_bit_call(
 
   if kind == types.BfBitNot {
     let ty_var = unifier_fresh_var(mut c.unifier)
-    let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &ty_var)?
+    let arg = check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &ty_var)?
     let r = unifier_resolve(mut c.unifier, &ty_var)
     require_int_type(mut c, &r, fn_name, "requires an", args[0].value.span)?
     let res_ty = if arg.expr.ty == types.TyNever { types.TyNever } else { r }
@@ -218,8 +218,8 @@ pub fn check_bit_call(
   if kind == types.BfBitShl || kind == types.BfBitShr {
     let lhs_var = unifier_fresh_var(mut c.unifier)
     let rhs_var = unifier_fresh_var(mut c.unifier)
-    let a0 = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &lhs_var)?
-    let a1 = check_call_arg(mut c, &args[1].value, ast.ModeOwned, &rhs_var)?
+    let a0 = check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &lhs_var)?
+    let a1 = check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &rhs_var)?
     let l = unifier_resolve(mut c.unifier, &lhs_var)
     let r = unifier_resolve(mut c.unifier, &rhs_var)
     require_int_type(mut c, &l, fn_name, "requires an", args[0].value.span)?
@@ -242,8 +242,8 @@ pub fn check_bit_call(
   }
 
   let ty_var = unifier_fresh_var(mut c.unifier)
-  let a0 = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &ty_var)?
-  let a1 = check_call_arg(mut c, &args[1].value, ast.ModeOwned, &ty_var)?
+  let a0 = check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &ty_var)?
+  let a1 = check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &ty_var)?
   let r = unifier_resolve(mut c.unifier, &ty_var)
   require_int_type(mut c, &r, fn_name, "requires an", sp)?
   let res_ty = if a0.expr.ty == types.TyNever || a1.expr.ty == types.TyNever {
@@ -353,13 +353,13 @@ fn is_once_closure_builtin(b: &Option(types.BuiltinFn)) -> Bool {
   }
 }
 
-fn expr_is_non_clonable_fn(c: mut Checker, expr: &types.TypedExpr) -> Bool {
+fn expr_is_non_clonable_fn(c: mut Checker, shared: &SharedCheckEnv, expr: &types.TypedExpr) -> Bool {
   case &expr.kind {
     types.TekVar(id, _, _) -> map.has(&c.non_clonable_fn_vars, &id.id)
     types.TekOwnedClosure(caps, _, _, _) -> {
       for cap in caps {
         let r = unifier_resolve(mut c.unifier, &cap.ty)
-        if types.contains_thread(&c.env, &r) || types.contains_arena(&c.env, &r) {
+        if types.contains_thread(&shared.env, &r) || types.contains_arena(&shared.env, &r) {
           return True
         }
       }
@@ -382,7 +382,7 @@ fn vec_call_expr(fn_field: StrView, args: Vec(ast.Expr), sp: span.Span) -> ast.E
 }
 
 fn check_vec_from_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   args: &Vec(ast.CallArg),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -395,7 +395,7 @@ fn check_vec_from_call(
     ast.EkArrayLit(elems) -> {
       let n = vec.len(elems)
       if n == 0 {
-        return check_expr(mut c, &vec_call_expr("new", vec.new(), sp))
+        return check_expr(mut c, shared, &vec_call_expr("new", vec.new(), sp))
       }
       let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
       vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(n), None), sp))
@@ -406,10 +406,10 @@ fn check_vec_from_call(
         vec.push(mut with_args, clone(e))
         acc = vec_call_expr("with", with_args, e.span)
       }
-      check_expr(mut c, &acc)
+      check_expr(mut c, shared, &acc)
     }
     ast.EkArrayRepeat(val, len_expr) -> {
-      let count = resolve_array_len(len_expr, &c.consts, args[0].value.span)?
+      let count = resolve_array_len(len_expr, &shared.consts, args[0].value.span)?
       let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
       vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(count), None), sp))
       let mut push_args: Vec(ast.Expr) = vec.with_capacity(2)
@@ -452,7 +452,7 @@ fn check_vec_from_call(
         ),
         sp,
       )
-      let res = check_expr(mut c, &block_expr)?
+      let res = check_expr(mut c, shared, &block_expr)?
       case &res.ty {
         types.TyVec(inner) -> {
           let r_in = unifier_resolve(mut c.unifier, inner)
@@ -480,12 +480,12 @@ fn check_vec_from_call(
 }
 
 pub fn check_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   callee: &ast.Expr,
   args: &Vec(ast.CallArg),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  case try_check_closure_var_call(mut c, callee, args, sp)? {
+  case try_check_closure_var_call(mut c, shared, callee, args, sp)? {
     Some(res) -> return Ok(res)
     None -> {}
   }
@@ -498,19 +498,19 @@ pub fn check_call(
     None -> {
       let resolved_name = resolve_callee_name(callee)?
       if str.eq(&resolved_name, "arr.as_slice") || str.eq(&resolved_name, "arr.slice") {
-        return check_arr_slice_call(mut c, &resolved_name, args, sp)
+        return check_arr_slice_call(mut c, shared, &resolved_name, args, sp)
       }
       if str.eq(&resolved_name, "vec.from") {
-        return check_vec_from_call(mut c, args, sp)
+        return check_vec_from_call(mut c, shared, args, sp)
       }
       if str.eq(&resolved_name, "assert") {
-        return check_assert_call(mut c, args, sp)
+        return check_assert_call(mut c, shared, args, sp)
       }
       if str.eq(&resolved_name, "str.find") || str.eq(&resolved_name, "str.find_byte") {
-        return check_str_find_call(mut c, &resolved_name, args, sp)
+        return check_str_find_call(mut c, shared, &resolved_name, args, sp)
       }
       if str.eq(&resolved_name, "assert_eq") || str.eq(&resolved_name, "assert_ne") {
-        return check_assert_eq_call(mut c, &resolved_name, args, sp)
+        return check_assert_eq_call(mut c, shared, &resolved_name, args, sp)
       }
       if str.eq(&resolved_name, "bit.and")
         || str.eq(&resolved_name, "bit.or")
@@ -522,7 +522,7 @@ pub fn check_call(
         || str.eq(&resolved_name, "bit.wrapping_sub")
         || str.eq(&resolved_name, "bit.wrapping_mul")
       {
-        return check_bit_call(mut c, &resolved_name, args, sp)
+        return check_bit_call(mut c, shared, &resolved_name, args, sp)
       }
       case numeric_cast_target(&resolved_name) {
         Some(target_ty) -> {
@@ -532,7 +532,7 @@ pub fn check_call(
             return Err(span.diag_new("function `{resolved_name}` expects 1 argument, found {argc}", sp))
           }
           let src_var = unifier_fresh_var(mut c.unifier)
-          let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &src_var)?
+          let arg = check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &src_var)?
           let resolved_src = unifier_resolve(mut c.unifier, &src_var)
           if !types.is_numeric(&resolved_src) && resolved_src != types.TyNever {
             case &resolved_src {
@@ -565,11 +565,11 @@ pub fn check_call(
     }
   }
 
-  let sig = case map.get_clone(&c.fns, &fn_name) {
+  let sig = case lookup_fn_sig(&c, shared, &fn_name) {
     Some(s) -> s
     None -> {
       let mut diag = span.diag_new("unknown function `{fn_name}`", callee.span)
-      case suggest_fn(&c, &fn_name) {
+      case suggest_fn(&c, shared, &fn_name) {
         Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
         None -> {}
       }
@@ -579,7 +579,7 @@ pub fn check_call(
 
   case sig.builtin {
     Some(kind) -> {
-      if is_ffi_builtin(kind) && !is_ffi_allowed_at(c.allow_ffi, &c.trusted_ffi_ranges, sp) {
+      if is_ffi_builtin(kind) && !is_ffi_allowed_at(shared.allow_ffi, &shared.trusted_ffi_ranges, sp) {
         let diag = span.diag_new(
           "FFI built-in `{fn_name}` is not allowed without `--allow-ffi`",
           sp,
@@ -618,16 +618,16 @@ pub fn check_call(
     let prev_once = c.allow_once_closure_move
     c.allow_once_closure_move = is_once_callee && types.is_fn(&sig.params[idx].ty)
     let typed_arg_res = if idx == 1 && is_map_str_lookup_builtin(&sig.builtin) {
-      check_map_key_ref_arg(mut c, &ordered_args[idx], &expected_ty)
+      check_map_key_ref_arg(mut c, shared, &ordered_args[idx], &expected_ty)
     } else {
-      check_call_arg(mut c, &ordered_args[idx], param_mode, &expected_ty)
+      check_call_arg(mut c, shared, &ordered_args[idx], param_mode, &expected_ty)
     }
     c.allow_once_closure_move = prev_once
     vec.push(mut typed_args, typed_arg_res?)
   }
 
   if sig.builtin == Some(types.BfClone) && !vec.is_empty(&typed_args) {
-    if expr_is_non_clonable_fn(mut c, &typed_args[0].expr) {
+    if expr_is_non_clonable_fn(mut c, shared, &typed_args[0].expr) {
       return Err(
         span.diag_new(
           "cannot `clone` `Fn` closure because it captures a non-clonable `Thread` or `Arena`",
@@ -659,7 +659,7 @@ pub fn check_call(
 }
 
 fn check_closure_arg_list(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   params: &Vec(types.FnParamType),
   args: &Vec(ast.CallArg),
   closure_desc: StrView,
@@ -675,14 +675,14 @@ fn check_closure_arg_list(
   for idx in 0..<act_n {
     vec.push(
       mut typed_args,
-      check_call_arg(mut c, &args[idx].value, params[idx].mode, &params[idx].ty)?,
+      check_call_arg(mut c, shared, &args[idx].value, params[idx].mode, &params[idx].ty)?,
     )
   }
   Ok(typed_args)
 }
 
 pub fn try_check_closure_var_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   callee: &ast.Expr,
   args: &Vec(ast.CallArg),
   sp: span.Span,
@@ -702,7 +702,7 @@ pub fn try_check_closure_var_call(
         }
         None -> {}
       }
-      let info = case lookup_or_capture_binding(mut c, &var_name, callee.span) {
+      let info = case lookup_or_capture_binding(mut c, shared, &var_name, callee.span) {
         Some(bi) -> bi
         None -> return Ok(None)
       }
@@ -710,7 +710,7 @@ pub fn try_check_closure_var_call(
       case resolved_cal {
         types.TyFn(params, ret) -> {
           let typed_args = check_closure_arg_list(
-            mut c,
+            mut c, shared,
             &params,
             args,
             "closure `{var_name}`",
@@ -729,7 +729,7 @@ pub fn try_check_closure_var_call(
         types.TyOwnedFn(params, ret) -> {
           let ret_ty = box.unbox(ret)
           let typed_args = check_closure_arg_list(
-            mut c,
+            mut c, shared,
             &params,
             args,
             "closure `{var_name}`",
@@ -763,7 +763,7 @@ pub fn try_check_closure_var_call(
           let local_ty: Option(types.Type) = case lookup_binding_with_depth(&c, &mod_name) {
             Some(DepthBinding(_, BindingInfo(_, lty, _, _))) -> Some(lty)
             None -> {
-              case map.get_clone(&c.consts, &mod_name) {
+              case map.get_clone(&shared.consts, &mod_name) {
                 Some(ConstEntry(cty, _)) -> Some(cty)
                 None -> None
               }
@@ -774,12 +774,12 @@ pub fn try_check_closure_var_call(
             None -> return Ok(None)
           }
           let qname = "{mod_name}.{field}"
-          if map.has(&c.fns, &qname) || is_special_mod_fn(&qname) {
+          if has_fn_sig(&c, shared, &qname) || is_special_mod_fn(&qname) {
             let resolved_lty = unifier_resolve(mut c.unifier, &lty)
             let has_field = case &resolved_lty {
               types.TyAdt(tname, _) -> {
                 option.unwrap_or(
-                  map.with(&c.env.types, tname, fn(sig) {
+                  map.with(&shared.env.types, tname, fn(sig) {
                     if vec.len(&sig.variants) == 1 {
                       let mut found_fnm = False
                       for fnm in &sig.variants[0].field_names {
@@ -826,11 +826,11 @@ pub fn try_check_closure_var_call(
     return Ok(None)
   }
 
-  let callee_t = check_expr(mut c, callee)?
+  let callee_t = check_expr(mut c, shared, callee)?
   let resolved_cal = unifier_resolve(mut c.unifier, &callee_t.ty)
   case resolved_cal {
     types.TyOwnedFn(params, ret) -> {
-      let typed_args = check_closure_arg_list(mut c, &params, args, "closure", sp)?
+      let typed_args = check_closure_arg_list(mut c, shared, &params, args, "closure", sp)?
       let is_place = option.is_some(&types.extract_typed_place(&callee_t))
       Ok(
         Some(
@@ -1049,7 +1049,7 @@ pub fn record_call_checks(
 }
 
 pub fn check_arr_slice_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   fn_name: StrView,
   args: &Vec(ast.CallArg),
   sp: span.Span,
@@ -1064,7 +1064,7 @@ pub fn check_arr_slice_call(
     )
   }
   let arr_var = unifier_fresh_var(mut c.unifier)
-  let arr_arg = check_call_arg(mut c, &args[0].value, ast.ModeRef, &arr_var)?
+  let arr_arg = check_call_arg(mut c, shared, &args[0].value, ast.ModeRef, &arr_var)?
   let resolved_arr = unifier_resolve(mut c.unifier, &arr_var)
   case resolved_arr {
     types.TyArray(elem_ty, n) -> {
@@ -1072,8 +1072,8 @@ pub fn check_arr_slice_call(
       let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(expected_len)
       vec.push(mut typed_args, arr_arg)
       if is_range {
-        vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyInt)?)
-        vec.push(mut typed_args, check_call_arg(mut c, &args[2].value, ast.ModeOwned, &types.TyInt)?)
+        vec.push(mut typed_args, check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &types.TyInt)?)
+        vec.push(mut typed_args, check_call_arg(mut c, shared, &args[2].value, ast.ModeOwned, &types.TyInt)?)
       }
       let kind = if is_range { types.BfArrSlice } else { types.BfArrAsSlice }
       let mut targs: Vec(types.Type) = vec.with_capacity(1)
@@ -1099,7 +1099,7 @@ pub fn check_arr_slice_call(
 }
 
 pub fn check_str_find_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   fn_name: StrView,
   args: &Vec(ast.CallArg),
   sp: span.Span,
@@ -1111,14 +1111,14 @@ pub fn check_str_find_call(
   }
   let is_byte = str.eq(fn_name, "str.find_byte")
   let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(3)
-  vec.push(mut typed_args, check_call_arg(mut c, &args[0].value, ast.ModeOwned, &types.TyStrView)?)
+  vec.push(mut typed_args, check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &types.TyStrView)?)
   if is_byte {
-    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyInt)?)
+    vec.push(mut typed_args, check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &types.TyInt)?)
   } else {
-    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
+    vec.push(mut typed_args, check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
   }
   if argc == 3 {
-    vec.push(mut typed_args, check_call_arg(mut c, &args[2].value, ast.ModeOwned, &types.TyInt)?)
+    vec.push(mut typed_args, check_call_arg(mut c, shared, &args[2].value, ast.ModeOwned, &types.TyInt)?)
   } else {
     vec.push(
       mut typed_args,
@@ -1157,16 +1157,16 @@ fn is_map_str_lookup_builtin(b: &Option(types.BuiltinFn)) -> Bool {
 }
 
 pub fn check_map_key_ref_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
   let r_exp = unifier_resolve(mut c.unifier, expected_ty)
   if r_exp != types.TyString {
-    return check_ref_call_arg(mut c, arg, expected_ty)
+    return check_ref_call_arg(mut c, shared, arg, expected_ty)
   }
   case &arg.kind {
-    ast.EkBorrow(_, _) -> check_ref_call_arg(mut c, arg, expected_ty)
+    ast.EkBorrow(_, _) -> check_ref_call_arg(mut c, shared, arg, expected_ty)
     ast.EkString(lit) -> {
       Ok(
         types.TypedCallArg(
@@ -1180,7 +1180,7 @@ pub fn check_map_key_ref_arg(
       )
     }
     _ -> {
-      let inner_t = check_expr(mut c, arg)?
+      let inner_t = check_expr(mut c, shared, arg)?
       let r_inner = unifier_resolve(mut c.unifier, &inner_t.ty)
       if r_inner == types.TyStrView {
         return Ok(
@@ -1202,7 +1202,7 @@ pub fn check_map_key_ref_arg(
       unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
       case types.extract_typed_place(&inner_t) {
         Some(types.TypedPlace(_, name, mode, path)) -> {
-          let is_cp = types.is_copy(&c.env, &r_inner)
+          let is_cp = types.is_copy(&shared.env, &r_inner)
           if mode == ast.ModeOwned && !is_cp {
             let hint = if vec.is_empty(&path) {
               "cannot pass owned variable `{name}` to `&` parameter without `&` (write `&{name}`)"
@@ -1245,7 +1245,7 @@ pub fn check_map_key_ref_arg(
 }
 
 pub fn check_assert_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   args: &Vec(ast.CallArg),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1254,11 +1254,11 @@ pub fn check_assert_call(
   if argc != 1 && argc != 2 {
     return Err(span.diag_new("function `assert` expects 1 or 2 arguments, found {argc}", sp))
   }
-  let cond_arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &types.TyBool)?
+  let cond_arg = check_call_arg(mut c, shared, &args[0].value, ast.ModeOwned, &types.TyBool)?
   let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(argc)
   vec.push(mut typed_args, cond_arg)
   if argc == 2 {
-    vec.push(mut typed_args, check_call_arg(mut c, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
+    vec.push(mut typed_args, check_call_arg(mut c, shared, &args[1].value, ast.ModeOwned, &types.TyStrView)?)
   }
   Ok(
     types.TypedExpr(
@@ -1270,7 +1270,7 @@ pub fn check_assert_call(
 }
 
 pub fn check_assert_eq_operand(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   fn_name: StrView,
   arg: &ast.Expr,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
@@ -1279,10 +1279,10 @@ pub fn check_assert_eq_operand(
       if mutable {
         Err(span.diag_new("cannot use `mut` borrow in `{fn_name}`", arg.span))
       } else {
-        check_expr(mut c, inner)
+        check_expr(mut c, shared, inner)
       }
     }
-    _ -> check_expr(mut c, arg)
+    _ -> check_expr(mut c, shared, arg)
   }
 }
 
@@ -1313,7 +1313,7 @@ pub fn to_assert_str_view_arg(expr: types.TypedExpr) -> types.TypedCallArg {
 }
 
 pub fn check_assert_eq_call(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   fn_name: StrView,
   args: &Vec(ast.CallArg),
   sp: span.Span,
@@ -1324,8 +1324,8 @@ pub fn check_assert_eq_call(
     return Err(span.diag_new("function `{fn_name}` expects 2 argument(s), found {argc}", sp))
   }
   let kind = if str.eq(fn_name, "assert_eq") { types.BfAssertEq } else { types.BfAssertNe }
-  let lhs_t = check_assert_eq_operand(mut c, fn_name, &args[0].value)?
-  let rhs_t = check_assert_eq_operand(mut c, fn_name, &args[1].value)?
+  let lhs_t = check_assert_eq_operand(mut c, shared, fn_name, &args[0].value)?
+  let rhs_t = check_assert_eq_operand(mut c, shared, fn_name, &args[1].value)?
   let lt = unifier_resolve(mut c.unifier, &lhs_t.ty)
   let rt = unifier_resolve(mut c.unifier, &rhs_t.ty)
   if (lt == types.TyStrView && rt == types.TyString)
@@ -1358,7 +1358,7 @@ pub fn check_assert_eq_call(
     || unifier_is_int_var(mut c.unifier, &r)
     || unifier_is_float_var(mut c.unifier, &r))
   {
-    if types.is_eq_type_pending(&c.env, &r) {
+    if types.is_eq_type_pending(&shared.env, &r) {
       vec.push(mut c.eq_checks, TypeSpanCheck(clone(&r), sp))
     } else {
       let disp = types.type_display(&r)
@@ -1391,7 +1391,7 @@ pub fn check_assert_eq_call(
 }
 
 pub fn check_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   param_mode: ast.ParamMode,
   expected_ty: &types.Type,
@@ -1399,15 +1399,15 @@ pub fn check_call_arg(
   if param_mode == ast.ModeOwned {
     let resolved_exp = unifier_resolve(mut c.unifier, expected_ty)
     if resolved_exp == types.TyStrView {
-      return check_str_view_call_arg(mut c, arg, expected_ty)
+      return check_str_view_call_arg(mut c, shared, arg, expected_ty)
     }
     if resolved_exp == types.TyCStr {
-      return check_cstr_call_arg(mut c, arg, expected_ty)
+      return check_cstr_call_arg(mut c, shared, arg, expected_ty)
     }
     case resolved_exp {
       types.TySlice(elem_expected) -> {
         let elem = box.unbox(elem_expected)
-        return check_slice_call_arg(mut c, arg, expected_ty, &elem)
+        return check_slice_call_arg(mut c, shared, arg, expected_ty, &elem)
       }
       _ -> {}
     }
@@ -1420,12 +1420,12 @@ pub fn check_call_arg(
           Err(span.diag_new("parameter expects an owned value, not a `{bl}` borrow", arg.span))
         }
         ast.EkClosure(params, ret_type, body) -> {
-          check_closure_expr(mut c, params, ret_type, body, expected_ty, arg.span)
+          check_closure_expr(mut c, shared, params, ret_type, body, expected_ty, arg.span)
         }
         _ -> {
           let exp_opt: Option(types.Type) = Some(clone(expected_ty))
-          let expr_t = check_expr_expected(mut c, arg, &exp_opt)?
-          reject_raw_borrow_expr(mut c, &expr_t)?
+          let expr_t = check_expr_expected(mut c, shared, arg, &exp_opt)?
+          reject_raw_borrow_expr(mut c, shared, &expr_t)?
           unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
           Ok(
             types.TypedCallArg(
@@ -1440,13 +1440,13 @@ pub fn check_call_arg(
         }
       }
     }
-    ast.ModeRef -> check_ref_call_arg(mut c, arg, expected_ty)
-    ast.ModeMut -> check_mut_call_arg(mut c, arg, expected_ty)
+    ast.ModeRef -> check_ref_call_arg(mut c, shared, arg, expected_ty)
+    ast.ModeMut -> check_mut_call_arg(mut c, shared, arg, expected_ty)
   }
 }
 
 fn check_cstr_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
@@ -1457,7 +1457,7 @@ fn check_cstr_call_arg(
     }
     _ -> {
       let exp_opt: Option(types.Type) = Some(types.TyCStr)
-      let mut expr_t = check_expr_expected(mut c, arg, &exp_opt)?
+      let mut expr_t = check_expr_expected(mut c, shared, arg, &exp_opt)?
       let const_str_lit = case &expr_t.kind {
         types.TekString(s) -> Some(clone(s))
         _ -> None
@@ -1468,7 +1468,7 @@ fn check_cstr_call_arg(
         }
         None -> {}
       }
-      reject_raw_borrow_expr(mut c, &expr_t)?
+      reject_raw_borrow_expr(mut c, shared, &expr_t)?
       unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
       Ok(
         types.TypedCallArg(
@@ -1492,7 +1492,7 @@ fn extract_str_lit_opt(e: &ast.Expr) -> Option(String) {
 }
 
 pub fn check_str_view_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
@@ -1516,7 +1516,7 @@ pub fn check_str_view_call_arg(
         }
         None -> {}
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
         mut c,
         &inner_t.ty,
@@ -1548,7 +1548,7 @@ pub fn check_str_view_call_arg(
       )
     }
     _ -> {
-      let expr_t = check_expr(mut c, arg)?
+      let expr_t = check_expr(mut c, shared, arg)?
       let resolved = unifier_resolve(mut c.unifier, &expr_t.ty)
       if resolved == types.TyStrView {
         return Ok(
@@ -1617,7 +1617,7 @@ pub fn check_str_view_call_arg(
           ),
         )
       }
-      reject_raw_borrow_expr(mut c, &expr_t)?
+      reject_raw_borrow_expr(mut c, shared, &expr_t)?
       unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
       Ok(
         types.TypedCallArg(
@@ -1634,7 +1634,7 @@ pub fn check_str_view_call_arg(
 }
 
 pub fn check_slice_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
   elem_expected: &types.Type,
@@ -1668,7 +1668,7 @@ pub fn check_slice_call_arg(
         }
         _ -> {}
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
         mut c,
         &inner_t.ty,
@@ -1725,7 +1725,7 @@ pub fn check_slice_call_arg(
         }
         _ -> {}
       }
-      let expr_t = check_expr(mut c, arg)?
+      let expr_t = check_expr(mut c, shared, arg)?
       case unifier_resolve(mut c.unifier, &expr_t.ty) {
         types.TySlice(elem_actual) -> {
           unifier_unify(mut c.unifier, elem_expected, &box.unbox(elem_actual), arg.span)?
@@ -1796,7 +1796,7 @@ pub fn check_slice_call_arg(
         }
         None -> {}
       }
-      reject_raw_borrow_expr(mut c, &expr_t)?
+      reject_raw_borrow_expr(mut c, shared, &expr_t)?
       unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
       Ok(
         types.TypedCallArg(
@@ -1813,7 +1813,7 @@ pub fn check_slice_call_arg(
 }
 
 pub fn check_ref_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
@@ -1824,7 +1824,7 @@ pub fn check_ref_call_arg(
           span.diag_new("expected `&` shared borrow, found `mut` exclusive borrow", arg.span),
         )
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
         mut c,
         &inner_t.ty,
@@ -1844,7 +1844,7 @@ pub fn check_ref_call_arg(
       )
     }
     _ -> {
-      let inner_t = check_expr(mut c, arg)?
+      let inner_t = check_expr(mut c, shared, arg)?
       let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
         mut c,
         &inner_t.ty,
@@ -1854,7 +1854,7 @@ pub fn check_ref_call_arg(
       case types.extract_typed_place(&inner_t) {
         Some(types.TypedPlace(_, name, mode, path)) -> {
           let r_inner = unifier_resolve(mut c.unifier, &inner_t.ty)
-          let is_cp = types.is_copy(&c.env, &r_inner)
+          let is_cp = types.is_copy(&shared.env, &r_inner)
           if mode == ast.ModeOwned && !is_cp {
             let hint = if vec.is_empty(&path) {
               "cannot pass owned variable `{name}` to `&` parameter without `&` (write `&{name}`)"
@@ -1897,7 +1897,7 @@ pub fn check_ref_call_arg(
 }
 
 pub fn check_mut_call_arg(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   arg: &ast.Expr,
   expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
@@ -1908,7 +1908,7 @@ pub fn check_mut_call_arg(
           span.diag_new("expected `mut` exclusive borrow, found `&` shared borrow", arg.span),
         )
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       let mode = case types.extract_typed_place(&inner_t) {
         Some(pl) -> pl.mode
         None -> {
@@ -1938,7 +1938,7 @@ pub fn check_mut_call_arg(
       )
     }
     _ -> {
-      let inner_t = check_expr(mut c, arg)?
+      let inner_t = check_expr(mut c, shared, arg)?
       let is_mut_place = case types.extract_typed_place(&inner_t) {
         Some(pl) -> pl.mode == ast.ModeMut
         None -> False
@@ -1990,7 +1990,7 @@ pub fn maybe_deref_box(
 }
 
 pub fn check_closure_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   params: &Vec(ast.ClosureParam),
   ret_type: &Option(ast.TypeExpr),
   body: &ast.Block,
@@ -2092,7 +2092,7 @@ pub fn check_closure_expr(
             ),
           )
         }
-        let ann_res = resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params)
+        let ann_res = resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params)
         let ann = case ann_res {
           Ok(t) -> t
           Err(d) -> {
@@ -2149,7 +2149,7 @@ pub fn check_closure_expr(
 
   case ret_type {
     Some(rte) -> {
-      let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)
+      let ann_ret_res = resolve_type_expr_in_fn(rte, &shared.env, &shared.consts, &c.current_type_params)
       case ann_ret_res {
         Ok(ann_ret) -> {
           case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
@@ -2180,7 +2180,7 @@ pub fn check_closure_expr(
   }
 
   let exp_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
-  let body_res = check_block(mut c, body, &exp_ret_opt)
+  let body_res = check_block(mut c, shared, body, &exp_ret_opt)
   pop_scope(mut c)
   let frame = case vec.pop(mut c.closure_frames) {
     Some(f) -> f
@@ -2225,7 +2225,7 @@ pub fn check_closure_expr(
 }
 
 pub fn check_let_closure_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   params: &Vec(ast.ClosureParam),
   ret_type: &Option(ast.TypeExpr),
   body: &ast.Block,
@@ -2263,7 +2263,7 @@ pub fn check_let_closure_expr(
     None -> {
       case ret_type {
         Some(rte) -> {
-          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)?
+          let ann = resolve_type_expr_in_fn(rte, &shared.env, &shared.consts, &c.current_type_params)?
           if types.contains_second_class(&ann) {
             let disp = types.type_display(&ann)
             return Err(
@@ -2330,7 +2330,7 @@ pub fn check_let_closure_expr(
             )
             break
           }
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+          let ann = case resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               param_err = Some(d)
@@ -2359,7 +2359,7 @@ pub fn check_let_closure_expr(
       }
       case &params[idx].ty {
         Some(te) -> {
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+          let ann = case resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               param_err = Some(d)
@@ -2382,7 +2382,7 @@ pub fn check_let_closure_expr(
           pty = unifier_fresh_var(mut c.unifier)
         }
       }
-      case check_no_chan_of_thread(&pty, &c.env, params[idx].span) {
+      case check_no_chan_of_thread(&pty, &shared.env, params[idx].span) {
         Ok(_) -> {}
         Err(d) -> {
           param_err = Some(d)
@@ -2439,7 +2439,7 @@ pub fn check_let_closure_expr(
     case ret_type {
       Some(rte) -> {
         let mut ret_err: Option(span.Diagnostic) = None
-        case resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params) {
+        case resolve_type_expr_in_fn(rte, &shared.env, &shared.consts, &c.current_type_params) {
           Ok(ann_ret) -> {
             case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
               Ok(_) -> {}
@@ -2466,7 +2466,7 @@ pub fn check_let_closure_expr(
   }
 
   let check_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
-  let body_res = check_block(mut c, body, &check_ret_opt)
+  let body_res = check_block(mut c, shared, body, &check_ret_opt)
   pop_scope(mut c)
   let frame = case vec.pop(mut c.closure_frames) {
     Some(f) -> f
@@ -2504,7 +2504,7 @@ pub fn check_let_closure_expr(
 }
 
 pub fn check_owned_closure_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   params: &Vec(ast.ClosureParam),
   ret_type: &Option(ast.TypeExpr),
   body: &ast.Block,
@@ -2538,7 +2538,7 @@ pub fn check_owned_closure_expr(
     None -> {
       case ret_type {
         Some(rte) -> {
-          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)?
+          let ann = resolve_type_expr_in_fn(rte, &shared.env, &shared.consts, &c.current_type_params)?
           if types.contains_second_class(&ann) {
             let disp = types.type_display(&ann)
             return Err(
@@ -2605,7 +2605,7 @@ pub fn check_owned_closure_expr(
               ),
             )
           }
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+          let ann = case resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               pop_scope(mut c)
@@ -2644,7 +2644,7 @@ pub fn check_owned_closure_expr(
             Some(m) -> m
             None -> ast.ModeOwned
           }
-          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+          let ann = case resolve_type_expr_in_fn(te, &shared.env, &shared.consts, &c.current_type_params) {
             Ok(t) -> t
             Err(d) -> {
               pop_scope(mut c)
@@ -2734,7 +2734,7 @@ pub fn check_owned_closure_expr(
   if has_exp_sig {
     case ret_type {
       Some(rte) -> {
-        let ann_ret_res = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)
+        let ann_ret_res = resolve_type_expr_in_fn(rte, &shared.env, &shared.consts, &c.current_type_params)
         case ann_ret_res {
           Ok(ann_ret) -> {
             case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
@@ -2766,7 +2766,7 @@ pub fn check_owned_closure_expr(
   }
 
   let check_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
-  let body_res = check_block(mut c, body, &check_ret_opt)
+  let body_res = check_block(mut c, shared, body, &check_ret_opt)
   pop_scope(mut c)
   let frame = case vec.pop(mut c.owned_closure_frames) {
     Some(f) -> f
@@ -2796,7 +2796,7 @@ pub fn check_owned_closure_expr(
         ),
       )
     }
-    if types.contains_arena_handle(&c.env, &rty) {
+    if types.contains_arena_handle(&shared.env, &rty) {
       let disp = types.type_display(&rty)
       return Err(
         span.diag_new(
@@ -2805,7 +2805,7 @@ pub fn check_owned_closure_expr(
         ),
       )
     }
-    if types.contains_thread(&c.env, &rty) {
+    if types.contains_thread(&shared.env, &rty) {
       let disp = types.type_display(&rty)
       return Err(
         span.diag_new(
@@ -2814,7 +2814,7 @@ pub fn check_owned_closure_expr(
         ),
       )
     }
-    if !types.is_copy(&c.env, &rty) && omode != ast.ModeOwned {
+    if !types.is_copy(&shared.env, &rty) && omode != ast.ModeOwned {
       let diag = span.diag_new(
         "escaping `Fn` closure cannot capture borrowed value `{cname}` by move",
         csp,
@@ -2979,12 +2979,12 @@ pub fn resolve_ctor_slots(
 }
 
 pub fn check_constructor(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   name: &String,
   args: &Vec(ast.ConstructorArg),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
-  let types.CtorTarget(type_name, vidx) = case map.get_clone(&c.env.constructors, name) {
+  let types.CtorTarget(type_name, vidx) = case map.get_clone(&shared.env.constructors, name) {
     Some(t) -> t
     None -> return Err(span.diag_new("unknown constructor `{name}`", sp))
   }
@@ -2998,7 +2998,7 @@ pub fn check_constructor(
     sig_name,
     sig_type_params,
     vfields,
-  ) = case map.with(&c.env.types, &type_name, fn(sig) {
+  ) = case map.with(&shared.env.types, &type_name, fn(sig) {
     let slots = resolve_ctor_slots(
       name,
       &sig.variants[vidx],
@@ -3039,8 +3039,8 @@ pub fn check_constructor(
     let field_i = arg_to_field[arg_idx]
     let expected = types.substitute_type(&vfields[field_i], &sub)
     let exp_opt: Option(types.Type) = Some(clone(&expected))
-    let ta = check_expr_expected(mut c, &args[arg_idx].value, &exp_opt)?
-    reject_raw_borrow_expr(mut c, &ta)?
+    let ta = check_expr_expected(mut c, shared, &args[arg_idx].value, &exp_opt)?
+    reject_raw_borrow_expr(mut c, shared, &ta)?
     unifier_unify(mut c.unifier, &expected, &ta.ty, ta.span)?
     vec.push(mut checked_by_arg, Some(ta))
   }

@@ -22,13 +22,13 @@ type CtorLookupInfo {
 }
 
 fn check_case_scrutinee_single(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
   ctx: StrView,
 ) -> Result(ScrutineeResult, span.Diagnostic) {
   case &scrutinee.kind {
     ast.EkBorrow(mutable, inner) -> {
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       if mutable {
         case types.extract_typed_place(&inner_t) {
           Some(pl) -> {
@@ -60,7 +60,7 @@ fn check_case_scrutinee_single(
       }
     }
     _ -> {
-      let s = check_expr(mut c, scrutinee)?
+      let s = check_expr(mut c, shared, scrutinee)?
       let borrowed_var: Option(types.VarId) = case types.extract_typed_place(&s) {
         Some(pl) -> {
           if pl.mode != ast.ModeOwned {
@@ -80,7 +80,7 @@ fn check_case_scrutinee_single(
 }
 
 pub fn check_case_scrutinee(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
   ctx: StrView,
 ) -> Result(ScrutineeResult, span.Diagnostic) {
@@ -98,10 +98,10 @@ pub fn check_case_scrutinee(
             ast.EkBorrow(_, _) -> True
             _ -> False
           }
-          let ScrutineeResult(et, em, ev, _, _) = check_case_scrutinee_single(mut c, &a.value, ctx)?
+          let ScrutineeResult(et, em, ev, _, _) = check_case_scrutinee_single(mut c, shared, &a.value, ctx)?
           let rty = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &et.ty)
           if explicit_borrow
-            || (em != ast.ModeOwned && !types.is_copy(&c.env, &rty))
+            || (em != ast.ModeOwned && !types.is_copy(&shared.env, &rty))
             || types.contains_view(&rty)
           {
             use_tup_modes = True
@@ -127,24 +127,24 @@ pub fn check_case_scrutinee(
         }
         return Ok(ScrutineeResult(scrut_t, ast.ModeOwned, None, vec.new(), vec.new()))
       }
-      check_case_scrutinee_single(mut c, scrutinee, ctx)
+      check_case_scrutinee_single(mut c, shared, scrutinee, ctx)
     }
-    _ -> check_case_scrutinee_single(mut c, scrutinee, ctx)
+    _ -> check_case_scrutinee_single(mut c, shared, scrutinee, ctx)
   }
 }
 
 pub fn check_case(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
   arms: &Vec(ast.CaseArm),
   sp: span.Span,
 ) -> Result(types.TypedExpr, span.Diagnostic) {
   let no_exp: Option(types.Type) = None
-  check_case_expected(mut c, scrutinee, arms, &no_exp, sp)
+  check_case_expected(mut c, shared, scrutinee, arms, &no_exp, sp)
 }
 
 pub fn check_case_expected(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
   arms: &Vec(ast.CaseArm),
   expected: &Option(types.Type),
@@ -154,7 +154,7 @@ pub fn check_case_expected(
     return Err(span.diag_new("`case` expression must have at least one arm", sp))
   }
   let ScrutineeResult(scrut_t, scrut_mode, scrut_var, tup_modes, tup_vars) = check_case_scrutinee(
-    mut c,
+    mut c, shared,
     scrutinee,
     "`case`",
   )?
@@ -181,8 +181,8 @@ pub fn check_case_expected(
         } else {
           vec.new()
         }
-        case check_pattern_with_tuple_modes(
-          mut c,
+        case check_pattern_for_guard(
+          mut c, shared,
           &arm.pattern,
           &scrut_t.ty,
           ast.ModeRef,
@@ -190,13 +190,13 @@ pub fn check_case_expected(
         ) {
           Ok(gp) -> {
             guard_pat_opt = Some(gp)
-            case check_expr(mut c, g_expr) {
+            case check_expr(mut c, shared, g_expr) {
               Ok(gt) -> {
                 case unifier_unify(mut c.unifier, &types.TyBool, &gt.ty, gt.span) {
                   Ok(_) -> {}
                   Err(d) -> record_error(mut c, d)
                 }
-                case reject_raw_borrow_expr(mut c, &gt) {
+                case reject_raw_borrow_expr(mut c, shared, &gt) {
                   Ok(_) -> {}
                   Err(d) -> record_error(mut c, d)
                 }
@@ -217,7 +217,7 @@ pub fn check_case_expected(
 
     push_scope(mut c)
     let typed_pat = case check_pattern_with_tuple_modes(
-      mut c,
+      mut c, shared,
       &arm.pattern,
       &scrut_t.ty,
       scrut_mode,
@@ -233,9 +233,9 @@ pub fn check_case_expected(
         continue
       }
     }
-    let body_t = case check_expr_expected(mut c, &arm.body, &prop_exp) {
+    let body_t = case check_expr_expected(mut c, shared, &arm.body, &prop_exp) {
       Ok(bt) -> {
-        case reject_raw_borrow_expr(mut c, &bt) {
+        case reject_raw_borrow_expr(mut c, shared, &bt) {
           Ok(_) -> {}
           Err(d) -> record_error(mut c, d)
         }
@@ -313,9 +313,9 @@ pub fn check_case_expected(
     }
   }
 
-  check_case_reachability(mut c, &scrut_t.ty, &typed_arms)
+  check_case_reachability(mut c, shared, &scrut_t.ty, &typed_arms)
   if !had_pat_err {
-    case check_exhaustiveness(mut c, &scrut_t.ty, &typed_arms, sp) {
+    case check_exhaustiveness(mut c, shared, &scrut_t.ty, &typed_arms, sp) {
       Ok(_) -> {}
       Err(d) -> record_error(mut c, d)
     }
@@ -349,7 +349,7 @@ pub fn check_case_expected(
 
 fn find_pattern_var(pat: &types.TypedPattern) -> Option((String, span.Span)) {
   case &pat.kind {
-    types.TpkVar(_, name, _) -> Some((clone(name), pat.span))
+    types.TpkVar(_, name, _, _) -> Some((clone(name), pat.span))
     types.TpkConstructor(_, _, _, _, args, _) -> {
       for a in args {
         case find_pattern_var(a) {
@@ -373,7 +373,7 @@ fn find_pattern_var(pat: &types.TypedPattern) -> Option((String, span.Span)) {
 }
 
 fn check_is_scrutinee_single(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
 ) -> Result((types.TypedExpr, Option(types.VarId)), span.Diagnostic) {
   case &scrutinee.kind {
@@ -386,7 +386,7 @@ fn check_is_scrutinee_single(
           ),
         )
       }
-      let inner_t = check_expr(mut c, inner)?
+      let inner_t = check_expr(mut c, shared, inner)?
       let vid = case types.extract_typed_place(&inner_t) {
         Some(pl) -> Some(pl.id)
         None -> None
@@ -394,7 +394,7 @@ fn check_is_scrutinee_single(
       Ok((inner_t, vid))
     }
     _ -> {
-      let s = check_expr(mut c, scrutinee)?
+      let s = check_expr(mut c, shared, scrutinee)?
       let vid = case types.extract_typed_place(&s) {
         Some(pl) -> Some(pl.id)
         None -> None
@@ -405,7 +405,7 @@ fn check_is_scrutinee_single(
 }
 
 pub fn check_is_expr(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrutinee: &ast.Expr,
   pat: &ast.Pattern,
   sp: span.Span,
@@ -419,7 +419,7 @@ pub fn check_is_expr(
         let mut elem_modes: Vec(ast.ParamMode) = vec.with_capacity(n)
         let mut elem_vars: Vec(Option(types.VarId)) = vec.with_capacity(n)
         for a in ctor_args {
-          let (et, ev) = check_is_scrutinee_single(mut c, &a.value)?
+          let (et, ev) = check_is_scrutinee_single(mut c, shared, &a.value)?
           vec.push(mut elem_tys, clone(&et.ty))
           vec.push(mut elem_exprs, et)
           vec.push(mut elem_modes, ast.ModeRef)
@@ -433,18 +433,18 @@ pub fn check_is_expr(
         )
         (st, None, elem_modes, elem_vars)
       } else {
-        let (st, sv) = check_is_scrutinee_single(mut c, scrutinee)?
+        let (st, sv) = check_is_scrutinee_single(mut c, shared, scrutinee)?
         (st, sv, vec.new(), vec.new())
       }
     }
     _ -> {
-      let (st, sv) = check_is_scrutinee_single(mut c, scrutinee)?
+      let (st, sv) = check_is_scrutinee_single(mut c, shared, scrutinee)?
       (st, sv, vec.new(), vec.new())
     }
   }
   push_scope(mut c)
   let pat_res = check_pattern_with_tuple_modes(
-    mut c,
+    mut c, shared,
     pat,
     &scrut_t.ty,
     ast.ModeRef,
@@ -502,32 +502,44 @@ fn extract_pat_int(pat: &types.TypedPattern) -> Option(ast.SignedInt) {
 }
 
 pub fn check_pattern(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   pat: &ast.Pattern,
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
 ) -> Result(types.TypedPattern, span.Diagnostic) {
   let empty_modes: Vec(ast.ParamMode) = vec.new()
-  check_pattern_with_tuple_modes(mut c, pat, expected_ty, scrut_mode, &empty_modes)
+  check_pattern_with_tuple_modes(mut c, shared, pat, expected_ty, scrut_mode, &empty_modes)
 }
 
 pub fn check_pattern_with_tuple_modes(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   pat: &ast.Pattern,
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
   tuple_elem_modes: &Vec(ast.ParamMode),
 ) -> Result(types.TypedPattern, span.Diagnostic) {
   let mut seen: Map(String, span.Span) = map.new()
-  check_pattern_inner(mut c, pat, expected_ty, scrut_mode, tuple_elem_modes, mut seen)
+  check_pattern_inner(mut c, shared, pat, expected_ty, scrut_mode, tuple_elem_modes, False, mut seen)
 }
 
-fn check_pattern_inner(
-  c: mut Checker,
+fn check_pattern_for_guard(
+  c: mut Checker, shared: &SharedCheckEnv,
   pat: &ast.Pattern,
   expected_ty: &types.Type,
   scrut_mode: ast.ParamMode,
   tuple_elem_modes: &Vec(ast.ParamMode),
+) -> Result(types.TypedPattern, span.Diagnostic) {
+  let mut seen: Map(String, span.Span) = map.new()
+  check_pattern_inner(mut c, shared, pat, expected_ty, scrut_mode, tuple_elem_modes, True, mut seen)
+}
+
+fn check_pattern_inner(
+  c: mut Checker, shared: &SharedCheckEnv,
+  pat: &ast.Pattern,
+  expected_ty: &types.Type,
+  scrut_mode: ast.ParamMode,
+  tuple_elem_modes: &Vec(ast.ParamMode),
+  in_guard: Bool,
   seen: mut Map(String, span.Span),
 ) -> Result(types.TypedPattern, span.Diagnostic) {
   let empty_modes: Vec(ast.ParamMode) = vec.new()
@@ -536,7 +548,7 @@ fn check_pattern_inner(
     ast.PkWildcard -> {
       Ok(types.TypedPattern(types.TpkWildcard, resolved_exp, pat.span))
     }
-    ast.PkVar(name) -> {
+    ast.PkVar(name, pat_mut) -> {
       if !vec.is_empty(tuple_elem_modes) {
         return Err(
           span.diag_new(
@@ -548,22 +560,46 @@ fn check_pattern_inner(
       if map.has(&seen, name) {
         return Err(span.diag_new("duplicate binding `{name}` in pattern", pat.span))
       }
+      if pat_mut && !in_guard {
+        if scrut_mode == ast.ModeMut {
+          return Err(
+            span.diag_new(
+              "cannot use `mut` on a binding inside `case mut`; bindings are already mutable borrows",
+              pat.span,
+            ),
+          )
+        }
+        if scrut_mode == ast.ModeRef {
+          return Err(
+            span.diag_new(
+              "cannot use `mut` on a borrowed pattern binding; `mut` bindings are only allowed when destructuring owned values",
+              pat.span,
+            ),
+          )
+        }
+        if types.contains_second_class(&resolved_exp) {
+          let disp = types.type_display(&resolved_exp)
+          return Err(
+            span.diag_new("cannot declare mutable binding of second-class type `{disp}`", pat.span),
+          )
+        }
+      }
       map.set(mut seen, clone(name), pat.span)
       let id = fresh_var_id(mut c)
       let mode = if scrut_mode == ast.ModeMut {
         ast.ModeMut
-      } else if scrut_mode == ast.ModeRef && !types.is_copy(&c.env, &resolved_exp) {
+      } else if scrut_mode == ast.ModeRef && !types.is_copy(&shared.env, &resolved_exp) {
         ast.ModeRef
       } else {
         ast.ModeOwned
       }
-      let is_mut = mode == ast.ModeMut
+      let is_mut = mode == ast.ModeMut || (pat_mut && !in_guard)
       insert_binding(
         mut c,
         clone(name),
         BindingInfo(id, clone(&resolved_exp), mode, is_mut),
       )
-      Ok(types.TypedPattern(types.TpkVar(id, clone(name), mode), resolved_exp, pat.span))
+      Ok(types.TypedPattern(types.TpkVar(id, clone(name), mode, is_mut), resolved_exp, pat.span))
     }
     ast.PkInt(v, suffix) -> {
       let pat_ty = case suffix {
@@ -606,13 +642,13 @@ fn check_pattern_inner(
         }
         None -> {}
       }
-      check_const_pattern(mut c, name, &resolved_exp, pat.span)
+      check_const_pattern(mut c, shared, name, &resolved_exp, pat.span)
     }
     ast.PkRange(start, end, inclusive) -> {
       let mut s_seen: Map(String, span.Span) = map.new()
-      let start_t = check_pattern_inner(mut c, start, &resolved_exp, scrut_mode, &empty_modes, mut s_seen)?
+      let start_t = check_pattern_inner(mut c, shared, start, &resolved_exp, scrut_mode, &empty_modes, in_guard, mut s_seen)?
       let mut e_seen: Map(String, span.Span) = map.new()
-      let end_t = check_pattern_inner(mut c, end, &resolved_exp, scrut_mode, &empty_modes, mut e_seen)?
+      let end_t = check_pattern_inner(mut c, shared, end, &resolved_exp, scrut_mode, &empty_modes, in_guard, mut e_seen)?
       let sv = case extract_pat_int(&start_t) {
         Some(v) -> v
         None -> {
@@ -654,7 +690,7 @@ fn check_pattern_inner(
     ast.PkOr(alts) -> {
       push_scope(mut c)
       let mut first_seen = clone(&seen)
-      let first_pat = check_pattern_inner(mut c, &alts[0], &resolved_exp, scrut_mode, tuple_elem_modes, mut first_seen)?
+      let first_pat = check_pattern_inner(mut c, shared, &alts[0], &resolved_exp, scrut_mode, tuple_elem_modes, in_guard, mut first_seen)?
       let b0 = pop_scope_bindings(mut c)
       let n_alts = vec.len(alts)
       let mut typed_alts: Vec(types.TypedPattern) = vec.with_capacity(n_alts)
@@ -664,7 +700,7 @@ fn check_pattern_inner(
       for idx in 1..<n_alts {
         push_scope(mut c)
         let mut alt_seen = clone(&seen)
-        let pi = check_pattern_inner(mut c, &alts[idx], &resolved_exp, scrut_mode, tuple_elem_modes, mut alt_seen)?
+        let pi = check_pattern_inner(mut c, shared, &alts[idx], &resolved_exp, scrut_mode, tuple_elem_modes, in_guard, mut alt_seen)?
         let bi = pop_scope_bindings(mut c)
 
         let mut missing: Vec(String) = vec.new()
@@ -706,6 +742,14 @@ fn check_pattern_inner(
             Some(info_i) -> {
               case map.get_clone(&b0, k) {
                 Some(info_0) -> {
+                  if !in_guard && info_0.mutable != info_i.mutable {
+                    return Err(
+                      span.diag_new(
+                        "variable `{k}` must have consistent `mut` in all alternatives of `|` pattern",
+                        alts[idx].span,
+                      ),
+                    )
+                  }
                   unifier_unify_exact(mut c.unifier, &info_0.ty, &info_i.ty, alts[idx].span)?
                   map.set(mut id_remap, info_i.id.id, VarRemap(info_0.id, info_0.mode))
                 }
@@ -735,8 +779,8 @@ fn check_pattern_inner(
       )
     }
     ast.PkConstructor(mod_opt, name, args, has_rest) -> {
-      if option.is_none(mod_opt) && vec.is_empty(args) && !has_rest && map.has(&c.consts, name) {
-        return check_const_pattern(mut c, name, &resolved_exp, pat.span)
+      if option.is_none(mod_opt) && vec.is_empty(args) && !has_rest && map.has(&shared.consts, name) {
+        return check_const_pattern(mut c, shared, name, &resolved_exp, pat.span)
       }
       case mod_opt {
         Some(pkg) -> {
@@ -744,7 +788,7 @@ fn check_pattern_inner(
         }
         None -> {}
       }
-      let types.CtorTarget(type_name, vidx) = case map.get_clone(&c.env.constructors, name) {
+      let types.CtorTarget(type_name, vidx) = case map.get_clone(&shared.env.constructors, name) {
         Some(t) -> t
         None -> return Err(span.diag_new("unknown constructor `{name}` in pattern", pat.span))
       }
@@ -758,7 +802,7 @@ fn check_pattern_inner(
         sig_name,
         sig_type_params,
         vfields,
-      ) = case map.with(&c.env.types, &type_name, fn(sig) {
+      ) = case map.with(&shared.env.types, &type_name, fn(sig) {
         let slots = resolve_ctor_slots(
           name,
           &sig.variants[vidx],
@@ -804,7 +848,7 @@ fn check_pattern_inner(
           Some(arg_idx) -> {
             vec.push(
               mut typed_args,
-              check_pattern_inner(mut c, &args[arg_idx].pattern, &concrete_fty, field_mode, &empty_modes, mut seen)?,
+              check_pattern_inner(mut c, shared, &args[arg_idx].pattern, &concrete_fty, field_mode, &empty_modes, in_guard, mut seen)?,
             )
           }
           None -> {
@@ -839,12 +883,12 @@ fn check_pattern_inner(
 }
 
 pub fn check_const_pattern(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   name: &String,
   resolved_exp: &types.Type,
   sp: span.Span,
 ) -> Result(types.TypedPattern, span.Diagnostic) {
-  let ConstEntry(cty, cval) = case map.get_clone(&c.consts, name) {
+  let ConstEntry(cty, cval) = case map.get_clone(&shared.consts, name) {
     Some(entry) -> entry
     None -> return Err(span.diag_new("unknown constant `{name}` in pattern", sp))
   }
@@ -911,7 +955,7 @@ fn expand_or_rows(rows: &Vec(Vec(types.TypedPattern))) -> Vec(Vec(types.TypedPat
 
 fn pat_is_wildcard(pat: &types.TypedPattern) -> Bool {
   case &pat.kind {
-    types.TpkWildcard | types.TpkVar(_, _, _) -> True
+    types.TpkWildcard | types.TpkVar(_, _, _, _) -> True
     _ -> False
   }
 }
@@ -957,7 +1001,7 @@ fn specialize_adt_rows(
           vec.push(mut sub_rows, nrow)
         }
       }
-      types.TpkWildcard | types.TpkVar(_, _, _) -> {
+      types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
         let mut nrow = vec.repeat(
           types.TypedPattern(types.TpkWildcard, clone(wild_ty), row[0].span),
           n_fields,
@@ -1041,7 +1085,7 @@ fn matrix_is_exhaustive(
               vec.push(mut false_rows, nrow)
             }
           }
-          types.TpkWildcard | types.TpkVar(_, _, _) -> {
+          types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
             let mut nrow_t: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
             append_row_tail(mut nrow_t, row)
             vec.push(mut true_rows, nrow_t)
@@ -1059,7 +1103,7 @@ fn matrix_is_exhaustive(
       let mut nil_rows: Vec(Vec(types.TypedPattern)) = vec.new()
       for row in &rows {
         case &row[0].kind {
-          types.TpkNil | types.TpkWildcard | types.TpkVar(_, _, _) -> {
+          types.TpkNil | types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
             let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
             append_row_tail(mut nrow, row)
             vec.push(mut nil_rows, nrow)
@@ -1195,7 +1239,7 @@ fn specialize_bool_rows(
           vec.push(mut out, nrow)
         }
       }
-      types.TpkWildcard | types.TpkVar(_, _, _) -> {
+      types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
         let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
         append_row_tail(mut nrow, row)
         vec.push(mut out, nrow)
@@ -1210,7 +1254,7 @@ fn specialize_nil_rows(rows: &Vec(Vec(types.TypedPattern))) -> Vec(Vec(types.Typ
   let mut out: Vec(Vec(types.TypedPattern)) = vec.new()
   for row in rows {
     case &row[0].kind {
-      types.TpkNil | types.TpkWildcard | types.TpkVar(_, _, _) -> {
+      types.TpkNil | types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
         let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
         append_row_tail(mut nrow, row)
         vec.push(mut out, nrow)
@@ -1235,7 +1279,7 @@ fn specialize_str_rows(
           vec.push(mut out, nrow)
         }
       }
-      types.TpkWildcard | types.TpkVar(_, _, _) -> {
+      types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
         let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
         append_row_tail(mut nrow, row)
         vec.push(mut out, nrow)
@@ -1267,7 +1311,7 @@ fn specialize_int_rows(
           vec.push(mut out, nrow)
         }
       }
-      types.TpkWildcard | types.TpkVar(_, _, _) -> {
+      types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
         let mut nrow: Vec(types.TypedPattern) = vec.with_capacity(vec.len(row) - 1)
         append_row_tail(mut nrow, row)
         vec.push(mut out, nrow)
@@ -1461,7 +1505,7 @@ fn matrix_is_useful_expanded(
       False
     }
     types.TpkOr(_) -> True
-    types.TpkWildcard | types.TpkVar(_, _, _) -> {
+    types.TpkWildcard | types.TpkVar(_, _, _, _) -> {
       if vec.len(q) == 1 {
         for row in rows {
           if pat_is_wildcard(&row[0]) {
@@ -1551,7 +1595,7 @@ fn matrix_is_useful_expanded(
 }
 
 pub fn check_case_reachability(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrut_ty: &types.Type,
   arms: &Vec(types.TypedCaseArm),
 ) -> Nil {
@@ -1568,7 +1612,7 @@ pub fn check_case_reachability(
     if n_alts == 1 {
       let mut q: Vec(types.TypedPattern) = vec.with_capacity(1)
       vec.push(mut q, clone(&alts[0]))
-      if !matrix_is_useful(&seen_matrix, &q, &col_tys, &c.env) {
+      if !matrix_is_useful(&seen_matrix, &q, &col_tys, &shared.env) {
         record_error(
           mut c,
           span.diag_new(
@@ -1592,14 +1636,14 @@ pub fn check_case_reachability(
         let mut q: Vec(types.TypedPattern) = vec.with_capacity(1)
         vec.push(mut q, alt)
         if is_guarded {
-          if matrix_is_useful(&arm_seen, &q, &col_tys, &c.env) {
+          if matrix_is_useful(&arm_seen, &q, &col_tys, &shared.env) {
             any_useful = True
             vec.push(mut arm_seen, q)
           } else {
             vec.push(mut redundant_spans, asp)
           }
         } else {
-          if matrix_is_useful(&seen_matrix, &q, &col_tys, &c.env) {
+          if matrix_is_useful(&seen_matrix, &q, &col_tys, &shared.env) {
             any_useful = True
             vec.push(mut seen_matrix, q)
           } else {
@@ -1631,7 +1675,7 @@ pub fn check_case_reachability(
 }
 
 pub fn check_exhaustiveness(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   scrut_ty: &types.Type,
   arms: &Vec(types.TypedCaseArm),
   sp: span.Span,
@@ -1643,7 +1687,7 @@ pub fn check_exhaustiveness(
       any_guarded = True
       continue
     }
-    if is_irrefutable_pattern(&a.pattern, &c.env) {
+    if is_irrefutable_pattern(&a.pattern, &shared.env) {
       return Ok(Nil)
     }
   }
@@ -1661,7 +1705,7 @@ pub fn check_exhaustiveness(
     types.TyBool -> {
       let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
       vec.push(mut col_tys, types.TyBool)
-      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
+      if !matrix_is_exhaustive(&matrix, &col_tys, &shared.env) {
         let mut d = span.diag_new("non-exhaustive `case` on `Bool`: missing `True` or `False`", sp)
         if any_guarded {
           d = span.diag_with_help(d, guard_help)
@@ -1673,7 +1717,7 @@ pub fn check_exhaustiveness(
     types.TyNil -> {
       let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
       vec.push(mut col_tys, types.TyNil)
-      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
+      if !matrix_is_exhaustive(&matrix, &col_tys, &shared.env) {
         let mut d = span.diag_new("non-exhaustive `case` on `Nil`", sp)
         if any_guarded {
           d = span.diag_with_help(d, guard_help)
@@ -1684,7 +1728,7 @@ pub fn check_exhaustiveness(
     }
     types.TyAdt(name, type_args) -> {
       let missing = option.unwrap_or(
-        map.with(&c.env.types, name, fn(sig) {
+        map.with(&shared.env.types, name, fn(sig) {
           let rows = expand_or_rows(&matrix)
           let empty_tail: Vec(types.Type) = vec.new()
           let n_vars = vec.len(&sig.variants)
@@ -1693,7 +1737,7 @@ pub fn check_exhaustiveness(
             let n_fields = vec.len(&sig.variants[vidx].fields)
             let sub_rows = specialize_adt_rows(&rows, vidx, n_fields, &r)
             let sub_tys = adt_variant_col_tys(sig, type_args, vidx, &empty_tail)
-            if !matrix_is_exhaustive(&sub_rows, &sub_tys, &c.env) {
+            if !matrix_is_exhaustive(&sub_rows, &sub_tys, &shared.env) {
               vec.push(mut miss, clone(&sig.variants[vidx].name))
             }
           }
@@ -1714,7 +1758,7 @@ pub fn check_exhaustiveness(
     _ -> {
       let mut col_tys: Vec(types.Type) = vec.with_capacity(1)
       vec.push(mut col_tys, clone(&r))
-      if !matrix_is_exhaustive(&matrix, &col_tys, &c.env) {
+      if !matrix_is_exhaustive(&matrix, &col_tys, &shared.env) {
         let disp = types.type_display(&r)
         let mut d = span.diag_new("non-exhaustive `case` on `{disp}`: add a wildcard `_ -> ...` arm", sp)
         if any_guarded {

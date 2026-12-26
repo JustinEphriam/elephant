@@ -148,6 +148,7 @@ type PrimaryDispatch {
 
 type PatAtomDispatch {
   PadIdent
+  PadMut
   PadChar(val: U8)
   PadInt(val: U64, suffix: Option(ast.IntSuffix))
   PadMinus
@@ -2330,6 +2331,7 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
   let sp = p.tokens[idx].span
   let dispatch = case &p.tokens[idx].kind {
     lexer.TkIdent(_) -> PadIdent
+    lexer.TkMut -> PadMut
     lexer.TkCharLit(b) -> PadChar(b)
     lexer.TkIntLit(v, suffix) -> PadInt(v, suffix)
     lexer.TkMinus -> PadMinus
@@ -2386,8 +2388,20 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
           )
         }
       } else {
-        Ok(ast.Pattern(ast.PkVar(s), sp))
+        Ok(ast.Pattern(ast.PkVar(s, False), sp))
       }
+    }
+    PadMut -> {
+      let _ = advance(mut p)
+      let IdentSpan(s, id_sp) = expect_ident(mut p, "variable name after `mut` in pattern")?
+      let full_sp = span.span_merge(sp, id_sp)
+      if str.eq(&s, "_") {
+        return Err(span.diag_new("cannot use `mut` on wildcard `_` in pattern", full_sp))
+      }
+      if check(&p, &lexer.TkDot) {
+        return Err(span.diag_new("expected variable name after `mut` in pattern", full_sp))
+      }
+      Ok(ast.Pattern(ast.PkVar(s, True), full_sp))
     }
     PadChar(b) -> {
       let _ = advance(mut p)
@@ -2541,11 +2555,33 @@ fn parse_ctor_pattern_args(p: mut Parser) -> Result(CtorPatArgs, span.Diagnostic
       }
       break
     }
-    if peek_is_ident(&p) && peek_next_is(&p, &lexer.TkColon) {
+    if check(&p, &lexer.TkMut)
+      && peek_next_is_ident(&p)
+      && p.pos + 2 < vec.len(&p.tokens)
+      && p.tokens[p.pos + 2].kind == lexer.TkColon
+    {
+      let mut_sp = peek_span(&p)
+      let _ = advance(mut p)
+      let IdentSpan(label, label_span) = expect_ident(mut p, "field name")?
+      let _ = advance(mut p)
+      if !check(&p, &lexer.TkComma) && !check(&p, &lexer.TkRParen) {
+        return Err(
+          span.diag_new(
+            "put `mut` after `:` when renaming a field pattern, e.g. `{label}: mut name`",
+            span.span_merge(mut_sp, label_span),
+          ),
+        )
+      }
+      let pat = ast.Pattern(ast.PkVar(clone(&label), True), span.span_merge(mut_sp, label_span))
+      vec.push(
+        mut args,
+        ast.PatternArg(Some(ast.LabelInfo(label, label_span)), pat),
+      )
+    } else if peek_is_ident(&p) && peek_next_is(&p, &lexer.TkColon) {
       let IdentSpan(label, label_span) = expect_ident(mut p, "field name")?
       let _ = advance(mut p)
       let pat = if check(&p, &lexer.TkComma) || check(&p, &lexer.TkRParen) {
-        ast.Pattern(ast.PkVar(clone(&label)), label_span)
+        ast.Pattern(ast.PkVar(clone(&label), False), label_span)
       } else {
         parse_pattern(mut p)?
       }

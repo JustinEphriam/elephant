@@ -3,7 +3,7 @@ import "../ast"
 import "../types"
 
 fn check_thread_elem_list(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   checks: Vec(TypeSpanCheck),
   container: StrView,
 ) -> Nil {
@@ -11,7 +11,7 @@ fn check_thread_elem_list(
   for item in checks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&c.env, &resolved) {
+    if types.contains_thread(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       record_error(
         mut c,
@@ -61,7 +61,7 @@ type WorkerFnRes {
   )
 }
 
-fn check_one_top_fn(c: mut Checker, f: &ast.FnDef) -> WorkerFnRes {
+fn check_one_top_fn(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> WorkerFnRes {
   c.next_var_id = 1
   c.next_local_fn_id = 0
   vec.clear(mut c.local_fn_scopes)
@@ -71,7 +71,7 @@ fn check_one_top_fn(c: mut Checker, f: &ast.FnDef) -> WorkerFnRes {
   vec.clear(mut c.call_edges)
   vec.clear(mut c.errors)
 
-  let tf_opt = case check_function(mut c, f) {
+  let tf_opt = case check_function(mut c, shared, f) {
     Ok(tf) -> {
       if vec.is_empty(&c.errors) {
         Some(tf)
@@ -88,7 +88,7 @@ fn check_one_top_fn(c: mut Checker, f: &ast.FnDef) -> WorkerFnRes {
   let hoisted = mem.replace(mut c.hoisted_fns, vec.new())
   let mut local_sigs: Vec((String, FnSig)) = vec.new()
   for hf in &hoisted {
-    case map.remove(mut c.fns, &hf.name) {
+    case map.remove(mut c.local_fns, &hf.name) {
       Some(hsig) -> vec.push(mut local_sigs, (clone(&hf.name), hsig))
       None -> {}
     }
@@ -107,7 +107,7 @@ fn check_one_top_fn(c: mut Checker, f: &ast.FnDef) -> WorkerFnRes {
 }
 
 fn merge_worker_fn_res(
-  c: mut Checker,
+  c: mut Checker, shared: mut SharedCheckEnv,
   res: WorkerFnRes,
   typed_fns: mut Vec(types.TypedFn),
   all_hoisted: mut Vec(types.TypedFn),
@@ -125,7 +125,7 @@ fn merge_worker_fn_res(
   }
   for ls in local_sigs {
     let (lname, lsig) = ls
-    map.set(mut c.fns, lname, lsig)
+    map.set(mut shared.fns, lname, lsig)
   }
   for cr in cap_reqs {
     let (ck, reqs) = cr
@@ -560,7 +560,8 @@ fn typecheck_module_internal(
     }
   }
 
-  let mut c = checker_new(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
+  let mut shared = SharedCheckEnv(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
+  let mut c = checker_new()
   for d in top_errors {
     record_error(mut c, d)
   }
@@ -573,7 +574,7 @@ fn typecheck_module_internal(
         let mut generic_pkgs: Map(Int, Nil) = map.new()
         for idx in 0..<n_fns {
           if fn_ok[idx] {
-            let is_gen = case map.with(&c.fns, &module.functions[idx].name, fn(sig) {
+            let is_gen = case map.with(&shared.fns, &module.functions[idx].name, fn(sig) {
               !vec.is_empty(&sig.type_params)
             }) {
               Some(b) -> b
@@ -588,9 +589,9 @@ fn typecheck_module_internal(
           &cfg.exe_fp,
           allow_ffi,
           &cfg.embeds_hash,
-          &c.env,
-          &c.fns,
-          &c.consts,
+          &shared.env,
+          &shared.fns,
+          &shared.consts,
           &extern_type_infos,
           &extern_fn_infos,
           &generic_pkgs,
@@ -642,9 +643,10 @@ fn typecheck_module_internal(
   if na < 16 || tc_workers <= 1 {
     for k in 0..<na {
       let idx = active_indices[k]
-      let res = check_one_top_fn(mut c, &module.functions[idx])
+      let res = check_one_top_fn(mut c, &shared, &module.functions[idx])
       merge_worker_fn_res(
         mut c,
+        mut shared,
         res,
         mut typed_fns,
         mut all_hoisted,
@@ -667,21 +669,12 @@ fn typecheck_module_internal(
         a - b
       }
     })
-    let base_env = mem.replace(mut c.env, types.type_env_new())
-    let base_fns = mem.replace(mut c.fns, map.new())
-    let base_consts = mem.replace(mut c.consts, map.new())
     let next_idx = mutex.new(0)
     let all_done: Vec(Vec((Int, WorkerFnRes))) = thread.scope {
       let mut handles: Vec(Thread(Vec((Int, WorkerFnRes)))) = vec.with_capacity(tc_workers)
       for _ in 0..<tc_workers {
         let h = spawn {
-          let mut wc = checker_new(
-            clone(&base_env),
-            clone(&base_fns),
-            clone(&base_consts),
-            allow_ffi,
-            clone(trusted_ffi_ranges),
-          )
+          let mut wc = checker_new()
           let mut done: Vec((Int, WorkerFnRes)) = vec.new()
           while True {
             let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
@@ -696,7 +689,7 @@ fn typecheck_module_internal(
             }
             let k = work_order[pos]
             let idx = active_indices[k]
-            vec.push(mut done, (k, check_one_top_fn(mut wc, &module.functions[idx])))
+            vec.push(mut done, (k, check_one_top_fn(mut wc, &shared, &module.functions[idx])))
           }
           done
         }
@@ -708,9 +701,6 @@ fn typecheck_module_internal(
       }
       res
     }
-    c.env = base_env
-    c.fns = base_fns
-    c.consts = base_consts
     let mut res_slots: Vec(Option(WorkerFnRes)) = vec.with_capacity(na)
     for _ in 0..<na {
       vec.push(mut res_slots, None)
@@ -726,6 +716,7 @@ fn typecheck_module_internal(
         Some(r) -> {
           merge_worker_fn_res(
             mut c,
+            mut shared,
             r,
             mut typed_fns,
             mut all_hoisted,
@@ -759,7 +750,7 @@ fn typecheck_module_internal(
     vec.clear(mut c.local_fn_scopes)
     map.clear(mut c.outer_unaccessible_vars)
     let err_before = vec.len(&c.errors)
-    case check_fn_with_sig(mut c, &syn_fn, syn_sig) {
+    case check_fn_with_sig(mut c, &shared, &syn_fn, syn_sig) {
       Ok(typed) -> {
         if vec.len(&c.errors) == err_before {
           vec.push(
@@ -780,55 +771,10 @@ fn typecheck_module_internal(
     vec.push(mut typed_fns, hf)
   }
 
-  check_capabilities_all(mut c)
+  check_capabilities_all(mut c, &shared)
 
-  let Checker(
-    final_env,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    _,
-    final_errors,
-  ) = c
+  let SharedCheckEnv(final_env, _, _, _, _) = shared
+  let final_errors = mem.replace(mut c.errors, vec.new())
   if !vec.is_empty(&final_errors) {
     return Err(final_errors)
   }
@@ -1127,7 +1073,7 @@ pub fn build_fn_sig(
   BuiltFnSig(sig_opt, sig_clean)
 }
 
-pub fn check_local_fns_in_block(c: mut Checker, stmts: &Vec(ast.Stmt)) -> Nil {
+pub fn check_local_fns_in_block(c: mut Checker, shared: &SharedCheckEnv, stmts: &Vec(ast.Stmt)) -> Nil {
   let n_stmts = vec.len(stmts)
   let mut entries: Vec(LocalFnEntry) = vec.new()
   let scope_depth = vec.len(&c.scopes)
@@ -1146,13 +1092,13 @@ pub fn check_local_fns_in_block(c: mut Checker, stmts: &Vec(ast.Stmt)) -> Nil {
         c.next_local_fn_id += 1
         let mangled = "{c.current_fn}__local_{lid}_{f.name}"
         let mut sig_errs: Vec(span.Diagnostic) = vec.new()
-        let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&c.env, &c.consts, f, mut sig_errs)
+        let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&shared.env, &shared.consts, f, mut sig_errs)
         for d in sig_errs {
           record_error(mut c, d)
         }
         case sig_opt {
           Some(sig) -> {
-            map.set(mut c.fns, clone(&mangled), sig)
+            map.set(mut c.local_fns, clone(&mangled), sig)
             if lfn_idx >= 0 {
               map.set(
                 mut c.local_fn_scopes[lfn_idx],
@@ -1207,7 +1153,7 @@ pub fn check_local_fns_in_block(c: mut Checker, stmts: &Vec(ast.Stmt)) -> Nil {
           f.span,
         )
         let err_before = vec.len(&c.errors)
-        case check_function(mut c, &mangled_fn) {
+        case check_function(mut c, shared, &mangled_fn) {
           Ok(tf) -> {
             if vec.len(&c.errors) == err_before {
               vec.push(mut c.hoisted_fns, tf)
@@ -1222,16 +1168,16 @@ pub fn check_local_fns_in_block(c: mut Checker, stmts: &Vec(ast.Stmt)) -> Nil {
   }
 }
 
-pub fn check_function(c: mut Checker, f: &ast.FnDef) -> Result(types.TypedFn, span.Diagnostic) {
-  let sig = case map.get_clone(&c.fns, &f.name) {
+pub fn check_function(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> Result(types.TypedFn, span.Diagnostic) {
+  let sig = case lookup_fn_sig(&c, shared, &f.name) {
     Some(s) -> s
     None -> return Err(span.diag_new("unknown function `{f.name}`", f.span))
   }
-  check_fn_with_sig(mut c, f, sig)
+  check_fn_with_sig(mut c, shared, f, sig)
 }
 
 pub fn check_fn_with_sig(
-  c: mut Checker,
+  c: mut Checker, shared: &SharedCheckEnv,
   f: &ast.FnDef,
   sig: FnSig,
 ) -> Result(types.TypedFn, span.Diagnostic) {
@@ -1279,7 +1225,7 @@ pub fn check_fn_with_sig(
       Some(def) -> {
         let saved_scopes = mem.replace(mut c.scopes, vec.new())
         push_scope(mut c)
-        let res = check_call_arg(mut c, def, sig.params[idx].mode, &sig.params[idx].ty)
+        let res = check_call_arg(mut c, shared, def, sig.params[idx].mode, &sig.params[idx].ty)
         c.scopes = saved_scopes
         case res {
           Ok(_) -> {}
@@ -1317,7 +1263,7 @@ pub fn check_fn_with_sig(
   }
 
   let expected_ret: Option(types.Type) = Some(clone(&sig.ret_type))
-  let body_res = check_block(mut c, &f.body, &expected_ret)
+  let body_res = check_block(mut c, shared, &f.body, &expected_ret)
   pop_scope(mut c)
   let body_failed = case &body_res {
     Ok(_) -> False
@@ -1411,7 +1357,7 @@ pub fn check_fn_with_sig(
       }
       _ -> {}
     }
-    if !types.is_copy(&c.env, &resolved) {
+    if !types.is_copy(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       record_error(
         mut c,
@@ -1442,7 +1388,7 @@ pub fn check_fn_with_sig(
       record_error(mut c, diag)
       continue
     }
-    if !types.is_hashable_type_allowing_params(&c.env, &resolved) {
+    if !types.is_hashable_type_allowing_params(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new("`Map` key type `{disp}` is not hashable", sp)
       record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapHash)))
@@ -1470,7 +1416,7 @@ pub fn check_fn_with_sig(
       record_error(mut c, diag)
       continue
     }
-    if !types.is_eq_type_allowing_params(&c.env, &resolved) {
+    if !types.is_eq_type_allowing_params(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new("`==` / `!=` is not supported for type `{disp}`", sp)
       record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapEq)))
@@ -1483,7 +1429,7 @@ pub fn check_fn_with_sig(
   for item in clone_chks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&c.env, &resolved) {
+    if types.contains_thread(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new(
         "cannot `clone` value of type `{disp}` containing `Thread`; threads represent unique join handles",
@@ -1492,7 +1438,7 @@ pub fn check_fn_with_sig(
       record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapClone)))
       continue
     }
-    if types.contains_arena(&c.env, &resolved) {
+    if types.contains_arena(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       let diag = span.diag_new(
         "cannot `clone` value of type `{disp}` containing `Arena`; arenas represent unique allocation regions",
@@ -1507,17 +1453,17 @@ pub fn check_fn_with_sig(
   let pending = mem.replace(mut c.pending_calls, vec.new())
 
   let chan_chks = mem.replace(mut c.chan_elem_checks, vec.new())
-  check_thread_elem_list(mut c, chan_chks, "Chan")
+  check_thread_elem_list(mut c, shared, chan_chks, "Chan")
   let mutex_chks = mem.replace(mut c.mutex_elem_checks, vec.new())
-  check_thread_elem_list(mut c, mutex_chks, "Mutex")
+  check_thread_elem_list(mut c, shared, mutex_chks, "Mutex")
   let arena_chks = mem.replace(mut c.arena_elem_checks, vec.new())
-  check_thread_elem_list(mut c, arena_chks, "Arena")
+  check_thread_elem_list(mut c, shared, arena_chks, "Arena")
 
   let nct_chks = mem.replace(mut c.no_chan_thread_checks, vec.new())
   for item in nct_chks {
     let TypeSpanCheck(ty, sp) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
-    case check_no_chan_of_thread(&resolved, &c.env, sp) {
+    case check_no_chan_of_thread(&resolved, &shared.env, sp) {
       Ok(_) -> {}
       Err(d) -> record_error(mut c, d)
     }
@@ -1527,7 +1473,7 @@ pub fn check_fn_with_sig(
   for item in escape_chks {
     let TypeSpanMsgCheck(ty, sp, label) = item
     let resolved = unifier_resolve(mut c.unifier, &ty)
-    if types.contains_thread(&c.env, &resolved) {
+    if types.contains_thread(&shared.env, &resolved) {
       let disp = types.type_display(&resolved)
       record_error(
         mut c,
@@ -1639,7 +1585,7 @@ pub fn check_fn_with_sig(
   }
 
   let body = body_res?
-  let resolved_body = resolve_block(mut c, body)?
+  let resolved_body = resolve_block(mut c, shared, body)?
 
   Ok(
     types.TypedFn(
