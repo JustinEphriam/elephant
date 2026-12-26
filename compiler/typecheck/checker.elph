@@ -50,11 +50,143 @@ pub fn typecheck_module_all(module: &ast.Module) -> Result(types.TypedModule, Ve
   typecheck_module_all_with_ffi(module, True, &empty_trusted)
 }
 
+type WorkerFnRes {
+  WorkerFnRes(
+    tf: Option(types.TypedFn),
+    hoisted: Vec(types.TypedFn),
+    local_sigs: Vec((String, FnSig)),
+    cap_reqs: Vec((CapKey, Vec(CapReq))),
+    call_edges: Vec(CallEdge),
+    errors: Vec(span.Diagnostic),
+  )
+}
+
+fn check_one_top_fn(c: mut Checker, f: &ast.FnDef) -> WorkerFnRes {
+  c.next_var_id = 1
+  c.next_local_fn_id = 0
+  vec.clear(mut c.local_fn_scopes)
+  map.clear(mut c.outer_unaccessible_vars)
+  vec.clear(mut c.hoisted_fns)
+  map.clear(mut c.cap_reqs)
+  vec.clear(mut c.call_edges)
+  vec.clear(mut c.errors)
+
+  let tf_opt = case check_function(mut c, f) {
+    Ok(tf) -> {
+      if vec.is_empty(&c.errors) {
+        Some(tf)
+      } else {
+        None
+      }
+    }
+    Err(d) -> {
+      record_error(mut c, d)
+      None
+    }
+  }
+
+  let hoisted = mem.replace(mut c.hoisted_fns, vec.new())
+  let mut local_sigs: Vec((String, FnSig)) = vec.new()
+  for hf in &hoisted {
+    case map.remove(mut c.fns, &hf.name) {
+      Some(hsig) -> vec.push(mut local_sigs, (clone(&hf.name), hsig))
+      None -> {}
+    }
+  }
+  let cr_keys = map.keys(&c.cap_reqs)
+  let mut cap_reqs: Vec((CapKey, Vec(CapReq))) = vec.with_capacity(vec.len(&cr_keys))
+  for k in cr_keys {
+    case map.remove(mut c.cap_reqs, &k) {
+      Some(rs) -> vec.push(mut cap_reqs, (k, rs))
+      None -> {}
+    }
+  }
+  let call_edges = mem.replace(mut c.call_edges, vec.new())
+  let errors = mem.replace(mut c.errors, vec.new())
+  WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors)
+}
+
+fn merge_worker_fn_res(
+  c: mut Checker,
+  res: WorkerFnRes,
+  typed_fns: mut Vec(types.TypedFn),
+  all_hoisted: mut Vec(types.TypedFn),
+  collected_cap_reqs: mut Map(CapKey, Vec(CapReq)),
+  collected_call_edges: mut Vec(CallEdge),
+  collected_errors: mut Vec(span.Diagnostic),
+) -> Nil {
+  let WorkerFnRes(tf_opt, hoisted, local_sigs, cap_reqs, call_edges, errors) = res
+  case tf_opt {
+    Some(tf) -> vec.push(mut typed_fns, tf)
+    None -> {}
+  }
+  for hf in hoisted {
+    vec.push(mut all_hoisted, hf)
+  }
+  for ls in local_sigs {
+    let (lname, lsig) = ls
+    map.set(mut c.fns, lname, lsig)
+  }
+  for cr in cap_reqs {
+    let (ck, reqs) = cr
+    let mut existing = case map.get_clone(&collected_cap_reqs, &ck) {
+      Some(ex) -> ex
+      None -> vec.new()
+    }
+    let mut changed = False
+    for r in reqs {
+      if push_cap_req_unique(mut existing, r) {
+        changed = True
+      }
+    }
+    if changed {
+      map.set(mut collected_cap_reqs, ck, existing)
+    }
+  }
+  for edge in call_edges {
+    vec.push(mut collected_call_edges, edge)
+  }
+  for d in errors {
+    let mut dup = False
+    for existing in &collected_errors {
+      if existing.span == d.span && str.eq(&existing.message, &d.message) {
+        dup = True
+        break
+      }
+    }
+    if !dup {
+      vec.push(mut collected_errors, d)
+    }
+  }
+}
+
+pub fn typecheck_module_check_only_cached(
+  module: &ast.Module,
+  allow_ffi: Bool,
+  trusted_ffi_ranges: &Vec(span.Span),
+  cache_cfg: &FeCheckCacheCfg,
+) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
+  let opt = Some(clone(cache_cfg))
+  typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)
+}
+
 pub fn typecheck_module_all_with_ffi(
   module: &ast.Module,
   allow_ffi: Bool,
   trusted_ffi_ranges: &Vec(span.Span),
 ) -> Result(types.TypedModule, Vec(span.Diagnostic)) {
+  let opt: Option(FeCheckCacheCfg) = None
+  let res = typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)?
+  let FeCheckCacheResult(tm, _) = res
+  Ok(tm)
+}
+
+fn typecheck_module_internal(
+  module: &ast.Module,
+  allow_ffi: Bool,
+  trusted_ffi_ranges: &Vec(span.Span),
+  cache_opt: &Option(FeCheckCacheCfg),
+) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
   let mut env = types.type_env_new()
   let mut top_errors: Vec(span.Diagnostic) = vec.new()
 
@@ -432,23 +564,179 @@ pub fn typecheck_module_all_with_ffi(
     record_error(mut c, d)
   }
 
-  let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(n_fns)
+  let mut skip_pkgs: Map(Int, Nil) = map.new()
+  let mut pending_ok_files: Vec(String) = vec.new()
+  case cache_opt {
+    Some(cfg) -> {
+      if vec.is_empty(&c.errors) && vec.is_empty(&module.tests) {
+        let mut generic_pkgs: Map(Int, Nil) = map.new()
+        for idx in 0..<n_fns {
+          if fn_ok[idx] {
+            let is_gen = case map.with(&c.fns, &module.functions[idx].name, fn(sig) {
+              !vec.is_empty(&sig.type_params)
+            }) {
+              Some(b) -> b
+              None -> False
+            }
+            if is_gen {
+              map.set(mut generic_pkgs, fn_name_pkg_id(&module.functions[idx].name), Nil)
+            }
+          }
+        }
+        let ghash = compute_global_dep_hash(
+          &cfg.exe_fp,
+          allow_ffi,
+          &cfg.embeds_hash,
+          &c.env,
+          &c.fns,
+          &c.consts,
+          &extern_type_infos,
+          &extern_fn_infos,
+          &generic_pkgs,
+          &cfg.pkg_src_hashes,
+        )
+        let mut pids = map.keys(&cfg.pkg_src_hashes)
+        vec.sort_by(mut pids, fn(a, b) { a - b })
+        for pid in &pids {
+          if !map.has(&generic_pkgs, pid) {
+            case map.with(&cfg.pkg_src_hashes, pid, fn(sh) {
+              compute_pkg_check_key(&ghash, pid, sh)
+            }) {
+              Some(pkey) -> {
+                let ok_p = fe_ok_path(cfg, &pkey)
+                if fe_ok_exists(&ok_p) {
+                  map.set(mut skip_pkgs, pid, Nil)
+                } else {
+                  vec.push(mut pending_ok_files, ok_p)
+                }
+              }
+              None -> {}
+            }
+          }
+        }
+      }
+    }
+    None -> {}
+  }
+
+  let mut active_indices: Vec(Int) = vec.with_capacity(n_fns)
   for idx in 0..<n_fns {
     if !fn_ok[idx] {
       continue
     }
-    vec.clear(mut c.local_fn_scopes)
-    map.clear(mut c.outer_unaccessible_vars)
-    let err_before = vec.len(&c.errors)
-    case check_function(mut c, &module.functions[idx]) {
-      Ok(tf) -> {
-        if vec.len(&c.errors) == err_before {
-          vec.push(mut typed_fns, tf)
-        }
+    if map.has(&skip_pkgs, &fn_name_pkg_id(&module.functions[idx].name)) {
+      continue
+    }
+    vec.push(mut active_indices, idx)
+  }
+
+  let mut collected_cap_reqs: Map(CapKey, Vec(CapReq)) = mem.replace(mut c.cap_reqs, map.new())
+  let mut collected_call_edges: Vec(CallEdge) = mem.replace(mut c.call_edges, vec.new())
+  let mut collected_errors: Vec(span.Diagnostic) = mem.replace(mut c.errors, vec.new())
+  let na = vec.len(&active_indices)
+  let mut typed_fns: Vec(types.TypedFn) = vec.with_capacity(na)
+  let mut all_hoisted: Vec(types.TypedFn) = vec.new()
+  let tc_workers = resolve_tc_workers(na)
+
+  if na < 16 || tc_workers <= 1 {
+    for k in 0..<na {
+      let idx = active_indices[k]
+      let res = check_one_top_fn(mut c, &module.functions[idx])
+      merge_worker_fn_res(
+        mut c,
+        res,
+        mut typed_fns,
+        mut all_hoisted,
+        mut collected_cap_reqs,
+        mut collected_call_edges,
+        mut collected_errors,
+      )
+    }
+  } else {
+    let mut weights: Vec(Int) = vec.with_capacity(na)
+    let mut work_order: Vec(Int) = vec.with_capacity(na)
+    for k in 0..<na {
+      vec.push(mut weights, vec.len(&module.functions[active_indices[k]].body.stmts))
+      vec.push(mut work_order, k)
+    }
+    vec.sort_by(mut work_order, fn(a, b) {
+      if weights[a] != weights[b] {
+        if weights[a] > weights[b] { -1 } else { 1 }
+      } else {
+        a - b
       }
-      Err(d) -> record_error(mut c, d)
+    })
+    let base_env = clone(&c.env)
+    let base_fns = clone(&c.fns)
+    let base_consts = clone(&c.consts)
+    let next_idx = mutex.new(0)
+    let all_done: Vec(Vec((Int, WorkerFnRes))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, WorkerFnRes)))) = vec.with_capacity(tc_workers)
+      for _ in 0..<tc_workers {
+        let h = spawn {
+          let mut wc = checker_new(
+            clone(&base_env),
+            clone(&base_fns),
+            clone(&base_consts),
+            allow_ffi,
+            clone(trusted_ffi_ranges),
+          )
+          let mut done: Vec((Int, WorkerFnRes)) = vec.new()
+          while True {
+            let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+              let p = cur
+              if p < na {
+                cur += 1
+              }
+              p
+            })
+            if pos >= na {
+              break
+            }
+            let k = work_order[pos]
+            let idx = active_indices[k]
+            vec.push(mut done, (k, check_one_top_fn(mut wc, &module.functions[idx])))
+          }
+          done
+        }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, WorkerFnRes))) = vec.with_capacity(tc_workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    let mut res_slots: Vec(Option(WorkerFnRes)) = vec.with_capacity(na)
+    for _ in 0..<na {
+      vec.push(mut res_slots, None)
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (k, r) = pair
+        res_slots[k] = Some(r)
+      }
+    }
+    for k in 0..<na {
+      case mem.replace(mut res_slots[k], None) {
+        Some(r) -> {
+          merge_worker_fn_res(
+            mut c,
+            r,
+            mut typed_fns,
+            mut all_hoisted,
+            mut collected_cap_reqs,
+            mut collected_call_edges,
+            mut collected_errors,
+          )
+        }
+        None -> {}
+      }
     }
   }
+  c.cap_reqs = collected_cap_reqs
+  c.call_edges = collected_call_edges
+  c.errors = collected_errors
 
   let n_tests = vec.len(&module.tests)
   let mut typed_tests: Vec(types.TypedTest) = vec.with_capacity(n_tests)
@@ -462,6 +750,8 @@ pub fn typecheck_module_all_with_ffi(
       module.tests[idx].span,
     )
     let syn_sig = FnSig(vec.new(), vec.new(), vec.new(), vec.new(), types.TyNil, None, None, None)
+    c.next_var_id = 1
+    c.next_local_fn_id = 0
     vec.clear(mut c.local_fn_scopes)
     map.clear(mut c.outer_unaccessible_vars)
     let err_before = vec.len(&c.errors)
@@ -478,8 +768,11 @@ pub fn typecheck_module_all_with_ffi(
     }
   }
 
-  let hoisted = mem.replace(mut c.hoisted_fns, vec.new())
-  for hf in hoisted {
+  let extra_hoisted = mem.replace(mut c.hoisted_fns, vec.new())
+  for hf in extra_hoisted {
+    vec.push(mut all_hoisted, hf)
+  }
+  for hf in all_hoisted {
     vec.push(mut typed_fns, hf)
   }
 
@@ -542,7 +835,12 @@ pub fn typecheck_module_all_with_ffi(
     extern_type_infos,
     extern_fn_infos,
   )
-  Ok(types.TypedModule(final_env, typed_fns, typed_tests, extern_info))
+  Ok(
+    FeCheckCacheResult(
+      types.TypedModule(final_env, typed_fns, typed_tests, extern_info),
+      pending_ok_files,
+    ),
+  )
 }
 
 pub type BuiltFnSig {

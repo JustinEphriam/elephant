@@ -16,7 +16,6 @@ Items within each section are in priority order.
   - sorted and grouped `import` blocks (`std:*` first, then local/relative packages);
   - preserves author line breaks (no forced column-width rewrapping) and normalizes trailing commas on multiline parameter/argument/record/array lists;
   - supports in-place formatting (`-w`), stdout output, and CI verification (`--check`).
-- [ ] **Per-package incremental frontend cache** — follow-up to parallel lowering, per-package `.o` caching, and `elephant build` `bin_cache` so 1-file edits skip untouched packages during `check` (~1.38s of the remaining 2.10s `--checked` / 2.41s `--release` 1-package-edit rebuild on `compiler/main.elph`) and reach sub-1s incremental rebuilds.
 
 ## 1. Self-Hosted Native Backend (Linux x86_64)
 
@@ -50,7 +49,7 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 6. Compiler Speed
 
-- [ ] **`TypeId` interning & parallel frontend** *(later, for 50k–100k+ LoC; follows per-package incremental lowering / frontend cache)*.
+- [ ] **`TypeId` interning** *(later, for 50k–100k+ LoC; parallel frontend/lowering/opt/codegen, per-package `.o` & check caches, and `build` `bin_cache` are complete)*.
 
 ## Deferred
 

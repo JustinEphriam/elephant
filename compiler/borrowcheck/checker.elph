@@ -1,6 +1,29 @@
+import "std:os"
 import "../span"
 import "../ast"
 import "../types"
+
+fn resolve_bc_workers(n_items: Int) -> Int {
+  if n_items <= 1 {
+    return 1
+  }
+  case os.env_get("ELEPHANT_JOBS") {
+    Some(v) -> {
+      case int.parse(str.trim(&v)) {
+        Ok(j) -> {
+          if j > 0 {
+            return int.min(j, n_items)
+          }
+        }
+        Err(_) -> {}
+      }
+    }
+    None -> {}
+  }
+  let logical = int.max(1, thread.cpu_count())
+  let cap = int.min(logical, 16)
+  int.min(cap, n_items)
+}
 
 type BlockInnerResult {
   BlockInnerResult(
@@ -21,28 +44,154 @@ pub fn borrowcheck_module_all(
   module: &types.TypedModule,
 ) -> Result(CheckedModule, Vec(span.Diagnostic)) {
   let mut all_errors: Vec(span.Diagnostic) = vec.new()
-  let mut functions: Vec(CheckedFn) = vec.with_capacity(vec.len(&module.functions))
-  for f in &module.functions {
-    case borrowcheck_fn_all(&module.env, f) {
-      Ok(cf) -> vec.push(mut functions, cf)
-      Err(ds) -> {
-        for d in ds {
-          vec.push(mut all_errors, d)
+  let nf = vec.len(&module.functions)
+  let mut functions: Vec(CheckedFn) = vec.with_capacity(nf)
+  let fn_workers = resolve_bc_workers(nf)
+  if nf < 16 || fn_workers <= 1 {
+    for f in &module.functions {
+      case borrowcheck_fn_all(&module.env, f) {
+        Ok(cf) -> vec.push(mut functions, cf)
+        Err(ds) -> {
+          for d in ds {
+            vec.push(mut all_errors, d)
+          }
         }
       }
     }
-  }
-  let mut tests: Vec(CheckedTest) = vec.with_capacity(vec.len(&module.tests))
-  for t in &module.tests {
-    case borrowcheck_fn_all(&module.env, &t.func) {
-      Ok(cf) -> vec.push(mut tests, CheckedTest(clone(&t.name), t.is_root, cf))
-      Err(ds) -> {
-        for d in ds {
-          vec.push(mut all_errors, d)
+  } else {
+    let mut weights: Vec(Int) = vec.with_capacity(nf)
+    let mut order: Vec(Int) = vec.with_capacity(nf)
+    for i in 0..<nf {
+      vec.push(mut weights, vec.len(&module.functions[i].body.stmts))
+      vec.push(mut order, i)
+    }
+    vec.sort_by(mut order, fn(a, b) {
+      if weights[a] != weights[b] {
+        if weights[a] > weights[b] { -1 } else { 1 }
+      } else {
+        a - b
+      }
+    })
+    let next_idx = mutex.new(0)
+    let all_done: Vec(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic))))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic)))))) = vec.with_capacity(fn_workers)
+      for _ in 0..<fn_workers {
+        let h = spawn {
+          let mut done: Vec((Int, Result(CheckedFn, Vec(span.Diagnostic)))) = vec.new()
+          while True {
+            let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+              let p = cur
+              if p < nf {
+                cur += 1
+              }
+              p
+            })
+            if pos >= nf {
+              break
+            }
+            let idx = order[pos]
+            vec.push(mut done, (idx, borrowcheck_fn_all(&module.env, &module.functions[idx])))
+          }
+          done
         }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic))))) = vec.with_capacity(fn_workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    let mut fn_slots: Vec(Option(Result(CheckedFn, Vec(span.Diagnostic)))) = vec.with_capacity(nf)
+    for _ in 0..<nf {
+      vec.push(mut fn_slots, None)
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (idx, r) = pair
+        fn_slots[idx] = Some(r)
+      }
+    }
+    for i in 0..<nf {
+      case mem.replace(mut fn_slots[i], None) {
+        Some(Ok(cf)) -> vec.push(mut functions, cf)
+        Some(Err(ds)) -> {
+          for d in ds {
+            vec.push(mut all_errors, d)
+          }
+        }
+        None -> {}
       }
     }
   }
+
+  let nt = vec.len(&module.tests)
+  let mut tests: Vec(CheckedTest) = vec.with_capacity(nt)
+  let t_workers = resolve_bc_workers(nt)
+  if nt < 16 || t_workers <= 1 {
+    for t in &module.tests {
+      case borrowcheck_fn_all(&module.env, &t.func) {
+        Ok(cf) -> vec.push(mut tests, CheckedTest(clone(&t.name), t.is_root, cf))
+        Err(ds) -> {
+          for d in ds {
+            vec.push(mut all_errors, d)
+          }
+        }
+      }
+    }
+  } else {
+    let next_idx = mutex.new(0)
+    let all_done: Vec(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic))))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic)))))) = vec.with_capacity(t_workers)
+      for _ in 0..<t_workers {
+        let h = spawn {
+          let mut done: Vec((Int, Result(CheckedFn, Vec(span.Diagnostic)))) = vec.new()
+          while True {
+            let idx = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+              let p = cur
+              if p < nt {
+                cur += 1
+              }
+              p
+            })
+            if idx >= nt {
+              break
+            }
+            vec.push(mut done, (idx, borrowcheck_fn_all(&module.env, &module.tests[idx].func)))
+          }
+          done
+        }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, Result(CheckedFn, Vec(span.Diagnostic))))) = vec.with_capacity(t_workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    let mut t_slots: Vec(Option(Result(CheckedFn, Vec(span.Diagnostic)))) = vec.with_capacity(nt)
+    for _ in 0..<nt {
+      vec.push(mut t_slots, None)
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (idx, r) = pair
+        t_slots[idx] = Some(r)
+      }
+    }
+    for i in 0..<nt {
+      case mem.replace(mut t_slots[i], None) {
+        Some(Ok(cf)) -> vec.push(mut tests, CheckedTest(clone(&module.tests[i].name), module.tests[i].is_root, cf))
+        Some(Err(ds)) -> {
+          for d in ds {
+            vec.push(mut all_errors, d)
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+
   if !vec.is_empty(&all_errors) {
     return Err(all_errors)
   }

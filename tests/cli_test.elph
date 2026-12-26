@@ -2083,3 +2083,126 @@ test "cli native per-package object cache and parallel determinism" {
   let cr = run_sh("cmp '{bin_ser}' '{bin_par}'")
   assert(cr.status == 0, "serial vs parallel binaries differed:\n{cr.stderr}")
 }
+
+test "cli check cache and per-package incremental frontend cache" {
+  let repo = cli_repo_base()
+  let elph = path.join(&repo, "elephant")
+  let pid = os.pid()
+  let work_dir = path.join(&os.temp_dir(), "elph_fe_cache_{pid}")
+  let pkg_a = path.join(&work_dir, "pkga")
+  let pkg_b = path.join(&work_dir, "pkgb")
+  let cache_dir = path.join(&work_dir, "cache")
+  let cc_dir = path.join(&cache_dir, "check_cache")
+  let fe_dir = path.join(&cache_dir, "fe_pkg_check")
+  defer {
+    let _ = fs.remove_all(&work_dir)
+  }
+  assert(result.is_ok(&fs.mkdir_all(&pkg_a)))
+  assert(result.is_ok(&fs.mkdir_all(&pkg_b)))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_a, "pkga.elph"),
+    "pub fn alpha(x: Int) -> Int {{ x + 1 }}\n",
+  )))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_b, "pkgb.elph"),
+    "pub fn beta(x: Int) -> Int {{ x * 2 }}\n",
+  )))
+  let main_path = path.join(&work_dir, "main.elph")
+  assert(result.is_ok(&fs.write_file(
+    &main_path,
+    "import \"./pkga\"\nimport \"./pkgb\"\npub fn main() -> Nil {{\n  let _ = pkga.alpha(1) + pkgb.beta(2)\n}}\n",
+  )))
+
+  let run_sh = fn(cmd: StrView) -> os.CmdOutput {
+    let mut args: Vec(String) = vec.new()
+    vec.push(mut args, str.to_string("-c"))
+    vec.push(mut args, str.to_string(cmd))
+    case os.exec_capture("sh", vec.as_slice(&args)) {
+      Ok(r) -> r
+      Err(e) -> {
+        assert(False, "sh failed: {e}")
+        os.CmdOutput(-1, str.to_string(""), str.to_string(""))
+      }
+    }
+  }
+
+  let r1 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r1.status == 0, "cold check failed:\n{r1.stderr}")
+  let cc_list = case fs.list_dir(&cc_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir check_cache failed: {e}")
+      vec.new()
+    }
+  }
+  assert(vec.len(&cc_list) >= 1, "expected check_cache manifest")
+  let fe_list1 = case fs.list_dir(&fe_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir fe_pkg_check failed: {e}")
+      vec.new()
+    }
+  }
+  let mut oks1: Map(String, Nil) = map.new()
+  for entry in &fe_list1 {
+    if str.ends_with(entry, ".ok") {
+      map.set(mut oks1, clone(entry), Nil)
+    }
+  }
+  assert(map.len(&oks1) >= 3, "expected >=3 fe_pkg_check .ok files, got {map.len(&oks1)}")
+
+  let r2 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r2.status == 0, "warm check failed:\n{r2.stderr}")
+  let fe_list2 = case fs.list_dir(&fe_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir fe_pkg_check warm failed: {e}")
+      vec.new()
+    }
+  }
+  let mut ok_cnt2 = 0
+  for entry in &fe_list2 {
+    if str.ends_with(entry, ".ok") {
+      ok_cnt2 += 1
+    }
+  }
+  assert(ok_cnt2 == map.len(&oks1), "warm check created new .ok files: {ok_cnt2} vs {map.len(&oks1)}")
+
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_a, "pkga.elph"),
+    "pub fn alpha(x: Int) -> Int {{ x + 42 }}\n",
+  )))
+  let r3 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r3.status == 0, "body-edit check failed:\n{r3.stderr}")
+  let fe_list3 = case fs.list_dir(&fe_dir) {
+    Ok(v) -> v
+    Err(e) -> {
+      assert(False, "list_dir fe_pkg_check edit failed: {e}")
+      vec.new()
+    }
+  }
+  let mut new_oks = 0
+  for entry in &fe_list3 {
+    if str.ends_with(entry, ".ok") && !map.has(&oks1, entry) {
+      new_oks += 1
+    }
+  }
+  assert(new_oks == 1, "expected exactly 1 new .ok file for body edit, got {new_oks}")
+
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&pkg_a, "pkga.elph"),
+    "pub fn alpha(x: String) -> Int {{ str.len(&x) }}\n",
+  )))
+  let r4 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r4.status != 0, "expected type mismatch after signature change")
+  assert(str.contains(&r4.stderr, "type mismatch"), "unexpected sig-change err:\n{r4.stderr}")
+  let r4_repeat = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r4_repeat.status != 0, "failing check must not be cached")
+
+  assert(result.is_ok(&fs.write_file(
+    &main_path,
+    "import \"./pkga\"\nimport \"./pkgb\"\npub fn main() -> Nil {{\n  let _ = pkga.alpha(\"ok\") + pkgb.beta(2)\n}}\n",
+  )))
+  let r5 = run_sh("ELEPHANT_CACHE_DIR='{cache_dir}' '{elph}' check '{main_path}'")
+  assert(r5.status == 0, "fixed caller check failed:\n{r5.stderr}")
+}

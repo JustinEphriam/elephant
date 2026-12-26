@@ -1348,6 +1348,68 @@ pub fn collect_elph_files_for_mode(
   Ok(out)
 }
 
+fn resolve_pkg_workers(n_items: Int) -> Int {
+  if n_items <= 1 {
+    return 1
+  }
+  case os.env_get("ELEPHANT_JOBS") {
+    Some(v) -> {
+      case int.parse(str.trim(&v)) {
+        Ok(j) -> {
+          if j > 0 {
+            return int.min(j, n_items)
+          }
+        }
+        Err(_) -> {}
+      }
+    }
+    None -> {}
+  }
+  let logical = int.max(1, thread.cpu_count())
+  let cap = int.min(logical, 16)
+  int.min(cap, n_items)
+}
+
+type RawParsedFile {
+  RawParsedFile(
+    filename: String,
+    source: String,
+    module: ast.Module,
+    embeds: Vec(String),
+  )
+}
+
+fn parse_raw_file(file_path: StrView, include_tests: Bool) -> Result(RawParsedFile, String) {
+  let source = case fs.read_file(file_path) {
+    Ok(s) -> s
+    Err(e) -> {
+      return Err("error: failed to read `{file_path}`: {e}")
+    }
+  }
+  let filename = str.to_string(file_path)
+  let tokens = case lexer.lex(&source) {
+    Ok(ts) -> ts
+    Err(d) -> {
+      return Err(span.format_diagnostic(&source, &filename, &d))
+    }
+  }
+  let mut p = parser.new_parser(tokens)
+  let parsed = case parser.parse_module(mut p) {
+    Ok(m) -> m
+    Err(d) -> {
+      return Err(span.format_diagnostic(&source, &filename, &d))
+    }
+  }
+  let mut local_embeds: Vec(String) = vec.new()
+  let expanded = case expand_embeds_with_deps(parsed, file_path, include_tests, mut local_embeds) {
+    Ok(m) -> m
+    Err(d) -> {
+      return Err(span.format_diagnostic(&source, &filename, &d))
+    }
+  }
+  Ok(RawParsedFile(filename, source, expanded, local_embeds))
+}
+
 fn parse_file(
   loader: mut Loader,
   file_path: StrView,
@@ -1526,9 +1588,76 @@ fn load_package_dir(
   vec.push(mut loader.scanned_dirs, ScannedDir(clone(&canon), inc_tests))
 
   let start_unit = vec.len(&loader.units)
-  let mut parsed_files: Vec(ParsedFile) = vec.with_capacity(vec.len(&elph_files))
-  for f in &elph_files {
-    vec.push(mut parsed_files, parse_file(mut loader, f, inc_tests)?)
+  let nf_files = vec.len(&elph_files)
+  let p_workers = resolve_pkg_workers(nf_files)
+  let mut parsed_files: Vec(ParsedFile) = vec.with_capacity(nf_files)
+  if nf_files < 2 || p_workers <= 1 {
+    for f in &elph_files {
+      vec.push(mut parsed_files, parse_file(mut loader, f, inc_tests)?)
+    }
+  } else {
+    let next_idx = mutex.new(0)
+    let all_done: Vec(Vec((Int, Result(RawParsedFile, String)))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, Result(RawParsedFile, String))))) = vec.with_capacity(p_workers)
+      for _ in 0..<p_workers {
+        let h = spawn {
+          let mut done: Vec((Int, Result(RawParsedFile, String))) = vec.new()
+          while True {
+            let fi = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+              let idx = cur
+              if idx < nf_files {
+                cur += 1
+              }
+              idx
+            })
+            if fi >= nf_files {
+              break
+            }
+            vec.push(mut done, (fi, parse_raw_file(&elph_files[fi], inc_tests)))
+          }
+          done
+        }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, Result(RawParsedFile, String)))) = vec.with_capacity(p_workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    let mut raw_slots: Vec(Option(Result(RawParsedFile, String))) = vec.with_capacity(nf_files)
+    for _ in 0..<nf_files {
+      vec.push(mut raw_slots, None)
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (fi, r) = pair
+        raw_slots[fi] = Some(r)
+      }
+    }
+    for fi in 0..<nf_files {
+      let res_opt = mem.replace(mut raw_slots[fi], None)
+      let raw = case res_opt {
+        Some(Ok(rf)) -> rf
+        Some(Err(e)) -> {
+          let _ = map.remove(mut loader.visiting, &canon)
+          return Err(e)
+        }
+        None -> {
+          let _ = map.remove(mut loader.visiting, &canon)
+          return Err("error: internal missing parsed file")
+        }
+      }
+      let RawParsedFile(filename, source, module, embeds) = raw
+      let base_offset = loader.next_offset
+      loader.next_offset += str.len(&source) + 1
+      for emb in embeds {
+        vec.push(mut loader.embed_files, emb)
+      }
+      let shifted = shift_module_spans(module, base_offset)
+      vec.push(mut loader.units, SourceUnit(filename, source, base_offset, 0, "", False))
+      vec.push(mut parsed_files, ParsedFile(shifted))
+    }
   }
 
   let pkg_idx = alloc_package(mut loader, clone(&canon), parsed_files, is_root)?
@@ -2638,6 +2767,145 @@ pub fn load_package_from_path(input_path: StrView) -> Result(LoadedPackageProgra
   load_package_from_path_with_mode(input_path, LoadAllTests)
 }
 
+type PkgRewriteOut {
+  PkgRewriteOut(
+    is_std_pkg: Bool,
+    consts: Vec(ast.ConstDef),
+    types: Vec(ast.TypeDef),
+    functions: Vec(ast.FnDef),
+    tests: Vec(ast.TestDef),
+    includes: Vec(ast.ExternInclude),
+    links: Vec(ast.ExternLink),
+    sources: Vec(ast.ExternSource),
+    extern_types: Vec(ast.ExternTypeDef),
+    extern_fns: Vec(ast.ExternFnDef),
+  )
+}
+
+fn rewrite_one_package(loader: &Loader, pkg_idx: Int) -> Result(PkgRewriteOut, String) {
+  let pkg_dir = clone(&loader.packages[pkg_idx].dir)
+  let is_std_pkg = is_std_dir(&loader.std_canons, &pkg_dir)
+  let is_root = pkg_idx == 0
+  let pkg_prefix = if is_root {
+    ""
+  } else {
+    let bn = path.basename(&pkg_dir)
+    if str.eq(&bn, "/") { str.to_string("") } else { bn }
+  }
+  let mut pkg_has_include = False
+  for pf in &loader.packages[pkg_idx].files {
+    if !vec.is_empty(&pf.module.externs.includes) {
+      pkg_has_include = True
+      break
+    }
+  }
+
+  let mut out_consts: Vec(ast.ConstDef) = vec.new()
+  let mut out_types: Vec(ast.TypeDef) = vec.new()
+  let mut out_functions: Vec(ast.FnDef) = vec.new()
+  let mut out_tests: Vec(ast.TestDef) = vec.new()
+  let mut out_includes: Vec(ast.ExternInclude) = vec.new()
+  let mut out_links: Vec(ast.ExternLink) = vec.new()
+  let mut out_sources: Vec(ast.ExternSource) = vec.new()
+  let mut out_extern_types: Vec(ast.ExternTypeDef) = vec.new()
+  let mut out_extern_fns: Vec(ast.ExternFnDef) = vec.new()
+
+  let file_count = vec.len(&loader.packages[pkg_idx].files)
+  for f_idx in 0..<file_count {
+    let module = clone(&loader.packages[pkg_idx].files[f_idx].module)
+    let mut file_imports: Map(String, Int) = map.new()
+    for imp in &module.imports {
+      let alias = case &imp.alias {
+        Some(a) -> clone(a)
+        None -> {
+          let raw_name = if str.starts_with(&imp.path, "std:") {
+            str.view(&imp.path, 4, str.len(&imp.path))
+          } else {
+            str.as_view(&imp.path)
+          }
+          let base = path.basename(raw_name)
+          if str.is_empty(&base) || str.eq(&base, ".") || str.eq(&base, "..") || str.eq(&base, "/") {
+            return Err(rw_err(loader, span.diag_new("invalid import path", imp.span)))
+          }
+          base
+        }
+      }
+      if map.has(&file_imports, &alias) {
+        return Err(
+          rw_err(
+            loader,
+            span.diag_new("duplicate import alias `{alias}`", imp.span),
+          ),
+        )
+      }
+      let target_dir = case resolve_import_target_dir(&pkg_dir, imp) {
+        Ok(t) -> t
+        Err(diag) -> return Err(rw_err(loader, diag))
+      }
+      let target_canon = case fs.canonicalize(&target_dir) {
+        Ok(c) -> c
+        Err(e) -> return Err("error: failed to resolve import `{imp.path}`: {e}")
+      }
+      let target_idx = case map.get(&loader.dir_to_pkg, &target_canon) {
+        Some(idx) -> idx
+        None -> return Err("error: internal missing package `{target_canon}`")
+      }
+      map.set(mut file_imports, alias, target_idx)
+    }
+
+    let mut const_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
+    for c in &module.consts {
+      vec.push(mut out_consts, rewrite_const_def(loader, &file_imports, mut const_ctx, c)?)
+    }
+    for td in &module.types {
+      vec.push(mut out_types, rewrite_type_def(loader, &file_imports, pkg_idx, td)?)
+    }
+    let mut fn_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
+    for f in &module.functions {
+      vec.push(mut out_functions, rewrite_fn_def(loader, &file_imports, mut fn_ctx, f)?)
+    }
+    for t in &module.tests {
+      vec.push(
+        mut out_tests,
+        rewrite_test_def(loader, &file_imports, mut fn_ctx, t, is_root, &pkg_prefix)?,
+      )
+    }
+    for inc in &module.externs.includes {
+      vec.push(mut out_includes, clone(inc))
+    }
+    for lnk in &module.externs.links {
+      vec.push(mut out_links, clone(lnk))
+    }
+    for es in &module.externs.sources {
+      vec.push(mut out_sources, clone(es))
+    }
+    for et in &module.externs.types {
+      vec.push(mut out_extern_types, rewrite_extern_type_def(loader, pkg_idx, et))
+    }
+    for ef in &module.externs.fns {
+      vec.push(
+        mut out_extern_fns,
+        rewrite_extern_fn_def(loader, &file_imports, pkg_idx, ef, pkg_has_include)?,
+      )
+    }
+  }
+
+  Ok(
+    PkgRewriteOut(
+      is_std_pkg,
+      out_consts,
+      out_types,
+      out_functions,
+      out_tests,
+      out_includes,
+      out_links,
+      out_sources,
+      out_extern_types,
+      out_extern_fns,
+    ),
+  )
+}
+
 pub fn load_package_from_path_with_mode(
   input_path: StrView,
   test_mode: TestLoadMode,
@@ -2665,134 +2933,148 @@ pub fn load_package_from_path_with_mode(
   let mut all_extern_fns: Vec(ast.ExternFnDef) = vec.new()
 
   let num_pkgs = vec.len(&loader.packages)
+  let rw_workers = resolve_pkg_workers(num_pkgs)
+  let mut pkg_outs: Vec(Option(Result(PkgRewriteOut, String))) = vec.with_capacity(num_pkgs)
+  for _ in 0..<num_pkgs {
+    vec.push(mut pkg_outs, None)
+  }
+
+  if num_pkgs < 4 || rw_workers <= 1 {
+    for pkg_idx in 0..<num_pkgs {
+      pkg_outs[pkg_idx] = Some(rewrite_one_package(&loader, pkg_idx))
+    }
+  } else {
+    let mut weights: Vec(Int) = vec.with_capacity(num_pkgs)
+    let mut order: Vec(Int) = vec.with_capacity(num_pkgs)
+    for pi in 0..<num_pkgs {
+      let mut fn_cnt = 0
+      for pf in &loader.packages[pi].files {
+        fn_cnt += vec.len(&pf.module.functions)
+      }
+      vec.push(mut weights, fn_cnt)
+      vec.push(mut order, pi)
+    }
+    vec.sort_by(mut order, fn(a, b) {
+      if weights[a] != weights[b] {
+        if weights[a] > weights[b] { -1 } else { 1 }
+      } else {
+        a - b
+      }
+    })
+    let next_idx = mutex.new(0)
+    let all_done: Vec(Vec((Int, Result(PkgRewriteOut, String)))) = thread.scope {
+      let mut handles: Vec(Thread(Vec((Int, Result(PkgRewriteOut, String))))) = vec.with_capacity(rw_workers)
+      for _ in 0..<rw_workers {
+        let h = spawn {
+          let mut done: Vec((Int, Result(PkgRewriteOut, String))) = vec.new()
+          while True {
+            let pos = mutex.with(&next_idx, fn(cur: mut Int) -> Int {
+              let p = cur
+              if p < num_pkgs {
+                cur += 1
+              }
+              p
+            })
+            if pos >= num_pkgs {
+              break
+            }
+            let pi = order[pos]
+            vec.push(mut done, (pi, rewrite_one_package(&loader, pi)))
+          }
+          done
+        }
+        vec.push(mut handles, h)
+      }
+      let mut res: Vec(Vec((Int, Result(PkgRewriteOut, String)))) = vec.with_capacity(rw_workers)
+      for h in handles {
+        vec.push(mut res, thread.join(h))
+      }
+      res
+    }
+    for wd in all_done {
+      for pair in wd {
+        let (pi, r) = pair
+        pkg_outs[pi] = Some(r)
+      }
+    }
+  }
+
   for pkg_idx in 0..<num_pkgs {
-    let pkg_dir = clone(&loader.packages[pkg_idx].dir)
-    let is_std_pkg = is_std_dir(&loader.std_canons, &pkg_dir)
-    let is_root = pkg_idx == 0
-    let pkg_prefix = if is_root {
-      ""
-    } else {
-      let bn = path.basename(&pkg_dir)
-      if str.eq(&bn, "/") { str.to_string("") } else { bn }
+    let pro = case mem.replace(mut pkg_outs[pkg_idx], None) {
+      Some(Ok(o)) -> o
+      Some(Err(e)) -> return Err(e)
+      None -> return Err("error: internal missing rewritten package")
     }
-    let mut pkg_has_include = False
-    for pf in &loader.packages[pkg_idx].files {
-      if !vec.is_empty(&pf.module.externs.includes) {
-        pkg_has_include = True
-        break
+    let PkgRewriteOut(
+      is_std_pkg,
+      p_consts,
+      p_types,
+      p_functions,
+      p_tests,
+      p_includes,
+      p_links,
+      p_sources,
+      p_extern_types,
+      p_extern_fns,
+    ) = pro
+    for c in p_consts {
+      vec.push(mut all_consts, c)
+    }
+    for td in p_types {
+      vec.push(mut all_types, td)
+    }
+    for f in p_functions {
+      vec.push(mut all_functions, f)
+    }
+    for t in p_tests {
+      vec.push(mut all_tests, t)
+    }
+    for inc in p_includes {
+      let ikey = if inc.is_system { "S:{inc.path}" } else { "L:{inc.path}" }
+      case map.get(&seen_includes, &ikey) {
+        Some(idx) -> {
+          if !is_std_pkg {
+            all_includes[idx].span = inc.span
+          }
+        }
+        None -> {
+          map.set(mut seen_includes, ikey, vec.len(&all_includes))
+          vec.push(mut all_includes, inc)
+        }
       }
     }
-
-    let file_count = vec.len(&loader.packages[pkg_idx].files)
-    for f_idx in 0..<file_count {
-      let module = clone(&loader.packages[pkg_idx].files[f_idx].module)
-      let mut file_imports: Map(String, Int) = map.new()
-      for imp in &module.imports {
-        let alias = case &imp.alias {
-          Some(a) -> clone(a)
-          None -> {
-            let raw_name = if str.starts_with(&imp.path, "std:") {
-              str.view(&imp.path, 4, str.len(&imp.path))
-            } else {
-              str.as_view(&imp.path)
-            }
-            let base = path.basename(raw_name)
-            if str.is_empty(&base) || str.eq(&base, ".") || str.eq(&base, "..") || str.eq(&base, "/") {
-              return Err(rw_err(&loader, span.diag_new("invalid import path", imp.span)))
-            }
-            base
+    for lnk in p_links {
+      let lkey = if lnk.is_path { "P:{lnk.lib}" } else { "N:{lnk.lib}" }
+      case map.get(&seen_links, &lkey) {
+        Some(idx) -> {
+          if !is_std_pkg {
+            all_links[idx].span = lnk.span
           }
         }
-        if map.has(&file_imports, &alias) {
-          return Err(
-            rw_err(
-              &loader,
-              span.diag_new("duplicate import alias `{alias}`", imp.span),
-            ),
-          )
+        None -> {
+          map.set(mut seen_links, lkey, vec.len(&all_links))
+          vec.push(mut all_links, lnk)
         }
-        let target_dir = case resolve_import_target_dir(&pkg_dir, imp) {
-          Ok(t) -> t
-          Err(diag) -> return Err(rw_err(&loader, diag))
-        }
-        let target_canon = case fs.canonicalize(&target_dir) {
-          Ok(c) -> c
-          Err(e) -> return Err("error: failed to resolve import `{imp.path}`: {e}")
-        }
-        let target_idx = case map.get(&loader.dir_to_pkg, &target_canon) {
-          Some(idx) -> idx
-          None -> return Err("error: internal missing package `{target_canon}`")
-        }
-        map.set(mut file_imports, alias, target_idx)
       }
-
-      let mut const_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
-      for c in &module.consts {
-        vec.push(mut all_consts, rewrite_const_def(&loader, &file_imports, mut const_ctx, c)?)
-      }
-      for td in &module.types {
-        vec.push(mut all_types, rewrite_type_def(&loader, &file_imports, pkg_idx, td)?)
-      }
-      let mut fn_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
-      for f in &module.functions {
-        vec.push(mut all_functions, rewrite_fn_def(&loader, &file_imports, mut fn_ctx, f)?)
-      }
-      for t in &module.tests {
-        vec.push(
-          mut all_tests,
-          rewrite_test_def(&loader, &file_imports, mut fn_ctx, t, is_root, &pkg_prefix)?,
-        )
-      }
-      for inc in &module.externs.includes {
-        let ikey = if inc.is_system { "S:{inc.path}" } else { "L:{inc.path}" }
-        case map.get(&seen_includes, &ikey) {
-          Some(idx) -> {
-            if !is_std_pkg {
-              all_includes[idx].span = inc.span
-            }
-          }
-          None -> {
-            map.set(mut seen_includes, ikey, vec.len(&all_includes))
-            vec.push(mut all_includes, clone(inc))
+    }
+    for es in p_sources {
+      case map.get(&seen_sources, &es.path) {
+        Some(idx) -> {
+          if !is_std_pkg {
+            all_sources[idx].span = es.span
           }
         }
-      }
-      for lnk in &module.externs.links {
-        let lkey = if lnk.is_path { "P:{lnk.lib}" } else { "N:{lnk.lib}" }
-        case map.get(&seen_links, &lkey) {
-          Some(idx) -> {
-            if !is_std_pkg {
-              all_links[idx].span = lnk.span
-            }
-          }
-          None -> {
-            map.set(mut seen_links, lkey, vec.len(&all_links))
-            vec.push(mut all_links, clone(lnk))
-          }
+        None -> {
+          map.set(mut seen_sources, clone(&es.path), vec.len(&all_sources))
+          vec.push(mut all_sources, es)
         }
       }
-      for es in &module.externs.sources {
-        case map.get(&seen_sources, &es.path) {
-          Some(idx) -> {
-            if !is_std_pkg {
-              all_sources[idx].span = es.span
-            }
-          }
-          None -> {
-            map.set(mut seen_sources, clone(&es.path), vec.len(&all_sources))
-            vec.push(mut all_sources, clone(es))
-          }
-        }
-      }
-      for et in &module.externs.types {
-        vec.push(mut all_extern_types, rewrite_extern_type_def(&loader, pkg_idx, et))
-      }
-      for ef in &module.externs.fns {
-        vec.push(
-          mut all_extern_fns,
-          rewrite_extern_fn_def(&loader, &file_imports, pkg_idx, ef, pkg_has_include)?,
-        )
-      }
+    }
+    for et in p_extern_types {
+      vec.push(mut all_extern_types, et)
+    }
+    for ef in p_extern_fns {
+      vec.push(mut all_extern_fns, ef)
     }
   }
 

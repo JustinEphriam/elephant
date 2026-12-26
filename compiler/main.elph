@@ -174,9 +174,281 @@ fn check_loaded_path(
   Ok(CheckedLoaded(checked, units, scanned_dirs, embed_files))
 }
 
+fn compute_check_cfg_key(target: StrView, allow_ffi: Bool) -> Option(String) {
+  let canon_target = case fs.canonicalize(target) {
+    Ok(c) -> c
+    Err(_) -> return None
+  }
+  let exe_fp = case compiler_exe_fingerprint() {
+    Some(fp) -> fp
+    None -> return None
+  }
+  let is_dir_flag = if fs.is_dir(&canon_target) { "D" } else { "F" }
+  let ffi_s = if allow_ffi { "1" } else { "0" }
+  let sig = "elph-check-cfg-v1|{exe_fp}|{is_dir_flag}|{canon_target}|{ffi_s}"
+  Some(hash128_key(hash128_finalize(hash128_update(hash128_init(), &sig))))
+}
+
+fn try_check_cache_lookup(check_cache_dir: StrView, cfg_key: StrView) -> Bool {
+  let man_path = path.join(check_cache_dir, "{cfg_key}.manifest")
+  let man_text = case fs.read_file(&man_path) {
+    Ok(s) -> s
+    Err(_) -> return False
+  }
+  let lines = str.split(&man_text, "\n")
+  if vec.len(&lines) < 1 || !str.eq(&lines[0], "elph-check-manifest-v1") {
+    return False
+  }
+  let mut scratch: Vec(U8) = vec.with_capacity(65536)
+  let nlines = vec.len(&lines)
+  for li in 1..<nlines {
+    let line = &lines[li]
+    if str.is_empty(line) {
+      continue
+    }
+    let parts = str.split(line, "\t")
+    if str.eq(&parts[0], "DIR") {
+      if vec.len(&parts) != 4 {
+        return False
+      }
+      let inc_tests = str.eq(&parts[1], "1")
+      case hash_scanned_dir(&parts[2], inc_tests) {
+        Ok(got) -> {
+          if !str.eq(&got, &parts[3]) {
+            return False
+          }
+        }
+        Err(_) -> return False
+      }
+    } else if str.eq(&parts[0], "FILE") {
+      if vec.len(&parts) != 3 {
+        return False
+      }
+      case hash_file_bytes(&parts[2], mut scratch) {
+        Ok(got) -> {
+          if !str.eq(&got, &parts[1]) {
+            return False
+          }
+        }
+        Err(_) -> return False
+      }
+    } else {
+      return False
+    }
+  }
+  True
+}
+
+fn store_check_cache(
+  check_cache_dir: StrView,
+  cfg_key: StrView,
+  units: &Vec(pkg.SourceUnit),
+  scanned_dirs: &Vec(pkg.ScannedDir),
+  embed_files: &Vec(String),
+) -> Nil {
+  if !result.is_ok(&fs.mkdir_all(check_cache_dir)) {
+    return Nil
+  }
+  let mut manifest = str.to_string("elph-check-manifest-v1\n")
+  for d in scanned_dirs {
+    if !path_is_manifest_safe(&d.dir) {
+      return Nil
+    }
+    let dh = case hash_scanned_dir(&d.dir, d.include_tests) {
+      Ok(h) -> h
+      Err(_) -> return Nil
+    }
+    let flag = if d.include_tests { "1" } else { "0" }
+    str.push(mut manifest, "DIR\t{flag}\t{d.dir}\t{dh}\n")
+  }
+  let mut all_files: Vec(String) = vec.new()
+  let mut seen: Map(String, Nil) = map.new()
+  for u in units {
+    let cp = canonical_or_cwd(&u.filename)
+    if !map.has(&seen, &cp) {
+      if !path_is_manifest_safe(&cp) {
+        return Nil
+      }
+      map.set(mut seen, clone(&cp), Nil)
+      vec.push(mut all_files, cp)
+    }
+  }
+  for ef in embed_files {
+    let cp = canonical_or_cwd(ef)
+    if !map.has(&seen, &cp) {
+      if !path_is_manifest_safe(&cp) {
+        return Nil
+      }
+      map.set(mut seen, clone(&cp), Nil)
+      vec.push(mut all_files, cp)
+    }
+  }
+  vec.sort_by(mut all_files, fn(a, b) { str.cmp(a, b) })
+  let mut scratch: Vec(U8) = vec.with_capacity(65536)
+  for f in &all_files {
+    let fh = case hash_file_bytes(f, mut scratch) {
+      Ok(h) -> h
+      Err(_) -> return Nil
+    }
+    str.push(mut manifest, "FILE\t{fh}\t{f}\n")
+  }
+  let pid = os.pid()
+  let final_man = path.join(check_cache_dir, "{cfg_key}.manifest")
+  let tmp_man = path.join(check_cache_dir, "{cfg_key}.manifest.tmp.{pid}")
+  case fs.write_file(&tmp_man, &manifest) {
+    Ok(_) -> {
+      case fs.rename(&tmp_man, &final_man) {
+        Ok(_) -> {}
+        Err(_) -> {
+          let _ = fs.remove(&tmp_man)
+        }
+      }
+    }
+    Err(_) -> {
+      let _ = fs.remove(&tmp_man)
+    }
+  }
+}
+
+fn compute_pkg_src_hashes(units: &Vec(pkg.SourceUnit)) -> Map(Int, String) {
+  let mut groups: Map(Int, Vec(Int)) = map.new()
+  let nu = vec.len(units)
+  for ui in 0..<nu {
+    let pid = units[ui].pkg_id
+    let mut idxs = case map.get_clone(&groups, &pid) {
+      Some(v) -> v
+      None -> vec.new()
+    }
+    vec.push(mut idxs, ui)
+    map.set(mut groups, pid, idxs)
+  }
+  let mut out: Map(Int, String) = map.new()
+  let pids = map.keys(&groups)
+  for pid in &pids {
+    case map.with(&groups, pid, fn(idxs) {
+      let mut sorted = clone(idxs)
+      vec.sort_by(mut sorted, fn(a, b) {
+        str.cmp(&units[a].filename, &units[b].filename)
+      })
+      let mut h = hash128_init()
+      h = hash128_update(h, "elph-pkg-src-v1")
+      for ui in &sorted {
+        let u = &units[ui]
+        h = hash128_update(h, "|F:")
+        h = hash128_update(h, &u.filename)
+        h = hash128_update(h, if u.is_std { ":1:" } else { ":0:" })
+        h = hash128_update(h, &u.source)
+      }
+      hash128_key(hash128_finalize(h))
+    }) {
+      Some(sh) -> map.set(mut out, pid, sh)
+      None -> {}
+    }
+  }
+  out
+}
+
+fn compute_embeds_hash(embed_files: &Vec(String)) -> String {
+  let mut sorted = clone(embed_files)
+  vec.sort_by(mut sorted, fn(a, b) { str.cmp(a, b) })
+  let mut h = hash128_init()
+  h = hash128_update(h, "elph-embeds-v1")
+  let mut scratch: Vec(U8) = vec.with_capacity(65536)
+  for ef in &sorted {
+    h = hash128_update(h, "|E:")
+    h = hash128_update(h, ef)
+    h = hash128_update(h, ":")
+    case hash_file_bytes(ef, mut scratch) {
+      Ok(fh) -> h = hash128_update(h, &fh)
+      Err(_) -> h = hash128_update(h, "MISSING")
+    }
+  }
+  hash128_key(hash128_finalize(h))
+}
+
+fn check_path_cached(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String) {
+  let cache_dir_opt = resolve_cache_dir()
+  let exe_fp_opt = compiler_exe_fingerprint()
+  let cfg_key_opt = case &cache_dir_opt {
+    Some(_) -> compute_check_cfg_key(input_path, allow_ffi)
+    None -> None
+  }
+  case (&cache_dir_opt, &cfg_key_opt) {
+    (Some(cdir), Some(ck)) -> {
+      let cc_dir = path.join(cdir, "check_cache")
+      if try_check_cache_lookup(&cc_dir, ck) {
+        return Ok(Nil)
+      }
+    }
+    _ -> {}
+  }
+
+  let loaded = case pkg.load_package_from_path_with_mode(input_path, pkg.LoadNoTests) {
+    Ok(l) -> l
+    Err(e) -> return Err(e)
+  }
+  let trusted = pkg.trusted_ffi_ranges(&loaded.units)
+
+  case (&cache_dir_opt, &exe_fp_opt) {
+    (Some(cdir), Some(exe_fp)) -> {
+      let fe_dir = path.join(cdir, "fe_pkg_check")
+      if result.is_ok(&fs.mkdir_all(&fe_dir)) {
+        let pkg_src_hashes = compute_pkg_src_hashes(&loaded.units)
+        let embeds_hash = compute_embeds_hash(&loaded.embed_files)
+        let cfg = typecheck.FeCheckCacheCfg(fe_dir, clone(exe_fp), pkg_src_hashes, embeds_hash)
+        let tc_res = case typecheck.typecheck_module_check_only_cached(&loaded.module, allow_ffi, &trusted, &cfg) {
+          Ok(r) -> r
+          Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+        }
+        let typecheck.FeCheckCacheResult(typed, pending_ok_files) = tc_res
+        case borrowcheck.borrowcheck_module_all(&typed) {
+          Ok(_) -> {}
+          Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+        }
+        let pid = os.pid()
+        let mut oi = 0
+        for ok_p in &pending_ok_files {
+          let tmp_ok = "{ok_p}.tmp.{pid}.{oi}"
+          case fs.write_file(&tmp_ok, "1") {
+            Ok(_) -> {
+              case fs.rename(&tmp_ok, ok_p) {
+                Ok(_) -> {}
+                Err(_) -> {
+                  let _ = fs.remove(&tmp_ok)
+                }
+              }
+            }
+            Err(_) -> {
+              let _ = fs.remove(&tmp_ok)
+            }
+          }
+          oi += 1
+        }
+        case &cfg_key_opt {
+          Some(ck) -> {
+            let cc_dir = path.join(cdir, "check_cache")
+            store_check_cache(&cc_dir, ck, &loaded.units, &loaded.scanned_dirs, &loaded.embed_files)
+          }
+          None -> {}
+        }
+        return Ok(Nil)
+      }
+    }
+    _ -> {}
+  }
+
+  let typed = case typecheck.typecheck_module_all_with_ffi(&loaded.module, allow_ffi, &trusted) {
+    Ok(t) -> t
+    Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+  }
+  case borrowcheck.borrowcheck_module_all(&typed) {
+    Ok(_) -> Ok(Nil)
+    Err(ds) -> Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+  }
+}
+
 fn check_path(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String) {
-  let _ = check_loaded_path(input_path, allow_ffi, pkg.LoadNoTests)?
-  Ok(Nil)
+  check_path_cached(input_path, allow_ffi)
 }
 
 fn monomorphize_path(input_path: StrView, allow_ffi: Bool) -> Result(MonomorphizedLoaded, String) {
