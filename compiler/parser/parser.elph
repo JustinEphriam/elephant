@@ -220,6 +220,18 @@ fn peek_next_is(p: &Parser, kind: &lexer.TokenKind) -> Bool {
   }
 }
 
+fn peek_next_is_ident(p: &Parser) -> Bool {
+  let next_idx = p.pos + 1
+  if next_idx < vec.len(&p.tokens) {
+    case &p.tokens[next_idx].kind {
+      lexer.TkIdent(_) -> True
+      _ -> False
+    }
+  } else {
+    False
+  }
+}
+
 fn peek_next_is_colon_or_eq(p: &Parser) -> Bool {
   let next_idx = p.pos + 1
   if next_idx < vec.len(&p.tokens) {
@@ -1124,6 +1136,10 @@ fn parse_block(p: mut Parser) -> Result(ast.Block, span.Diagnostic) {
       vec.push(mut stmts, parse_for_stmt(mut p)?)
     } else if check(&p, &lexer.TkDefer) {
       vec.push(mut stmts, parse_defer_stmt(mut p)?)
+    } else if check(&p, &lexer.TkPub) && peek_next_is(&p, &lexer.TkFn) {
+      return Err(span.diag_new("local helper `fn` cannot be `pub`", peek_span(&p)))
+    } else if check(&p, &lexer.TkFn) && peek_next_is_ident(&p) {
+      vec.push(mut stmts, ast.StmtFn(parse_fn_def(mut p, False, peek_span(&p))?))
     } else {
       let expr = parse_expr(mut p, 0)?
       case try_finish_assign(mut p, expr)? {
@@ -2655,6 +2671,38 @@ test "parser constructs and error diagnostics" {
   assert(result.is_err(&parse_source("fn f(_x: (Int)) -> Nil {{ Nil }}")))
   assert(result.is_err(&parse_source("fn f() -> Nil {{ let (a, ..) = (1, 2) }}")))
   assert(result.is_err(&parse_source("fn f(t: (Int, Int)) -> Int {{ t.0u8 }}")))
+}
+
+test "parser local helper fn and closures in blocks" {
+  let m = case parse_source("fn outer() -> Int {{\n  fn helper(x: Int) -> Int {{ x + 1 }}\n  let f = fn(y: Int) -> Int {{ y * 2 }}\n  if True {{\n    fn inner(z: Int) -> Int {{ helper(z) }}\n    let _ = inner(1)\n  }}\n  f(helper(2))\n}}\ntest \"t\" {{\n  fn t_helper(a: Int) -> Int {{ a }}\n  assert_eq(t_helper(1), 1)\n}}\n") {
+    Ok(mod) -> mod
+    Err(d) -> {
+      assert(False, "unexpected parse error: {d.message}")
+      ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty())
+    }
+  }
+  assert_eq(vec.len(&m.functions), 1)
+  assert_eq(vec.len(&m.tests), 1)
+  assert_eq(vec.len(&m.functions[0].body.stmts), 3)
+  let is_stmt_fn = case &m.functions[0].body.stmts[0] {
+    ast.StmtFn(_) -> True
+    _ -> False
+  }
+  assert(is_stmt_fn)
+  let is_let_closure = case &m.functions[0].body.stmts[1] {
+    ast.StmtLet(_, _, _, val, _) -> {
+      case &val.kind {
+        ast.EkClosure(_, _, _) -> True
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+  assert(is_let_closure)
+  case parse_source("fn outer() -> Nil {{\n  pub fn bad() -> Int {{ 1 }}\n}}\n") {
+    Ok(_) -> assert(False, "expected local pub fn error")
+    Err(d) -> assert(str.contains(&d.message, "cannot be `pub`"))
+  }
 }
 
 test "parser parses all examples and compiler sources" {

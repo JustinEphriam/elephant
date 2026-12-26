@@ -64,6 +64,10 @@ pub type ViewSource {
   ViewSource(id: types.VarId, path: Vec(Int), name: String)
 }
 
+pub type ClosureCapSource {
+  ClosureCapSource(id: types.VarId, path: Vec(Int), is_mut: Bool, name: String)
+}
+
 pub type BranchPostState {
   BranchPostState(vars: Option(Map(Int, VarState)), label: String, span: span.Span)
 }
@@ -79,6 +83,7 @@ pub type BorrowChecker {
     loop_scope_depths: Vec(Int),
     loop_frames: Vec(LoopFrame),
     view_sources: Map(Int, Vec(ViewSource)),
+    closure_captures: Map(Int, Vec(ClosureCapSource)),
     current_depth: Int,
     next_synth_id: Int,
     same_expr_copy_readable: Vec(Map(Int, Nil)),
@@ -105,6 +110,7 @@ pub fn bc_new(next_synth_id: Int) -> BorrowChecker {
     None,
     vec.new(),
     vec.new(),
+    map.new(),
     map.new(),
     0,
     next_synth_id,
@@ -766,6 +772,72 @@ pub fn resolve_place_view_sources(
   let mut out: Vec(ViewSource) = vec.new()
   vec.push(mut out, ViewSource(pid, clone(ppath), clone(pname)))
   out
+}
+
+pub fn collect_closure_cap_sources(
+  bc: &BorrowChecker,
+  captures: &Vec(types.TypedClosureCapture),
+) -> Vec(ClosureCapSource) {
+  let mut out: Vec(ClosureCapSource) = vec.new()
+  for cap in captures {
+    if types.is_fn(&cap.ty) {
+      case map.get_clone(&bc.closure_captures, &cap.outer_id.id) {
+        Some(nested) -> {
+          for nc in nested {
+            vec.push(mut out, nc)
+          }
+        }
+        None -> {
+          vec.push(mut out, ClosureCapSource(cap.outer_id, vec.new(), True, clone(&cap.name)))
+        }
+      }
+    } else {
+      vec.push(
+        mut out,
+        ClosureCapSource(
+          cap.outer_id,
+          vec.new(),
+          cap.capture_mode == types.ClCapMut,
+          clone(&cap.name),
+        ),
+      )
+      case map.get_clone(&bc.view_sources, &cap.outer_id.id) {
+        Some(vsrcs) -> {
+          for src in vsrcs {
+            let ViewSource(sid, spath, sname) = src
+            vec.push(mut out, ClosureCapSource(sid, spath, False, sname))
+          }
+        }
+        None -> {}
+      }
+    }
+  }
+  out
+}
+
+pub fn check_closure_var_live(
+  bc: &BorrowChecker,
+  id: types.VarId,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  ensure_var_usable(bc, id, sp)?
+  case map.get_clone(&bc.closure_captures, &id.id) {
+    Some(caps) -> {
+      for cap in &caps {
+        let is_opaque_fn = case map.get_clone(&bc.vars, &cap.id.id) {
+          Some(vs) -> types.is_fn(&vs.ty)
+          None -> False
+        }
+        if is_opaque_fn {
+          ensure_var_usable(bc, cap.id, sp)?
+        } else {
+          check_borrow_var(bc, cap.id, cap.is_mut, sp, &cap.path)?
+        }
+      }
+    }
+    None -> {}
+  }
+  Ok(Nil)
 }
 
 pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(ViewSource) {

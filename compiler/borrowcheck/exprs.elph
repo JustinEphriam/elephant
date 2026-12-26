@@ -987,6 +987,54 @@ fn collect_stmt_alias_uses(
   }
 }
 
+fn push_closure_var_alias_uses(
+  bc: &BorrowChecker,
+  ctx: AliasCtx,
+  seen: mut Vec(AliasUse),
+  id: types.VarId,
+  name: StrView,
+  sp: span.Span,
+) -> Result(Nil, span.Diagnostic) {
+  case map.get_clone(&bc.closure_captures, &id.id) {
+    Some(caps) -> {
+      for cap in caps {
+        let ClosureCapSource(cid, cpath, cis_mut, cname) = cap
+        let uk = if cis_mut { UkMut } else { UkRef }
+        check_and_push_alias(ctx, mut seen, cid, cpath, uk, sp, cname)?
+      }
+    }
+    None -> {
+      check_and_push_alias(ctx, mut seen, id, vec.new(), UkMut, sp, str.to_string(name))?
+    }
+  }
+  Ok(Nil)
+}
+
+fn append_closure_var_alias_uses(
+  bc: &BorrowChecker,
+  id: types.VarId,
+  name: StrView,
+  sp: span.Span,
+  out: mut Vec(AliasUse),
+) -> Nil {
+  case map.get_clone(&bc.closure_captures, &id.id) {
+    Some(caps) -> {
+      for cap in caps {
+        let ClosureCapSource(cid, cpath, cis_mut, cname) = cap
+        if map.has(&bc.vars, &cid.id) {
+          let uk = if cis_mut { UkMut } else { UkRef }
+          vec.push(mut out, AliasUse(cid, cpath, uk, sp, cname))
+        }
+      }
+    }
+    None -> {
+      if map.has(&bc.vars, &id.id) {
+        vec.push(mut out, AliasUse(id, vec.new(), UkMut, sp, str.to_string(name)))
+      }
+    }
+  }
+}
+
 fn collect_call_arg_list_uses(
   bc: &BorrowChecker,
   env: &types.TypeEnv,
@@ -997,9 +1045,7 @@ fn collect_call_arg_list_uses(
     if types.is_fn(&a.expr.ty) {
       case &a.expr.kind {
         types.TekVar(id, name, _) -> {
-          if map.has(&bc.vars, &id.id) {
-            vec.push(mut out, AliasUse(id, vec.new(), UkMut, a.span, clone(name)))
-          }
+          append_closure_var_alias_uses(bc, id, name, a.span, mut out)
         }
         _ -> collect_expr_alias_uses(bc, env, &a.expr, mut out)
       }
@@ -1066,7 +1112,9 @@ pub fn collect_expr_alias_uses(
 ) -> Nil {
   case &expr.kind {
     types.TekVar(id, name, _) -> {
-      if !types.is_copy(env, &expr.ty) && map.has(&bc.vars, &id.id) {
+      if types.is_fn(&expr.ty) {
+        append_closure_var_alias_uses(bc, id, name, expr.span, mut out)
+      } else if !types.is_copy(env, &expr.ty) && map.has(&bc.vars, &id.id) {
         vec.push(mut out, AliasUse(id, vec.new(), UkMove, expr.span, clone(name)))
       }
     }
@@ -1125,9 +1173,7 @@ pub fn collect_expr_alias_uses(
     types.TekCall(callee, args) -> {
       case callee {
         types.CalleeClosureVar(id, name, _) -> {
-          if map.has(&bc.vars, &id.id) {
-            vec.push(mut out, AliasUse(id, vec.new(), UkMut, expr.span, clone(name)))
-          }
+          append_closure_var_alias_uses(bc, id, name, expr.span, mut out)
         }
         _ -> {}
       }
@@ -1156,7 +1202,9 @@ pub fn collect_expr_alias_uses(
     }
     types.TekClosure(captures, _, _, _) -> {
       for cap in captures {
-        if map.has(&bc.vars, &cap.outer_id.id) {
+        if types.is_fn(&cap.ty) {
+          append_closure_var_alias_uses(bc, cap.outer_id, &cap.name, cap.span, mut out)
+        } else if map.has(&bc.vars, &cap.outer_id.id) {
           let uk = case cap.capture_mode {
             types.ClCapMove -> UkMove
             types.ClCapMut -> UkMut
@@ -1386,8 +1434,8 @@ fn check_call_aliasing_inner(
   }
   case callee {
     types.CalleeClosureVar(id, name, _) -> {
-      ensure_var_usable(bc, id, call_span)?
-      check_and_push_alias(AliasCtxCall, mut seen, id, vec.new(), UkMut, call_span, clone(name))?
+      check_closure_var_live(bc, id, call_span)?
+      push_closure_var_alias_uses(bc, AliasCtxCall, mut seen, id, name, call_span)?
     }
     _ -> {}
   }
@@ -1399,28 +1447,33 @@ fn check_call_aliasing_inner(
       types.TekClosure(captures, _, _, _) -> {
         handled_closure = True
         for cap in captures {
-          let uk = case cap.capture_mode {
-            types.ClCapMove -> UkMove
-            types.ClCapMut -> UkMut
-            types.ClCapRef -> UkRef
-          }
-          check_and_push_alias(AliasCtxCall, mut seen, cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name))?
-          if types.is_view(&cap.ty) {
-            case map.get_clone(&bc.view_sources, &cap.outer_id.id) {
-              Some(sources) -> {
-                for src in &sources {
-                  check_and_push_alias(
-                    AliasCtxCall,
-                    mut seen,
-                    src.id,
-                    clone(&src.path),
-                    UkRef,
-                    cap.span,
-                    clone(&src.name),
-                  )?
+          if types.is_fn(&cap.ty) {
+            check_closure_var_live(bc, cap.outer_id, cap.span)?
+            push_closure_var_alias_uses(bc, AliasCtxCall, mut seen, cap.outer_id, &cap.name, cap.span)?
+          } else {
+            let uk = case cap.capture_mode {
+              types.ClCapMove -> UkMove
+              types.ClCapMut -> UkMut
+              types.ClCapRef -> UkRef
+            }
+            check_and_push_alias(AliasCtxCall, mut seen, cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name))?
+            if types.is_view(&cap.ty) {
+              case map.get_clone(&bc.view_sources, &cap.outer_id.id) {
+                Some(sources) -> {
+                  for src in &sources {
+                    check_and_push_alias(
+                      AliasCtxCall,
+                      mut seen,
+                      src.id,
+                      clone(&src.path),
+                      UkRef,
+                      cap.span,
+                      clone(&src.name),
+                    )?
+                  }
                 }
+                None -> {}
               }
-              None -> {}
             }
           }
         }
@@ -1441,7 +1494,8 @@ fn check_call_aliasing_inner(
     if types.is_fn(&a.expr.ty) {
       case &a.expr.kind {
         types.TekVar(id, name, _) -> {
-          check_and_push_alias(AliasCtxCall, mut seen, id, vec.new(), UkMut, a.span, clone(name))?
+          check_closure_var_live(bc, id, a.span)?
+          push_closure_var_alias_uses(bc, AliasCtxCall, mut seen, id, name, a.span)?
         }
         _ -> {}
       }
@@ -1691,20 +1745,43 @@ fn check_closure(
   body: &types.TypedBlock,
 ) -> Result(CheckedExprKind, span.Diagnostic) {
   let mut checked_captures: Vec(CheckedClosureCapture) = vec.with_capacity(vec.len(captures))
+  let mut cap_seen: Vec(AliasUse) = vec.new()
   for cap in captures {
     case cap.capture_mode {
       types.ClCapMove -> {
+        check_and_push_alias(AliasCtxCall, mut cap_seen, cap.outer_id, vec.new(), UkMove, cap.span, clone(&cap.name))?
         let _ = move_var(mut bc, cap.outer_id, cap.span)?
       }
       types.ClCapMut -> {
         if types.is_fn(&cap.ty) {
-          ensure_var_usable(bc, cap.outer_id, cap.span)?
+          check_closure_var_live(bc, cap.outer_id, cap.span)?
+          push_closure_var_alias_uses(bc, AliasCtxCall, mut cap_seen, cap.outer_id, &cap.name, cap.span)?
         } else {
           check_borrow_var(bc, cap.outer_id, True, cap.span, &vec.new())?
+          check_and_push_alias(AliasCtxCall, mut cap_seen, cap.outer_id, vec.new(), UkMut, cap.span, clone(&cap.name))?
         }
       }
       types.ClCapRef -> {
         check_borrow_var(bc, cap.outer_id, False, cap.span, &vec.new())?
+        check_and_push_alias(AliasCtxCall, mut cap_seen, cap.outer_id, vec.new(), UkRef, cap.span, clone(&cap.name))?
+        if types.is_view(&cap.ty) {
+          case map.get_clone(&bc.view_sources, &cap.outer_id.id) {
+            Some(sources) -> {
+              for src in &sources {
+                check_and_push_alias(
+                  AliasCtxCall,
+                  mut cap_seen,
+                  src.id,
+                  clone(&src.path),
+                  UkRef,
+                  cap.span,
+                  clone(&src.name),
+                )?
+              }
+            }
+            None -> {}
+          }
+        }
       }
     }
     vec.push(

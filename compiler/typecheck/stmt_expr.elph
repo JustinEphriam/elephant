@@ -30,7 +30,11 @@ pub fn check_block(
   block: &ast.Block,
   expected: &Option(types.Type),
 ) -> Result(types.TypedBlock, span.Diagnostic) {
-  check_block_slice(mut c, &block.stmts, 0, &block.tail, block.span, expected)
+  push_local_fn_scope(mut c)
+  check_local_fns_in_block(mut c, &block.stmts)
+  let res = check_block_slice(mut c, &block.stmts, 0, &block.tail, block.span, expected)
+  pop_local_fn_scope(mut c)
+  res
 }
 
 fn is_builtin_call_te(expr: &types.TypedExpr) -> Bool {
@@ -283,6 +287,9 @@ pub fn check_block_slice(
         pop_scope(mut c)
         return Ok(types.TypedBlock(typed_stmts, Some(box.new(case_expr)), final_ty, block_span))
       }
+      ast.StmtFn(_) -> {
+        continue
+      }
       stmt -> {
         case check_stmt(mut c, stmt) {
           Ok(ts) -> {
@@ -344,6 +351,15 @@ pub fn check_block_slice(
       } else {
         unifier_resolve(mut c.unifier, &te.ty)
       }
+      if types.is_fn(&final_ty) {
+        record_error(
+          mut c,
+          span.diag_new(
+            "closures are second-class and cannot escape a block, `if`, or `case` expression",
+            te.span,
+          ),
+        )
+      }
       pop_scope(mut c)
       Ok(types.TypedBlock(typed_stmts, Some(box.new(te)), final_ty, block_span))
     }
@@ -390,6 +406,30 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
         None -> None
       }
       case &value.kind {
+        ast.EkClosure(params, ret_type, body) -> {
+          if mutable {
+            return Err(
+              span.diag_new("cannot declare mutable closure binding `{name}`; remove `mut`", sp),
+            )
+          }
+          let mut val = check_let_closure_expr(
+            mut c,
+            params,
+            ret_type,
+            body,
+            &ann_opt,
+            value.span,
+          )?
+          val.ty = unifier_resolve(mut c.unifier, &val.ty)
+          let id = fresh_var_id(mut c)
+          insert_binding(
+            mut c,
+            clone(name),
+            BindingInfo(id, clone(&val.ty), ast.ModeOwned, False),
+          )
+          let stored_ty = clone(&val.ty)
+          return Ok(types.TsLet(id, clone(name), False, False, stored_ty, val, sp))
+        }
         ast.EkBorrow(is_mut, inner) -> {
           if is_mut {
             return Err(
@@ -513,6 +553,17 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
       let info = case lookup_or_capture_binding(mut c, &target.root, target.span) {
         Some(bi) -> bi
         None -> {
+          if map.has(&c.outer_unaccessible_vars, &target.root) {
+            return Err(
+              span.diag_with_help(
+                span.diag_new(
+                  "local `fn` helper cannot capture outer variable `{target.root}`",
+                  target.span,
+                ),
+                "pass `{target.root}` as a parameter to the helper, or use a scoped closure `let ... = fn(...) {{ ... }}`",
+              ),
+            )
+          }
           let mut diag = span.diag_new("undefined variable `{target.root}`", target.span)
           case suggest_var(&c, &target.root) {
             Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")
@@ -584,6 +635,9 @@ pub fn check_stmt(c: mut Checker, stmt: &ast.Stmt) -> Result(types.TypedStmt, sp
     }
     ast.StmtLetElse(_, _, _, sp) | ast.StmtLetPat(_, _, sp) -> {
       Err(span.diag_new("internal typecheck error in block statement", sp))
+    }
+    ast.StmtFn(_) -> {
+      Ok(types.TsExpr(types.TypedExpr(types.TekNil, types.TyNil, span.span_default())))
     }
     ast.StmtWhile(cond, body, sp) -> {
       let cond_t = check_expr(mut c, cond)?
@@ -1028,6 +1082,17 @@ pub fn check_expr(
           case map.get_clone(&c.consts, name) {
             Some(ConstEntry(_, val)) -> Ok(const_val_to_typed_expr(&val, expr.span))
             None -> {
+              if map.has(&c.outer_unaccessible_vars, name) {
+                return Err(
+                  span.diag_with_help(
+                    span.diag_new(
+                      "local `fn` helper cannot capture outer variable `{name}`",
+                      expr.span,
+                    ),
+                    "pass `{name}` as a parameter to the helper, or use a scoped closure `let ... = fn(...) {{ ... }}`",
+                  ),
+                )
+              }
               let mut diag = span.diag_new("undefined variable `{name}`", expr.span)
               case suggest_var(&c, name) {
                 Some(sug) -> diag = span.diag_with_help(diag, "did you mean `{sug}`?")

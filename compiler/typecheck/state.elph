@@ -46,6 +46,10 @@ pub type ClosureFrame {
   )
 }
 
+pub type LocalFnBinding {
+  LocalFnBinding(mangled: String, scope_depth: Int)
+}
+
 pub type OwnedClosureFrame {
   OwnedClosureFrame(
     base_scope_depth: Int,
@@ -96,6 +100,10 @@ pub type Checker {
     ffi_value_checks: Vec(TypeSpanMsgCheck),
     allow_ffi: Bool,
     trusted_ffi_ranges: Vec(span.Span),
+    local_fn_scopes: Vec(Map(String, LocalFnBinding)),
+    hoisted_fns: Vec(types.TypedFn),
+    next_local_fn_id: Int,
+    outer_unaccessible_vars: Map(String, Nil),
     errors: Vec(span.Diagnostic),
   )
 }
@@ -174,6 +182,10 @@ pub fn checker_new(
     allow_ffi,
     trusted_ffi_ranges,
     vec.new(),
+    vec.new(),
+    0,
+    map.new(),
+    vec.new(),
   )
 }
 
@@ -211,6 +223,27 @@ pub fn lookup_binding_with_depth(c: &Checker, name: &String) -> Option(DepthBind
   while idx >= 0 {
     case map.get_clone(&c.scopes[idx], name) {
       Some(info) -> return Some(DepthBinding(idx, info))
+      None -> {}
+    }
+    idx -= 1
+  }
+  None
+}
+
+pub fn push_local_fn_scope(c: mut Checker) -> Nil {
+  vec.push(mut c.local_fn_scopes, map.new())
+}
+
+pub fn pop_local_fn_scope(c: mut Checker) -> Nil {
+  let _ = vec.pop(mut c.local_fn_scopes)
+}
+
+pub fn lookup_local_fn(c: &Checker, name: &String) -> Option(LocalFnBinding) {
+  let n = vec.len(&c.local_fn_scopes)
+  let mut idx = n - 1
+  while idx >= 0 {
+    case map.get_clone(&c.local_fn_scopes[idx], name) {
+      Some(info) -> return Some(info)
       None -> {}
     }
     idx -= 1
@@ -471,7 +504,19 @@ pub fn suggest_var(c: &Checker, name: StrView) -> Option(String) {
 }
 
 pub fn suggest_fn(c: &Checker, name: StrView) -> Option(String) {
-  let mut cands = map.keys(&c.fns)
+  let raw_keys = map.keys(&c.fns)
+  let mut cands: Vec(String) = vec.with_capacity(vec.len(&raw_keys) + 32)
+  for k in raw_keys {
+    if !str.contains(&k, "__local_") {
+      vec.push(mut cands, k)
+    }
+  }
+  for sc in &c.local_fn_scopes {
+    let lks = map.keys(sc)
+    for lk in lks {
+      vec.push(mut cands, lk)
+    }
+  }
   vec.push(mut cands, "assert")
   vec.push(mut cands, "assert_eq")
   vec.push(mut cands, "assert_ne")

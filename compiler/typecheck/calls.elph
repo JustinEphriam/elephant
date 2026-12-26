@@ -485,70 +485,80 @@ pub fn check_call(
     Some(res) -> return Ok(res)
     None -> {}
   }
-  let fn_name = resolve_callee_name(callee)?
-  if str.eq(&fn_name, "arr.as_slice") || str.eq(&fn_name, "arr.slice") {
-    return check_arr_slice_call(mut c, &fn_name, args, sp)
+  let local_fn_opt: Option(LocalFnBinding) = case &callee.kind {
+    ast.EkVar(raw_name) -> lookup_local_fn(&c, raw_name)
+    _ -> None
   }
-  if str.eq(&fn_name, "vec.from") {
-    return check_vec_from_call(mut c, args, sp)
-  }
-  if str.eq(&fn_name, "assert") {
-    return check_assert_call(mut c, args, sp)
-  }
-  if str.eq(&fn_name, "str.find") || str.eq(&fn_name, "str.find_byte") {
-    return check_str_find_call(mut c, &fn_name, args, sp)
-  }
-  if str.eq(&fn_name, "assert_eq") || str.eq(&fn_name, "assert_ne") {
-    return check_assert_eq_call(mut c, &fn_name, args, sp)
-  }
-  if str.eq(&fn_name, "bit.and")
-    || str.eq(&fn_name, "bit.or")
-    || str.eq(&fn_name, "bit.xor")
-    || str.eq(&fn_name, "bit.not")
-    || str.eq(&fn_name, "bit.shl")
-    || str.eq(&fn_name, "bit.shr")
-    || str.eq(&fn_name, "bit.wrapping_add")
-    || str.eq(&fn_name, "bit.wrapping_sub")
-    || str.eq(&fn_name, "bit.wrapping_mul")
-  {
-    return check_bit_call(mut c, &fn_name, args, sp)
-  }
-  case numeric_cast_target(&fn_name) {
-    Some(target_ty) -> {
-      reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
-      let argc = vec.len(args)
-      if argc != 1 {
-        return Err(span.diag_new("function `{fn_name}` expects 1 argument, found {argc}", sp))
+  let fn_name = case &local_fn_opt {
+    Some(LocalFnBinding(mangled, _)) -> clone(mangled)
+    None -> {
+      let resolved_name = resolve_callee_name(callee)?
+      if str.eq(&resolved_name, "arr.as_slice") || str.eq(&resolved_name, "arr.slice") {
+        return check_arr_slice_call(mut c, &resolved_name, args, sp)
       }
-      let src_var = unifier_fresh_var(mut c.unifier)
-      let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &src_var)?
-      let resolved_src = unifier_resolve(mut c.unifier, &src_var)
-      if !types.is_numeric(&resolved_src) && resolved_src != types.TyNever {
-        case &resolved_src {
-          types.TyVar(_) -> {
-            vec.push(mut c.num_cast_checks, TypeSpanCheck(clone(&resolved_src), args[0].value.span))
+      if str.eq(&resolved_name, "vec.from") {
+        return check_vec_from_call(mut c, args, sp)
+      }
+      if str.eq(&resolved_name, "assert") {
+        return check_assert_call(mut c, args, sp)
+      }
+      if str.eq(&resolved_name, "str.find") || str.eq(&resolved_name, "str.find_byte") {
+        return check_str_find_call(mut c, &resolved_name, args, sp)
+      }
+      if str.eq(&resolved_name, "assert_eq") || str.eq(&resolved_name, "assert_ne") {
+        return check_assert_eq_call(mut c, &resolved_name, args, sp)
+      }
+      if str.eq(&resolved_name, "bit.and")
+        || str.eq(&resolved_name, "bit.or")
+        || str.eq(&resolved_name, "bit.xor")
+        || str.eq(&resolved_name, "bit.not")
+        || str.eq(&resolved_name, "bit.shl")
+        || str.eq(&resolved_name, "bit.shr")
+        || str.eq(&resolved_name, "bit.wrapping_add")
+        || str.eq(&resolved_name, "bit.wrapping_sub")
+        || str.eq(&resolved_name, "bit.wrapping_mul")
+      {
+        return check_bit_call(mut c, &resolved_name, args, sp)
+      }
+      case numeric_cast_target(&resolved_name) {
+        Some(target_ty) -> {
+          reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+          let argc = vec.len(args)
+          if argc != 1 {
+            return Err(span.diag_new("function `{resolved_name}` expects 1 argument, found {argc}", sp))
           }
-          _ -> {
-            let disp = types.type_display(&resolved_src)
-            return Err(
-              span.diag_new("`{fn_name}` expects a numeric argument, found `{disp}`", args[0].value.span),
-            )
+          let src_var = unifier_fresh_var(mut c.unifier)
+          let arg = check_call_arg(mut c, &args[0].value, ast.ModeOwned, &src_var)?
+          let resolved_src = unifier_resolve(mut c.unifier, &src_var)
+          if !types.is_numeric(&resolved_src) && resolved_src != types.TyNever {
+            case &resolved_src {
+              types.TyVar(_) -> {
+                vec.push(mut c.num_cast_checks, TypeSpanCheck(clone(&resolved_src), args[0].value.span))
+              }
+              _ -> {
+                let disp = types.type_display(&resolved_src)
+                return Err(
+                  span.diag_new("`{resolved_name}` expects a numeric argument, found `{disp}`", args[0].value.span),
+                )
+              }
+            }
           }
+          let mut targs: Vec(types.Type) = vec.with_capacity(1)
+          vec.push(mut targs, clone(&target_ty))
+          let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+          vec.push(mut cargs, arg)
+          return Ok(
+            types.TypedExpr(
+              types.TekCall(types.CalleeBuiltin(types.BfNumCast, targs), cargs),
+              target_ty,
+              sp,
+            ),
+          )
         }
+        None -> {}
       }
-      let mut targs: Vec(types.Type) = vec.with_capacity(1)
-      vec.push(mut targs, clone(&target_ty))
-      let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
-      vec.push(mut cargs, arg)
-      return Ok(
-        types.TypedExpr(
-          types.TekCall(types.CalleeBuiltin(types.BfNumCast, targs), cargs),
-          target_ty,
-          sp,
-        ),
-      )
+      resolved_name
     }
-    None -> {}
   }
 
   let sig = case map.get_clone(&c.fns, &fn_name) {
@@ -675,6 +685,19 @@ pub fn try_check_closure_var_call(
 ) -> Result(Option(types.TypedExpr), span.Diagnostic) {
   case extract_var_name_opt(callee) {
     Some(var_name) -> {
+      case lookup_local_fn(&c, &var_name) {
+        Some(LocalFnBinding(_, fn_depth)) -> {
+          case lookup_binding_with_depth(&c, &var_name) {
+            Some(DepthBinding(var_depth, _)) -> {
+              if fn_depth > var_depth {
+                return Ok(None)
+              }
+            }
+            None -> return Ok(None)
+          }
+        }
+        None -> {}
+      }
       let info = case lookup_or_capture_binding(mut c, &var_name, callee.span) {
         Some(bi) -> bi
         None -> return Ok(None)
@@ -2191,6 +2214,285 @@ pub fn check_closure_expr(
       False,
       types.VcNone,
       ast.ModeOwned,
+      sp,
+    ),
+  )
+}
+
+pub fn check_let_closure_expr(
+  c: mut Checker,
+  params: &Vec(ast.ClosureParam),
+  ret_type: &Option(ast.TypeExpr),
+  body: &ast.Block,
+  expected: &Option(types.Type),
+  sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+  let p_len = vec.len(params)
+  let mut has_exp_sig = False
+  let mut exp_params: Vec(types.FnParamType) = vec.new()
+  let mut exp_ret_opt: Option(types.Type) = None
+  case expected {
+    Some(e) -> {
+      let resolved_e = unifier_resolve(mut c.unifier, e)
+      case resolved_e {
+        types.TyFn(ep, er) -> {
+          let e_len = vec.len(&ep)
+          if p_len != e_len {
+            return Err(span.diag_new("closure expects {e_len} parameter(s), found {p_len}", sp))
+          }
+          has_exp_sig = True
+          exp_params = ep
+          exp_ret_opt = Some(box.unbox(er))
+        }
+        other -> {
+          let disp = types.type_display(&other)
+          return Err(span.diag_new("closure cannot be assigned to type `{disp}`", sp))
+        }
+      }
+    }
+    None -> {}
+  }
+
+  let exp_ret = case exp_ret_opt {
+    Some(r) -> r
+    None -> {
+      case ret_type {
+        Some(rte) -> {
+          let ann = resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params)?
+          if types.contains_second_class(&ann) {
+            let disp = types.type_display(&ann)
+            return Err(
+              span.diag_new("cannot return second-class type `{disp}` from a closure", rte.span),
+            )
+          }
+          ann
+        }
+        None -> unifier_fresh_var(mut c.unifier)
+      }
+    }
+  }
+
+  let mut mutated_names: Map(String, Nil) = map.new()
+  let mut initial_shadowed: Map(String, Nil) = map.new()
+  for p in params {
+    map.set(mut initial_shadowed, clone(&p.name), Nil)
+  }
+  collect_mutated_vars_in_block(body, &initial_shadowed, mut mutated_names)
+
+  let prev_ret = clone(&c.current_ret_type)
+  let prev_loop = c.loop_depth
+  let prev_in_defer = c.in_defer
+  let prev_ts = c.thread_scope_depth
+  c.current_ret_type = clone(&exp_ret)
+  c.loop_depth = 0
+  c.in_defer = False
+  c.thread_scope_depth = None
+
+  vec.push(
+    mut c.closure_frames,
+    ClosureFrame(vec.len(&c.scopes), False, mutated_names, map.new(), vec.new(), map.new()),
+  )
+  push_scope(mut c)
+
+  let mut typed_params: Vec(types.TypedParam) = vec.with_capacity(p_len)
+  let mut seen_names: Map(String, Nil) = map.new()
+  let mut param_err: Option(span.Diagnostic) = None
+  for idx in 0..<p_len {
+    if map.has(&seen_names, &params[idx].name) {
+      param_err = Some(
+        span.diag_new("duplicate closure parameter `{params[idx].name}`", params[idx].span),
+      )
+      break
+    }
+    map.set(mut seen_names, clone(&params[idx].name), Nil)
+
+    let mut pmode = ast.ModeOwned
+    let mut pty = types.TyNil
+    if has_exp_sig {
+      let em = exp_params[idx].mode
+      case &params[idx].ty {
+        Some(te) -> {
+          let cm = case params[idx].mode {
+            Some(m) -> m
+            None -> ast.ModeOwned
+          }
+          if cm != em {
+            param_err = Some(
+              span.diag_new(
+                "closure parameter `{params[idx].name}` mode mismatch with expected function signature",
+                params[idx].span,
+              ),
+            )
+            break
+          }
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+            Ok(t) -> t
+            Err(d) -> {
+              param_err = Some(d)
+              break
+            }
+          }
+          case unifier_unify_exact(mut c.unifier, &exp_params[idx].ty, &ann, params[idx].span) {
+            Ok(_) -> {}
+            Err(d) -> {
+              param_err = Some(d)
+              break
+            }
+          }
+          pmode = cm
+          pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+        }
+        None -> {
+          pmode = em
+          pty = unifier_resolve(mut c.unifier, &exp_params[idx].ty)
+        }
+      }
+    } else {
+      pmode = case params[idx].mode {
+        Some(m) -> m
+        None -> ast.ModeOwned
+      }
+      case &params[idx].ty {
+        Some(te) -> {
+          let ann = case resolve_type_expr_in_fn(te, &c.env, &c.consts, &c.current_type_params) {
+            Ok(t) -> t
+            Err(d) -> {
+              param_err = Some(d)
+              break
+            }
+          }
+          if pmode != ast.ModeOwned && types.is_second_class(&ann) {
+            let disp = types.type_display(&ann)
+            param_err = Some(
+              span.diag_new(
+                "second-class type `{disp}` is already a borrow; pass it by value without `&` or `mut`",
+                te.span,
+              ),
+            )
+            break
+          }
+          pty = ann
+        }
+        None -> {
+          pty = unifier_fresh_var(mut c.unifier)
+        }
+      }
+      case check_no_chan_of_thread(&pty, &c.env, params[idx].span) {
+        Ok(_) -> {}
+        Err(d) -> {
+          param_err = Some(d)
+          break
+        }
+      }
+      vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&pty), params[idx].span))
+    }
+
+    if params[idx].mutable && pmode != ast.ModeOwned {
+      param_err = Some(
+        span.diag_new(
+          "cannot mark borrowed closure parameter `{params[idx].name}` as `mut`",
+          params[idx].span,
+        ),
+      )
+      break
+    }
+    if params[idx].mutable && types.is_second_class(&pty) {
+      param_err = Some(
+        span.diag_new(
+          "cannot declare mutable second-class parameter `{params[idx].name}`",
+          params[idx].span,
+        ),
+      )
+      break
+    }
+    let pid = fresh_var_id(mut c)
+    insert_binding(
+      mut c,
+      clone(&params[idx].name),
+      BindingInfo(pid, clone(&pty), pmode, params[idx].mutable || pmode == ast.ModeMut),
+    )
+    vec.push(
+      mut typed_params,
+      types.TypedParam(pid, clone(&params[idx].name), pmode, params[idx].mutable, pty, params[idx].span),
+    )
+  }
+
+  case param_err {
+    Some(d) -> {
+      pop_scope(mut c)
+      let _ = vec.pop(mut c.closure_frames)
+      c.current_ret_type = prev_ret
+      c.loop_depth = prev_loop
+      c.in_defer = prev_in_defer
+      c.thread_scope_depth = prev_ts
+      return Err(d)
+    }
+    None -> {}
+  }
+
+  if has_exp_sig {
+    case ret_type {
+      Some(rte) -> {
+        let mut ret_err: Option(span.Diagnostic) = None
+        case resolve_type_expr_in_fn(rte, &c.env, &c.consts, &c.current_type_params) {
+          Ok(ann_ret) -> {
+            case unifier_unify_exact(mut c.unifier, &exp_ret, &ann_ret, rte.span) {
+              Ok(_) -> {}
+              Err(d) -> ret_err = Some(d)
+            }
+          }
+          Err(d) -> ret_err = Some(d)
+        }
+        case ret_err {
+          Some(d) -> {
+            pop_scope(mut c)
+            let _ = vec.pop(mut c.closure_frames)
+            c.current_ret_type = prev_ret
+            c.loop_depth = prev_loop
+            c.in_defer = prev_in_defer
+            c.thread_scope_depth = prev_ts
+            return Err(d)
+          }
+          None -> {}
+        }
+      }
+      None -> {}
+    }
+  }
+
+  let check_ret_opt: Option(types.Type) = Some(clone(&exp_ret))
+  let body_res = check_block(mut c, body, &check_ret_opt)
+  pop_scope(mut c)
+  let frame = case vec.pop(mut c.closure_frames) {
+    Some(f) -> f
+    None -> ClosureFrame(0, False, map.new(), map.new(), vec.new(), map.new())
+  }
+  c.current_ret_type = prev_ret
+  c.loop_depth = prev_loop
+  c.in_defer = prev_in_defer
+  c.thread_scope_depth = prev_ts
+
+  let typed_body = body_res?
+  let ClosureFrame(_, _, _, _, frame_captures, _) = frame
+  let final_ret = unifier_resolve(mut c.unifier, &exp_ret)
+  if types.contains_second_class(&final_ret) {
+    let disp = types.type_display(&final_ret)
+    return Err(
+      span.diag_new("cannot return second-class type `{disp}` from a closure", sp),
+    )
+  }
+  vec.push(
+    mut c.no_view_checks,
+    TypeSpanMsgCheck(clone(&final_ret), sp, "closure return"),
+  )
+  let mut final_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&typed_params))
+  for p in &typed_params {
+    vec.push(mut final_params, types.FnParamType(p.mode, unifier_resolve(mut c.unifier, &p.ty)))
+  }
+  Ok(
+    types.TypedExpr(
+      types.TekClosure(frame_captures, typed_params, clone(&final_ret), typed_body),
+      types.TyFn(final_params, box.new(final_ret)),
       sp,
     ),
   )

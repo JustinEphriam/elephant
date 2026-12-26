@@ -431,3 +431,53 @@ test "typecheck str find rfind find_byte and StrView map lookups" {
     "without `&`",
   )
 }
+
+test "typecheck local nested fn helpers and scoped let closures" {
+  assert_tc_ok("fn outer(n: Int) -> Int {{\n  fn fib(k: Int) -> Int {{ if k <= 1 {{ k }} else {{ fib(k - 1) + fib(k - 2) }} }}\n  fib(n)\n}}\n")
+  assert_tc_ok("fn outer(n: Int) -> Bool {{\n  fn even(k: Int) -> Bool {{ if k == 0 {{ True }} else {{ odd(k - 1) }} }}\n  fn odd(k: Int) -> Bool {{ if k == 0 {{ False }} else {{ even(k - 1) }} }}\n  even(n)\n}}\n")
+  assert_tc_ok("fn outer() -> Int {{\n  fn id(x: a) -> a {{ x }}\n  id(1) + str.len(id(\"ab\"))\n}}\n")
+  assert_tc_ok("fn outer() -> Int {{\n  fn add(a: Int, b: Int = 5) -> Int {{ a + b }}\n  add(a: 2) + add(a: 1, b: 2)\n}}\n")
+  assert_tc_ok("type P {{ P(x: Int, y: Int) }}\nfn outer(p: P) -> Int {{\n  fn sum_p(mut acc: Int, P(x:, y:): &P) -> Int {{ acc += x + y\n    acc }}\n  sum_p(1, &p)\n}}\n")
+  assert_tc_ok("fn outer(s: &String) -> Int {{\n  fn head(t: &String) -> StrView {{ str.slice(t, 0, 1) }}\n  str.len(head(s))\n}}\n")
+  assert_tc_ok("fn outer(x: Int) -> Int {{\n  fn inner(a: Int) -> Int {{\n    fn leaf(b: Int) -> Int {{ b * 2 }}\n    leaf(a + 1)\n  }}\n  inner(x)\n}}\n")
+  assert_tc_ok("fn outer() -> Int {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(3)\n  let inc: fn(Int) -> Int = fn(x) {{ x + 1 }}\n  inc(sum)\n}}\n")
+  assert_tc_ok("fn outer(xs: &Vec(Int)) -> Vec(Int) {{\n  let k = 2\n  let scale = fn(x: &Int) -> Int {{ x * k }}\n  vec.map(vec.as_slice(xs), scale)\n}}\n")
+  assert_tc_ok("fn outer() -> Int {{\n  let g = fn() -> Int {{ 2 }}\n  if True {{\n    fn g() -> Int {{ 1 }}\n    let _ = g()\n  }}\n  g()\n}}\n")
+
+  assert_tc_err(
+    "fn outer(x: Int) -> Int {{\n  fn bad() -> Int {{ x }}\n  bad()\n}}\n",
+    "cannot capture outer variable",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  fn dup() -> Int {{ 1 }}\n  fn dup() -> Int {{ 2 }}\n  let _ = dup()\n}}\n",
+    "already defined",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  let mut f = fn(x: Int) -> Int {{ x }}\n  let _ = f(1)\n}}\n",
+    "cannot declare mutable closure binding",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let g = f\n  let _ = g(1)\n}}\n",
+    "second-class",
+  )
+  assert_tc_err(
+    "fn outer() -> Int {{\n  let f = {{\n    let g = fn(x: Int) -> Int {{ x }}\n    g\n  }}\n  let _ = f\n  0\n}}\n",
+    "cannot escape",
+  )
+  assert_tc_err(
+    "fn outer() -> Int {{\n  let f = case True {{\n    True -> fn(x: Int) -> Int {{ x }}\n    False -> fn(x: Int) -> Int {{ x + 1 }}\n  }}\n  let _ = f\n  0\n}}\n",
+    "closures",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _v = vec.from([f])\n}}\n",
+    "second-class",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let _t = spawn {{ f(1) }}\n}}\n",
+    "second-class",
+  )
+  assert_tc_err(
+    "fn outer() -> Nil {{\n  let f = fn(s: &String) {{ str.as_view(s) }}\n  let _ = f\n}}\n",
+    "second-class",
+  )
+}

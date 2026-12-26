@@ -87,7 +87,11 @@ type Loader {
 }
 
 type RewriteCtx {
-  RewriteCtx(current_pkg: Int, locals: Vec(Map(String, Nil)))
+  RewriteCtx(
+    current_pkg: Int,
+    locals: Vec(Map(String, Nil)),
+    local_fns: Vec(Map(String, Nil)),
+  )
 }
 
 type ClosureParts {
@@ -571,6 +575,28 @@ fn expand_embeds_in_stmt(
       Ok(ast.StmtFor(pat, niter, nb, sp))
     }
     ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir, mut embed_files)?, sp))
+    ast.StmtFn(f) -> {
+      let ast.FnDef(is_pub, name, params, ret_type, body, sp) = f
+      if str.eq(&name, "embed_str") {
+        return Err(
+          span.diag_new(
+            "cannot define function named `embed_str` (reserved built-in)",
+            sp,
+          ),
+        )
+      }
+      let mut out_params: Vec(ast.Param) = vec.with_capacity(vec.len(&params))
+      for p in params {
+        let ast.Param(pname, pmode, pmut, pty, pdef, psp) = p
+        let new_def = case pdef {
+          Some(d) -> Some(expand_embeds_in_expr(d, base_dir, mut embed_files)?)
+          None -> None
+        }
+        vec.push(mut out_params, ast.Param(pname, pmode, pmut, pty, new_def, psp))
+      }
+      let new_body = expand_embeds_in_block(body, base_dir, mut embed_files)?
+      Ok(ast.StmtFn(ast.FnDef(is_pub, name, out_params, ret_type, new_body, sp)))
+    }
     ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
   }
 }
@@ -956,6 +982,7 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
       )
     }
     ast.StmtDefer(e, sp) -> ast.StmtDefer(shift_expr(e, off), shift_span(sp, off))
+    ast.StmtFn(f) -> ast.StmtFn(shift_fn_def(f, off))
     ast.StmtExpr(e) -> ast.StmtExpr(shift_expr(e, off))
   }
 }
@@ -1145,6 +1172,27 @@ fn shift_extern_decls(ed: ast.ExternDecls, off: Int) -> ast.ExternDecls {
   ast.ExternDecls(o_incs, o_links, o_srcs, o_types, o_fns)
 }
 
+fn shift_fn_def(f: ast.FnDef, off: Int) -> ast.FnDef {
+  let ast.FnDef(ip, n, params, rty, body, sp) = f
+  let mut out_params: Vec(ast.Param) = vec.with_capacity(vec.len(&params))
+  for p in params {
+    let ast.Param(pn, pm, pmut, pt, pd, psp) = p
+    let npd = case pd {
+      Some(d) -> Some(shift_expr(d, off))
+      None -> None
+    }
+    vec.push(
+      mut out_params,
+      ast.Param(pn, pm, pmut, shift_type_expr(pt, off), npd, shift_span(psp, off)),
+    )
+  }
+  let nrty = case rty {
+    Some(t) -> Some(shift_type_expr(t, off))
+    None -> None
+  }
+  ast.FnDef(ip, n, out_params, nrty, shift_block(body, off), shift_span(sp, off))
+}
+
 fn shift_module_spans(m: ast.Module, off: Int) -> ast.Module {
   let ast.Module(imports, consts, types, functions, tests, externs) = m
   let mut out_imports: Vec(ast.ImportDef) = vec.with_capacity(vec.len(&imports))
@@ -1187,27 +1235,7 @@ fn shift_module_spans(m: ast.Module, off: Int) -> ast.Module {
 
   let mut out_fns: Vec(ast.FnDef) = vec.with_capacity(vec.len(&functions))
   for f in functions {
-    let ast.FnDef(ip, n, params, rty, body, sp) = f
-    let mut out_params: Vec(ast.Param) = vec.with_capacity(vec.len(&params))
-    for p in params {
-      let ast.Param(pn, pm, pmut, pt, pd, psp) = p
-      let npd = case pd {
-        Some(d) -> Some(shift_expr(d, off))
-        None -> None
-      }
-      vec.push(
-        mut out_params,
-        ast.Param(pn, pm, pmut, shift_type_expr(pt, off), npd, shift_span(psp, off)),
-      )
-    }
-    let nrty = case rty {
-      Some(t) -> Some(shift_type_expr(t, off))
-      None -> None
-    }
-    vec.push(
-      mut out_fns,
-      ast.FnDef(ip, n, out_params, nrty, shift_block(body, off), shift_span(sp, off)),
-    )
+    vec.push(mut out_fns, shift_fn_def(f, off))
   }
 
   let mut out_tests: Vec(ast.TestDef) = vec.with_capacity(vec.len(&tests))
@@ -1695,6 +1723,35 @@ fn is_local(ctx: &RewriteCtx, name: &String) -> Bool {
   False
 }
 
+fn push_local_fn_scope(ctx: mut RewriteCtx) -> Nil {
+  vec.push(mut ctx.local_fns, map.new())
+}
+
+fn pop_local_fn_scope(ctx: mut RewriteCtx) -> Nil {
+  let _ = vec.pop(mut ctx.local_fns)
+  Nil
+}
+
+fn add_local_fn(ctx: mut RewriteCtx, name: StrView) -> Nil {
+  let n = vec.len(&ctx.local_fns)
+  if n > 0 {
+    map.set(mut ctx.local_fns[n - 1], str.to_string(name), Nil)
+  }
+  Nil
+}
+
+fn is_local_fn(ctx: &RewriteCtx, name: &String) -> Bool {
+  let n = vec.len(&ctx.local_fns)
+  let mut i = n - 1
+  while i >= 0 {
+    if map.has(&ctx.local_fns[i], name) {
+      return True
+    }
+    i -= 1
+  }
+  False
+}
+
 fn resolve_type_name(
   loader: &Loader,
   imports: &Map(String, Int),
@@ -1950,6 +2007,7 @@ fn rewrite_fn_def(
     None -> clone(&f.name)
   }
   vec.clear(mut ctx.locals)
+  vec.clear(mut ctx.local_fns)
   push_scope(mut ctx)
   let mut params: Vec(ast.Param) = vec.with_capacity(vec.len(&f.params))
   for p in &f.params {
@@ -2029,6 +2087,7 @@ fn rewrite_test_def(
   pkg_prefix: StrView,
 ) -> Result(ast.TestDef, String) {
   vec.clear(mut ctx.locals)
+  vec.clear(mut ctx.local_fns)
   let body = rewrite_block(loader, imports, mut ctx, &t.body)?
   let name = if str.is_empty(pkg_prefix) {
     clone(&t.name)
@@ -2045,6 +2104,13 @@ fn rewrite_block(
   block: &ast.Block,
 ) -> Result(ast.Block, String) {
   push_scope(mut ctx)
+  push_local_fn_scope(mut ctx)
+  for s in &block.stmts {
+    case s {
+      ast.StmtFn(f) -> add_local_fn(mut ctx, &f.name)
+      _ -> {}
+    }
+  }
   let mut stmts: Vec(ast.Stmt) = vec.with_capacity(vec.len(&block.stmts))
   for s in &block.stmts {
     vec.push(mut stmts, rewrite_stmt(loader, imports, mut ctx, s)?)
@@ -2053,6 +2119,7 @@ fn rewrite_block(
     Some(t) -> Some(box.new(rewrite_expr(loader, imports, mut ctx, t)?))
     None -> None
   }
+  pop_local_fn_scope(mut ctx)
   pop_scope(mut ctx)
   Ok(ast.Block(stmts, tail, block.span))
 }
@@ -2154,6 +2221,32 @@ fn rewrite_stmt(
     ast.StmtDefer(e, sp) -> {
       Ok(ast.StmtDefer(rewrite_expr(loader, imports, mut ctx, e)?, sp))
     }
+    ast.StmtFn(f) -> {
+      let saved_locals = mem.replace(mut ctx.locals, vec.new())
+      let mut params: Vec(ast.Param) = vec.with_capacity(vec.len(&f.params))
+      let mut param_names: Vec(String) = vec.with_capacity(vec.len(&f.params))
+      for p in &f.params {
+        let rdef = case &p.default {
+          Some(d) -> Some(rewrite_expr(loader, imports, mut ctx, d)?)
+          None -> None
+        }
+        let rty = rewrite_type_expr(loader, imports, ctx.current_pkg, &p.ty)?
+        vec.push(mut param_names, clone(&p.name))
+        vec.push(mut params, ast.Param(clone(&p.name), p.mode, p.mutable, rty, rdef, p.span))
+      }
+      push_scope(mut ctx)
+      for pn in &param_names {
+        add_local(mut ctx, pn)
+      }
+      let ret_type = case &f.ret_type {
+        Some(rt) -> Some(rewrite_type_expr(loader, imports, ctx.current_pkg, rt)?)
+        None -> None
+      }
+      let body = rewrite_block(loader, imports, mut ctx, &f.body)?
+      pop_scope(mut ctx)
+      ctx.locals = saved_locals
+      Ok(ast.StmtFn(ast.FnDef(False, clone(&f.name), params, ret_type, body, f.span)))
+    }
     ast.StmtExpr(e) -> Ok(ast.StmtExpr(rewrite_expr(loader, imports, mut ctx, e)?))
   }
 }
@@ -2193,7 +2286,7 @@ fn rewrite_callee(
 ) -> Result(ast.Expr, String) {
   case &callee.kind {
     ast.EkVar(name) -> {
-      let resolved = if !is_local(&ctx, name) {
+      let resolved = if !is_local(&ctx, name) && !is_local_fn(&ctx, name) {
         case map.get_clone(&loader.packages[ctx.current_pkg].fns, name) {
           Some(SymEntry(_, mangled)) -> mangled
           None -> clone(name)
@@ -2617,14 +2710,14 @@ pub fn load_package_from_path_with_mode(
         map.set(mut file_imports, alias, target_idx)
       }
 
-      let mut const_ctx = RewriteCtx(pkg_idx, vec.new())
+      let mut const_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
       for c in &module.consts {
         vec.push(mut all_consts, rewrite_const_def(&loader, &file_imports, mut const_ctx, c)?)
       }
       for td in &module.types {
         vec.push(mut all_types, rewrite_type_def(&loader, &file_imports, pkg_idx, td)?)
       }
-      let mut fn_ctx = RewriteCtx(pkg_idx, vec.new())
+      let mut fn_ctx = RewriteCtx(pkg_idx, vec.new(), vec.new())
       for f in &module.functions {
         vec.push(mut all_functions, rewrite_fn_def(&loader, &file_imports, mut fn_ctx, f)?)
       }
@@ -3017,6 +3110,55 @@ test "package loader test modes skip test files and record deps" {
   case load_package_from_path_with_mode(&path.join(&root, "root_test.elph"), LoadNoTests) {
     Ok(loaded) -> assert_eq(vec.len(&loaded.module.tests), 1)
     Err(e) -> assert(False, "explicit _test.elph file should load tests: {e}")
+  }
+}
+
+test "package loader handles local fn in imported package" {
+  let root = path.join(&os.temp_dir(), "elph_pkg_local_fn_{os.pid()}")
+  defer {
+    let _ = fs.remove_all(&root)
+  }
+  let sub = path.join(&root, "sub")
+  assert(result.is_ok(&fs.mkdir_all(&sub)))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&sub, "sub.elph"),
+    "const BASE = 10\nfn helper(x: Int) -> Int {{ x + 100 }}\npub fn calc(n: Int) -> Int {{\n  fn helper(x: Int) -> Int {{ if x <= 0 {{ BASE }} else {{ sib(x - 1) }} }}\n  fn sib(y: Int) -> Int {{ helper(y) + 1 }}\n  helper(n)\n}}\npub fn pkg_helper_val() -> Int {{ helper(1) }}\n",
+  )))
+  assert(result.is_ok(&fs.write_file(
+    &path.join(&root, "main.elph"),
+    "import \"sub\"\npub fn main() -> Int {{ sub.calc(2) + sub.pkg_helper_val() }}\n",
+  )))
+  case load_package_from_path(&root) {
+    Ok(loaded) -> {
+      let mut found_calc = False
+      for f in &loaded.module.functions {
+        if str.ends_with(&f.name, "calc") {
+          found_calc = True
+          case &f.body.stmts[0] {
+            ast.StmtFn(lf) -> {
+              assert(str.eq(&lf.name, "helper"))
+            }
+            _ -> assert(False, "expected local StmtFn in calc")
+          }
+          case &f.body.tail {
+            Some(te) -> {
+              case &te.kind {
+                ast.EkCall(cal, _) -> {
+                  case &cal.kind {
+                    ast.EkVar(vn) -> assert(str.eq(vn, "helper"))
+                    _ -> assert(False, "expected EkVar callee")
+                  }
+                }
+                _ -> assert(False, "expected EkCall tail")
+              }
+            }
+            None -> assert(False, "expected tail call")
+          }
+        }
+      }
+      assert(found_calc)
+    }
+    Err(e) -> assert(False, "unexpected package load error: {e}")
   }
 }
 

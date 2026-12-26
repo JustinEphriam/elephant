@@ -18,7 +18,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Local nested `fn` helpers / scoped `let`-bound closures** — allow local helper `fn` declarations (or non-escaping `let`-bound closures) inside function bodies without hoisting one-off helpers to top-level or forcing escaping `Fn(...)` move captures / `mut` calls.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
