@@ -106,6 +106,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `map.update(m: mut Map(k, v), key: k, initial: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `initial` as-is when absent without calling `f`; when present, replaces the existing value with `f(old)` without double hashing)*
   - `map.with(m: &Map(k, v), key: &k, f: fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
   - `map.with_mut(m: mut Map(k, v), key: &k, f: fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*
+  - Direct iteration: `for (k, v) in &m` (shared), `for (k, v) in mut m` (`k` read-only, `v` mutable in place), and `for (k, v) in m` / `for pair in m` (consuming, zero-leak on `break`/`return`/`?`), with optional `rev`.
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
   - `pool.with_capacity(cap: Int) -> Pool(a)`

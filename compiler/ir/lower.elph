@@ -1080,6 +1080,151 @@ fn lower_stmt(
 				Ok(False)
 			}
 		}
+		borrowcheck.CsForMap(
+			key_id,
+			_,
+			key_ty,
+			val_id,
+			_,
+			val_ty,
+			iter,
+			borrowed,
+			_,
+			iter_id,
+			reversed,
+			body,
+			item_end_drops,
+			outer_drops,
+			_,
+		) -> {
+			let mut place_drops: Vec(TempDropItem) = vec.new()
+			let map_ptr = if borrowed {
+				case iter_id {
+					Some(tid) -> {
+						let ilv = lower_expr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, iter)?
+						case &ilv {
+							LvNever -> return Ok(True)
+							_ -> {}
+						}
+						bind_owned_var(&prog.env, mut fl, mut f, cur_bb, tid, "for_map_tmp", &iter.ty, &ilv, True)
+						get_var_addr(&fl, mut f, cur_bb, tid)?
+					}
+					None -> {
+						let p_opt = lower_place_ptr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, iter, mut place_drops)?
+						case p_opt {
+							Some(p) -> p
+							None -> return Ok(True)
+						}
+					}
+				}
+			} else {
+				let it_id = case iter_id {
+					Some(i) -> i
+					None -> types.VarId(-1)
+				}
+				let ilv = lower_expr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, iter)?
+				case &ilv {
+					LvNever -> return Ok(True)
+					_ -> {}
+				}
+				bind_owned_var(&prog.env, mut fl, mut f, cur_bb, it_id, "for_own_map", &iter.ty, &ilv, True)
+				get_var_addr(&fl, mut f, cur_bb, it_id)?
+			}
+
+			let states_p = ir_emit(mut f, cur_bb, IrPtr, OpLoad(map_ptr, IrPtr))
+			let kp_ptr = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(map_ptr, 8))
+			let keys_p = ir_emit(mut f, cur_bb, IrPtr, OpLoad(kp_ptr, IrPtr))
+			let vp_ptr = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(map_ptr, 16))
+			let vals_p = ir_emit(mut f, cur_bb, IrPtr, OpLoad(vp_ptr, IrPtr))
+			let cap_p = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(map_ptr, 40))
+			let cap_val = ir_emit(mut f, cur_bb, IrI64, OpLoad(cap_p, IrI64))
+			if borrowed && option.is_none(&iter_id) {
+				emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, &place_drops)
+			}
+
+			let k_sz = size_of(&prog.env, key_ty)
+			let v_sz = size_of(&prog.env, val_ty)
+			let k_stride = ir_emit(mut f, cur_bb, IrI64, OpConstInt(u64(k_sz)))
+			let v_stride = ir_emit(mut f, cur_bb, IrI64, OpConstInt(u64(v_sz)))
+
+			let hdr_bb = ir_add_block(mut f, "form_hdr")
+			let idx_v = ir_add_block_param(mut f, hdr_bb, IrI64)
+			let chk_bb = ir_add_block(mut f, "form_chk")
+			let body_bb = ir_add_block(mut f, "form_body")
+			let step_bb = ir_add_block(mut f, "form_step")
+			let exit_bb = ir_add_block(mut f, "form_exit")
+
+			let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+			let mut init_a: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut init_a, if reversed { cap_val } else { zero })
+			ir_set_term(mut f, cur_bb, TermBr(hdr_bb, init_a))
+
+			let elem_idx = if reversed {
+				let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSgt, idx_v, zero, IrI64))
+				let dec_bb = ir_add_block(mut f, "form_dec")
+				ir_set_term(mut f, hdr_bb, TermCondBr(cond, dec_bb, vec.new(), exit_bb, vec.new()))
+				let one_d = ir_emit(mut f, dec_bb, IrI64, OpConstInt(1u64))
+				let dec_v = ir_emit(mut f, dec_bb, IrI64, OpSub(idx_v, one_d, True, False))
+				ir_set_term(mut f, dec_bb, TermBr(chk_bb, vec.new()))
+				dec_v
+			} else {
+				let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpUlt, idx_v, cap_val, IrI64))
+				ir_set_term(mut f, hdr_bb, TermCondBr(cond, chk_bb, vec.new(), exit_bb, vec.new()))
+				idx_v
+			}
+
+			let sp = ir_emit(mut f, chk_bb, IrPtr, OpPtrAdd(states_p, elem_idx))
+			let st = ir_emit(mut f, chk_bb, IrI8, OpLoad(sp, IrI8))
+			let one8 = ir_emit(mut f, chk_bb, IrI8, OpConstInt(1u64))
+			let is_occ = ir_emit(mut f, chk_bb, IrI8, OpICmp(CmpEq, st, one8, IrI8))
+			ir_set_term(mut f, chk_bb, TermCondBr(is_occ, body_bb, vec.new(), step_bb, vec.new()))
+
+			if !borrowed {
+				let zero8 = ir_emit(mut f, body_bb, IrI8, OpConstInt(0u64))
+				ir_emit_void(mut f, body_bb, OpStore(sp, zero8, IrI8))
+			}
+			let k_off = ir_emit(mut f, body_bb, IrI64, OpMul(elem_idx, k_stride, False, False))
+			let kp = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(keys_p, k_off))
+			let v_off = ir_emit(mut f, body_bb, IrI64, OpMul(elem_idx, v_stride, False, False))
+			let vp = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(vals_p, v_off))
+			if borrowed {
+				bind_ptr_var(&prog.env, mut fl, mut f, body_bb, key_id, "__for_key", key_ty, kp)
+				bind_ptr_var(&prog.env, mut fl, mut f, body_bb, val_id, "__for_val", val_ty, vp)
+			} else {
+				let klv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, kp, key_ty)
+				bind_owned_var(&prog.env, mut fl, mut f, body_bb, key_id, "__for_key", key_ty, &klv, True)
+				let vlv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, vp, val_ty)
+				bind_owned_var(&prog.env, mut fl, mut f, body_bb, val_id, "__for_val", val_ty, &vlv, True)
+			}
+
+			vec.push(mut fl.loops, LoopTarget(exit_bb, step_bb, 0))
+			let mut b_bb = body_bb
+			let body_lv = lower_block(mut ctx, shared, prog, mut fl, mut f, mut b_bb, body)?
+			let _ = vec.pop(mut fl.loops)
+			case &body_lv {
+				LvNever -> {}
+				_ -> {
+					if !borrowed {
+						emit_drops(mut ctx, shared, prog, mut fl, mut f, mut b_bb, item_end_drops)?
+					}
+					ir_set_term(mut f, b_bb, TermBr(step_bb, vec.new()))
+				}
+			}
+
+			let next_idx = if reversed {
+				elem_idx
+			} else {
+				let one = ir_emit(mut f, step_bb, IrI64, OpConstInt(1u64))
+				ir_emit(mut f, step_bb, IrI64, OpAdd(idx_v, one, False, False))
+			}
+			let mut na: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut na, next_idx)
+			ir_set_term(mut f, step_bb, TermBr(hdr_bb, na))
+
+			cur_bb = exit_bb
+			emit_drops(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, outer_drops)?
+			Ok(False)
+		}
 		borrowcheck.CsExpr(expr, drop_result) -> {
 			let lv = lower_expr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, expr)?
 			case &lv {

@@ -813,6 +813,19 @@ fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId)
 			}
 			!expr_mutates_var(iter, var_id) && block_var_is_monotone_inc(body, var_id)
 		}
+		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
+			if is_mut {
+				case checked_expr_root_var(iter) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return False
+						}
+					}
+					None -> {}
+				}
+			}
+			!expr_mutates_var(iter, var_id) && block_var_is_monotone_inc(body, var_id)
+		}
 		borrowcheck.CsExpr(e, _) -> !expr_mutates_var(e, var_id)
 	}
 }
@@ -1199,6 +1212,7 @@ pub fn emit_stmt(
 		borrowcheck.CsWhile(_, _, sp) -> sp
 		borrowcheck.CsForRange(_, _, _, _, _, _, _, sp) -> sp
 		borrowcheck.CsForVec(_, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsForMap(_, _, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
 		borrowcheck.CsExpr(e, _) -> e.span
 	}
 	emit_line_directive(mut g, stmt_span, mut buf)
@@ -1883,6 +1897,137 @@ pub fn emit_stmt(
 					}
 					indent(mut buf, depth + 1)
 					str.push(mut buf, "v_{ix_id}++;\n")
+				}
+				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				if !borrowcheck.block_diverges(body) {
+					emit_drops(mut g, prog, item_end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+				}
+				indent(mut buf, depth)
+				str.push(mut buf, "}}\n")
+				emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
+			}
+			False
+		}
+		borrowcheck.CsForMap(
+			key_id,
+			_,
+			key_ty,
+			val_id,
+			_,
+			val_ty,
+			iter,
+			borrowed,
+			is_mut,
+			iter_id,
+			reversed,
+			body,
+			item_end_drops,
+			outer_drops,
+			_,
+		) -> {
+			invalidate_len_vars_for_stmt(mut g, stmt)
+			let k_cty = mono.c_type_name(key_ty)
+			let v_cty = mono.c_type_name(val_ty)
+			let it_cty = mono.c_type_name(&iter.ty)
+			let kid = key_id.id
+			let vid = val_id.id
+			if borrowed {
+				let mut place_drops: Vec(TempDrop) = vec.new()
+				let map_ptr = case iter_id {
+					Some(tid) -> {
+						let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
+						if borrowcheck.expr_diverges(iter) {
+							return True
+						}
+						indent(mut buf, depth)
+						str.push(mut buf, "{it_cty} v_{tid.id} = {ival};\n")
+						"&v_{tid.id}"
+					}
+					None -> {
+						let mut diverged = False
+						let ptr = case emit_place_ptr(
+							mut g,
+							prog,
+							iter,
+							is_mut,
+							drop_flags,
+							ret_sink,
+							mut buf,
+							depth,
+							mut place_drops,
+							mut diverged,
+						) {
+							Some(p) -> p
+							None -> return True
+						}
+						if diverged {
+							return True
+						}
+						ptr
+					}
+				}
+				let mp = fresh_tmp(mut g)
+				let iv = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				if is_mut {
+					str.push(mut buf, "{it_cty}* {mp} = {map_ptr};\n")
+				} else {
+					str.push(mut buf, "const {it_cty}* {mp} = {map_ptr};\n")
+				}
+				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+				indent(mut buf, depth)
+				if reversed {
+					str.push(mut buf, "for (size_t {iv} = {mp}->cap; {iv}-- > 0; ) {{\n")
+				} else {
+					str.push(mut buf, "for (size_t {iv} = 0; {iv} < {mp}->cap; {iv}++) {{\n")
+				}
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "if ({mp}->states[{iv}] != 1) continue;\n")
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "const {k_cty}* v_{kid} = &{mp}->keys[{iv}];\n")
+				indent(mut buf, depth + 1)
+				if is_mut {
+					str.push(mut buf, "{v_cty}* v_{vid} = &{mp}->vals[{iv}];\n")
+				} else {
+					str.push(mut buf, "const {v_cty}* v_{vid} = &{mp}->vals[{iv}];\n")
+				}
+				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				indent(mut buf, depth)
+				str.push(mut buf, "}}\n")
+				emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)
+			} else {
+				let it_id = case iter_id {
+					Some(i) -> i.id
+					None -> 0
+				}
+				let ival = emit_expr(mut g, prog, iter, drop_flags, ret_sink, mut buf, depth)
+				if borrowcheck.expr_diverges(iter) {
+					return True
+				}
+				let iv = fresh_tmp(mut g)
+				indent(mut buf, depth)
+				str.push(mut buf, "{it_cty} v_{it_id} = {ival};\n")
+				indent(mut buf, depth)
+				if reversed {
+					str.push(mut buf, "for (size_t {iv} = v_{it_id}.cap; {iv}-- > 0; ) {{\n")
+				} else {
+					str.push(mut buf, "for (size_t {iv} = 0; {iv} < v_{it_id}.cap; {iv}++) {{\n")
+				}
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "if (v_{it_id}.states[{iv}] != 1) continue;\n")
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "v_{it_id}.states[{iv}] = 0;\n")
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "{k_cty} v_{kid} = v_{it_id}.keys[{iv}];\n")
+				if map.has(drop_flags, &kid) {
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "bool v_{kid}__moved = false;\n")
+				}
+				indent(mut buf, depth + 1)
+				str.push(mut buf, "{v_cty} v_{vid} = v_{it_id}.vals[{iv}];\n")
+				if map.has(drop_flags, &vid) {
+					indent(mut buf, depth + 1)
+					str.push(mut buf, "bool v_{vid}__moved = false;\n")
 				}
 				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
 				if !borrowcheck.block_diverges(body) {
@@ -3869,6 +4014,19 @@ pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> 
 			}
 			expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
 		}
+		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
+			if is_mut {
+				case checked_expr_root_var(iter) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
+			expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
+		}
 		borrowcheck.CsExpr(expr, _) -> expr_mutates_var(expr, var_id)
 	}
 }
@@ -4052,6 +4210,9 @@ pub fn stmt_may_resize_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) 
 				|| block_may_resize_var(body, var_id)
 		}
 		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
+		}
+		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, _, _, _, body, _, _, _) -> {
 			expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
 		}
 		borrowcheck.CsExpr(expr, _) -> expr_may_resize_var(expr, var_id)

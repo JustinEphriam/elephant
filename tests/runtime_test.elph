@@ -3220,3 +3220,209 @@ test "unify pass 4 single-pass fsm case mut field-granular freeze" {
 		_ -> assert(False, "expected Pass4Failed")
 	}
 }
+
+type MapIterBox {
+	MapIterBox(count: Int, label: String)
+}
+
+type MapIterStore {
+	MapIterStore(table: Map(String, Int), total: Int)
+}
+
+fn map_iter_sum_generic(m: &Map(k, Int)) -> Int {
+	let mut total = 0
+	for (_, v) in m {
+		total += v
+	}
+	total
+}
+
+fn map_iter_make_tmp() -> Map(String, Int) {
+	let mut m: Map(String, Int) = map.new()
+	map.set(mut m, str.to_string("t1"), 4)
+	map.set(mut m, str.to_string("t2"), 6)
+	m
+}
+
+fn map_iter_find_key_view(m: &Map(String, Int), target: Int) -> StrView {
+	for (k, v) in m {
+		if v == target {
+			return k
+		}
+	}
+	""
+}
+
+fn map_iter_consume_early(
+	m: Map(String, Vec(Int)),
+	mode: Int,
+) -> Result(Int, String) {
+	let mut sum = 0
+	for (k, v) in m {
+		if &k == "skip" {
+			continue
+		}
+		if mode == 1 && &k == "err" {
+			let e: Result(Int, String) = Err(str.to_string("boom"))
+			let _ = e?
+		}
+		let vlen = vec.len(&v)
+		sum += vlen
+		if mode == 2 {
+			return Ok(vlen)
+		}
+		if mode == 3 && sum >= 2 {
+			break
+		}
+	}
+	Ok(sum)
+}
+
+test "direct map iteration borrowed mut consuming and rev" {
+	let empty: Map(String, Int) = map.new()
+	let mut ecnt = 0
+	for _ in &empty {
+		ecnt += 1
+	}
+	assert_eq(ecnt, 0)
+	let mut empty_mut: Map(String, Int) = map.new()
+	for (_, v) in mut empty_mut {
+		v += 1
+	}
+	for _ in empty {
+		ecnt += 1
+	}
+	assert_eq(ecnt, 0)
+
+	let mut si: Map(String, Int) = map.new()
+	map.set(mut si, str.to_string("a"), 1)
+	map.set(mut si, str.to_string("b"), 2)
+	map.set(mut si, str.to_string("c"), 3)
+	let mut sum_si = 0
+	let mut klen_si = 0
+	for (k, v) in &si {
+		sum_si += v
+		klen_si += str.len(k)
+	}
+	assert_eq(sum_si, 6)
+	assert_eq(klen_si, 3)
+	assert_eq(map_iter_sum_generic(&si), 6)
+	assert_eq(map_iter_find_key_view(&si, 2), "b")
+
+	let mut rev_sum = 0
+	for (_, v) in &si rev {
+		rev_sum += v
+	}
+	assert_eq(rev_sum, 6)
+
+	let mut int_str: Map(Int, String) = map.new()
+	map.set(mut int_str, 10, str.to_string("ten"))
+	map.set(mut int_str, 20, str.to_string("twenty"))
+	let mut is_k = 0
+	let mut is_v = 0
+	for (k, v) in &int_str {
+		is_k += k
+		is_v += str.len(v)
+	}
+	assert_eq(is_k, 30)
+	assert_eq(is_v, 9)
+
+	let mut str_nil: Map(String, Nil) = map.new()
+	map.set(mut str_nil, str.to_string("x"), Nil)
+	map.set(mut str_nil, str.to_string("yy"), Nil)
+	let mut nil_klen = 0
+	for (k, _) in &str_nil {
+		nil_klen += str.len(k)
+	}
+	assert_eq(nil_klen, 3)
+
+	let mut tmp_sum = 0
+	for (_, v) in &map_iter_make_tmp() {
+		tmp_sum += v
+	}
+	assert_eq(tmp_sum, 10)
+
+	for (_, v) in mut si {
+		v *= 10
+	}
+	assert_eq(si["a"], 10)
+	assert_eq(si["b"], 20)
+	assert_eq(si["c"], 30)
+
+	for (_, v) in mut int_str {
+		str.push(mut v, "!")
+	}
+	assert_eq(&int_str[10], "ten!")
+	assert_eq(&int_str[20], "twenty!")
+
+	let mut boxes: Map(String, MapIterBox) = map.new()
+	map.set(mut boxes, str.to_string("b1"), MapIterBox(1, str.to_string("one")))
+	map.set(mut boxes, str.to_string("b2"), MapIterBox(2, str.to_string("two")))
+	for (_, b) in mut boxes {
+		b.count += 10
+		str.push(mut b.label, "+")
+	}
+	assert_eq(boxes["b1"], MapIterBox(11, str.to_string("one+")))
+	assert_eq(boxes["b2"], MapIterBox(12, str.to_string("two+")))
+
+	let mut store = MapIterStore(map.new(), 0)
+	map.set(mut store.table, str.to_string("p"), 5)
+	map.set(mut store.table, str.to_string("q"), 7)
+	for (_, v) in mut store.table {
+		v += 1
+		store.total += v
+	}
+	assert_eq(store.total, 14)
+	assert_eq(store.table["p"], 6)
+	assert_eq(store.table["q"], 8)
+
+	let mut own_m: Map(String, Vec(Int)) = map.new()
+	map.set(mut own_m, str.to_string("skip"), vec.from([1, 2, 3, 4]))
+	map.set(mut own_m, str.to_string("keep"), vec.from([10, 20]))
+	map.set(mut own_m, str.to_string("err"), vec.from([30]))
+	let mut own_m_normal = clone(&own_m)
+	let mut own_m_err = clone(&own_m)
+	let mut own_m_ret = clone(&own_m)
+	let mut own_m_brk = clone(&own_m)
+	let mut own_m_pair = clone(&own_m)
+	let mut own_m_konly = clone(&own_m)
+	let mut own_m_wild = clone(&own_m)
+	let mut own_m_rev = clone(&own_m)
+
+	assert_eq(map_iter_consume_early(own_m_normal, 0), Ok(3))
+	assert_eq(map_iter_consume_early(own_m_err, 1), Err(str.to_string("boom")))
+	case map_iter_consume_early(own_m_ret, 2) {
+		Ok(n) -> assert(n == 1 || n == 2)
+		Err(_) -> assert(False)
+	}
+	case map_iter_consume_early(own_m_brk, 3) {
+		Ok(n) -> assert(n == 2 || n == 3)
+		Err(_) -> assert(False)
+	}
+
+	let mut pair_total = 0
+	for pair in own_m_pair {
+		pair_total += str.len(&pair.0) + vec.len(&pair.1)
+	}
+	assert_eq(pair_total, 18)
+
+	let mut konly_len = 0
+	for (k, _) in own_m_konly {
+		konly_len += str.len(&k)
+	}
+	assert_eq(konly_len, 11)
+
+	let mut wild_cnt = 0
+	for _ in own_m_wild {
+		wild_cnt += 1
+	}
+	assert_eq(wild_cnt, 3)
+
+	let mut rev_own_total = 0
+	for (_, v) in own_m_rev rev {
+		rev_own_total += vec.len(&v)
+	}
+	assert_eq(rev_own_total, 7)
+
+	let mut _drop_orig = own_m
+}

@@ -2084,6 +2084,176 @@ fn check_for_pat_body(
 	Ok(types.TypedBlock(wstmts, None, types.TyNil, body.span))
 }
 
+fn check_for_map_body(
+	c: mut Checker,
+	shared: &SharedCheckEnv,
+	key_id: types.VarId,
+	key_ty: &types.Type,
+	val_id: types.VarId,
+	val_ty: &types.Type,
+	borrowed: Bool,
+	is_mut: Bool,
+	pat: &ast.Pattern,
+	body: &ast.Block,
+) -> Result(types.TypedBlock, span.Diagnostic) {
+	let key_mode = if borrowed { ast.ModeRef } else { ast.ModeOwned }
+	let val_mode = if is_mut {
+		ast.ModeMut
+	} else if borrowed {
+		ast.ModeRef
+	} else {
+		ast.ModeOwned
+	}
+	let mut tup_args: Vec(types.Type) = vec.with_capacity(2)
+	vec.push(mut tup_args, clone(key_ty))
+	vec.push(mut tup_args, clone(val_ty))
+	let tup_ty = types.TyAdt(str.to_string("__Tuple2"), clone(&tup_args))
+	let mut tup_modes: Vec(ast.ParamMode) = vec.new()
+	let mut tup_vars: Vec(Option(types.VarId)) = vec.new()
+	if borrowed {
+		vec.push(mut tup_modes, ast.ModeRef)
+		vec.push(mut tup_modes, val_mode)
+		vec.push(mut tup_vars, Some(key_id))
+		vec.push(mut tup_vars, Some(val_id))
+	}
+	push_scope(mut c)
+	insert_binding(
+		mut c,
+		str.to_string("__for_key"),
+		BindingInfo(key_id, clone(key_ty), key_mode, False),
+	)
+	insert_binding(
+		mut c,
+		str.to_string("__for_val"),
+		BindingInfo(val_id, clone(val_ty), val_mode, is_mut),
+	)
+	push_scope(mut c)
+	let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &tup_ty, ast.ModeOwned, &tup_modes)?
+	let check_arm = types.TypedCaseArm(
+		clone(&typed_pat),
+		types.TypedExpr(types.TekNil, types.TyNil, pat.span),
+		pat.span,
+	)
+	let mut check_arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+	vec.push(mut check_arms, check_arm)
+	case check_exhaustiveness(mut c, shared, &tup_ty, &check_arms, pat.span) {
+		Ok(_) -> {}
+		Err(err) -> {
+			let diag = span.diag_new("refutable pattern in `for` loop ({err.message})", pat.span)
+			record_error(
+				mut c,
+				span.diag_with_help(
+					diag,
+					"use a single-variant struct or tuple pattern in `for`, or match inside the loop with `case` / `let ... else`",
+				),
+			)
+		}
+	}
+	c.loop_depth += 1
+	let nil_exp: Option(types.Type) = Some(types.TyNil)
+	let body_res = check_block(mut c, shared, body, &nil_exp)
+	c.loop_depth -= 1
+	pop_scope(mut c)
+	pop_scope(mut c)
+	let body_t = body_res?
+	let arm_ty = clone(&body_t.ty)
+	let body_sp = body_t.span
+	let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+	vec.push(
+		mut arms,
+		types.TypedCaseArm(
+			typed_pat,
+			types.TypedExpr(types.TekBlock(body_t), clone(&arm_ty), body_sp),
+			pat.span,
+		),
+	)
+	let mut scrut_elems: Vec(types.TypedExpr) = vec.with_capacity(2)
+	vec.push(
+		mut scrut_elems,
+		types.TypedExpr(types.TekVar(key_id, str.to_string("__for_key"), key_mode), clone(key_ty), pat.span),
+	)
+	vec.push(
+		mut scrut_elems,
+		types.TypedExpr(types.TekVar(val_id, str.to_string("__for_val"), val_mode), clone(val_ty), pat.span),
+	)
+	let scrut_t = types.TypedExpr(
+		types.TekConstructor(
+			str.to_string("__Tuple2"),
+			tup_args,
+			0,
+			str.to_string("__Tuple2"),
+			scrut_elems,
+		),
+		tup_ty,
+		pat.span,
+	)
+	let case_expr = types.TypedExpr(
+		types.TekCase(box.new(scrut_t), ast.ModeOwned, None, tup_modes, tup_vars, arms),
+		arm_ty,
+		pat.span,
+	)
+	let mut wstmts: Vec(types.TypedStmt) = vec.with_capacity(1)
+	vec.push(mut wstmts, types.TsExpr(case_expr))
+	Ok(types.TypedBlock(wstmts, None, types.TyNil, body.span))
+}
+
+fn finish_for_map(
+	c: mut Checker,
+	shared: &SharedCheckEnv,
+	pat: &ast.Pattern,
+	iter_t: types.TypedExpr,
+	k_ty: types.Type,
+	v_ty: types.Type,
+	borrowed: Bool,
+	is_mut: Bool,
+	iter_var: Option(types.VarId),
+	reversed: Bool,
+	body: &ast.Block,
+	sp: span.Span,
+) -> Result(types.TypedStmt, span.Diagnostic) {
+	let key_ty = unifier_resolve(mut c.unifier, &k_ty)
+	let val_ty = unifier_resolve(mut c.unifier, &v_ty)
+	let key_mode = if borrowed { ast.ModeRef } else { ast.ModeOwned }
+	let val_mode = if is_mut {
+		ast.ModeMut
+	} else if borrowed {
+		ast.ModeRef
+	} else {
+		ast.ModeOwned
+	}
+	let key_id = fresh_var_id(mut c)
+	let val_id = fresh_var_id(mut c)
+	let body_t = check_for_map_body(
+		mut c,
+		shared,
+		key_id,
+		&key_ty,
+		val_id,
+		&val_ty,
+		borrowed,
+		is_mut,
+		pat,
+		body,
+	)?
+	Ok(
+		types.TsForMap(
+			key_id,
+			key_mode,
+			key_ty,
+			val_id,
+			val_mode,
+			val_ty,
+			iter_t,
+			borrowed,
+			is_mut,
+			iter_var,
+			reversed,
+			body_t,
+			sp,
+		),
+	)
+}
+
 pub fn check_for(
 	c: mut Checker, shared: &SharedCheckEnv,
 	pat: &ast.Pattern,
@@ -2119,12 +2289,6 @@ pub fn check_for(
 			}
 		}
 		ast.IterCollection(iter_expr, reversed) -> {
-			let init_elem_ty = unifier_fresh_var_with_origin(
-				mut c.unifier,
-				"unresolved element type introduced by `for` loop",
-				iter_expr.span,
-			)
-			let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
 			let ForIterResult(iter_t, elem_ty, borrowed, is_mut, iter_kind, iter_var) = case &iter_expr.kind {
 				ast.EkBorrow(mutable, inner) -> {
 					let it = check_expr(mut c, shared, inner)?
@@ -2149,15 +2313,28 @@ pub fn check_for(
 								),
 							)
 						}
-						let mut out_elem = clone(&init_elem_ty)
-						let ik = case resolved_it {
+						case resolved_it {
+							types.TyMap(k_ty, v_ty) -> {
+								return finish_for_map(
+									mut c,
+									shared,
+									pat,
+									it,
+									box.unbox(k_ty),
+									box.unbox(v_ty),
+									True,
+									True,
+									Some(pl.id),
+									reversed,
+									body,
+									sp,
+								)
+							}
 							types.TyArray(arr_elem, n) -> {
-								out_elem = box.unbox(arr_elem)
-								types.ForArray(n)
+								ForIterResult(it, box.unbox(arr_elem), True, True, types.ForArray(n), Some(pl.id))
 							}
 							types.TyPool(pool_elem) -> {
-								out_elem = box.unbox(pool_elem)
-								types.ForPool
+								ForIterResult(it, box.unbox(pool_elem), True, True, types.ForPool, Some(pl.id))
 							}
 							types.TySlice(_) -> {
 								return Err(
@@ -2168,40 +2345,58 @@ pub fn check_for(
 								)
 							}
 							_ -> {
+								let init_elem_ty = unifier_fresh_var_with_origin(
+									mut c.unifier,
+									"unresolved element type introduced by `for` loop",
+									iter_expr.span,
+								)
+								let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
 								unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
-								types.ForVec
+								ForIterResult(it, init_elem_ty, True, True, types.ForVec, Some(pl.id))
 							}
 						}
-						ForIterResult(it, out_elem, True, True, ik, Some(pl.id))
 					} else {
-						let mut out_elem = clone(&init_elem_ty)
-						let ik = case resolved_it {
+						let iv: Option(types.VarId) = case types.extract_typed_place(&it) {
+							Some(pl) -> Some(pl.id)
+							None -> None
+						}
+						case resolved_it {
+							types.TyMap(k_ty, v_ty) -> {
+								return finish_for_map(
+									mut c,
+									shared,
+									pat,
+									it,
+									box.unbox(k_ty),
+									box.unbox(v_ty),
+									True,
+									False,
+									iv,
+									reversed,
+									body,
+									sp,
+								)
+							}
 							types.TyArray(arr_elem, n) -> {
-								out_elem = box.unbox(arr_elem)
-								types.ForArray(n)
+								ForIterResult(it, box.unbox(arr_elem), True, False, types.ForArray(n), iv)
 							}
 							types.TySlice(slice_elem) -> {
-								out_elem = box.unbox(slice_elem)
-								types.ForSlice
+								ForIterResult(it, box.unbox(slice_elem), True, False, types.ForSlice, None)
 							}
 							types.TyPool(pool_elem) -> {
-								out_elem = box.unbox(pool_elem)
-								types.ForPool
+								ForIterResult(it, box.unbox(pool_elem), True, False, types.ForPool, iv)
 							}
 							_ -> {
+								let init_elem_ty = unifier_fresh_var_with_origin(
+									mut c.unifier,
+									"unresolved element type introduced by `for` loop",
+									iter_expr.span,
+								)
+								let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
 								unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
-								types.ForVec
+								ForIterResult(it, init_elem_ty, True, False, types.ForVec, iv)
 							}
 						}
-						let iv: Option(types.VarId) = if ik == types.ForSlice {
-							None
-						} else {
-							case types.extract_typed_place(&it) {
-								Some(pl) -> Some(pl.id)
-								None -> None
-							}
-						}
-						ForIterResult(it, out_elem, True, False, ik, iv)
 					}
 				}
 				_ -> {
@@ -2218,6 +2413,23 @@ pub fn check_for(
 						None -> None
 					}
 					case resolved_it {
+						types.TyMap(k_ty, v_ty) -> {
+							let is_b = option.is_some(&borrowed_var)
+							return finish_for_map(
+								mut c,
+								shared,
+								pat,
+								it,
+								box.unbox(k_ty),
+								box.unbox(v_ty),
+								is_b,
+								False,
+								borrowed_var,
+								reversed,
+								body,
+								sp,
+							)
+						}
 						types.TyArray(arr_elem, n) -> {
 							if option.is_none(&borrowed_var) {
 								return Err(
@@ -2244,6 +2456,12 @@ pub fn check_for(
 							ForIterResult(it, box.unbox(pool_elem), True, False, types.ForPool, borrowed_var)
 						}
 						_ -> {
+							let init_elem_ty = unifier_fresh_var_with_origin(
+								mut c.unifier,
+								"unresolved element type introduced by `for` loop",
+								iter_expr.span,
+							)
+							let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
 							unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
 							case borrowed_var {
 								Some(vid) -> ForIterResult(it, init_elem_ty, True, False, types.ForVec, Some(vid))

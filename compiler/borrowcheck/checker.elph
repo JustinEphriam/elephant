@@ -847,6 +847,153 @@ fn check_stmt_in_block(
 				),
 			)
 		}
+		types.TsForMap(key_id, key_mode, key_ty, val_id, val_mode, val_ty, iter, borrowed, is_mut, iter_var, reversed, body, sp) -> {
+			let mut iter_id: Option(types.VarId) = None
+			let iter_c = if borrowed {
+				if option.is_some(&types.extract_typed_place(iter)) {
+					check_place_borrowed(mut bc, env, iter, is_mut)?
+				} else {
+					let ic = check_expr_move(mut bc, env, iter)?
+					iter_id = Some(fresh_synth_id(mut bc))
+					ic
+				}
+			} else {
+				let ic = check_expr_move(mut bc, env, iter)?
+				iter_id = Some(fresh_synth_id(mut bc))
+				ic
+			}
+
+			push_scope(mut bc)
+			case iter_id {
+				Some(tid) -> {
+					add_var(
+						mut bc,
+						env,
+						tid,
+						"__for_map",
+						clone(&iter.ty),
+						!borrowed,
+						ast.ModeOwned,
+						iter.span,
+					)
+				}
+				None -> {}
+			}
+			if borrowed {
+				let iter_path = case types.extract_typed_place(iter) {
+					Some(types.TypedPlace(_, _, _, pl_path)) -> pl_path
+					None -> vec.new()
+				}
+				case iter_var {
+					Some(vid) -> {
+						if map.has(&bc.vars, &vid.id) {
+							if is_mut {
+								vec.push(mut bc.vars[vid.id].for_mut_freeze_spans, iter.span)
+								vec.push(mut bc.vars[vid.id].for_mut_freeze_paths, clone(&iter_path))
+							} else {
+								vec.push(mut bc.vars[vid.id].for_freeze_spans, iter.span)
+								vec.push(mut bc.vars[vid.id].for_freeze_paths, clone(&iter_path))
+							}
+						}
+					}
+					None -> {}
+				}
+			}
+
+			let prev_cutoff = clone(&bc.loop_outer_cutoff)
+			let outer_ids = build_outer_id_set(&bc.vars)
+			push_loop_frame(mut bc, clone(&outer_ids), sp, True)
+			bc.loop_outer_cutoff = Some(outer_ids)
+
+			let pre_loop_vars = clone(&bc.vars)
+			vec.push(mut bc.loop_scope_depths, vec.len(&bc.scopes))
+			push_scope(mut bc)
+			bc.current_depth += 1
+			add_var(mut bc, env, key_id, "__for_key", clone(key_ty), False, key_mode, sp)
+			add_var(mut bc, env, val_id, "__for_val", clone(val_ty), is_mut, val_mode, sp)
+			if borrowed {
+				let srcs = case iter_id {
+					Some(tid) -> {
+						let mut s: Vec(ViewSource) = vec.with_capacity(1)
+						vec.push(mut s, ViewSource(tid, vec.new(), str.to_string("__for_map")))
+						s
+					}
+					None -> {
+						case types.extract_typed_place(iter) {
+							Some(types.TypedPlace(pid, pname, _, ppath)) -> {
+								resolve_place_view_sources(&bc, pid, &pname, &ppath)
+							}
+							None -> vec.new()
+						}
+					}
+				}
+				map.set(mut bc.view_sources, key_id.id, clone(&srcs))
+				if !is_mut {
+					map.set(mut bc.view_sources, val_id.id, srcs)
+				}
+			}
+			let body_res = check_block(mut bc, env, body)
+			let body_res2 = case body_res {
+				Ok(b) -> {
+					case finish_loop_frame(mut bc, block_diverges(&b), sp) {
+						Ok(_) -> Ok(b)
+						Err(e) -> Err(e)
+					}
+				}
+				Err(e) -> {
+					let _ = vec.pop(mut bc.loop_frames)
+					Err(e)
+				}
+			}
+			bc.current_depth -= 1
+			let item_end_drops = pop_scope_drops(mut bc)
+			let _ = vec.pop(mut bc.loop_scope_depths)
+			bc.loop_outer_cutoff = prev_cutoff
+
+			let body_c = body_res2?
+			let post_loop = clone(&bc.vars)
+			let mut post_states: Vec(BranchPostState) = vec.with_capacity(2)
+			vec.push(mut post_states, BranchPostState(Some(clone(&pre_loop_vars)), "empty `for` map", sp))
+			vec.push(mut post_states, BranchPostState(Some(post_loop), "exiting `for` loop", sp))
+			merge_branch_states(mut bc, pre_loop_vars, &post_states)
+
+			if borrowed {
+				case iter_var {
+					Some(vid) -> {
+						if map.has(&bc.vars, &vid.id) {
+							if is_mut {
+								let _ = vec.pop(mut bc.vars[vid.id].for_mut_freeze_spans)
+								let _ = vec.pop(mut bc.vars[vid.id].for_mut_freeze_paths)
+							} else {
+								let _ = vec.pop(mut bc.vars[vid.id].for_freeze_spans)
+								let _ = vec.pop(mut bc.vars[vid.id].for_freeze_paths)
+							}
+						}
+					}
+					None -> {}
+				}
+			}
+			let outer_drops = pop_scope_drops(mut bc)
+
+			Ok(CsForMap(
+					key_id,
+					key_mode,
+					clone(key_ty),
+					val_id,
+					val_mode,
+					clone(val_ty),
+					iter_c,
+					borrowed,
+					is_mut,
+					iter_id,
+					reversed,
+					body_c,
+					item_end_drops,
+					outer_drops,
+					sp,
+				),
+			)
+		}
 		types.TsDefer(_, _) -> Err(span.diag_new("internal error: unexpected defer in check_stmt_in_block", span.span_default()))
 		types.TsExpr(expr) -> {
 			let expr_c = check_expr_move(mut bc, env, expr)?
