@@ -18,7 +18,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Uniform `&Vec(T)` / `&[T; N]` → `Slice(T)` & bidirectional `String`-literal coercion** — keep `&` explicit at every call site while eliminating `vec.as_slice(&...)` wrappers and `str.to_string("...")` in `Some("x")`, mixed `if`/`case` arms, and `vec.from(["a", owned])`.
 - [ ] **`mem.take(mut x)` & `map.from([...])`** — `mem.take` for the 4 built-in emptyable types (`Option`, `Vec`, `String`, `Map`) replacing `mem.replace(mut x, ...)`, and `map.from([(k, v), ...])` mirroring `vec.from([...])`.
 - [ ] **Indexed `for` loops (`for i, pat in &xs` / `mut xs` / `xs`)** — unparenthesized index + pattern form, preserving `(a, b)` unambiguously for tuple destructuring so `for i, (k, v) in &pairs` composes cleanly.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.

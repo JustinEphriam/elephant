@@ -884,6 +884,18 @@ pub fn check_expr_expected(
 					Some(exp) -> {
 						case unifier_resolve(mut c.unifier, exp) {
 							types.TyStrView -> {
+								case extract_str_lit_opt(inner) {
+									Some(s) -> {
+										return Ok(
+											types.TypedExpr(
+												types.TekStrViewLit(s),
+												types.TyStrView,
+												expr.span,
+											),
+										)
+									}
+									None -> {}
+								}
 								let inner_t = check_expr(mut c, shared, inner)?
 								let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
 									mut c,
@@ -975,11 +987,14 @@ pub fn check_expr_expected(
 											),
 										)
 									}
-									types.TyArray(ae, _) -> {
+									types.TyArray(ae, n) -> {
 										let ae_t = box.unbox(ae)
 										unifier_unify(mut c.unifier, &elem_ty, &ae_t, expr.span)?
 										let mut targs: Vec(types.Type) = vec.with_capacity(1)
-										vec.push(mut targs, unifier_resolve(mut c.unifier, &ae_t))
+										vec.push(
+											mut targs,
+											types.TyArray(box.new(unifier_resolve(mut c.unifier, &ae_t)), n),
+										)
 										let pass_mode = classify_auto_borrow(&inner_t)
 										let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
 										vec.push(
@@ -1048,14 +1063,23 @@ pub fn check_expr_expected(
 							None -> {}
 						}
 					}
-					if rexp == types.TyStrView {
-						let is_borrowed_str = case &te.kind {
-							types.TekVar(_, _, mode) -> {
-								mode != ast.ModeOwned && unifier_resolve(mut c.unifier, &te.ty) == types.TyString
+					let is_borrowed_var = case &te.kind {
+						types.TekVar(_, _, mode) -> mode != ast.ModeOwned
+						_ -> False
+					}
+					if is_borrowed_var {
+						let mut eff_ty = unifier_resolve(mut c.unifier, &te.ty)
+						let mut deref_box = False
+						while True {
+							case eff_ty {
+								types.TyBox(b_inner) -> {
+									deref_box = True
+									eff_ty = unifier_resolve(mut c.unifier, &box.unbox(b_inner))
+								}
+								_ -> break
 							}
-							_ -> False
 						}
-						if is_borrowed_str {
+						if rexp == types.TyStrView && eff_ty == types.TyString {
 							let sp = te.span
 							let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
 							vec.push(
@@ -1063,7 +1087,7 @@ pub fn check_expr_expected(
 								types.TypedCallArg(
 									te,
 									types.PassBorrowRef,
-									False,
+									deref_box,
 									types.VcNone,
 									ast.ModeRef,
 									sp,
@@ -1076,6 +1100,69 @@ pub fn check_expr_expected(
 									sp,
 								),
 							)
+						}
+						case &rexp {
+							types.TySlice(elem_ty) -> {
+								case eff_ty {
+									types.TyVec(ve) -> {
+										let ve_t = box.unbox(ve)
+										unifier_unify(mut c.unifier, elem_ty, &ve_t, te.span)?
+										let sp = te.span
+										let mut targs: Vec(types.Type) = vec.with_capacity(1)
+										vec.push(mut targs, unifier_resolve(mut c.unifier, &ve_t))
+										let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+										vec.push(
+											mut cargs,
+											types.TypedCallArg(
+												te,
+												types.PassBorrowRef,
+												deref_box,
+												types.VcNone,
+												ast.ModeRef,
+												sp,
+											),
+										)
+										return Ok(
+											types.TypedExpr(
+												types.TekCall(types.CalleeBuiltin(types.BfVecAsSlice, targs), cargs),
+												types.TySlice(clone(elem_ty)),
+												sp,
+											),
+										)
+									}
+									types.TyArray(ae, n) -> {
+										let ae_t = box.unbox(ae)
+										unifier_unify(mut c.unifier, elem_ty, &ae_t, te.span)?
+										let sp = te.span
+										let mut targs: Vec(types.Type) = vec.with_capacity(1)
+										vec.push(
+											mut targs,
+											types.TyArray(box.new(unifier_resolve(mut c.unifier, &ae_t)), n),
+										)
+										let mut cargs: Vec(types.TypedCallArg) = vec.with_capacity(1)
+										vec.push(
+											mut cargs,
+											types.TypedCallArg(
+												te,
+												types.PassBorrowRef,
+												deref_box,
+												types.VcNone,
+												ast.ModeRef,
+												sp,
+											),
+										)
+										return Ok(
+											types.TypedExpr(
+												types.TekCall(types.CalleeBuiltin(types.BfArrAsSlice, targs), cargs),
+												types.TySlice(clone(elem_ty)),
+												sp,
+											),
+										)
+									}
+									_ -> {}
+								}
+							}
+							_ -> {}
 						}
 					}
 				}
@@ -2785,7 +2872,22 @@ pub fn check_if_expected(
 					types.TypedBlock(vec.new(), None, types.TyNever, then_branch.span)
 				}
 			}
-			let mut else_t = case check_expr_expected(mut c, shared, eb, &prop_exp) {
+			let else_exp: Option(types.Type) = case &prop_exp {
+				Some(_) -> clone(&prop_exp)
+				None -> {
+					let t_res = unifier_resolve(mut c.unifier, &then_t.ty)
+					let is_view_exp = case &t_res {
+						types.TyStrView | types.TySlice(_) | types.TyCStr -> True
+						_ -> False
+					}
+					if is_view_exp {
+						Some(t_res)
+					} else {
+						None
+					}
+				}
+			}
+			let mut else_t = case check_expr_expected(mut c, shared, eb, &else_exp) {
 				Ok(ee) -> {
 					case reject_raw_borrow_expr(mut c, shared, &ee) {
 						Ok(_) -> {}
