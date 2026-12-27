@@ -3580,3 +3580,119 @@ test "for mut in-place mutable iteration over vec array pool and destructuring" 
 	bump_all()
 	assert_eq(cap_v, vec.from([15, 25]))
 }
+
+type OrdRec {
+	OrdRec(rank: Int, label: String)
+}
+
+type OrdEnum {
+	OrdLow
+	OrdMid(n: Int)
+	OrdHigh(s: String)
+}
+
+fn generic_max_of(xs: Slice(a)) -> Option(a) {
+	let mut best = slice.get_clone(xs, 0)
+	for x in xs {
+		let is_better = case &best {
+			Some(b) -> x > b
+			None -> False
+		}
+		if is_better {
+			best = Some(clone(x))
+		}
+	}
+	best
+}
+
+fn first_str_view(v: &Vec(String)) -> StrView {
+	&v[0]
+}
+
+fn id_str_view(s: &String) -> StrView {
+	s
+}
+
+fn vec_as_slice_ret(v: &Vec(Int)) -> Slice(Int) {
+	&v
+}
+
+test "unify pass 3 generic ord comparisons selective scope freeze expected views and map update" {
+	let ints = vec.from([3, 1, 9, 4])
+	assert_eq(generic_max_of(&ints), Some(9))
+
+	let nan = 0.0 / 0.0
+	assert(!(nan < 1.0))
+	assert(!(nan > 1.0))
+	assert(!(nan <= 1.0))
+	assert(!(nan >= 1.0))
+	let floats = vec.from([1.5, 4.25, -2.0])
+	assert_eq(generic_max_of(&floats), Some(4.25))
+
+	let strs = vec.from([str.to_string("pear"), str.to_string("apple"), str.to_string("plum")])
+	assert_eq(generic_max_of(&strs), Some(str.to_string("plum")))
+
+	let pairs = vec.from([(str.to_string("a"), 2), (str.to_string("b"), 1), (str.to_string("a"), 9)])
+	assert_eq(generic_max_of(&pairs), Some((str.to_string("b"), 1)))
+
+	let recs = vec.from([OrdRec(1, str.to_string("z")), OrdRec(2, str.to_string("a")), OrdRec(2, str.to_string("b"))])
+	assert_eq(generic_max_of(&recs), Some(OrdRec(2, str.to_string("b"))))
+
+	let enums = vec.from([OrdLow, OrdMid(9), OrdHigh(str.to_string("a")), OrdMid(2)])
+	assert_eq(generic_max_of(&enums), Some(OrdHigh(str.to_string("a"))))
+
+	let nested = vec.from([vec.from([1, 2]), vec.from([1, 2, 0]), vec.from([0, 9])])
+	assert_eq(generic_max_of(&nested), Some(vec.from([1, 2, 0])))
+
+	let boxes = vec.from([box.new(2), box.new(7), box.new(4)])
+	assert_eq(generic_max_of(&boxes), Some(box.new(7)))
+
+	let a = 2
+	let b = 5
+	assert(&a < &b)
+	assert(&b >= &a)
+
+	let shared_nums = vec.from([10, 20, 30])
+	let mut local_parts: Vec(Int) = vec.new()
+	thread.scope {
+		let h = spawn {
+			let mut acc = 0
+			for n in &shared_nums {
+				acc += n
+			}
+			acc
+		}
+		vec.push(mut local_parts, 7)
+		vec.push(mut local_parts, thread.join(h))
+	}
+	assert_eq(local_parts, vec.from([7, 60]))
+
+	let names = vec.from([str.to_string("alpha"), str.to_string("beta")])
+	let f0 = first_str_view(&names)
+	assert_eq(f0, "alpha")
+	let owned_s = str.to_string("hello")
+	let sv1 = id_str_view(&owned_s)
+	let sv2: StrView = &owned_s
+	assert_eq(sv1, "hello")
+	assert_eq(sv2, "hello")
+	let sl = vec_as_slice_ret(&ints)
+	assert_eq(slice.len(sl), 4)
+	assert_eq(sl[2], 9)
+
+	let mut counts: Map(String, Int) = map.new()
+	let mut called = 0
+	map.update(mut counts, str.to_string("k"), 1, fn(c) {
+			called += 1
+			c + 1
+		},
+	)
+	assert_eq(called, 0)
+	assert_eq(map.get(&counts, "k"), Some(1))
+	map.update(mut counts, str.to_string("k"), 1, fn(c) {
+			called += 1
+			c + 1
+		},
+	)
+	assert_eq(called, 1)
+	assert_eq(map.get(&counts, "k"), Some(2))
+}

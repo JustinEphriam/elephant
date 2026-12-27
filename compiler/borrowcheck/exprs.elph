@@ -90,14 +90,20 @@ pub fn check_expr_move(
 			check_owned_closure_call(mut bc, env, callee, is_place, args, expr.span)?
 		}
 		types.TekThreadScope(body) -> {
-			let outer_ids = map.keys(&bc.vars)
-			for id in &outer_ids {
+			let mut ref_caps: Map(Int, span.Span) = map.new()
+			collect_scope_ref_captures_block(bc, body, mut ref_caps)
+			let freeze_ids = map.keys(&ref_caps)
+			for id in &freeze_ids {
 				if map.has(&bc.vars, id) {
-					vec.push(mut bc.vars[id].scope_freeze_spans, expr.span)
+					let csp = case map.get(&ref_caps, id) {
+						Some(s) -> s
+						None -> expr.span
+					}
+					vec.push(mut bc.vars[id].scope_freeze_spans, csp)
 				}
 			}
 			let body_res = check_block(mut bc, env, body)
-			for id in &outer_ids {
+			for id in &freeze_ids {
 				if map.has(&bc.vars, id) {
 					let _ = vec.pop(mut bc.vars[id].scope_freeze_spans)
 				}
@@ -1518,6 +1524,161 @@ fn check_owned_closure_call(
 	let drop_temp_callee = if is_place { False } else { !types.is_copy(env, &callee.ty) }
 	let cargs = check_call_args_list(mut bc, env, args)?
 	Ok(CekOwnedClosureCall(box.new(callee_c), is_place, drop_temp_callee, cargs))
+}
+
+fn record_scope_ref_cap(
+	bc: &BorrowChecker,
+	id: Int,
+	sp: span.Span,
+	out: mut Map(Int, span.Span),
+) -> Nil {
+	if map.has(&bc.vars, &id) && !map.has(out, &id) {
+		map.set(mut out, id, sp)
+	}
+	case map.get_clone(&bc.view_sources, &id) {
+		Some(vsrcs) -> {
+			for src in &vsrcs {
+				if map.has(&bc.vars, &src.id.id) && !map.has(out, &src.id.id) {
+					map.set(mut out, src.id.id, sp)
+				}
+			}
+		}
+		None -> {}
+	}
+}
+
+fn collect_scope_ref_captures_block(
+	bc: &BorrowChecker,
+	block: &types.TypedBlock,
+	out: mut Map(Int, span.Span),
+) -> Nil {
+	for s in &block.stmts {
+		collect_scope_ref_captures_stmt(bc, s, mut out)
+	}
+	case &block.tail {
+		Some(t) -> collect_scope_ref_captures_expr(bc, t, mut out)
+		None -> {}
+	}
+}
+
+fn collect_scope_ref_captures_stmt(
+	bc: &BorrowChecker,
+	stmt: &types.TypedStmt,
+	out: mut Map(Int, span.Span),
+) -> Nil {
+	case stmt {
+		types.TsLet(_, _, _, _, _, value, _) -> collect_scope_ref_captures_expr(bc, value, mut out)
+		types.TsAssign(_, _, _, steps, value, _) -> {
+			for step in steps {
+				case step {
+					types.TpsIndex(idx, _, _, _, _) -> collect_scope_ref_captures_expr(bc, idx, mut out)
+					types.TpsField(_, _, _, _) -> {}
+				}
+			}
+			collect_scope_ref_captures_expr(bc, value, mut out)
+		}
+		types.TsWhile(cond, body, _) -> {
+			collect_scope_ref_captures_expr(bc, cond, mut out)
+			collect_scope_ref_captures_block(bc, body, mut out)
+		}
+		types.TsForRange(_, _, start, end, _, _, body, _) -> {
+			collect_scope_ref_captures_expr(bc, start, mut out)
+			collect_scope_ref_captures_expr(bc, end, mut out)
+			collect_scope_ref_captures_block(bc, body, mut out)
+		}
+		types.TsForVec(_, _, _, _, iter, _, _, _, _, body, _) -> {
+			collect_scope_ref_captures_expr(bc, iter, mut out)
+			collect_scope_ref_captures_block(bc, body, mut out)
+		}
+		types.TsDefer(e, _) | types.TsExpr(e) -> collect_scope_ref_captures_expr(bc, e, mut out)
+	}
+}
+
+fn collect_scope_ref_captures_expr(
+	bc: &BorrowChecker,
+	expr: &types.TypedExpr,
+	out: mut Map(Int, span.Span),
+) -> Nil {
+	case &expr.kind {
+		types.TekArrayLit(_, elems) | types.TekConstructor(_, _, _, _, elems) -> {
+			for e in elems {
+				collect_scope_ref_captures_expr(bc, e, mut out)
+			}
+		}
+		types.TekArrayRepeat(_, value, _)
+		| types.TekUnary(_, value)
+		| types.TekTry(value, _, _)
+		| types.TekFieldAccess(value, _, _) -> collect_scope_ref_captures_expr(bc, value, mut out)
+		types.TekIndex(target, index, _, _) -> {
+			collect_scope_ref_captures_expr(bc, target, mut out)
+			collect_scope_ref_captures_expr(bc, index, mut out)
+		}
+		types.TekBinary(_, lhs, rhs, _, _) -> {
+			collect_scope_ref_captures_expr(bc, lhs, mut out)
+			collect_scope_ref_captures_expr(bc, rhs, mut out)
+		}
+		types.TekCall(_, args) -> {
+			for a in args {
+				collect_scope_ref_captures_expr(bc, &a.expr, mut out)
+			}
+		}
+		types.TekCase(scrut, _, _, _, _, arms) -> {
+			collect_scope_ref_captures_expr(bc, scrut, mut out)
+			for arm in arms {
+				case &arm.guard {
+					Some(g) -> collect_scope_ref_captures_expr(bc, g, mut out)
+					None -> {}
+				}
+				collect_scope_ref_captures_expr(bc, &arm.body, mut out)
+			}
+		}
+		types.TekIf(cond, then_b, else_b) -> {
+			collect_scope_ref_captures_expr(bc, cond, mut out)
+			collect_scope_ref_captures_block(bc, then_b, mut out)
+			case else_b {
+				Some(eb) -> collect_scope_ref_captures_expr(bc, eb, mut out)
+				None -> {}
+			}
+		}
+		types.TekIfChain(conds, then_b, else_b) -> {
+			for cond in conds {
+				case cond {
+					types.TicExpr(e) -> collect_scope_ref_captures_expr(bc, e, mut out)
+					types.TicLet(_, scrut, _, _, _, _, _) -> collect_scope_ref_captures_expr(bc, scrut, mut out)
+				}
+			}
+			collect_scope_ref_captures_block(bc, then_b, mut out)
+			case else_b {
+				Some(eb) -> collect_scope_ref_captures_expr(bc, eb, mut out)
+				None -> {}
+			}
+		}
+		types.TekBlock(b) | types.TekThreadScope(b) -> collect_scope_ref_captures_block(bc, b, mut out)
+		types.TekSpawn(captures, body) -> {
+			for cap in captures {
+				if cap.capture_mode == types.CapRef {
+					record_scope_ref_cap(bc, cap.outer_id.id, cap.span, mut out)
+				}
+			}
+			collect_scope_ref_captures_block(bc, body, mut out)
+		}
+		types.TekClosure(_, _, _, body) | types.TekOwnedClosure(_, _, _, body) -> {
+			collect_scope_ref_captures_block(bc, body, mut out)
+		}
+		types.TekOwnedClosureCall(callee, _, args) -> {
+			collect_scope_ref_captures_expr(bc, callee, mut out)
+			for a in args {
+				collect_scope_ref_captures_expr(bc, &a.expr, mut out)
+			}
+		}
+		types.TekReturn(val_opt) -> {
+			case val_opt {
+				Some(v) -> collect_scope_ref_captures_expr(bc, v, mut out)
+				None -> {}
+			}
+		}
+		_ -> {}
+	}
 }
 
 fn check_spawn(

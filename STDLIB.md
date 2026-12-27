@@ -106,7 +106,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `map.retain(m: mut Map(k, v), pred: fn(&k, &v) -> Bool) -> Nil` *(in-place tombstone removal dropping non-matching keys and values)*
   - `map.fold(m: &Map(k, v), init: b, f: fn(b, &k, &v) -> b) -> b`
   - `map.count(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Int`
-  - `map.update(m: mut Map(k, v), key: k, default: v, f: once fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `default` if absent, otherwise updates existing value via `f` without double hashing)*
+  - `map.update(m: mut Map(k, v), key: k, initial: v, f: once fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `initial` as-is when absent without calling `f`; when present, replaces the existing value with `f(old)` without double hashing)*
   - `map.with(m: &Map(k, v), key: &k, f: once fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
   - `map.with_mut(m: mut Map(k, v), key: &k, f: once fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*
 - **Generational Pools (`pool`)**:

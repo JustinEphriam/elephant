@@ -2553,6 +2553,67 @@ fn emit_binary_expr(
 		return res
 	}
 
+	let is_ord_cmp = op == ast.BinLt || op == ast.BinLtEq || op == ast.BinGt || op == ast.BinGtEq
+	let is_prim_ord = types.is_numeric(&lhs.ty) || lhs.ty == types.TyBool || lhs.ty == types.TyNever
+	if is_ord_cmp && (option.is_some(&lhs_borrow) || option.is_some(&rhs_borrow) || !is_prim_ord) {
+		let temp_mark = vec.len(&g.active_temps)
+		let mut post_drops: Vec(TempDrop) = vec.new()
+		let lptr = emit_borrowed_operand(
+			mut g,
+			prog,
+			lhs,
+			lhs_borrow,
+			lhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		if borrowcheck.expr_diverges(lhs) {
+			truncate_temps(mut g, temp_mark)
+			return "el_nil()"
+		}
+		if lhs_drop_temp && !types.is_copy(&prog.env, &lhs.ty) {
+			let np = vec.len(&post_drops)
+			if np > 0 {
+				vec.push(mut g.active_temps, clone(&post_drops[np - 1]))
+			}
+		}
+		let rptr = emit_borrowed_operand(
+			mut g,
+			prog,
+			rhs,
+			rhs_borrow,
+			rhs_drop_temp,
+			drop_flags,
+			ret_sink,
+			mut buf,
+			depth,
+			mut post_drops,
+		)
+		truncate_temps(mut g, temp_mark)
+		if borrowcheck.expr_diverges(rhs) {
+			return "el_nil()"
+		}
+		let cop = case op {
+			ast.BinLt -> "<"
+			ast.BinLtEq -> "<="
+			ast.BinGt -> ">"
+			_ -> ">="
+		}
+		let res = fresh_tmp(mut g)
+		indent(mut buf, depth)
+		if types.is_numeric(&lhs.ty) || lhs.ty == types.TyBool {
+			str.push(mut buf, "bool {res} = ((*({lptr})) {cop} (*({rptr})));\n")
+		} else {
+			let cmp_e = c_cmp_expr(&lhs.ty, &lptr, &rptr)
+			str.push(mut buf, "bool {res} = (({cmp_e}) {cop} 0);\n")
+		}
+		emit_temp_drops(prog, &post_drops, False, mut buf, depth)
+		return res
+	}
+
 	let lv = emit_expr(mut g, prog, lhs, drop_flags, ret_sink, mut buf, depth)
 	if borrowcheck.expr_diverges(lhs) {
 		return "el_nil()"

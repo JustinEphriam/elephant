@@ -28,3 +28,15 @@ Separate from [ROADMAP.md](ROADMAP.md) (which tracks new features, backend miles
 - [x] **Run borrowcheck on type-clean functions when other functions fail typecheck** — added partial typecheck entry points (`FeCheckPartial`) in `compiler/typecheck/checker.elph` and merged sorted borrow diagnostics for type-clean items in `compiler/main.elph` without writing cache `ok` files on error.
 - [x] **Format finite whole floats with `.0` in `debug`/`echo`** — updated `el_debug_append_float` / `el_debug_float` / `el_debug_f32` in `runtime/elephant_rt.h` (and IR `emit_debug_expr`) to append `.0` for finite whole floats across `debug`/`echo`/interpolation `"{x}"` while leaving `float.to_string` and `str.push_float` as `%g`.
 - [x] **Fix `mem.swap(mut w, mut w)` help text** — stopped suggesting `clone(...)` on `UkMut`/`UkMut` conflicts in `compiler/borrowcheck/exprs.elph`; now suggests avoiding overlapping `mut` borrows of the same variable.
+
+---
+
+## Pass 3 — Rough-Edge Fixes
+
+- [x] **A1. Remove `;` statement separators from `SPEC.md`** — rewrote `birthday`, `grow`, and `make_counter` examples without `;` statement separators; verified `SPEC.md`, `STDLIB.md`, and `editors/`.
+- [x] **A2. Ordering operators (`<`, `<=`, `>`, `>=`) on generic type parameters & structural `Ord` types** — inferred `CapOrd` from `<`/`<=`/`>`/`>=` on type parameters (matching `==` → `CapEq`), enabled structural ordering on tuples/ADTs/`Vec`/`Box`/etc. matching `vec.sort` across both C11 and native IR backends (while keeping IEEE-754 float comparisons on `Float`/`F32`), and allowed optional `&` on operands.
+- [x] **A3. Selective `thread.scope` freeze** — froze only outer variables actually captured by `CapRef` inside a `spawn` (plus transitive `view_sources`) rather than freezing every outer variable in scope.
+- [x] **A4. `&String` → `StrView` (and `&Vec`/`&[T; N]` → `Slice`) in expected positions** — applied the standard view coercion in expected return, block-tail, and annotated `let` positions (while preserving §4.5 return-view provenance checks) and updated the stale `EkBorrow` error message to list calls, `let` aliases, `case`, `for`, and view coercions.
+- [x] **A5. Recoverable missing-`&` diagnostic** — recorded missing-`&` errors as recoverable in `typecheck/calls.elph` and treated the argument as if `&` had been written so borrowcheck still runs on the same function and reports use-after-move in one compile.
+- [x] **A6. Rename `wg` shadow in `examples/workers.elph`** — renamed local/param `wg` to `group`.
+- [x] **A7. Clarify `map.update` signature and docs (owner decision a)** — kept behavior unchanged, renamed parameter `default` → `initial` in `STDLIB.md`, and documented that `initial` is inserted as-is when absent without calling `f`.

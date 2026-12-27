@@ -134,7 +134,7 @@ test "borrowcheck negative diagnostics" {
 		"borrowed by a `for` loop",
 	)
 	assert_bc_err(
-		"fn main() -> Nil {{\n  let mut s = \"x\"\n  let _ = thread.scope {{ s = \"y\" }}\n}}\n",
+		"fn main() -> Nil {{\n  let mut s = \"x\"\n  let _ = thread.scope {{\n    let h = spawn {{ str.len(&s) }}\n    s = \"y\"\n    thread.join(h)\n  }}\n}}\n",
 		"frozen by an enclosing `thread.scope`",
 	)
 	assert_bc_err(
@@ -711,5 +711,30 @@ test "borrowcheck for mut exclusive freeze and disjoint fields" {
 	assert_bc_err(
 		"fn f(a: &Vec(Int), b: Int) -> Int {{ vec.len(a) + b }}\nfn main() -> Nil {{\n  let mut xs = vec.from([1, 2])\n  let _ = f(&xs, {{\n    for x in mut xs {{\n      x += 1\n    }}\n    0\n  }})\n}}\n",
 		"cannot mutably borrow `xs`",
+	)
+}
+
+test "unify pass 3 selective thread scope freeze and view return checks" {
+	assert_bc_ok(
+		"fn main() -> Nil {{\n  let shared = vec.from([1, 2, 3])\n  let mut parts: Vec(Int) = vec.new()\n  thread.scope {{\n    let h = spawn {{\n      vec.len(&shared)\n    }}\n    vec.push(mut parts, 42)\n    let _ = thread.join(h)\n  }}\n}}\n",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut shared = vec.from([1, 2, 3])\n  thread.scope {{\n    let h = spawn {{\n      vec.len(&shared)\n    }}\n    vec.push(mut shared, 4)\n    let _ = thread.join(h)\n  }}\n}}\n",
+		"frozen by an enclosing `thread.scope`",
+	)
+	assert_bc_ok(
+		"fn main() -> Nil {{\n  let shared = vec.from([1, 2, 3])\n  thread.scope {{\n    let h = spawn {{\n      vec.len(&shared)\n    }}\n    let _ = vec.len(&shared)\n    let _ = thread.join(h)\n  }}\n}}\n",
+	)
+	assert_bc_err(
+		"fn main() -> Nil {{\n  let mut shared = vec.from([1, 2, 3])\n  let r = &shared\n  thread.scope {{\n    let h = spawn {{\n      vec.len(&r)\n    }}\n    vec.push(mut shared, 4)\n    let _ = thread.join(h)\n  }}\n}}\n",
+		"frozen by an enclosing `thread.scope`",
+	)
+	assert_bc_err(
+		"fn bad() -> StrView {{\n  let s = str.to_string(\"a\")\n  &s\n}}\n",
+		"cannot return a view borrowing local variable",
+	)
+	assert_bc_err(
+		"fn bad(s: String) -> StrView {{ &s }}\n",
+		"cannot return a view borrowing owned parameter",
 	)
 }

@@ -40,7 +40,7 @@ Consequences to keep in mind:
   - Range: `..<` (exclusive), `..=` (inclusive)
   - Pipe: `|>`
   - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
-    (`<`, `<=`, `>`, `>=` also order `String` and `StrView` operands, in any mix, lexicographically by bytes)
+    (`<`, `<=`, `>`, `>=` work on numbers with IEEE-754 float semantics, `Bool`, `String`/`StrView` in any mix, and any structurally `Ord` type — `Vec`, `Slice`, arrays, `Box`, tuples, and ADTs of orderable fields — inferring `CapOrd` on generic type parameters just like `==` infers `CapEq`; optional `&` is allowed on operands)
   - Logical: `&&`, `||`, `!`
   - Borrows / Assignment / Or-pattern: `&`, `mut`, `|`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`
   - Numeric & byte literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`), scientific floats (`1e15`, `1.5e-3`, `1e-9f32`, `1_000e+2`), with optional suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), plus ASCII byte/character literals (`'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`, `'\xFF'`). Unsuffixed literals infer from context and default to `Int` / `Float`. Byte/character literals are integers (default `Int`, or `U8` by context), not a separate character type: `"{'a'}"` prints `97`.
@@ -122,14 +122,20 @@ pub type Tree(a) {
 - **Copy types**: `Int`, `Float`, `Bool`, `Nil`, `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, `ArenaMark`, `[T; N]` (when `T` is `Copy`), and any ADT whose fields (after substituting generic type arguments) are all `Copy`. Assignment or passing by value duplicates the bits cheaply. `Handle(a)`, `ArenaRef(a)`, `ArenaSlice(a)`, `ArenaStr`, and `ArenaMark` are always `Copy`, hashable, and `==`/`!=` comparable regardless of `a`, and do not trigger recursive ADT size cycle errors (`Option(Handle(Node))` and `ArenaRef(Expr)` are valid inside recursive types).
 - **Move (Owned) types**: `String`, `Vec(a)`, `Box(a)`, `Map(k, v)`, `Pool(a)`, `Arena`, `Mutex(a)`, `[T; N]` (when `T` is Move), any ADT containing at least one Move field, and unconstrained generic type parameters `a` (conservatively treated as Move inside generic functions).
 
-- **Inferred capabilities for generics**: generic functions carry no `where` clauses. The compiler records which capabilities each type parameter needs (`==` comparable, `Map`-key hashable, `clone`-able) from the body (`==`, `Map` keys, `clone`), propagates them through calls to other generic functions (including recursion), and checks them at every call site that instantiates the parameter with a concrete type. A violation is reported at the call (`` `Float` is not hashable; required by `count_keys` for type parameter `a` because of `Map` key ``) with a note pointing at the requirement.
+- **Inferred capabilities for generics**: generic functions carry no `where` clauses. The compiler records which capabilities each type parameter needs (`==` comparable, `<`/`vec.sort` orderable `Ord`, `Map`-key hashable, `clone`-able) from the body (`==`, `<`/`<=`/`>`/`>=`, `vec.sort`, `Map` keys, `clone`), propagates them through calls to other generic functions (including recursion), and checks them at every call site that instantiates the parameter with a concrete type. A violation is reported at the call (`` `Float` is not hashable; required by `count_keys` for type parameter `a` because of `Map` key ``) with a note pointing at the requirement.
 
 - **Structural Equality (`==` / `!=`)**: Compiler-derived across primitives (`Int`, `Float`, `Bool`, `Nil`, `String`, `StrView`), `Handle(T)`, `ArenaRef(T)`, `ArenaSlice(T)`, `ArenaStr`, `ArenaMark`, `[T; N]`, `Vec(T)`, `Slice(T)`, `Box(T)`, `Map(K, V)` (order-independent), `Pool(T)`, and user-defined structs/ADTs (including recursive `Box`/`Handle`/`ArenaRef`-indirected ADTs) whose fields all support equality, borrowing Move operands without moving them (optional `&` is also allowed on either operand, e.g. `&a == b` or `a != &b`). `Arena`, concurrency handles (`Mutex`, `Thread`, `Chan`, `WaitGroup`), and closures (`fn`) do not support `==`/`!=`.
 
 ### 2.6 Record Field Access, Fixed-Size Arrays & Container Indexing
 Single-variant ADTs with named fields support direct `.field` access (including nested chains such as `rect.origin.x` and automatic dereferencing through `Box(T)` such as `boxed.field` or `boxed.field = val`):
 - **Reading `Copy` fields**: Accessing a `Copy` field (`u.age`, `r.origin.x`) copies the field value without moving the parent struct.
-- **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), destructure the whole owned record with `let User(name:, age:, ..) = u` or `case u` (adding `mut` on owned pattern bindings such as `let User(mut age:, ..) = u` or `let (k, mut v) = pair` to mutate them in place), or—when modifying an owned record inside a function without cloning—accept a mutable owned parameter (`fn birthday(mut u: User) -> User { u.age += 1; u }`) and mutate fields in place.
+- **Move fields (no partial moves)**: Reading a Move field by value (`let s = u.name`) is rejected to keep struct ownership whole. Instead, borrow the field (`&u.name`, `mut u.scores`), clone it (`clone(&u.name)`), inspect it (`case &u.note`), destructure the whole owned record with `let User(name:, age:, ..) = u` or `case u` (adding `mut` on owned pattern bindings such as `let User(mut age:, ..) = u` or `let (k, mut v) = pair` to mutate them in place), or—when modifying an owned record inside a function without cloning—accept a mutable owned parameter:
+```gleam
+fn birthday(mut u: User) -> User {
+  u.age += 1
+  u
+}
+```
 - **Field mutation**: On `let mut` bindings and `mut` function parameters, fields may be reassigned (`u.age = 31`, `u.name = "Bob"`). When overwriting a Move field, the previous field value is implicitly dropped before storing the new value.
 - **Owned record-update syntax (`Type(..rec, field: val)`)**: Single-variant records with named fields support consuming updates (e.g. `Account(..acc, balance: acc.balance + 10)`, field punning `Account(..acc, balance:)`, chained updates, and type-changing generic updates like `Pair(..p, first: True)`). Override expressions are evaluated left-to-right before `rec` is consumed, untouched fields are moved out with zero cloning, and overridden Move fields are dropped automatically. Explicit borrows (`..&rec`, `..mut rec`) and borrowed Move records are rejected (use `..clone(rec)` explicitly); `Copy` borrowed records are copied without moving the source. Multi-variant enums, tuples, positional-only structs, duplicate fields, and empty `Type(..rec)` updates are rejected.
 - **Disjoint field borrows**: Multiple non-overlapping fields of the same struct can be mutably borrowed in the same call (`f(mut p.left, mut p.right)`). Overlapping borrows (`f(mut p.left, &p.left)` or `f(mut p, &p.left)`) are rejected at compile time.
@@ -188,7 +194,10 @@ Because a borrow can never outlive the function call, local block, or `case` exp
 fn read_len(v: &Vec(Int)) -> Int { vec.len(v) }       // Shared read borrow
 fn append_one(v: mut Vec(Int)) -> Nil { vec.push(mut v, 1) } // Exclusive mutable borrow
 fn take_all(v: Vec(Int)) -> Int { vec.len(&v) }       // Owned (moves v into function)
-fn grow(mut v: Vec(Int)) -> Vec(Int) { vec.push(mut v, 1); v } // Mutable owned (body-local)
+fn grow(mut v: Vec(Int)) -> Vec(Int) {               // Mutable owned (body-local)
+  vec.push(mut v, 1)
+  v
+}
 ```
 At call sites:
 - Pass `&x` (or reborrow a `&T`/`mut T` parameter) for `&T`.
@@ -217,7 +226,7 @@ Inline anonymous functions (`fn(a, b) { ... }` or with explicit annotations `fn(
 ### 4.4 Escaping Owned Closures (`Fn`)
 First-class escaping closures have Move type `Fn(A, B) -> R` and expression syntax `Fn(x: Int) -> Int { k + x }`:
 - **Owned captures**: Captures `Copy` outer variables by copy and Move outer variables by move into a heap-allocated environment (zero heap allocation when capture-free). Capturing `&T`/`mut T` parameters, `StrView`, `Slice(a)`, `ArenaRef`/`ArenaSlice`/`ArenaStr`, `Thread`, or second-class `fn(...)` values is rejected at compile time.
-- **Calling (`mut`)**: Invoking a variable, field, or container element of type `Fn(...)` mutably borrows the closure place (`let mut f = make_counter(0); f()`), allowing stateful mutation of captured `let mut` bindings; temporary `Fn` rvalues can also be called directly (`make_adder(5)(10)`) and dropped afterward.
+- **Calling (`mut`)**: Invoking a variable, field, or container element of type `Fn(...)` mutably borrows the closure place (`let mut f = make_counter(0)` then `f()`), allowing stateful mutation of captured `let mut` bindings; temporary `Fn` rvalues can also be called directly (`make_adder(5)(10)`) and dropped afterward.
 - **Ownership & cloning**: `Fn` values can be bound in `let`, stored in structs/`Vec`/`Map`, returned from functions, captured by `spawn`, and automatically dropped via RAII. Calling `clone(&f)` deep-clones the captured environment unless the closure captures a non-clonable `Arena`.
 
 ### 4.5 Lifetime-Free View Returns (`StrView` & `Slice(a)`)
@@ -235,7 +244,7 @@ fn slice_head(xs: Slice(a), n: Int) -> Slice(a) { if n <= 0 { &[] } else { slice
 - **Two types**:
   - `String` is an owned, heap-allocated Move buffer (`len + cap`) that can be stored in structs, ADTs, containers, tuples, `Option`/`Result`, and returned freely.
   - `StrView` is a second-class read-only fat-pointer view (`data + len`, zero allocation) that can be passed to calls, bound with immutable `let`, and returned bare from named user functions (§4.5). It cannot be stored in structs/ADTs/containers/tuples/`Option`/`Result`/`const`, bound with `let mut`, passed by `&`/`mut`, or used as a generic type argument.
-- **One-sentence conversion rule**: Any named owned `String` (local variable — including `let s = "hi"` — parameter, pattern binding, record field, or container element) requires explicit `&` when passed to a `StrView` parameter; everything else (string literals, `r"..."`, `embed_str(...)`, `const` string literals, temporary `String` rvalues, `StrView`, `&String`, and `mut String`) converts automatically with zero extra allocation.
+- **One-sentence conversion rule**: Any named owned `String` (local variable — including `let s = "hi"` — parameter, pattern binding, record field, or container element) requires explicit `&` where a `StrView` is expected (call arguments, returns, block tails, or `let v: StrView = &s`); everything else (string literals, `r"..."`, `embed_str(...)`, `const` string literals, temporary `String` rvalues, `StrView`, `&String`, and `mut String`) converts automatically with zero extra allocation. The same expected-position coercion applies to `&Vec(T)` / `&[T; N]` → `Slice(T)`.
 - **Conversions, operators & `Map` lookup keys**:
   - `String` → `StrView`: `&s` at `StrView` call sites, or `str.as_view(&s)` / `str.view(&s, start, end)` / `str.slice(&s, start, end)`.
   - `StrView` → `String`: `str.to_string(v)` (allocates an owned copy).

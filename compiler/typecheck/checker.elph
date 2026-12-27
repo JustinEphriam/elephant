@@ -70,10 +70,11 @@ fn check_one_top_fn(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> W
 	map.clear(mut c.cap_reqs)
 	vec.clear(mut c.call_edges)
 	vec.clear(mut c.errors)
+	c.recoverable_errors = 0
 
 	let tf_opt = case check_function(mut c, shared, f) {
 		Ok(tf) -> {
-			if vec.is_empty(&c.errors) {
+			if vec.len(&c.errors) == c.recoverable_errors {
 				Some(tf)
 			} else {
 				None
@@ -809,9 +810,10 @@ fn typecheck_module_internal_partial(
 		vec.clear(mut c.local_fn_scopes)
 		map.clear(mut c.outer_unaccessible_vars)
 		let err_before = vec.len(&c.errors)
+		let rec_before = c.recoverable_errors
 		case check_fn_with_sig(mut c, &shared, &syn_fn, syn_sig) {
 			Ok(typed) -> {
-				if vec.len(&c.errors) == err_before {
+				if (vec.len(&c.errors) - err_before) == (c.recoverable_errors - rec_before) {
 					vec.push(
 						mut typed_tests,
 						types.TypedTest(clone(&module.tests[idx].name), module.tests[idx].is_root, typed),
@@ -864,7 +866,7 @@ type SavedFnState {
 		copy_checks: Vec(TypeSpanMsgCheck),
 		map_key_checks: Vec(TypeSpanCheck),
 		eq_checks: Vec(TypeSpanCheck),
-		ord_checks: Vec(TypeSpanCheck),
+		ord_checks: Vec(TypeSpanMsgCheck),
 		clone_checks: Vec(TypeSpanCheck),
 		current_fn: String,
 		pending_calls: Vec(PendingCall),
@@ -1208,9 +1210,10 @@ pub fn check_local_fns_in_block(c: mut Checker, shared: &SharedCheckEnv, stmts: 
 					f.span,
 				)
 				let err_before = vec.len(&c.errors)
+				let rec_before = c.recoverable_errors
 				case check_function(mut c, shared, &mangled_fn) {
 					Ok(tf) -> {
-						if vec.len(&c.errors) == err_before {
+						if (vec.len(&c.errors) - err_before) == (c.recoverable_errors - rec_before) {
 							vec.push(mut c.hoisted_fns, tf)
 						}
 					}
@@ -1237,6 +1240,7 @@ pub fn check_fn_with_sig(
 	sig: FnSig,
 ) -> Result(types.TypedFn, span.Diagnostic) {
 	let fn_err_start = vec.len(&c.errors)
+	let fn_rec_start = c.recoverable_errors
 	c.unifier = unifier_new()
 	vec.clear(mut c.scopes)
 	vec.clear(mut c.copy_checks)
@@ -1328,7 +1332,7 @@ pub fn check_fn_with_sig(
 		Ok(_) -> {}
 		Err(d) -> record_error(mut c, clone(d))
 	}
-	let had_body_err = body_failed || vec.len(&c.errors) > fn_err_start
+	let had_body_err = body_failed || (vec.len(&c.errors) - fn_err_start) > (c.recoverable_errors - fn_rec_start)
 
 	unifier_default_numeric_vars(mut c.unifier)
 
@@ -1482,7 +1486,7 @@ pub fn check_fn_with_sig(
 
 	let ord_chks = mem.replace(mut c.ord_checks, vec.new())
 	for item in ord_chks {
-		let TypeSpanCheck(ty, sp) = item
+		let TypeSpanMsgCheck(ty, sp, ctx_op) = item
 		let resolved = unifier_resolve(mut c.unifier, &ty)
 		if contains_unresolved_var(&resolved) {
 			if had_body_err {
@@ -1491,21 +1495,21 @@ pub fn check_fn_with_sig(
 			let disp = types.type_display_inferred(&resolved)
 			let diag = cannot_infer_diag(
 				&c,
-				"cannot infer element type for `vec.sort` here (inferred `{disp}`); add a type annotation",
+				"cannot infer type for {ctx_op} here (inferred `{disp}`); add a type annotation",
 				&resolved,
 				sp,
-				"annotate the `Vec` element type, e.g. `let mut xs: Vec(Int) = vec.new()`",
+				"annotate the compared values with a concrete orderable type",
 			)
 			record_error(mut c, diag)
 			continue
 		}
 		if !types.is_ord_type_allowing_params(&shared.env, &resolved) {
 			let disp = types.type_display(&resolved)
-			let diag = span.diag_new("`vec.sort` is not supported for element type `{disp}`", sp)
+			let diag = span.diag_new("{ctx_op} is not supported for type `{disp}`", sp)
 			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapOrd)))
 			continue
 		}
-		note_cap_reqs(mut c, &resolved, CapOrd, sp, "`vec.sort`")
+		note_cap_reqs(mut c, &resolved, CapOrd, sp, &ctx_op)
 	}
 
 	let clone_chks = mem.replace(mut c.clone_checks, vec.new())
@@ -1644,7 +1648,7 @@ pub fn check_fn_with_sig(
 	}
 
 	let FnSig(sig_tp, _, _, _, sig_ret, _, _, _) = sig
-	if vec.len(&c.errors) != fn_err_start {
+	if (vec.len(&c.errors) - fn_err_start) != (c.recoverable_errors - fn_rec_start) {
 		return Ok(
 			types.TypedFn(
 				f.is_pub,
