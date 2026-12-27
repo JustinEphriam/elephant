@@ -704,7 +704,7 @@ pub fn main() -> Nil {{
 			!str.contains(sb, "El_Vec__Int_debug_into("),
 			"unexpected uncalled El_Vec__Int_debug_into in shard",
 		)
-		if str.contains(sb, "El_Vec__Int_push(El_Vec__Int* v, int64_t item) {{") {
+		if str.contains(sb, "El_Vec__Int_push(El_Vec__Int* restrict v, int64_t item) {{") {
 			has_push_shard = True
 		}
 	}
@@ -787,4 +787,124 @@ test "codegen sharded C balances large functions across shards by size" {
 	let out_flat = cc_and_run("shard_lpt_flat", &flat_c, &vec.new())
 	let out_sharded = sharded_cc_and_run("shard_lpt_multi", &sharded, &vec.new())
 	assert_eq(str.as_view(&out_sharded), str.as_view(&out_flat))
+}
+
+test "codegen restrict math sqrt temp elision and extended bce" {
+	let src = r#"
+extern fn ext_noop(x: mut Int) -> Nil = "el_ext_noop"
+
+fn add_mut(a: &Vec(Int), b: mut Vec(Int)) -> Nil {
+  let n = vec.len(a)
+  if n > vec.len(&b) {
+    return Nil
+  }
+  let mut i = 0
+  while i < n {
+    b[i] = b[i] + a[i]
+    i += 1
+  }
+}
+
+fn stencil_ok(a: &Vec(Float), b: mut Vec(Float), n: Int) -> Nil {
+  if n > vec.len(a) || n > vec.len(&b) {
+    return Nil
+  }
+  let mut i = 1
+  while i < n - 1 {
+    b[i] = 0.25 * a[i - 1] + 0.5 * a[i] + 0.25 * a[i + 1]
+    i += 1
+  }
+}
+
+fn matmul_ok(a: &Vec(Float), b: &Vec(Float), c: mut Vec(Float), n: Int) -> Nil {
+  if vec.len(a) < n * n || vec.len(b) < n * n || vec.len(&c) < n * n {
+    return Nil
+  }
+  for i in 0..<n {
+    let row_i = i * n
+    for k in 0..<n {
+      let aik = a[row_i + k]
+      let row_k = k * n
+      for j in 0..<n {
+        c[row_i + j] = c[row_i + j] + aik * b[row_k + j]
+      }
+    }
+  }
+}
+
+fn stencil_bad_zero(a: &Vec(Float), b: mut Vec(Float), n: Int) -> Nil {
+  if n > vec.len(a) || n > vec.len(&b) {
+    return Nil
+  }
+  let mut i = 0
+  while i < n - 1 {
+    b[i] = a[i - 1] + a[i + 1]
+    i += 1
+  }
+}
+
+fn stencil_bad_upper(a: &Vec(Float), b: mut Vec(Float), n: Int) -> Nil {
+  if n > vec.len(a) || n > vec.len(&b) {
+    return Nil
+  }
+  let mut i = 1
+  while i < n {
+    b[i] = a[i - 1] + a[i + 1]
+    i += 1
+  }
+}
+
+fn temp_elision_safe(x: mut Int) -> Int {
+  let mut acc = 0
+  for i in 0..<4 {
+    acc = acc + i
+  }
+  x = x + acc
+  x
+}
+
+pub fn main() -> Nil {
+  let a = vec.from([1, 2, 3, 4])
+  let mut b = vec.from([10, 20, 30, 40])
+  add_mut(&a, mut b)
+  let fa = vec.from([0.0, 2.0, 4.0, 6.0, 8.0])
+  let mut fb = vec.repeat(0.0, 5)
+  stencil_ok(&fa, mut fb, 5)
+  let mut mc = vec.repeat(0.0, 4)
+  let ma = vec.from([1.0, 2.0, 3.0, 4.0])
+  let mb = vec.from([5.0, 6.0, 7.0, 8.0])
+  matmul_ok(&ma, &mb, mut mc, 2)
+  let mut y = 5
+  let z = temp_elision_safe(mut y)
+  if y == 999 {
+    stencil_bad_zero(&fa, mut fb, 5)
+    stencil_bad_upper(&fa, mut fb, 5)
+  }
+  let s = float.sqrt(9.0)
+  echo("{b[0]}|{fb[1]}|{mc[0]}|{z}|{s}")
+}
+"#
+	let c_rel = compile_source_to_c_mode(src, BmRelease)
+	let add_body = extract_c_fn_body(&c_rel, "static ElNil el_fn_add_mut(")
+	assert(str.contains(&c_rel, "El_Vec__Int* restrict v_"), "expected restrict on mut param")
+	assert(!str.contains(&c_rel, "const El_Vec__Int* restrict"), "unexpected restrict on & param")
+	assert(!str.contains(&add_body, "El_Vec__Int_ptr_const("), "unexpected checked read in while bce:\n{add_body}")
+	assert(!str.contains(&add_body, "El_Vec__Int_ptr_mut("), "unexpected checked write in while bce:\n{add_body}")
+
+	let st_body = extract_c_fn_body(&c_rel, "static ElNil el_fn_stencil_ok(")
+	assert(!str.contains(&st_body, "El_Vec__Float_ptr_const("), "unexpected checked read in stencil_ok:\n{st_body}")
+	assert(!str.contains(&st_body, "El_Vec__Float_ptr_mut("), "unexpected checked write in stencil_ok:\n{st_body}")
+
+	let mm_body = extract_c_fn_body(&c_rel, "static ElNil el_fn_matmul_ok(")
+	assert(!str.contains(&mm_body, "El_Vec__Float_ptr_const("), "unexpected checked read in matmul_ok:\n{mm_body}")
+	assert(!str.contains(&mm_body, "El_Vec__Float_ptr_mut("), "unexpected checked write in matmul_ok:\n{mm_body}")
+
+	let bad_z = extract_c_fn_body(&c_rel, "static ElNil el_fn_stencil_bad_zero(")
+	assert(str.contains(&bad_z, "El_Vec__Float_ptr_const("), "expected checked read when i starts at 0")
+	let bad_u = extract_c_fn_body(&c_rel, "static ElNil el_fn_stencil_bad_upper(")
+	assert(str.contains(&bad_u, "El_Vec__Float_ptr_const("), "expected checked read when i < n with i + 1")
+
+	assert(!str.contains(&c_rel, "ext_noop(int64_t* restrict"), "unexpected restrict on extern fn")
+	let out_w14 = cc_and_run("w14_c_rel", &c_rel, &vec.new())
+	assert_eq(str.trim(&out_w14), "\"11|2|19|11|3\"")
 }

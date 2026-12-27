@@ -1921,3 +1921,350 @@ test "split_module_by_package global remapping and parallel opt" {
 	optimize_pkg_units_parallel(mut u1, 2)
 	assert(result.is_ok(&verify_pkg_units_parallel(&u1)), "parallel pkg unit verify failed")
 }
+
+test "wave14a bce cmpuge stencil noalias hoist2d and peel" {
+	let mut m = ir_module_new("el_fn_stencil")
+	let mut f = ir_fn_new("el_fn_stencil", False, IrVoid)
+	let pa = ir_add_scalar_param(mut f, "a", IrPtr)
+	let pb = ir_add_noalias_param(mut f, "b", IrPtr)
+	let n = ir_add_scalar_param(mut f, "n", IrI64)
+	let b0 = ir_add_block(mut f, "entry")
+	let b1 = ir_add_block(mut f, "hdr")
+	let b2 = ir_add_block(mut f, "body")
+	let b3 = ir_add_block(mut f, "exit")
+	let c1 = ir_emit(mut f, b0, IrI64, OpConstInt(1u64))
+	let n1 = ir_emit(mut f, b0, IrI64, OpSub(n, c1, True, False))
+	ir_set_term(mut f, b0, TermBr(b1, vec.from([c1])))
+	let iv = ir_add_block_param(mut f, b1, IrI64)
+	let cmp = ir_emit(mut f, b1, IrI8, OpICmp(CmpSlt, iv, n1, IrI64))
+	ir_set_term(mut f, b1, TermCondBr(cmp, b2, vec.new(), b3, vec.new()))
+	let im1 = ir_emit(mut f, b2, IrI64, OpSub(iv, c1, True, True))
+	let ip1 = ir_emit(mut f, b2, IrI64, OpAdd(iv, c1, True, True))
+	let oob_m = ir_emit(mut f, b2, IrI8, OpICmp(CmpUge, im1, n, IrI64))
+	let oob_p = ir_emit(mut f, b2, IrI8, OpICmp(CmpUge, ip1, n, IrI64))
+	let _ = ir_emit(mut f, b2, IrI8, OpBitOr(oob_m, oob_p))
+	let _ = ir_emit(mut f, b2, IrPtr, OpLoad(pa, IrPtr))
+	let _ = ir_emit(mut f, b2, IrPtr, OpLoad(pb, IrPtr))
+	ir_set_term(mut f, b2, TermBr(b1, vec.from([ip1])))
+	ir_set_term(mut f, b3, TermRet(None))
+	vec.push(mut m.functions, f)
+	assert(loop_bce_overflow_fn(mut m.functions[0]), "expected stencil bce/overflow opt")
+	assert(result.is_ok(&verify_module(&m)), "stencil bce verify failed")
+	let mut saw_checked_sub = False
+	let mut saw_checked_add = False
+	let mut saw_uge = False
+	for inst in &m.functions[0].blocks[b2.id].insts {
+		case &inst.op {
+			OpSub(_, _, True, True) -> saw_checked_sub = True
+			OpAdd(_, _, True, True) -> saw_checked_add = True
+			OpICmp(CmpUge, _, _, IrI64) -> saw_uge = True
+			_ -> {}
+		}
+	}
+	assert(!saw_checked_sub, "expected i - 1 underflow check cleared")
+	assert(!saw_checked_add, "expected i + 1 overflow check cleared")
+	assert(!saw_uge, "expected CmpUge folded to 0 for both i - 1 and i + 1")
+
+	let mut mh = ir_module_new("el_fn_h2d")
+	let mut fh = ir_fn_new("el_fn_h2d", False, IrF64)
+	let hp = ir_add_noalias_param(mut fh, "p", IrPtr)
+	let hrow = ir_add_scalar_param(mut fh, "row", IrI64)
+	let hn = ir_add_scalar_param(mut fh, "n", IrI64)
+	let hb0 = ir_add_block(mut fh, "entry")
+	let hb1 = ir_add_block(mut fh, "loop")
+	let hb2 = ir_add_block(mut fh, "exit")
+	let hc0 = ir_emit(mut fh, hb0, IrI64, OpConstInt(0u64))
+	let hc1 = ir_emit(mut fh, hb0, IrI64, OpConstInt(1u64))
+	let hc8 = ir_emit(mut fh, hb0, IrI64, OpConstInt(8u64))
+	ir_set_term(mut fh, hb0, TermBr(hb1, vec.from([hc0])))
+	let hj = ir_add_block_param(mut fh, hb1, IrI64)
+	let hidx = ir_emit(mut fh, hb1, IrI64, OpAdd(hrow, hj, True, False))
+	let hoff = ir_emit(mut fh, hb1, IrI64, OpMul(hidx, hc8, True, False))
+	let hptr = ir_emit(mut fh, hb1, IrPtr, OpPtrAdd(hp, hoff))
+	let hval = ir_emit(mut fh, hb1, IrF64, OpLoad(hptr, IrF64))
+	let hj1 = ir_emit(mut fh, hb1, IrI64, OpAdd(hj, hc1, True, False))
+	let hcmp = ir_emit(mut fh, hb1, IrI8, OpICmp(CmpSlt, hj1, hn, IrI64))
+	ir_set_term(mut fh, hb1, TermCondBr(hcmp, hb1, vec.from([hj1]), hb2, vec.from([hval])))
+	let hret = ir_add_block_param(mut fh, hb2, IrF64)
+	ir_set_term(mut fh, hb2, TermRet(Some(hret)))
+	vec.push(mut mh.functions, fh)
+	assert(hoist_2d_ptr_base_fn(mut mh.functions[0]), "expected hoist_2d_ptr_base_fn to trigger")
+	assert(result.is_ok(&verify_module(&mh)), "hoist_2d verify failed")
+
+	let mut mp = ir_module_new("el_fn_peel")
+	let mut fp = ir_fn_new("el_fn_peel", False, IrI64)
+	let pb0 = ir_add_block(mut fp, "entry")
+	let pb1 = ir_add_block(mut fp, "hdr")
+	let pb2 = ir_add_block(mut fp, "body")
+	let pb3 = ir_add_block(mut fp, "exit")
+	let pf0 = ir_emit(mut fp, pb0, IrF64, OpConstFloat(0u64))
+	let pf4 = ir_emit(mut fp, pb0, IrF64, OpConstFloat(4616189618054758400u64))
+	let pi0 = ir_emit(mut fp, pb0, IrI64, OpConstInt(0u64))
+	let pi1 = ir_emit(mut fp, pb0, IrI64, OpConstInt(1u64))
+	let pi10 = ir_emit(mut fp, pb0, IrI64, OpConstInt(10u64))
+	ir_set_term(mut fp, pb0, TermBr(pb1, vec.from([pf0, pi0])))
+	let pz = ir_add_block_param(mut fp, pb1, IrF64)
+	let pk = ir_add_block_param(mut fp, pb1, IrI64)
+	let pz2 = ir_emit(mut fp, pb1, IrF64, OpFMul(pz, pz))
+	let pgt = ir_emit(mut fp, pb1, IrI8, OpFCmp(FCmpGt, pz2, pf4, IrF64))
+	ir_set_term(mut fp, pb1, TermCondBr(pgt, pb3, vec.from([pk]), pb2, vec.new()))
+	let pz_n = ir_emit(mut fp, pb2, IrF64, OpFAdd(pz2, pf4))
+	let pk_n = ir_emit(mut fp, pb2, IrI64, OpAdd(pk, pi1, True, False))
+	let plc = ir_emit(mut fp, pb2, IrI8, OpICmp(CmpSlt, pk_n, pi10, IrI64))
+	ir_set_term(mut fp, pb2, TermCondBr(plc, pb1, vec.from([pz_n, pk_n]), pb3, vec.from([pk_n])))
+	let pres = ir_add_block_param(mut fp, pb3, IrI64)
+	ir_set_term(mut fp, pb3, TermRet(Some(pres)))
+	vec.push(mut mp.functions, fp)
+	assert(peel_const_first_iter_fn(mut mp.functions[0]), "expected peel_const_first_iter_fn to trigger")
+	assert(result.is_ok(&verify_module(&mp)), "peel verify failed")
+}
+
+test "wave14b unsigned range check folding" {
+	let mut m = ir_module_new("el_fn_rng")
+	let mut f = ir_fn_new("el_fn_rng", False, IrI8)
+	let x = ir_add_scalar_param(mut f, "x", IrI64)
+	let b0 = ir_add_block(mut f, "entry")
+	let c97 = ir_emit(mut f, b0, IrI64, OpConstInt(97u64))
+	let c122 = ir_emit(mut f, b0, IrI64, OpConstInt(122u64))
+	let ge = ir_emit(mut f, b0, IrI8, OpICmp(CmpSge, x, c97, IrI64))
+	let le = ir_emit(mut f, b0, IrI8, OpICmp(CmpSle, x, c122, IrI64))
+	let ok = ir_emit(mut f, b0, IrI8, OpBitAnd(ge, le))
+	ir_set_term(mut f, b0, TermRet(Some(ok)))
+	vec.push(mut m.functions, f)
+	assert(sccp_simplify_fn(mut m.functions[0]), "expected range fold on ascii lower")
+	let _ = dce_fn(mut m.functions[0])
+	assert(result.is_ok(&verify_module(&m)), "rng ascii verify failed")
+	let mut saw_ule = False
+	for inst in &m.functions[0].blocks[0].insts {
+		case &inst.op {
+			OpICmp(CmpUle, _, _, IrI64) -> saw_ule = True
+			_ -> {}
+		}
+	}
+	assert(saw_ule, "expected folded CmpUle")
+
+	let mut m_neg = ir_module_new("el_fn_rng_neg")
+	let mut fn_neg = ir_fn_new("el_fn_rng_neg", False, IrI8)
+	let xn = ir_add_scalar_param(mut fn_neg, "x", IrI64)
+	let bn = ir_add_block(mut fn_neg, "entry")
+	let cm5 = ir_emit(mut fn_neg, bn, IrI64, OpConstInt(0xFFFFFFFFFFFFFFFBu64))
+	let c5 = ir_emit(mut fn_neg, bn, IrI64, OpConstInt(5u64))
+	let g = ir_emit(mut fn_neg, bn, IrI8, OpICmp(CmpSge, xn, cm5, IrI64))
+	let l = ir_emit(mut fn_neg, bn, IrI8, OpICmp(CmpSle, xn, c5, IrI64))
+	let a = ir_emit(mut fn_neg, bn, IrI8, OpBitAnd(g, l))
+	ir_set_term(mut fn_neg, bn, TermRet(Some(a)))
+	vec.push(mut m_neg.functions, fn_neg)
+	assert(sccp_simplify_fn(mut m_neg.functions[0]), "expected range fold on negative range")
+	assert(result.is_ok(&verify_module(&m_neg)), "rng neg verify failed")
+	let mut saw_ule_neg = False
+	for inst in &m_neg.functions[0].blocks[0].insts {
+		case &inst.op {
+			OpICmp(CmpUle, _, _, IrI64) -> saw_ule_neg = True
+			_ -> {}
+		}
+	}
+	assert(saw_ule_neg, "expected folded CmpUle for negative range")
+
+	let mut m_empty = ir_module_new("el_fn_rng_empty")
+	let mut fn_empty = ir_fn_new("el_fn_rng_empty", False, IrI8)
+	let xe = ir_add_scalar_param(mut fn_empty, "x", IrI64)
+	let be = ir_add_block(mut fn_empty, "entry")
+	let ce10 = ir_emit(mut fn_empty, be, IrI64, OpConstInt(10u64))
+	let ce5 = ir_emit(mut fn_empty, be, IrI64, OpConstInt(5u64))
+	let ge2 = ir_emit(mut fn_empty, be, IrI8, OpICmp(CmpSge, xe, ce10, IrI64))
+	let le2 = ir_emit(mut fn_empty, be, IrI8, OpICmp(CmpSle, xe, ce5, IrI64))
+	let ae = ir_emit(mut fn_empty, be, IrI8, OpBitAnd(ge2, le2))
+	ir_set_term(mut fn_empty, be, TermRet(Some(ae)))
+	vec.push(mut m_empty.functions, fn_empty)
+	assert(sccp_simplify_fn(mut m_empty.functions[0]), "expected empty range fold")
+	assert(result.is_ok(&verify_module(&m_empty)), "rng empty verify failed")
+	let mut saw_zero = False
+	for inst in &m_empty.functions[0].blocks[0].insts {
+		case inst.dst {
+			Some(dv) -> {
+				if dv.id == ae.id {
+					case &inst.op {
+						OpConstInt(0u64) -> saw_zero = True
+						_ -> {}
+					}
+				}
+			}
+			None -> {}
+		}
+	}
+	assert(saw_zero, "expected empty range to fold to 0")
+
+	let mut m_full = ir_module_new("el_fn_rng_full")
+	let mut fn_full = ir_fn_new("el_fn_rng_full", False, IrI8)
+	let xf = ir_add_scalar_param(mut fn_full, "x", IrI8)
+	let bf = ir_add_block(mut fn_full, "entry")
+	let cf0 = ir_emit(mut fn_full, bf, IrI8, OpConstInt(0u64))
+	let cf255 = ir_emit(mut fn_full, bf, IrI8, OpConstInt(255u64))
+	let gf = ir_emit(mut fn_full, bf, IrI8, OpICmp(CmpUge, xf, cf0, IrI8))
+	let lf = ir_emit(mut fn_full, bf, IrI8, OpICmp(CmpUle, xf, cf255, IrI8))
+	let af = ir_emit(mut fn_full, bf, IrI8, OpBitAnd(gf, lf))
+	ir_set_term(mut fn_full, bf, TermRet(Some(af)))
+	vec.push(mut m_full.functions, fn_full)
+	assert(sccp_simplify_fn(mut m_full.functions[0]), "expected full i8 range fold")
+	assert(result.is_ok(&verify_module(&m_full)), "rng full verify failed")
+	let mut saw_one = False
+	for inst in &m_full.functions[0].blocks[0].insts {
+		case inst.dst {
+			Some(dv) -> {
+				if dv.id == af.id {
+					case &inst.op {
+						OpConstInt(1u64) -> saw_one = True
+						_ -> {}
+					}
+				}
+			}
+			None -> {}
+		}
+	}
+	assert(saw_one, "expected full i8 range to fold to 1")
+}
+
+test "wave14b vectorize_loops_fn rmw stencil axpy and recurrence guard" {
+	let mut m1 = ir_module_new("el_fn_vec_rmw")
+	let mut f1 = ir_fn_new("el_fn_vec_rmw", False, IrVoid)
+	let c_p = ir_add_noalias_param(mut f1, "c", IrPtr)
+	let b_p = ir_add_noalias_param(mut f1, "b", IrPtr)
+	let a_s = ir_add_scalar_param(mut f1, "a", IrF64)
+	let n_p = ir_add_scalar_param(mut f1, "n", IrI64)
+	let b0 = ir_add_block(mut f1, "entry")
+	let b1 = ir_add_block(mut f1, "loop")
+	let b2 = ir_add_block(mut f1, "exit")
+	let c0 = ir_emit(mut f1, b0, IrI64, OpConstInt(0u64))
+	let c1 = ir_emit(mut f1, b0, IrI64, OpConstInt(1u64))
+	let c3 = ir_emit(mut f1, b0, IrI64, OpConstInt(3u64))
+	let ok0 = ir_emit(mut f1, b0, IrI8, OpICmp(CmpSgt, n_p, c0, IrI64))
+	ir_set_term(mut f1, b0, TermCondBr(ok0, b1, vec.from([c0]), b2, vec.new()))
+	let iv = ir_add_block_param(mut f1, b1, IrI64)
+	let off = ir_emit(mut f1, b1, IrI64, OpShl(iv, c3, False))
+	let cp = ir_emit(mut f1, b1, IrPtr, OpPtrAdd(c_p, off))
+	let bp = ir_emit(mut f1, b1, IrPtr, OpPtrAdd(b_p, off))
+	let cv = ir_emit(mut f1, b1, IrF64, OpLoad(cp, IrF64))
+	let bv = ir_emit(mut f1, b1, IrF64, OpLoad(bp, IrF64))
+	let pr = ir_emit(mut f1, b1, IrF64, OpFMul(a_s, bv))
+	let sm = ir_emit(mut f1, b1, IrF64, OpFAdd(cv, pr))
+	ir_emit_void(mut f1, b1, OpStore(cp, sm, IrF64))
+	let iv1 = ir_emit(mut f1, b1, IrI64, OpAdd(iv, c1, True, False))
+	let lp = ir_emit(mut f1, b1, IrI8, OpICmp(CmpSlt, iv1, n_p, IrI64))
+	ir_set_term(mut f1, b1, TermCondBr(lp, b1, vec.from([iv1]), b2, vec.new()))
+	ir_set_term(mut f1, b2, TermRet(None))
+	vec.push(mut m1.functions, f1)
+	assert(vectorize_loops_fn(mut m1.functions[0]), "expected matmul RMW vectorization")
+	assert(result.is_ok(&verify_module(&m1)), "vec rmw verify failed")
+	let mut saw_v4f64 = False
+	for blk in &m1.functions[0].blocks {
+		for inst in &blk.insts {
+			if inst.ty == IrV4F64 {
+				saw_v4f64 = True
+			}
+		}
+	}
+	assert(saw_v4f64, "expected IrV4F64 ops in RMW loop")
+
+	let mut m2 = ir_module_new("el_fn_vec_st")
+	let mut f2 = ir_fn_new("el_fn_vec_st", False, IrVoid)
+	let sa_p = ir_add_noalias_param(mut f2, "a", IrPtr)
+	let sb_p = ir_add_noalias_param(mut f2, "b", IrPtr)
+	let sn_p = ir_add_scalar_param(mut f2, "n", IrI64)
+	let sb0 = ir_add_block(mut f2, "entry")
+	let sb1 = ir_add_block(mut f2, "loop")
+	let sb2 = ir_add_block(mut f2, "exit")
+	let sc1 = ir_emit(mut f2, sb0, IrI64, OpConstInt(1u64))
+	let sc3 = ir_emit(mut f2, sb0, IrI64, OpConstInt(3u64))
+	let sok = ir_emit(mut f2, sb0, IrI8, OpICmp(CmpSgt, sn_p, sc1, IrI64))
+	ir_set_term(mut f2, sb0, TermCondBr(sok, sb1, vec.from([sc1]), sb2, vec.new()))
+	let siv = ir_add_block_param(mut f2, sb1, IrI64)
+	let sim = ir_emit(mut f2, sb1, IrI64, OpSub(siv, sc1, True, False))
+	let sip = ir_emit(mut f2, sb1, IrI64, OpAdd(siv, sc1, True, False))
+	let som = ir_emit(mut f2, sb1, IrI64, OpShl(sim, sc3, False))
+	let so0 = ir_emit(mut f2, sb1, IrI64, OpShl(siv, sc3, False))
+	let sop = ir_emit(mut f2, sb1, IrI64, OpShl(sip, sc3, False))
+	let pm = ir_emit(mut f2, sb1, IrPtr, OpPtrAdd(sa_p, som))
+	let p0 = ir_emit(mut f2, sb1, IrPtr, OpPtrAdd(sa_p, so0))
+	let pp = ir_emit(mut f2, sb1, IrPtr, OpPtrAdd(sa_p, sop))
+	let pd = ir_emit(mut f2, sb1, IrPtr, OpPtrAdd(sb_p, so0))
+	let vm = ir_emit(mut f2, sb1, IrF64, OpLoad(pm, IrF64))
+	let v0 = ir_emit(mut f2, sb1, IrF64, OpLoad(p0, IrF64))
+	let vp = ir_emit(mut f2, sb1, IrF64, OpLoad(pp, IrF64))
+	let s01 = ir_emit(mut f2, sb1, IrF64, OpFAdd(vm, v0))
+	let s02 = ir_emit(mut f2, sb1, IrF64, OpFAdd(s01, vp))
+	ir_emit_void(mut f2, sb1, OpStore(pd, s02, IrF64))
+	let slp = ir_emit(mut f2, sb1, IrI8, OpICmp(CmpSlt, sip, sn_p, IrI64))
+	ir_set_term(mut f2, sb1, TermCondBr(slp, sb1, vec.from([sip]), sb2, vec.new()))
+	ir_set_term(mut f2, sb2, TermRet(None))
+	vec.push(mut m2.functions, f2)
+	assert(vectorize_loops_fn(mut m2.functions[0]), "expected stencil vectorization")
+	assert(result.is_ok(&verify_module(&m2)), "vec stencil verify failed")
+
+	let mut m3 = ir_module_new("el_fn_vec_f32")
+	let mut f3 = ir_fn_new("el_fn_vec_f32", False, IrVoid)
+	let x3 = ir_add_noalias_param(mut f3, "x", IrPtr)
+	let y3 = ir_add_noalias_param(mut f3, "y", IrPtr)
+	let a3 = ir_add_scalar_param(mut f3, "a", IrF32)
+	let n3 = ir_add_scalar_param(mut f3, "n", IrI64)
+	let b30 = ir_add_block(mut f3, "entry")
+	let b31 = ir_add_block(mut f3, "loop")
+	let b32 = ir_add_block(mut f3, "exit")
+	let z3 = ir_emit(mut f3, b30, IrI64, OpConstInt(0u64))
+	let o3 = ir_emit(mut f3, b30, IrI64, OpConstInt(1u64))
+	let sh3 = ir_emit(mut f3, b30, IrI64, OpConstInt(2u64))
+	let ok3 = ir_emit(mut f3, b30, IrI8, OpICmp(CmpSgt, n3, z3, IrI64))
+	ir_set_term(mut f3, b30, TermCondBr(ok3, b31, vec.from([z3]), b32, vec.new()))
+	let i3 = ir_add_block_param(mut f3, b31, IrI64)
+	let off3 = ir_emit(mut f3, b31, IrI64, OpShl(i3, sh3, False))
+	let px3 = ir_emit(mut f3, b31, IrPtr, OpPtrAdd(x3, off3))
+	let py3 = ir_emit(mut f3, b31, IrPtr, OpPtrAdd(y3, off3))
+	let vx3 = ir_emit(mut f3, b31, IrF32, OpLoad(px3, IrF32))
+	let vy3 = ir_emit(mut f3, b31, IrF32, OpLoad(py3, IrF32))
+	let mul3 = ir_emit(mut f3, b31, IrF32, OpFMul(a3, vx3))
+	let add3 = ir_emit(mut f3, b31, IrF32, OpFAdd(vy3, mul3))
+	ir_emit_void(mut f3, b31, OpStore(py3, add3, IrF32))
+	let i3n = ir_emit(mut f3, b31, IrI64, OpAdd(i3, o3, True, False))
+	let lp3 = ir_emit(mut f3, b31, IrI8, OpICmp(CmpSlt, i3n, n3, IrI64))
+	ir_set_term(mut f3, b31, TermCondBr(lp3, b31, vec.from([i3n]), b32, vec.new()))
+	ir_set_term(mut f3, b32, TermRet(None))
+	vec.push(mut m3.functions, f3)
+	assert(vectorize_loops_fn(mut m3.functions[0]), "expected f32 axpy vectorization")
+	assert(result.is_ok(&verify_module(&m3)), "vec f32 verify failed")
+	let mut saw_v4f32 = False
+	for blk in &m3.functions[0].blocks {
+		for inst in &blk.insts {
+			if inst.ty == IrV4F32 {
+				saw_v4f32 = True
+			}
+		}
+	}
+	assert(saw_v4f32, "expected IrV4F32 ops in axpy loop")
+
+	let mut m4 = ir_module_new("el_fn_vec_rec")
+	let mut f4 = ir_fn_new("el_fn_vec_rec", False, IrVoid)
+	let ra_p = ir_add_noalias_param(mut f4, "a", IrPtr)
+	let rn_p = ir_add_scalar_param(mut f4, "n", IrI64)
+	let rb0 = ir_add_block(mut f4, "entry")
+	let rb1 = ir_add_block(mut f4, "loop")
+	let rb2 = ir_add_block(mut f4, "exit")
+	let rc1 = ir_emit(mut f4, rb0, IrI64, OpConstInt(1u64))
+	let rc3 = ir_emit(mut f4, rb0, IrI64, OpConstInt(3u64))
+	let rf1 = ir_emit(mut f4, rb0, IrF64, OpConstFloat(0x3FF0000000000000u64))
+	let rok = ir_emit(mut f4, rb0, IrI8, OpICmp(CmpSgt, rn_p, rc1, IrI64))
+	ir_set_term(mut f4, rb0, TermCondBr(rok, rb1, vec.from([rc1]), rb2, vec.new()))
+	let riv = ir_add_block_param(mut f4, rb1, IrI64)
+	let rim = ir_emit(mut f4, rb1, IrI64, OpSub(riv, rc1, True, False))
+	let rip = ir_emit(mut f4, rb1, IrI64, OpAdd(riv, rc1, True, False))
+	let rom = ir_emit(mut f4, rb1, IrI64, OpShl(rim, rc3, False))
+	let ro0 = ir_emit(mut f4, rb1, IrI64, OpShl(riv, rc3, False))
+	let rpm = ir_emit(mut f4, rb1, IrPtr, OpPtrAdd(ra_p, rom))
+	let rp0 = ir_emit(mut f4, rb1, IrPtr, OpPtrAdd(ra_p, ro0))
+	let rvm = ir_emit(mut f4, rb1, IrF64, OpLoad(rpm, IrF64))
+	let radd = ir_emit(mut f4, rb1, IrF64, OpFAdd(rvm, rf1))
+	ir_emit_void(mut f4, rb1, OpStore(rp0, radd, IrF64))
+	let rlp = ir_emit(mut f4, rb1, IrI8, OpICmp(CmpSlt, rip, rn_p, IrI64))
+	ir_set_term(mut f4, rb1, TermCondBr(rlp, rb1, vec.from([rip]), rb2, vec.new()))
+	ir_set_term(mut f4, rb2, TermRet(None))
+	vec.push(mut m4.functions, f4)
+	assert(!vectorize_loops_fn(mut m4.functions[0]), "recurrence loop must not vectorize")
+}

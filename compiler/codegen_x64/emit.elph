@@ -19,6 +19,7 @@ type FnFrame {
 		cs_bytes: Int,
 		sub_rsp_size: Int,
 		needs_frame: Bool,
+		uses_ymm: Bool,
 	)
 }
 
@@ -125,29 +126,41 @@ fn build_shared_ro(m: &ir.IrModule) -> SharedRo {
 	let ro_panic_div0 = ro_push_cstr(mut ro, "division by zero")
 	let ro_panic_shf = ro_push_cstr(mut ro, "shift amount out of range")
 
-	buf_align_zero(mut ro, 16)
+	buf_align_zero(mut ro, 32)
 	let ro_f64_sign = vec.len(&ro)
 	buf_push_u64_le(mut ro, 0x8000000000000000u64)
-	buf_push_u64_le(mut ro, 0u64)
+	buf_push_u64_le(mut ro, 0x8000000000000000u64)
+	buf_push_u64_le(mut ro, 0x8000000000000000u64)
+	buf_push_u64_le(mut ro, 0x8000000000000000u64)
 
-	buf_align_zero(mut ro, 16)
+	buf_align_zero(mut ro, 32)
 	let ro_f32_sign = vec.len(&ro)
 	buf_push_u32_le(mut ro, -2147483648)
-	buf_push_u32_le(mut ro, 0)
-	buf_push_u32_le(mut ro, 0)
-	buf_push_u32_le(mut ro, 0)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
+	buf_push_u32_le(mut ro, -2147483648)
 
-	buf_align_zero(mut ro, 16)
+	buf_align_zero(mut ro, 32)
 	let ro_f64_abs = vec.len(&ro)
 	buf_push_u64_le(mut ro, 0x7FFFFFFFFFFFFFFFu64)
-	buf_push_u64_le(mut ro, 0u64)
+	buf_push_u64_le(mut ro, 0x7FFFFFFFFFFFFFFFu64)
+	buf_push_u64_le(mut ro, 0x7FFFFFFFFFFFFFFFu64)
+	buf_push_u64_le(mut ro, 0x7FFFFFFFFFFFFFFFu64)
 
-	buf_align_zero(mut ro, 16)
+	buf_align_zero(mut ro, 32)
 	let ro_f32_abs = vec.len(&ro)
 	buf_push_u32_le(mut ro, 0x7FFFFFFF)
-	buf_push_u32_le(mut ro, 0)
-	buf_push_u32_le(mut ro, 0)
-	buf_push_u32_le(mut ro, 0)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
+	buf_push_u32_le(mut ro, 0x7FFFFFFF)
 
 	buf_align_zero(mut ro, 8)
 	let ro_f64_2p63 = vec.len(&ro)
@@ -252,7 +265,8 @@ fn ir_type_bytes(ty: &ir.IrType) -> Int {
 		ir.IrI16 -> 2
 		ir.IrI32 | ir.IrF32 -> 4
 		ir.IrI64 | ir.IrF64 | ir.IrPtr -> 8
-		ir.IrV2F64 -> 16
+		ir.IrV2F64 | ir.IrV4F32 -> 16
+		ir.IrV4F64 -> 32
 		ir.IrAgg(sz, _, _) -> sz
 		ir.IrVoid -> 0
 	}
@@ -616,12 +630,18 @@ fn emit_load_fval(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int,
 		LocXmm(r) -> {
 			let sx = r + frame.alloc.xmm_base
 			if sx != xmm_idx {
-				x64_movaps_xx(mut buf, xmm_idx, sx)
+				if ty == ir.IrV4F64 {
+					x64_vex_movapd_yy(mut buf, xmm_idx, sx)
+				} else {
+					x64_movaps_xx(mut buf, xmm_idx, sx)
+				}
 			}
 		}
 		LocSpill(sl) -> {
 			let off = frame.spill_offs[sl]
-			if ty == ir.IrV2F64 {
+			if ty == ir.IrV4F64 {
+				x64_vex_movup_rm(mut buf, True, True, xmm_idx, REG_RBP, 0 - off)
+			} else if ty == ir.IrV2F64 || ty == ir.IrV4F32 {
 				x64_movups_xm(mut buf, xmm_idx, REG_RBP, 0 - off)
 			} else {
 				x64_movs_xm(mut buf, ty == ir.IrF32, xmm_idx, REG_RBP, 0 - off)
@@ -639,12 +659,18 @@ fn emit_store_fval(buf: mut X64Buf, frame: &FnFrame, v: ir.ValueId, xmm_idx: Int
 		LocXmm(r) -> {
 			let dx = r + frame.alloc.xmm_base
 			if dx != xmm_idx {
-				x64_movaps_xx(mut buf, dx, xmm_idx)
+				if ty == ir.IrV4F64 {
+					x64_vex_movapd_yy(mut buf, dx, xmm_idx)
+				} else {
+					x64_movaps_xx(mut buf, dx, xmm_idx)
+				}
 			}
 		}
 		LocSpill(sl) -> {
 			let off = frame.spill_offs[sl]
-			if ty == ir.IrV2F64 {
+			if ty == ir.IrV4F64 {
+				x64_vex_movup_mr(mut buf, True, True, REG_RBP, 0 - off, xmm_idx)
+			} else if ty == ir.IrV2F64 || ty == ir.IrV4F32 {
 				x64_movups_mx(mut buf, REG_RBP, 0 - off, xmm_idx)
 			} else {
 				x64_movs_mx(mut buf, ty == ir.IrF32, REG_RBP, 0 - off, xmm_idx)
@@ -824,6 +850,7 @@ fn emit_parallel_moves_gp(buf: mut X64Buf, moves_in: &Vec(MoveItem)) -> Nil {
 }
 
 fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
+	let is_vec32 = m.bytes == 32
 	let is_vec = m.bytes == 16
 	let is_f32 = m.bytes <= 4
 	let w = if is_f32 { 4 } else { 8 }
@@ -832,18 +859,26 @@ fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
 			case &m.src {
 				MlXmm(sx) -> {
 					if sx != dx {
-						x64_movaps_xx(mut buf, dx, sx)
+						if is_vec32 {
+							x64_vex_movapd_yy(mut buf, dx, sx)
+						} else {
+							x64_movaps_xx(mut buf, dx, sx)
+						}
 					}
 				}
 				MlSpill(so) -> {
-					if is_vec {
+					if is_vec32 {
+						x64_vex_movup_rm(mut buf, True, True, dx, REG_RBP, 0 - so)
+					} else if is_vec {
 						x64_movups_xm(mut buf, dx, REG_RBP, 0 - so)
 					} else {
 						x64_movs_xm(mut buf, is_f32, dx, REG_RBP, 0 - so)
 					}
 				}
 				MlStackArg(po) -> {
-					if is_vec {
+					if is_vec32 {
+						x64_vex_movup_rm(mut buf, True, True, dx, REG_RBP, po)
+					} else if is_vec {
 						x64_movups_xm(mut buf, dx, REG_RBP, po)
 					} else {
 						x64_movs_xm(mut buf, is_f32, dx, REG_RBP, po)
@@ -855,14 +890,19 @@ fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
 		MlSpill(doff) -> {
 			case &m.src {
 				MlXmm(sx) -> {
-					if is_vec {
+					if is_vec32 {
+						x64_vex_movup_mr(mut buf, True, True, REG_RBP, 0 - doff, sx)
+					} else if is_vec {
 						x64_movups_mx(mut buf, REG_RBP, 0 - doff, sx)
 					} else {
 						x64_movs_mx(mut buf, is_f32, REG_RBP, 0 - doff, sx)
 					}
 				}
 				MlSpill(so) -> {
-					if is_vec {
+					if is_vec32 {
+						x64_vex_movup_rm(mut buf, True, True, 0, REG_RBP, 0 - so)
+						x64_vex_movup_mr(mut buf, True, True, REG_RBP, 0 - doff, 0)
+					} else if is_vec {
 						x64_movups_xm(mut buf, 0, REG_RBP, 0 - so)
 						x64_movups_mx(mut buf, REG_RBP, 0 - doff, 0)
 					} else {
@@ -871,7 +911,10 @@ fn emit_single_xmm_move(buf: mut X64Buf, m: &MoveItem) -> Nil {
 					}
 				}
 				MlStackArg(po) -> {
-					if is_vec {
+					if is_vec32 {
+						x64_vex_movup_rm(mut buf, True, True, 0, REG_RBP, po)
+						x64_vex_movup_mr(mut buf, True, True, REG_RBP, 0 - doff, 0)
+					} else if is_vec {
 						x64_movups_xm(mut buf, 0, REG_RBP, po)
 						x64_movups_mx(mut buf, REG_RBP, 0 - doff, 0)
 					} else {
@@ -955,9 +998,15 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
 
 	let mut spill_offs: Vec(Int) = vec.with_capacity(alloc.n_spills)
 	let mut has_vec_spill = False
+	let mut has_ymm_spill = False
 	for si in 0..<alloc.n_spills {
+		let is32 = si < vec.len(&alloc.spill_is_32) && alloc.spill_is_32[si]
 		let is16 = si < vec.len(&alloc.spill_is_16) && alloc.spill_is_16[si]
-		if is16 {
+		if is32 {
+			has_vec_spill = True
+			has_ymm_spill = True
+			cur = ir.align_up(cur + 32, 16)
+		} else if is16 {
 			has_vec_spill = True
 			cur = ir.align_up(cur + 16, 16)
 		} else {
@@ -1041,7 +1090,9 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
 		}
 	}
 	let copy_scratch_off = if needs_copy_scratch {
-		if has_vec_spill {
+		if has_ymm_spill {
+			cur = ir.align_up(cur + 32, 16)
+		} else if has_vec_spill {
 			cur = ir.align_up(cur + 16, 16)
 		} else {
 			cur = ir.align_up(cur + 8, 8)
@@ -1097,9 +1148,23 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
 			}
 		}
 	}
+	let mut uses_ymm = has_ymm_spill
 	for blk in &f.blocks {
+		for bp in &blk.params {
+			if bp.ty == ir.IrV4F64 {
+				uses_ymm = True
+			}
+		}
 		for inst in &blk.insts {
+			if inst.ty == ir.IrV4F64 {
+				uses_ymm = True
+			}
 			case &inst.op {
+				ir.OpLoad(_, ty) | ir.OpStore(_, _, ty) -> {
+					if ty == ir.IrV4F64 {
+						uses_ymm = True
+					}
+				}
 				ir.OpCall(_, _, _, _, _) | ir.OpCallIndirect(_, _, _, _, _) | ir.OpPanic(_) -> {
 					has_calls = True
 				}
@@ -1125,6 +1190,7 @@ fn build_fn_frame(f: &ir.IrFn, fn_idx: Int) -> FnFrame {
 		cs_bytes,
 		final_sub_rsp,
 		needs_frame,
+		uses_ymm,
 	)
 }
 
@@ -2454,6 +2520,91 @@ fn emit_sse_mem_op_for_ptr(
 	}
 }
 
+fn fp_ty_vex_pp(ty: &ir.IrType) -> Int {
+	case ty {
+		ir.IrV4F32 -> 0
+		ir.IrV2F64 | ir.IrV4F64 -> 1
+		ir.IrF32 -> 2
+		_ -> 3
+	}
+}
+
+fn emit_vex_mem_op_for_ptr(
+	buf: mut X64Buf,
+	frame: &FnFrame,
+	sse_op: Int,
+	pp: Int,
+	is_256: Bool,
+	dx: Int,
+	src1: Int,
+	ptr_id: Int,
+) -> Nil {
+	let ptr = ir.ValueId(ptr_id)
+	if ptr_id >= 0 && ptr_id < vec.len(&frame.alloc.folded_val) && frame.alloc.folded_val[ptr_id] {
+		case &frame.alloc.addr_modes[ptr_id] {
+			AmSlot(sid, disp) -> {
+				let off = disp - frame.slot_offs[sid]
+				if sse_op == 0x51 {
+					x64_vex_sqrt_rm(mut buf, pp, is_256, dx, REG_RBP, off)
+				} else {
+					x64_vex_f_rrm(mut buf, sse_op, pp, is_256, dx, src1, REG_RBP, off)
+				}
+				return Nil
+			}
+			AmBaseDisp(base, disp) -> {
+				let br = case val_gp_reg(frame, ir.ValueId(base)) {
+					Some(r) -> r
+					None -> {
+						emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+						REG_R10
+					}
+				}
+				if sse_op == 0x51 {
+					x64_vex_sqrt_rm(mut buf, pp, is_256, dx, br, disp)
+				} else {
+					x64_vex_f_rrm(mut buf, sse_op, pp, is_256, dx, src1, br, disp)
+				}
+				return Nil
+			}
+			AmSib(base, idx, sc, disp) -> {
+				let br = case val_gp_reg(frame, ir.ValueId(base)) {
+					Some(r) -> r
+					None -> {
+						emit_load_val(mut buf, frame, ir.ValueId(base), REG_R10, &ir.IrPtr)
+						REG_R10
+					}
+				}
+				let ir_reg = case val_gp_reg(frame, ir.ValueId(idx)) {
+					Some(r) -> r
+					None -> {
+						emit_load_val(mut buf, frame, ir.ValueId(idx), REG_R11, &ir.IrI64)
+						REG_R11
+					}
+				}
+				if sse_op == 0x51 {
+					x64_vex_sqrt_rsib(mut buf, pp, is_256, dx, br, ir_reg, sc, disp)
+				} else {
+					x64_vex_f_rrsib(mut buf, sse_op, pp, is_256, dx, src1, br, ir_reg, sc, disp)
+				}
+				return Nil
+			}
+			AmNone -> {}
+		}
+	}
+	let pr = case val_gp_reg(frame, ptr) {
+		Some(r) -> r
+		None -> {
+			emit_load_val(mut buf, frame, ptr, REG_R10, &ir.IrPtr)
+			REG_R10
+		}
+	}
+	if sse_op == 0x51 {
+		x64_vex_sqrt_rm(mut buf, pp, is_256, dx, pr, 0)
+	} else {
+		x64_vex_f_rrm(mut buf, sse_op, pp, is_256, dx, src1, pr, 0)
+	}
+}
+
 fn emit_float_bin(
 	buf: mut X64Buf,
 	frame: &FnFrame,
@@ -2463,123 +2614,57 @@ fn emit_float_bin(
 	r: ir.ValueId,
 	ty: &ir.IrType,
 ) -> Nil {
-	let is_vec = ty == ir.IrV2F64
-	let is_f32 = ty == ir.IrF32
+	let pp = fp_ty_vex_pp(ty)
+	let is_256 = ty == ir.IrV4F64
+	let is_vec = ir.ir_type_is_vec(ty)
 	let dx = case val_xmm_num(frame, dv) {
 		Some(x) -> x
 		None -> 0
 	}
-	if is_vec {
-		let rx_opt = val_xmm_num(frame, r)
-		let lx_opt = val_xmm_num(frame, l)
-		let r_clobbers_dx = case rx_opt {
-			Some(rx) -> rx == dx && lx_opt != Some(dx)
-			None -> False
-		}
-		if r_clobbers_dx {
-			if sse_op == SSE_ADD || sse_op == SSE_MUL {
-				case lx_opt {
-					Some(lx) -> x64_sse_pd_xx(mut buf, sse_op, dx, lx)
-					None -> {
-						emit_load_fval(mut buf, frame, l, 1, ty)
-						x64_sse_pd_xx(mut buf, sse_op, dx, 1)
-					}
-				}
-			} else {
-				let rx = option.unwrap_or(rx_opt, 1)
-				emit_load_fval(mut buf, frame, l, 0, ty)
-				x64_sse_pd_xx(mut buf, sse_op, 0, rx)
-				if dx != 0 {
-					x64_movaps_xx(mut buf, dx, 0)
-				}
-			}
-		} else {
-			emit_load_fval(mut buf, frame, l, dx, ty)
-			case rx_opt {
-				Some(rx) -> x64_sse_pd_xx(mut buf, sse_op, dx, rx)
-				None -> {
-					emit_load_fval(mut buf, frame, r, 1, ty)
-					x64_sse_pd_xx(mut buf, sse_op, dx, 1)
-				}
-			}
-		}
-		if option.is_none(&val_xmm_num(frame, dv)) {
-			emit_store_fval(mut buf, frame, dv, dx, ty)
-		}
-		return Nil
-	}
 	let mut lhs = l
 	let mut rhs = r
-	if (sse_op == SSE_ADD || sse_op == SSE_MUL) && folded_fload_ptr_of(frame, lhs) >= 0 {
+	if !is_vec && (sse_op == SSE_ADD || sse_op == SSE_MUL) && folded_fload_ptr_of(frame, lhs) >= 0 {
 		lhs = r
 		rhs = l
 	}
-	let rhs_fptr = folded_fload_ptr_of(frame, rhs)
-	if rhs_fptr >= 0 {
-		emit_load_fval(mut buf, frame, lhs, dx, ty)
-		emit_sse_mem_op_for_ptr(mut buf, frame, sse_op, is_f32, dx, rhs_fptr)
-		if option.is_none(&val_xmm_num(frame, dv)) {
-			emit_store_fval(mut buf, frame, dv, dx, ty)
-		}
-		return Nil
+	if !is_vec && (sse_op == SSE_ADD || sse_op == SSE_MUL) && option.is_none(&val_xmm_num(frame, lhs)) && option.is_some(&val_xmm_num(frame, rhs)) && folded_fload_ptr_of(frame, rhs) < 0 {
+		lhs = r
+		rhs = l
 	}
-	let rx_opt = val_xmm_num(frame, rhs)
-	let lx_opt = val_xmm_num(frame, lhs)
-	let r_clobbers_dx = case rx_opt {
-		Some(rx) -> rx == dx && lx_opt != Some(dx)
-		None -> False
-	}
-	if r_clobbers_dx {
-		if sse_op == SSE_ADD || sse_op == SSE_MUL {
-			case lx_opt {
-				Some(lx) -> x64_sse_op_xx(mut buf, sse_op, is_f32, dx, lx)
-				None -> {
-					let mut folded = False
-					if lhs.id >= 0 && lhs.id < vec.len(&frame.alloc.locs) {
-						case frame.alloc.locs[lhs.id] {
-							LocSpill(sl) -> {
-								x64_sse_op_xm(mut buf, sse_op, is_f32, dx, REG_RBP, 0 - frame.spill_offs[sl])
-								folded = True
-							}
-							_ -> {}
-						}
-					}
-					if !folded {
-						emit_load_fval(mut buf, frame, lhs, 1, ty)
-						x64_sse_op_xx(mut buf, sse_op, is_f32, dx, 1)
-					}
-				}
-			}
-		} else {
-			let rx = option.unwrap_or(rx_opt, 1)
+	let lx = case val_xmm_num(frame, lhs) {
+		Some(x) -> x
+		None -> {
 			emit_load_fval(mut buf, frame, lhs, 0, ty)
-			x64_sse_op_xx(mut buf, sse_op, is_f32, 0, rx)
-			if dx != 0 {
-				x64_movaps_xx(mut buf, dx, 0)
-			}
+			0
 		}
-		if option.is_none(&val_xmm_num(frame, dv)) {
-			emit_store_fval(mut buf, frame, dv, dx, ty)
-		}
-		return Nil
 	}
-	emit_load_fval(mut buf, frame, lhs, dx, ty)
+	if !is_vec {
+		let rhs_fptr = folded_fload_ptr_of(frame, rhs)
+		if rhs_fptr >= 0 {
+			emit_vex_mem_op_for_ptr(mut buf, frame, sse_op, pp, is_256, dx, lx, rhs_fptr)
+			if option.is_none(&val_xmm_num(frame, dv)) {
+				emit_store_fval(mut buf, frame, dv, dx, ty)
+			}
+			return Nil
+		}
+	}
 	case val_xmm_num(frame, rhs) {
-		Some(rx) -> x64_sse_op_xx(mut buf, sse_op, is_f32, dx, rx)
+		Some(rx) -> x64_vex_f_rrr(mut buf, sse_op, pp, is_256, dx, lx, rx)
 		None -> {
 			let mut folded = False
 			if rhs.id >= 0 && rhs.id < vec.len(&frame.alloc.locs) {
 				case frame.alloc.locs[rhs.id] {
 					LocSpill(sl) -> {
-						x64_sse_op_xm(mut buf, sse_op, is_f32, dx, REG_RBP, 0 - frame.spill_offs[sl])
+						x64_vex_f_rrm(mut buf, sse_op, pp, is_256, dx, lx, REG_RBP, 0 - frame.spill_offs[sl])
 						folded = True
 					}
 					_ -> {}
 				}
 			}
 			if !folded {
-				emit_load_fval(mut buf, frame, rhs, 1, ty)
-				x64_sse_op_xx(mut buf, sse_op, is_f32, dx, 1)
+				let scratch = if lx == 1 { 0 } else { 1 }
+				emit_load_fval(mut buf, frame, rhs, scratch, ty)
+				x64_vex_f_rrr(mut buf, sse_op, pp, is_256, dx, lx, scratch)
 			}
 		}
 	}
@@ -2802,6 +2887,8 @@ fn emit_inst(
 		ir.OpLoad(ptr, ty) -> {
 			case inst.dst {
 				Some(dv) -> {
+					let is_vec32 = ty == ir.IrV4F64
+					let is_vec_ps = ty == ir.IrV4F32
 					let is_vec = ty == ir.IrV2F64
 					let is_flt = ir.ir_type_is_xmm(ty)
 					let is_f32 = ty == ir.IrF32
@@ -2827,7 +2914,11 @@ fn emit_inst(
 						case &frame.alloc.addr_modes[ptr.id] {
 							AmSlot(sid, disp) -> {
 								let off = disp - frame.slot_offs[sid]
-								if is_vec {
+								if is_vec32 {
+									x64_vex_movup_rm(mut ctx.buf, True, True, dx, REG_RBP, off)
+								} else if is_vec_ps {
+									x64_vex_movup_rm(mut ctx.buf, False, False, dx, REG_RBP, off)
+								} else if is_vec {
 									x64_movupd_xm(mut ctx.buf, dx, REG_RBP, off)
 								} else if is_flt {
 									x64_movs_xm(mut ctx.buf, is_f32, dx, REG_RBP, off)
@@ -2846,7 +2937,11 @@ fn emit_inst(
 										REG_R10
 									}
 								}
-								if is_vec {
+								if is_vec32 {
+									x64_vex_movup_rm(mut ctx.buf, True, True, dx, br, disp)
+								} else if is_vec_ps {
+									x64_vex_movup_rm(mut ctx.buf, False, False, dx, br, disp)
+								} else if is_vec {
 									x64_movupd_xm(mut ctx.buf, dx, br, disp)
 								} else if is_flt {
 									x64_movs_xm(mut ctx.buf, is_f32, dx, br, disp)
@@ -2872,7 +2967,11 @@ fn emit_inst(
 										REG_R11
 									}
 								}
-								if is_vec {
+								if is_vec32 {
+									x64_vex_movup_rsib(mut ctx.buf, True, True, dx, br, ir_reg, sc, disp)
+								} else if is_vec_ps {
+									x64_vex_movup_rsib(mut ctx.buf, False, False, dx, br, ir_reg, sc, disp)
+								} else if is_vec {
 									x64_movupd_xm_sib(mut ctx.buf, dx, br, ir_reg, sc, disp)
 								} else if is_flt {
 									x64_movs_xm_sib(mut ctx.buf, is_f32, dx, br, ir_reg, sc, disp)
@@ -2894,7 +2993,11 @@ fn emit_inst(
 								REG_R10
 							}
 						}
-						if is_vec {
+						if is_vec32 {
+							x64_vex_movup_rm(mut ctx.buf, True, True, dx, pr, 0)
+						} else if is_vec_ps {
+							x64_vex_movup_rm(mut ctx.buf, False, False, dx, pr, 0)
+						} else if is_vec {
 							x64_movupd_xm(mut ctx.buf, dx, pr, 0)
 						} else if is_flt {
 							x64_movs_xm(mut ctx.buf, is_f32, dx, pr, 0)
@@ -2918,6 +3021,8 @@ fn emit_inst(
 			}
 		}
 		ir.OpStore(ptr, val, ty) -> {
+			let is_vec32 = ty == ir.IrV4F64
+			let is_vec_ps = ty == ir.IrV4F32
 			let is_vec = ty == ir.IrV2F64
 			let is_flt = ir.ir_type_is_xmm(ty)
 			let is_f32 = ty == ir.IrF32
@@ -2949,7 +3054,11 @@ fn emit_inst(
 				case &frame.alloc.addr_modes[ptr.id] {
 					AmSlot(sid, disp) -> {
 						let off = disp - frame.slot_offs[sid]
-						if is_vec {
+						if is_vec32 {
+							x64_vex_movup_mr(mut ctx.buf, True, True, REG_RBP, off, sx)
+						} else if is_vec_ps {
+							x64_vex_movup_mr(mut ctx.buf, False, False, REG_RBP, off, sx)
+						} else if is_vec {
 							x64_movupd_mx(mut ctx.buf, REG_RBP, off, sx)
 						} else if is_flt {
 							x64_movs_mx(mut ctx.buf, is_f32, REG_RBP, off, sx)
@@ -2969,7 +3078,11 @@ fn emit_inst(
 								REG_R10
 							}
 						}
-						if is_vec {
+						if is_vec32 {
+							x64_vex_movup_mr(mut ctx.buf, True, True, br, disp, sx)
+						} else if is_vec_ps {
+							x64_vex_movup_mr(mut ctx.buf, False, False, br, disp, sx)
+						} else if is_vec {
 							x64_movupd_mx(mut ctx.buf, br, disp, sx)
 						} else if is_flt {
 							x64_movs_mx(mut ctx.buf, is_f32, br, disp, sx)
@@ -2996,7 +3109,11 @@ fn emit_inst(
 								REG_R11
 							}
 						}
-						if is_vec {
+						if is_vec32 {
+							x64_vex_movup_sibr(mut ctx.buf, True, True, br, ir_reg, sc, disp, sx)
+						} else if is_vec_ps {
+							x64_vex_movup_sibr(mut ctx.buf, False, False, br, ir_reg, sc, disp, sx)
+						} else if is_vec {
 							x64_movupd_mx_sib(mut ctx.buf, br, ir_reg, sc, disp, sx)
 						} else if is_flt {
 							x64_movs_mx_sib(mut ctx.buf, is_f32, br, ir_reg, sc, disp, sx)
@@ -3018,7 +3135,11 @@ fn emit_inst(
 					REG_R10
 				}
 			}
-			if is_vec {
+			if is_vec32 {
+				x64_vex_movup_mr(mut ctx.buf, True, True, pr, 0, sx)
+			} else if is_vec_ps {
+				x64_vex_movup_mr(mut ctx.buf, False, False, pr, 0, sx)
+			} else if is_vec {
 				x64_movupd_mx(mut ctx.buf, pr, 0, sx)
 			} else if is_flt {
 				x64_movs_mx(mut ctx.buf, is_f32, pr, 0, sx)
@@ -3316,16 +3437,32 @@ fn emit_inst(
 		ir.OpFNeg(v) -> {
 			case inst.dst {
 				Some(dv) -> {
-					let is_f32 = inst.ty == ir.IrF32
+					let is_f32 = inst.ty == ir.IrF32 || inst.ty == ir.IrV4F32
+					let is_256 = inst.ty == ir.IrV4F64
 					let dx = case val_xmm_num(frame, dv) {
 						Some(x) -> x
 						None -> 0
 					}
-					emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
-					if is_f32 {
-						x64_xorp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_sign, ".Lf32_sign")
+					if is_256 || inst.ty == ir.IrV4F32 || inst.ty == ir.IrV2F64 {
+						let sx = case val_xmm_num(frame, v) {
+							Some(x) -> x
+							None -> {
+								emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
+								dx
+							}
+						}
+						if is_f32 {
+							x64_vex_xorp_yrip_ro(mut ctx.buf, True, False, dx, sx, ro.ro_f32_sign, ".Lf32_sign")
+						} else {
+							x64_vex_xorp_yrip_ro(mut ctx.buf, False, is_256, dx, sx, ro.ro_f64_sign, ".Lf64_sign")
+						}
 					} else {
-						x64_xorp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_sign, ".Lf64_sign")
+						emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
+						if is_f32 {
+							x64_xorp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_sign, ".Lf32_sign")
+						} else {
+							x64_xorp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_sign, ".Lf64_sign")
+						}
 					}
 					if option.is_none(&val_xmm_num(frame, dv)) {
 						emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
@@ -3337,8 +3474,9 @@ fn emit_inst(
 		ir.OpFSqrt(v) -> {
 			case inst.dst {
 				Some(dv) -> {
-					let is_vec = inst.ty == ir.IrV2F64
-					let is_f32 = inst.ty == ir.IrF32
+					let pp = fp_ty_vex_pp(&inst.ty)
+					let is_256 = inst.ty == ir.IrV4F64
+					let is_vec = ir.ir_type_is_vec(&inst.ty)
 					let dx = case val_xmm_num(frame, dv) {
 						Some(x) -> x
 						None -> 0
@@ -3351,11 +3489,11 @@ fn emit_inst(
 								0
 							}
 						}
-						x64_sse_pd_xx(mut ctx.buf, 0x51, dx, sx)
+						x64_vex_sqrt_rr(mut ctx.buf, pp, is_256, dx, sx)
 					} else {
 						let fptr = folded_fload_ptr_of(frame, v)
 						if fptr >= 0 {
-							emit_sse_mem_op_for_ptr(mut ctx.buf, frame, 0x51, is_f32, dx, fptr)
+							emit_vex_mem_op_for_ptr(mut ctx.buf, frame, 0x51, pp, False, dx, dx, fptr)
 						} else {
 							let sx = case val_xmm_num(frame, v) {
 								Some(x) -> x
@@ -3364,7 +3502,7 @@ fn emit_inst(
 									0
 								}
 							}
-							x64_sqrts_xx(mut ctx.buf, is_f32, dx, sx)
+							x64_vex_sqrt_rr(mut ctx.buf, pp, False, dx, sx)
 						}
 					}
 					if option.is_none(&val_xmm_num(frame, dv)) {
@@ -3381,10 +3519,31 @@ fn emit_inst(
 						Some(x) -> x
 						None -> 0
 					}
-					emit_load_fval(mut ctx.buf, frame, v, dx, &ir.IrF64)
-					x64_unpcklpd_xx(mut ctx.buf, dx, dx)
+					if inst.ty == ir.IrV4F32 {
+						let sx = case val_xmm_num(frame, v) {
+							Some(x) -> x
+							None -> {
+								emit_load_fval(mut ctx.buf, frame, v, dx, &ir.IrF32)
+								dx
+							}
+						}
+						x64_vex_shufps_xxxi(mut ctx.buf, dx, sx, sx, 0)
+					} else if inst.ty == ir.IrV4F64 {
+						let sx = case val_xmm_num(frame, v) {
+							Some(x) -> x
+							None -> {
+								emit_load_fval(mut ctx.buf, frame, v, dx, &ir.IrF64)
+								dx
+							}
+						}
+						x64_vex_unpcklpd_xxx(mut ctx.buf, dx, sx, sx)
+						x64_vex_insertf128_yyxi(mut ctx.buf, dx, dx, dx, 1)
+					} else {
+						emit_load_fval(mut ctx.buf, frame, v, dx, &ir.IrF64)
+						x64_unpcklpd_xx(mut ctx.buf, dx, dx)
+					}
 					if option.is_none(&val_xmm_num(frame, dv)) {
-						emit_store_fval(mut ctx.buf, frame, dv, dx, &ir.IrV2F64)
+						emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
 					}
 				}
 				None -> {}
@@ -3442,16 +3601,32 @@ fn emit_inst(
 		ir.OpFAbs(v) -> {
 			case inst.dst {
 				Some(dv) -> {
-					let is_f32 = inst.ty == ir.IrF32
+					let is_f32 = inst.ty == ir.IrF32 || inst.ty == ir.IrV4F32
+					let is_256 = inst.ty == ir.IrV4F64
 					let dx = case val_xmm_num(frame, dv) {
 						Some(x) -> x
 						None -> 0
 					}
-					emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
-					if is_f32 {
-						x64_andp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_abs, ".Lf32_abs")
+					if is_256 || inst.ty == ir.IrV4F32 || inst.ty == ir.IrV2F64 {
+						let sx = case val_xmm_num(frame, v) {
+							Some(x) -> x
+							None -> {
+								emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
+								dx
+							}
+						}
+						if is_f32 {
+							x64_vex_andp_yrip_ro(mut ctx.buf, True, False, dx, sx, ro.ro_f32_abs, ".Lf32_abs")
+						} else {
+							x64_vex_andp_yrip_ro(mut ctx.buf, False, is_256, dx, sx, ro.ro_f64_abs, ".Lf64_abs")
+						}
 					} else {
-						x64_andp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_abs, ".Lf64_abs")
+						emit_load_fval(mut ctx.buf, frame, v, dx, &inst.ty)
+						if is_f32 {
+							x64_andp_xrip_ro(mut ctx.buf, True, dx, ro.ro_f32_abs, ".Lf32_abs")
+						} else {
+							x64_andp_xrip_ro(mut ctx.buf, False, dx, ro.ro_f64_abs, ".Lf64_abs")
+						}
 					}
 					if option.is_none(&val_xmm_num(frame, dv)) {
 						emit_store_fval(mut ctx.buf, frame, dv, dx, &inst.ty)
@@ -3870,6 +4045,9 @@ fn emit_inst(
 			}
 		}
 		ir.OpCall(callee, args, arg_tys, ret_ty, ret_slot) -> {
+			if frame.uses_ymm {
+				x64_vzeroupper(mut ctx.buf)
+			}
 			emit_call_inst(
 				mut ctx.buf,
 				frame,
@@ -3898,6 +4076,9 @@ fn emit_inst(
 			}
 		}
 		ir.OpCallIndirect(fn_ptr, args, arg_tys, ret_ty, ret_slot) -> {
+			if frame.uses_ymm {
+				x64_vzeroupper(mut ctx.buf)
+			}
 			emit_call_inst(
 				mut ctx.buf,
 				frame,
@@ -3911,6 +4092,9 @@ fn emit_inst(
 			)
 		}
 		ir.OpPanic(g) -> {
+			if frame.uses_ymm {
+				x64_vzeroupper(mut ctx.buf)
+			}
 			let ro_off = ro.glob_offs[g.id]
 			x64_lea_rip_ro(mut ctx.buf, REG_RDI, ro_off, ".Lglob_{g.id}")
 			x64_alu_rr(mut ctx.buf, ALU_XOR, 4, REG_RAX, REG_RAX)
@@ -4232,14 +4416,26 @@ fn emit_term(
 				}
 				None -> {}
 			}
+			if frame.uses_ymm {
+				x64_vzeroupper(mut buf)
+			}
 			emit_epilogue(mut buf, frame)
 		}
 		ir.TermUnreachable -> x64_ud2(mut buf)
 	}
 }
 
-fn emit_panic_stub(buf: mut X64Buf, lbl_id: Int, ro_off: Int, ro_lbl: StrView) -> Nil {
+fn emit_panic_stub(
+	buf: mut X64Buf,
+	lbl_id: Int,
+	ro_off: Int,
+	ro_lbl: StrView,
+	uses_ymm: Bool,
+) -> Nil {
 	x64_bind_label(mut buf, lbl_id)
+	if uses_ymm {
+		x64_vzeroupper(mut buf)
+	}
 	x64_lea_rip_ro(mut buf, REG_RDI, ro_off, ro_lbl)
 	x64_alu_rr(mut buf, ALU_XOR, 4, REG_RAX, REG_RAX)
 	x64_call_sym(mut buf, "el_panic")
@@ -4330,6 +4526,31 @@ fn emit_fn_isolated(ro: &SharedRo, f: &ir.IrFn, fn_idx: Int, emit_bin: Bool) -> 
 		}
 	}
 
+	let mut blk_uses_ymm = vec.repeat(False, nb)
+	if frame.uses_ymm {
+		for bi in 0..<nb {
+			let b = &f.blocks[bi]
+			for bp in &b.params {
+				if bp.ty == ir.IrV4F64 {
+					blk_uses_ymm[bi] = True
+				}
+			}
+			for inst in &b.insts {
+				if inst.ty == ir.IrV4F64 {
+					blk_uses_ymm[bi] = True
+				}
+				case &inst.op {
+					ir.OpLoad(_, ty) | ir.OpStore(_, _, ty) -> {
+						if ty == ir.IrV4F64 {
+							blk_uses_ymm[bi] = True
+						}
+					}
+					_ -> {}
+				}
+			}
+		}
+	}
+
 	for bi in 0..<nb {
 		if skipped_blk[bi] {
 			continue
@@ -4344,6 +4565,18 @@ fn emit_fn_isolated(ro: &SharedRo, f: &ir.IrFn, fn_idx: Int, emit_bin: Bool) -> 
 			}
 		}
 		x64_bind_label(mut ctx.buf, b.id.id)
+		if frame.uses_ymm && !blk_uses_ymm[bi] {
+			let mut pred_ymm = False
+			for p in &cfg.preds[bi] {
+				if p >= 0 && p < nb && blk_uses_ymm[p] {
+					pred_ymm = True
+					break
+				}
+			}
+			if pred_ymm {
+				x64_vzeroupper(mut ctx.buf)
+			}
+		}
 		let ni = vec.len(&b.insts)
 		let fused_idx = frame.alloc.fused_cmp_idx[bi]
 		let mut active_sel_cond = -1
@@ -4418,13 +4651,13 @@ fn emit_fn_isolated(ro: &SharedRo, f: &ir.IrFn, fn_idx: Int, emit_bin: Bool) -> 
 	}
 
 	if ctx.need_panic_ovf {
-		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_ovf, ro.ro_panic_ovf, ".Lpanic_ovf")
+		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_ovf, ro.ro_panic_ovf, ".Lpanic_ovf", frame.uses_ymm)
 	}
 	if ctx.need_panic_div0 {
-		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_div0, ro.ro_panic_div0, ".Lpanic_div0")
+		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_div0, ro.ro_panic_div0, ".Lpanic_div0", frame.uses_ymm)
 	}
 	if ctx.need_panic_shf {
-		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_shf, ro.ro_panic_shf, ".Lpanic_shf")
+		emit_panic_stub(mut ctx.buf, ctx.lbl_panic_shf, ro.ro_panic_shf, ".Lpanic_shf", frame.uses_ymm)
 	}
 
 	x64_finish_fn_labels(mut ctx.buf)
@@ -4587,12 +4820,14 @@ pub fn emit_module(m: &ir.IrModule) -> String {
 	str.push(mut out, ".Lpanic_ovf:\n    .asciz \"integer overflow\"\n")
 	str.push(mut out, ".Lpanic_div0:\n    .asciz \"division by zero\"\n")
 	str.push(mut out, ".Lpanic_shf:\n    .asciz \"shift amount out of range\"\n")
-	str.push(mut out, ".align 16\n")
-	str.push(mut out, ".Lf64_sign:\n    .quad 0x8000000000000000\n    .quad 0\n")
-	str.push(mut out, ".Lf32_sign:\n    .long 0x80000000\n    .long 0\n    .long 0\n    .long 0\n")
-	str.push(mut out, ".align 16\n")
-	str.push(mut out, ".Lf64_abs:\n    .quad 0x7fffffffffffffff\n    .quad 0\n")
-	str.push(mut out, ".Lf32_abs:\n    .long 0x7fffffff\n    .long 0\n    .long 0\n    .long 0\n")
+	str.push(mut out, ".align 32\n")
+	str.push(mut out, ".Lf64_sign:\n    .quad 0x8000000000000000\n    .quad 0x8000000000000000\n    .quad 0x8000000000000000\n    .quad 0x8000000000000000\n")
+	str.push(mut out, ".align 32\n")
+	str.push(mut out, ".Lf32_sign:\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n    .long 0x80000000\n")
+	str.push(mut out, ".align 32\n")
+	str.push(mut out, ".Lf64_abs:\n    .quad 0x7fffffffffffffff\n    .quad 0x7fffffffffffffff\n    .quad 0x7fffffffffffffff\n    .quad 0x7fffffffffffffff\n")
+	str.push(mut out, ".align 32\n")
+	str.push(mut out, ".Lf32_abs:\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n    .long 0x7fffffff\n")
 	str.push(mut out, ".Lf64_2p63:\n    .quad 0x43e0000000000000\n")
 	str.push(mut out, ".Lf32_2p63:\n    .long 0x5f000000\n")
 

@@ -324,6 +324,64 @@ fn is_arith_provably_safe(
 	}
 	case op {
 		ast.BinAdd -> {
+			case &lhs.kind {
+				borrowcheck.CekVar(id, _, _, _) -> {
+					case expr_small_nonneg_int(rhs) {
+						Some(k) -> {
+							if k == 0 {
+								return True
+							}
+							case map.get_clone(&g.proven_len_bound_off, &id.id) {
+								Some(lb) -> {
+									if lb.margin >= k {
+										return True
+									}
+								}
+								None -> {}
+							}
+							case map.get_clone(&g.proven_var_bound, &id.id) {
+								Some(vb) -> {
+									if vb.margin >= k {
+										return True
+									}
+								}
+								None -> {}
+							}
+						}
+						None -> {}
+					}
+				}
+				_ -> {}
+			}
+			case &rhs.kind {
+				borrowcheck.CekVar(id, _, _, _) -> {
+					case expr_small_nonneg_int(lhs) {
+						Some(k) -> {
+							if k == 0 {
+								return True
+							}
+							case map.get_clone(&g.proven_len_bound_off, &id.id) {
+								Some(lb) -> {
+									if lb.margin >= k {
+										return True
+									}
+								}
+								None -> {}
+							}
+							case map.get_clone(&g.proven_var_bound, &id.id) {
+								Some(vb) -> {
+									if vb.margin >= k {
+										return True
+									}
+								}
+								None -> {}
+							}
+						}
+						None -> {}
+					}
+				}
+				_ -> {}
+			}
 			case signed_checked_add(lr.lo, rr.lo) {
 				Some(lo) -> {
 					case signed_checked_add(lr.hi, rr.hi) {
@@ -335,6 +393,24 @@ fn is_arith_provably_safe(
 			}
 		}
 		ast.BinSub -> {
+			case &lhs.kind {
+				borrowcheck.CekVar(id, _, _, _) -> {
+					case expr_small_nonneg_int(rhs) {
+						Some(k) -> {
+							case map.get_clone(&g.proven_min_const, &id.id) {
+								Some(m) -> {
+									if m >= k {
+										return True
+									}
+								}
+								None -> {}
+							}
+						}
+						None -> {}
+					}
+				}
+				_ -> {}
+			}
 			case signed_checked_sub(lr.lo, rr.hi) {
 				Some(lo) -> {
 					case signed_checked_sub(lr.hi, rr.lo) {
@@ -398,6 +474,351 @@ fn is_neg_provably_safe(
 	}
 }
 
+fn expr_small_nonneg_int(e: &borrowcheck.CheckedExpr) -> Option(Int) {
+	case &e.kind {
+		borrowcheck.CekInt(v) -> {
+			if !v.neg && v.mag <= 1024u64 {
+				Some(int(v.mag))
+			} else {
+				None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn expr_var_sub_const(e: &borrowcheck.CheckedExpr) -> Option((types.VarId, Int)) {
+	case &e.kind {
+		borrowcheck.CekVar(id, _, _, _) -> Some((id, 0))
+		borrowcheck.CekBinary(ast.BinSub, lhs, rhs, _, _, _, _) -> {
+			case &lhs.kind {
+				borrowcheck.CekVar(id, _, _, _) -> {
+					case expr_small_nonneg_int(rhs) {
+						Some(k) -> Some((id, k))
+						None -> None
+					}
+				}
+				_ -> None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn expr_len_container_margin(g: &Codegen, e: &borrowcheck.CheckedExpr) -> Option(LenBound) {
+	case expr_len_container(g, e) {
+		Some(cid) -> return Some(LenBound(cid, 0))
+		None -> {}
+	}
+	case &e.kind {
+		borrowcheck.CekBinary(ast.BinSub, lhs, rhs, _, _, _, _) -> {
+			case expr_small_nonneg_int(rhs) {
+				Some(k) -> {
+					case expr_len_container(g, lhs) {
+						Some(cid) -> Some(LenBound(cid, k))
+						None -> None
+					}
+				}
+				None -> None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn add_var_le_len(g: mut Codegen, var_id: Int, cont_id: types.VarId) -> Nil {
+	let mut xs = case map.get_clone(&g.proven_var_le_len, &var_id) {
+		Some(v) -> v
+		None -> vec.new()
+	}
+	for existing in &xs {
+		if existing.id == cont_id.id {
+			return Nil
+		}
+	}
+	vec.push(mut xs, cont_id)
+	map.set(mut g.proven_var_le_len, var_id, xs)
+}
+
+fn var_is_le_len(g: &Codegen, var_id: Int, cont_id: types.VarId) -> Bool {
+	case map.get_clone(&g.proven_var_le_len, &var_id) {
+		Some(xs) -> {
+			for c in &xs {
+				if c.id == cont_id.id {
+					return True
+				}
+			}
+			False
+		}
+		None -> False
+	}
+}
+
+fn add_len_prod(g: mut Codegen, cont_id: Int, r_id: Int, c_id: Int) -> Nil {
+	let mut xs = case map.get_clone(&g.proven_len_prod, &cont_id) {
+		Some(v) -> v
+		None -> vec.new()
+	}
+	for pair in &xs {
+		let (er, ec) = pair
+		if er == r_id && ec == c_id {
+			return Nil
+		}
+	}
+	vec.push(mut xs, (r_id, c_id))
+	map.set(mut g.proven_len_prod, cont_id, xs)
+}
+
+fn cont_has_len_prod(g: &Codegen, cont_id: Int, r_id: Int, c_id: Int) -> Bool {
+	case map.get_clone(&g.proven_len_prod, &cont_id) {
+		Some(xs) -> {
+			for pair in &xs {
+				let (er, ec) = pair
+				if er == r_id && ec == c_id {
+					return True
+				}
+			}
+			False
+		}
+		None -> False
+	}
+}
+
+fn expr_var_prod(e: &borrowcheck.CheckedExpr) -> Option((Int, Int)) {
+	case &e.kind {
+		borrowcheck.CekBinary(ast.BinMul, lhs, rhs, _, _, _, _) -> {
+			case (&lhs.kind, &rhs.kind) {
+				(borrowcheck.CekVar(a, _, _, _), borrowcheck.CekVar(b, _, _, _)) -> Some((a.id, b.id))
+				_ -> None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn record_len_guard_clause(g: mut Codegen, cond: &borrowcheck.CheckedExpr) -> Nil {
+	case &cond.kind {
+		borrowcheck.CekBinary(ast.BinOr, lhs, rhs, _, _, _, _) -> {
+			record_len_guard_clause(mut g, lhs)
+			record_len_guard_clause(mut g, rhs)
+		}
+		borrowcheck.CekBinary(ast.BinGt, lhs, rhs, _, _, _, _) -> {
+			case (&lhs.kind, expr_len_container(g, rhs)) {
+				(borrowcheck.CekVar(vid, _, _, _), Some(cid)) -> add_var_le_len(mut g, vid.id, cid)
+				_ -> {}
+			}
+			case (expr_var_prod(lhs), expr_len_container(g, rhs)) {
+				(Some((r, c)), Some(cid)) -> add_len_prod(mut g, cid.id, r, c)
+				_ -> {}
+			}
+		}
+		borrowcheck.CekBinary(ast.BinLt, lhs, rhs, _, _, _, _) -> {
+			case (expr_len_container(g, lhs), &rhs.kind) {
+				(Some(cid), borrowcheck.CekVar(vid, _, _, _)) -> add_var_le_len(mut g, vid.id, cid)
+				_ -> {}
+			}
+			case (expr_len_container(g, lhs), expr_var_prod(rhs)) {
+				(Some(cid), Some((r, c))) -> add_len_prod(mut g, cid.id, r, c)
+				_ -> {}
+			}
+		}
+		_ -> {}
+	}
+}
+
+fn var_bounded_by_cont_margin(g: &Codegen, idx_id: Int, cont_id: types.VarId, need_margin: Int) -> Bool {
+	if need_margin == 0 {
+		case map.get_clone(&g.proven_len_bounds, &idx_id) {
+			Some(bid) -> {
+				if bid.id == cont_id.id {
+					return True
+				}
+			}
+			None -> {}
+		}
+	}
+	case map.get_clone(&g.proven_len_bound_off, &idx_id) {
+		Some(lb) -> {
+			if lb.cont_id.id == cont_id.id && lb.margin >= need_margin {
+				return True
+			}
+		}
+		None -> {}
+	}
+	case map.get_clone(&g.proven_var_bound, &idx_id) {
+		Some(vb) -> {
+			if vb.margin >= need_margin && var_is_le_len(g, vb.bound_id.id, cont_id) {
+				return True
+			}
+		}
+		None -> {}
+	}
+	False
+}
+
+fn var_is_nonneg_in_g(g: &Codegen, vid: Int) -> Bool {
+	if map.has(&g.proven_min_const, &vid) || map.has(&g.proven_len_bounds, &vid) || map.has(&g.proven_len_bound_off, &vid) {
+		return True
+	}
+	case map.get_clone(&g.proven_ranges, &vid) {
+		Some(r) -> types.signed_cmp(r.lo, ast.signed_pos(0u64)) >= 0
+		None -> False
+	}
+}
+
+fn is_expr_proven_bounded_by_cont(
+	g: &Codegen,
+	cont_id: types.VarId,
+	index: &borrowcheck.CheckedExpr,
+) -> Bool {
+	case &index.kind {
+		borrowcheck.CekVar(idx_id, _, _, _) -> var_bounded_by_cont_margin(g, idx_id.id, cont_id, 0)
+		borrowcheck.CekBinary(ast.BinSub, lhs, rhs, _, _, _, _) -> {
+			case (&lhs.kind, expr_small_nonneg_int(rhs)) {
+				(borrowcheck.CekVar(idx_id, _, _, _), Some(c)) -> {
+					let min_ok = case map.get_clone(&g.proven_min_const, &idx_id.id) {
+						Some(m) -> m >= c
+						None -> False
+					}
+					min_ok && var_bounded_by_cont_margin(g, idx_id.id, cont_id, 0)
+				}
+				_ -> False
+			}
+		}
+		borrowcheck.CekBinary(ast.BinAdd, lhs, rhs, _, _, _, _) -> {
+			case (&lhs.kind, expr_small_nonneg_int(rhs)) {
+				(borrowcheck.CekVar(idx_id, _, _, _), Some(c)) -> {
+					return var_is_nonneg_in_g(g, idx_id.id) && var_bounded_by_cont_margin(g, idx_id.id, cont_id, c)
+				}
+				_ -> {}
+			}
+			case (expr_small_nonneg_int(lhs), &rhs.kind) {
+				(Some(c), borrowcheck.CekVar(idx_id, _, _, _)) -> {
+					return var_is_nonneg_in_g(g, idx_id.id) && var_bounded_by_cont_margin(g, idx_id.id, cont_id, c)
+				}
+				_ -> {}
+			}
+			case (&lhs.kind, &rhs.kind) {
+				(borrowcheck.CekVar(row_id, _, _, _), borrowcheck.CekVar(j_id, _, _, _)) -> {
+					case map.get_clone(&g.proven_row_mul, &row_id.id) {
+						Some((i_id, cols_id)) -> {
+							let i_ok = case map.get_clone(&g.proven_var_bound, &i_id) {
+								Some(vb) -> var_is_nonneg_in_g(g, i_id) && vb.margin >= 0 && cont_has_len_prod(g, cont_id.id, vb.bound_id.id, cols_id)
+								None -> False
+							}
+							let j_ok = case map.get_clone(&g.proven_var_bound, &j_id.id) {
+								Some(vb) -> var_is_nonneg_in_g(g, j_id.id) && vb.margin >= 0 && vb.bound_id.id == cols_id
+								None -> False
+							}
+							if i_ok && j_ok {
+								return True
+							}
+						}
+						None -> {}
+					}
+					case map.get_clone(&g.proven_row_mul, &j_id.id) {
+						Some((i_id, cols_id)) -> {
+							let i_ok = case map.get_clone(&g.proven_var_bound, &i_id) {
+								Some(vb) -> var_is_nonneg_in_g(g, i_id) && vb.margin >= 0 && cont_has_len_prod(g, cont_id.id, vb.bound_id.id, cols_id)
+								None -> False
+							}
+							let j_ok = case map.get_clone(&g.proven_var_bound, &row_id.id) {
+								Some(vb) -> var_is_nonneg_in_g(g, row_id.id) && vb.margin >= 0 && vb.bound_id.id == cols_id
+								None -> False
+							}
+							if i_ok && j_ok {
+								return True
+							}
+						}
+						None -> {}
+					}
+				}
+				_ -> {}
+			}
+			case expr_var_prod(lhs) {
+				Some((i_id, cols_id)) -> {
+					case &rhs.kind {
+						borrowcheck.CekVar(j_id, _, _, _) -> {
+							let i_ok = case map.get_clone(&g.proven_var_bound, &i_id) {
+								Some(vb) -> var_is_nonneg_in_g(g, i_id) && vb.margin >= 0 && cont_has_len_prod(g, cont_id.id, vb.bound_id.id, cols_id)
+								None -> False
+							}
+							let j_ok = case map.get_clone(&g.proven_var_bound, &j_id.id) {
+								Some(vb) -> var_is_nonneg_in_g(g, j_id.id) && vb.margin >= 0 && vb.bound_id.id == cols_id
+								None -> False
+							}
+							if i_ok && j_ok {
+								return True
+							}
+						}
+						_ -> {}
+					}
+				}
+				None -> {}
+			}
+			False
+		}
+		_ -> False
+	}
+}
+
+fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
+	case stmt {
+		borrowcheck.CsLet(_, _, _, _, _, value, _) -> !expr_mutates_var(value, var_id)
+		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
+			if target_id.id == var_id.id && vec.is_empty(steps) {
+				case &value.kind {
+					borrowcheck.CekBinary(ast.BinAdd, lhs, rhs, _, _, _, _) -> {
+						let ok1 = case &lhs.kind {
+							borrowcheck.CekVar(lid, _, _, _) -> lid.id == var_id.id
+							_ -> False
+						}
+						let ok2 = case expr_small_nonneg_int(rhs) {
+							Some(k) -> k > 0
+							None -> False
+						}
+						return ok1 && ok2
+					}
+					_ -> return False
+				}
+			}
+			!expr_mutates_var(value, var_id)
+		}
+		borrowcheck.CsWhile(cond, body, _) -> {
+			!expr_mutates_var(cond, var_id) && block_var_is_monotone_inc(body, var_id)
+		}
+		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+			!expr_mutates_var(start, var_id)
+				&& !expr_mutates_var(end, var_id)
+				&& block_var_is_monotone_inc(body, var_id)
+		}
+		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			!expr_mutates_var(iter, var_id) && block_var_is_monotone_inc(body, var_id)
+		}
+		borrowcheck.CsExpr(e, _) -> !expr_mutates_var(e, var_id)
+	}
+}
+
+fn block_var_is_monotone_inc(block: &borrowcheck.CheckedBlock, var_id: types.VarId) -> Bool {
+	for s in &block.stmts {
+		if !stmt_var_is_monotone_inc(s, var_id) {
+			return False
+		}
+	}
+	case &block.tail {
+		Some(e) -> !expr_mutates_var(e, var_id)
+		None -> True
+	}
+}
+
+fn is_simple_direct_assign_value(value: &borrowcheck.CheckedExpr, target_id: types.VarId) -> Bool {
+	case &value.kind {
+		borrowcheck.CekInt(_) | borrowcheck.CekFloat(_) | borrowcheck.CekBool(_) | borrowcheck.CekNil -> True
+		borrowcheck.CekVar(id, _, _, _) -> id.id != target_id.id
+		_ -> False
+	}
+}
+
 pub fn is_index_provably_in_bounds(
 	g: &Codegen,
 	target: &borrowcheck.CheckedExpr,
@@ -420,17 +841,7 @@ pub fn is_index_provably_in_bounds(
 		}
 		types.IdxVec | types.IdxSlice | types.IdxStringByte | types.IdxStrViewByte -> {
 			case &target.kind {
-				borrowcheck.CekVar(cont_id, _, _, _) -> {
-					case &index.kind {
-						borrowcheck.CekVar(idx_id, _, _, _) -> {
-							case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
-								Some(bound_id) -> bound_id.id == cont_id.id
-								None -> False
-							}
-						}
-						_ -> False
-					}
-				}
+				borrowcheck.CekVar(cont_id, _, _, _) -> is_expr_proven_bounded_by_cont(g, cont_id, index)
 				_ -> False
 			}
 		}
@@ -445,6 +856,106 @@ pub fn invalidate_len_vars_for_container(g: mut Codegen, cont_id: types.VarId) -
 			Some(cid) -> {
 				if cid.id == cont_id.id {
 					let _ = map.remove(mut g.proven_len_vars, k)
+				}
+			}
+			None -> {}
+		}
+	}
+	let _ = map.remove(mut g.proven_len_prod, &cont_id.id)
+	let _ = map.remove(mut g.proven_var_le_len, &cont_id.id)
+	let _ = map.remove(mut g.proven_min_const, &cont_id.id)
+	let _ = map.remove(mut g.proven_len_bounds, &cont_id.id)
+	let _ = map.remove(mut g.proven_len_bound_off, &cont_id.id)
+	let _ = map.remove(mut g.proven_var_bound, &cont_id.id)
+	let _ = map.remove(mut g.proven_row_mul, &cont_id.id)
+	let lp_keys = map.keys(&g.proven_len_prod)
+	for k in &lp_keys {
+		case map.get_clone(&g.proven_len_prod, k) {
+			Some(xs) -> {
+				let mut kept: Vec((Int, Int)) = vec.new()
+				let mut removed = False
+				for pair in &xs {
+					let (r, c) = pair
+					if r == cont_id.id || c == cont_id.id {
+						removed = True
+					} else {
+						vec.push(mut kept, (r, c))
+					}
+				}
+				if removed {
+					if vec.is_empty(&kept) {
+						let _ = map.remove(mut g.proven_len_prod, k)
+					} else {
+						map.set(mut g.proven_len_prod, k, kept)
+					}
+				}
+			}
+			None -> {}
+		}
+	}
+	let rm_keys = map.keys(&g.proven_row_mul)
+	for k in &rm_keys {
+		case map.get_clone(&g.proven_row_mul, k) {
+			Some((r, c)) -> {
+				if r == cont_id.id || c == cont_id.id {
+					let _ = map.remove(mut g.proven_row_mul, k)
+				}
+			}
+			None -> {}
+		}
+	}
+	let vb_keys = map.keys(&g.proven_var_bound)
+	for k in &vb_keys {
+		case map.get_clone(&g.proven_var_bound, k) {
+			Some(vb) -> {
+				if vb.bound_id.id == cont_id.id {
+					let _ = map.remove(mut g.proven_var_bound, k)
+				}
+			}
+			None -> {}
+		}
+	}
+	let bo_keys = map.keys(&g.proven_len_bound_off)
+	for k in &bo_keys {
+		case map.get_clone(&g.proven_len_bound_off, k) {
+			Some(lb) -> {
+				if lb.cont_id.id == cont_id.id {
+					let _ = map.remove(mut g.proven_len_bound_off, k)
+				}
+			}
+			None -> {}
+		}
+	}
+	let lb_keys = map.keys(&g.proven_len_bounds)
+	for k in &lb_keys {
+		case map.get_clone(&g.proven_len_bounds, k) {
+			Some(cid) -> {
+				if cid.id == cont_id.id {
+					let _ = map.remove(mut g.proven_len_bounds, k)
+				}
+			}
+			None -> {}
+		}
+	}
+	let vll_keys = map.keys(&g.proven_var_le_len)
+	for k in &vll_keys {
+		case map.get_clone(&g.proven_var_le_len, k) {
+			Some(xs) -> {
+				let mut kept: Vec(types.VarId) = vec.new()
+				let mut removed = False
+				for cid in &xs {
+					if cid.id == cont_id.id {
+						removed = True
+					} else {
+						vec.push(mut kept, cid)
+					}
+				}
+				if removed {
+					if vec.is_empty(&kept) {
+						let _ = map.remove(mut g.proven_var_le_len, k)
+					} else {
+						map.set(mut g.proven_var_le_len, k, kept)
+					}
 				}
 			}
 			None -> {}
@@ -563,15 +1074,7 @@ fn is_assign_step_provably_in_bounds(
 			if si != 0 {
 				return False
 			}
-			case &index.kind {
-				borrowcheck.CekVar(idx_id, _, _, _) -> {
-					case map.get_clone(&g.proven_len_bounds, &idx_id.id) {
-						Some(bound_id) -> bound_id.id == target_id.id
-						None -> False
-					}
-				}
-				_ -> False
-			}
+			is_expr_proven_bounded_by_cont(g, target_id, index)
 		}
 		_ -> False
 	}
@@ -588,18 +1091,45 @@ pub fn emit_block_contents(
 ) -> String {
 	let saved_ranges = clone(&g.proven_ranges)
 	let mut saved_len_vars = clone(&g.proven_len_vars)
+	let saved_len_bounds = clone(&g.proven_len_bounds)
+	let saved_len_bound_off = clone(&g.proven_len_bound_off)
+	let saved_min_const = clone(&g.proven_min_const)
+	let saved_var_bound = clone(&g.proven_var_bound)
+	let saved_var_le_len = clone(&g.proven_var_le_len)
+	let saved_len_prod = clone(&g.proven_len_prod)
+	let saved_row_mul = clone(&g.proven_row_mul)
 	let mut diverged = False
 	for s in &block.stmts {
 		if emit_stmt(mut g, prog, s, drop_flags, ret_sink, mut buf, depth) {
 			diverged = True
 		}
+		case s {
+			borrowcheck.CsExpr(e, _) -> {
+				case &e.kind {
+					borrowcheck.CekIf(cond, then_b, None) -> {
+						if borrowcheck.block_diverges(then_b) {
+							record_len_guard_clause(mut g, cond)
+						}
+					}
+					_ -> {}
+				}
+			}
+			_ -> {}
+		}
 	}
-	let res_var = fresh_tmp(mut g)
 	let bcty = mono.c_type_name(&block.ty)
 	if diverged {
 		intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
 		g.proven_ranges = saved_ranges
 		g.proven_len_vars = saved_len_vars
+		g.proven_len_bounds = saved_len_bounds
+		g.proven_len_bound_off = saved_len_bound_off
+		g.proven_min_const = saved_min_const
+		g.proven_var_bound = saved_var_bound
+		g.proven_var_le_len = saved_var_le_len
+		g.proven_len_prod = saved_len_prod
+		g.proven_row_mul = saved_row_mul
+		let res_var = fresh_tmp(mut g)
 		indent(mut buf, depth)
 		str.push(mut buf, "{bcty} {res_var} = {{0}};\n")
 		return res_var
@@ -611,6 +1141,7 @@ pub fn emit_block_contents(
 			if borrowcheck.expr_diverges(tail) {
 				"el_nil()"
 			} else {
+				let res_var = fresh_tmp(mut g)
 				indent(mut buf, depth)
 				str.push(mut buf, "{bcty} {res_var} = {val};\n")
 				emit_drops(mut g, prog, &block.end_drops, drop_flags, ret_sink, mut buf, depth)
@@ -625,6 +1156,13 @@ pub fn emit_block_contents(
 	intersect_len_vars(mut saved_len_vars, &g.proven_len_vars)
 	g.proven_ranges = saved_ranges
 	g.proven_len_vars = saved_len_vars
+	g.proven_len_bounds = saved_len_bounds
+	g.proven_len_bound_off = saved_len_bound_off
+	g.proven_min_const = saved_min_const
+	g.proven_var_bound = saved_var_bound
+	g.proven_var_le_len = saved_var_le_len
+	g.proven_len_prod = saved_len_prod
+	g.proven_row_mul = saved_row_mul
 	out
 }
 
@@ -699,6 +1237,27 @@ pub fn emit_stmt(
 					Some(cont_id) -> map.set(mut g.proven_len_vars, id.id, cont_id)
 					None -> {}
 				}
+				case expr_var_prod(value) {
+					Some(pair) -> map.set(mut g.proven_row_mul, id.id, pair)
+					None -> {}
+				}
+			}
+			if types.is_int(ty) {
+				case expr_small_nonneg_int(value) {
+					Some(k) -> map.set(mut g.proven_min_const, id.id, k)
+					None -> {}
+				}
+			}
+			case &value.kind {
+				borrowcheck.CekCall(types.CalleeBuiltin(types.BfVecRepeat, _), args) -> {
+					if vec.len(args) >= 2 {
+						case expr_var_prod(&args[1].expr) {
+							Some((r, c)) -> add_len_prod(mut g, id.id, r, c)
+							None -> {}
+						}
+					}
+				}
+				_ -> {}
 			}
 			indent(mut buf, depth)
 			str.push(mut buf, "{cty} v_{id.id} = {val};\n")
@@ -723,12 +1282,26 @@ pub fn emit_stmt(
 			if borrowcheck.expr_diverges(value) {
 				return True
 			}
-			let tmp = fresh_tmp(mut g)
-			let vcty = mono.c_type_name(&value.ty)
-			indent(mut buf, depth)
-			str.push(mut buf, "{vcty} {tmp} = {val};\n")
-
 			if vec.is_empty(steps) {
+				if option.is_none(pre_drop) && option.is_none(pre_drop_field) {
+					let target_val = if root_mode == ast.ModeOwned {
+						"v_{target_id.id}"
+					} else {
+						"(*v_{target_id.id})"
+					}
+					indent(mut buf, depth)
+					str.push(mut buf, "{target_val} = {val};\n")
+					invalidate_len_vars_for_container(mut g, target_id)
+					if root_mode == ast.ModeOwned && map.has(drop_flags, &target_id.id) {
+						indent(mut buf, depth)
+						str.push(mut buf, "v_{target_id.id}__moved = false;\n")
+					}
+					return False
+				}
+				let tmp = fresh_tmp(mut g)
+				let vcty = mono.c_type_name(&value.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{vcty} {tmp} = {val};\n")
 				let target_val = if root_mode == ast.ModeOwned {
 					"v_{target_id.id}"
 				} else {
@@ -763,8 +1336,21 @@ pub fn emit_stmt(
 				return False
 			}
 
+			let direct_store = !map_assign
+				&& option.is_none(pre_drop_field)
+				&& types.is_copy(&prog.env, &value.ty)
+				&& is_simple_direct_assign_value(value, target_id)
+			let tmp = if direct_store {
+				clone(&val)
+			} else {
+				let t = fresh_tmp(mut g)
+				let vcty = mono.c_type_name(&value.ty)
+				indent(mut buf, depth)
+				str.push(mut buf, "{vcty} {t} = {val};\n")
+				t
+			}
 			let temp_mark = vec.len(&g.active_temps)
-			if !types.is_copy(&prog.env, &value.ty) {
+			if !direct_store && !types.is_copy(&prog.env, &value.ty) {
 				vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&value.ty)))
 			}
 			let mut post_drops: Vec(TempDrop) = vec.new()
@@ -874,27 +1460,37 @@ pub fn emit_stmt(
 				}
 			} else {
 				truncate_temps(mut g, temp_mark)
-				let slot_ptr = fresh_tmp(mut g)
-				indent(mut buf, depth)
-				str.push(mut buf, "{vcty}* {slot_ptr} = {cur_ptr};\n")
-				case pre_drop_field {
-					Some(fty) -> {
-						let dstmt = c_drop_stmt(prog, fty, &slot_ptr)
-						if str.len(&dstmt) > 0 {
-							indent(mut buf, depth)
-							str.push(mut buf, "{dstmt};\n")
+				if direct_store {
+					indent(mut buf, depth)
+					str.push(mut buf, "*({cur_ptr}) = {tmp};\n")
+				} else {
+					let slot_ptr = fresh_tmp(mut g)
+					let vcty = mono.c_type_name(&value.ty)
+					indent(mut buf, depth)
+					str.push(mut buf, "{vcty}* {slot_ptr} = {cur_ptr};\n")
+					case pre_drop_field {
+						Some(fty) -> {
+							let dstmt = c_drop_stmt(prog, fty, &slot_ptr)
+							if str.len(&dstmt) > 0 {
+								indent(mut buf, depth)
+								str.push(mut buf, "{dstmt};\n")
+							}
 						}
+						None -> {}
 					}
-					None -> {}
+					indent(mut buf, depth)
+					str.push(mut buf, "*{slot_ptr} = {tmp};\n")
 				}
-				indent(mut buf, depth)
-				str.push(mut buf, "*{slot_ptr} = {tmp};\n")
 			}
 
 			emit_temp_drops(prog, &post_drops, False, mut buf, depth)
 			False
 		}
 		borrowcheck.CsWhile(cond, body, _) -> {
+			let pre_min_const = clone(&g.proven_min_const)
+			let pre_var_le_len = clone(&g.proven_var_le_len)
+			let pre_len_prod = clone(&g.proven_len_prod)
+			let pre_len_vars = clone(&g.proven_len_vars)
 			invalidate_len_vars_for_stmt(mut g, stmt)
 			indent(mut buf, depth)
 			str.push(mut buf, "while (1) {{\n")
@@ -902,7 +1498,90 @@ pub fn emit_stmt(
 			if !borrowcheck.expr_diverges(cond) {
 				indent(mut buf, depth + 1)
 				str.push(mut buf, "if (!({cval})) break;\n")
+				let saved_lb = clone(&g.proven_len_bounds)
+				let saved_bo = clone(&g.proven_len_bound_off)
+				let saved_mc = clone(&g.proven_min_const)
+				let saved_vb = clone(&g.proven_var_bound)
+				let saved_vll = clone(&g.proven_var_le_len)
+				let saved_lp = clone(&g.proven_len_prod)
+				let saved_lv = clone(&g.proven_len_vars)
+				case &cond.kind {
+					borrowcheck.CekBinary(cop, lhs, rhs, _, _, _, _) -> {
+						if cop == ast.BinLt || cop == ast.BinLtEq {
+							case &lhs.kind {
+								borrowcheck.CekVar(idx_id, _, _, _) -> {
+									let m_opt = map.get_clone(&pre_min_const, &idx_id.id)
+									case m_opt {
+										Some(m) -> {
+											if m >= 0 && block_var_is_monotone_inc(body, idx_id) {
+												let adj = if cop == ast.BinLtEq { -1 } else { 0 }
+												case expr_var_sub_const(rhs) {
+													Some((bnd_id, k)) -> {
+														let margin = k + adj
+														if margin >= 0 && !block_may_resize_var(body, bnd_id) {
+															map.set(mut g.proven_min_const, idx_id.id, m)
+															map.set(mut g.proven_var_bound, idx_id.id, VarBound(bnd_id, margin))
+															case map.get_clone(&pre_var_le_len, &bnd_id.id) {
+																Some(cids) -> {
+																	for cid in &cids {
+																		if !block_may_resize_var(body, cid) {
+																			add_var_le_len(mut g, bnd_id.id, cid)
+																			map.set(mut g.proven_len_bound_off, idx_id.id, LenBound(cid, margin))
+																			if margin == 0 {
+																				map.set(mut g.proven_len_bounds, idx_id.id, cid)
+																			}
+																		}
+																	}
+																}
+																None -> {}
+															}
+															case map.get_clone(&pre_len_vars, &bnd_id.id) {
+																Some(cid) -> {
+																	if !block_may_resize_var(body, cid) {
+																		map.set(mut g.proven_len_bound_off, idx_id.id, LenBound(cid, margin))
+																		if margin == 0 {
+																			map.set(mut g.proven_len_bounds, idx_id.id, cid)
+																		}
+																	}
+																}
+																None -> {}
+															}
+														}
+													}
+													None -> {}
+												}
+												case expr_len_container_margin(g, rhs) {
+													Some(lb) -> {
+														let margin = lb.margin + adj
+														if margin >= 0 && !block_may_resize_var(body, lb.cont_id) {
+															map.set(mut g.proven_min_const, idx_id.id, m)
+															map.set(mut g.proven_len_bound_off, idx_id.id, LenBound(lb.cont_id, margin))
+															if margin == 0 {
+																map.set(mut g.proven_len_bounds, idx_id.id, lb.cont_id)
+															}
+														}
+													}
+													None -> {}
+												}
+											}
+										}
+										None -> {}
+									}
+								}
+								_ -> {}
+							}
+						}
+					}
+					_ -> {}
+				}
 				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				g.proven_len_bounds = saved_lb
+				g.proven_len_bound_off = saved_bo
+				g.proven_min_const = saved_mc
+				g.proven_var_bound = saved_vb
+				g.proven_var_le_len = saved_vll
+				g.proven_len_prod = saved_lp
+				g.proven_len_vars = saved_lv
 			}
 			indent(mut buf, depth)
 			str.push(mut buf, "}}\n")
@@ -960,6 +1639,9 @@ pub fn emit_stmt(
 			}
 			let saved_ranges = clone(&g.proven_ranges)
 			let saved_len_bounds = clone(&g.proven_len_bounds)
+			let saved_len_bound_off = clone(&g.proven_len_bound_off)
+			let saved_min_const = clone(&g.proven_min_const)
+			let saved_var_bound = clone(&g.proven_var_bound)
 			case expr_int_range(g, start) {
 				Some(sr) -> {
 					case expr_int_range(g, end) {
@@ -984,19 +1666,53 @@ pub fn emit_stmt(
 				}
 				None -> {}
 			}
-			if !inclusive && expr_is_provably_non_negative(g, start) {
-				case expr_len_container(g, end) {
-					Some(cont_id) -> {
-						if !block_may_resize_var(body, cont_id) {
-							map.set(mut g.proven_len_bounds, vid, cont_id)
+			if expr_is_provably_non_negative(g, start) {
+				let min_k = case expr_small_nonneg_int(start) {
+					Some(k) -> k
+					None -> 0
+				}
+				map.set(mut g.proven_min_const, vid, min_k)
+				if !inclusive {
+					case expr_len_container_margin(g, end) {
+						Some(lb) -> {
+							if !block_may_resize_var(body, lb.cont_id) {
+								map.set(mut g.proven_len_bound_off, vid, lb)
+								if lb.margin == 0 {
+									map.set(mut g.proven_len_bounds, vid, lb.cont_id)
+								}
+							}
 						}
+						None -> {}
 					}
-					None -> {}
+					case expr_var_sub_const(end) {
+						Some((bnd_id, margin)) -> {
+							if !block_may_resize_var(body, bnd_id) {
+								map.set(mut g.proven_var_bound, vid, VarBound(bnd_id, margin))
+								case map.get_clone(&g.proven_var_le_len, &bnd_id.id) {
+									Some(cids) -> {
+										for cid in &cids {
+											if !block_may_resize_var(body, cid) {
+												map.set(mut g.proven_len_bound_off, vid, LenBound(cid, margin))
+												if margin == 0 {
+													map.set(mut g.proven_len_bounds, vid, cid)
+												}
+											}
+										}
+									}
+									None -> {}
+								}
+							}
+						}
+						None -> {}
+					}
 				}
 			}
 			let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
 			g.proven_ranges = saved_ranges
 			g.proven_len_bounds = saved_len_bounds
+			g.proven_len_bound_off = saved_len_bound_off
+			g.proven_min_const = saved_min_const
+			g.proven_var_bound = saved_var_bound
 			indent(mut buf, depth)
 			str.push(mut buf, "}}\n")
 			False

@@ -1857,3 +1857,395 @@ pub fn x64_lea_sib_scaled(
 	buf_push_u8(mut b.code, 0x8D)
 	emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
 }
+
+fn emit_vex(
+	code: mut Vec(U8),
+	r: Int,
+	x: Int,
+	b: Int,
+	mmmmm: Int,
+	w: Bool,
+	vvvv: Int,
+	l: Bool,
+	pp: Int,
+) -> Nil {
+	let r_bit = if r >= 8 { 0 } else { 1 }
+	let x_bit = if x >= 8 { 0 } else { 1 }
+	let b_bit = if b >= 8 { 0 } else { 1 }
+	let v_inv = bit.xor(bit.and(vvvv, 15), 15)
+	let l_bit = if l { 1 } else { 0 }
+	let w_bit = if w { 1 } else { 0 }
+	if x < 8 && b < 8 && !w && mmmmm == 1 {
+		buf_push_u8(mut code, 0xC5)
+		buf_push_u8(mut code, r_bit * 128 + v_inv * 8 + l_bit * 4 + pp)
+	} else {
+		buf_push_u8(mut code, 0xC4)
+		buf_push_u8(mut code, r_bit * 128 + x_bit * 64 + b_bit * 32 + mmmmm)
+		buf_push_u8(mut code, w_bit * 128 + v_inv * 8 + l_bit * 4 + pp)
+	}
+}
+
+fn vex_f_mnem(sse_op: Int, pp: Int) -> String {
+	let sfx = case pp {
+		0 -> "ps"
+		1 -> "pd"
+		2 -> "ss"
+		_ -> "sd"
+	}
+	case sse_op {
+		0x58 -> "vadd{sfx}"
+		0x59 -> "vmul{sfx}"
+		0x5C -> "vsub{sfx}"
+		0x51 -> "vsqrt{sfx}"
+		_ -> "vdiv{sfx}"
+	}
+}
+
+fn vex_mem_qual(pp: Int, is_256: Bool) -> String {
+	if is_256 {
+		str.to_string("YMMWORD PTR")
+	} else if pp == 2 {
+		str.to_string("DWORD PTR")
+	} else if pp == 3 {
+		str.to_string("QWORD PTR")
+	} else {
+		str.to_string("XMMWORD PTR")
+	}
+}
+
+pub fn x64_vzeroupper(b: mut X64Buf) -> Nil {
+	if !b.emit_bin {
+		str.push(mut b.asm, "    vzeroupper\n")
+		return Nil
+	}
+	buf_push_u8(mut b.code, 0xC5)
+	buf_push_u8(mut b.code, 0xF8)
+	buf_push_u8(mut b.code, 0x77)
+}
+
+pub fn x64_vex_f_rrr(
+	b: mut X64Buf,
+	sse_op: Int,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	src1: Int,
+	src2: Int,
+) -> Nil {
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		str.push(mut b.asm, "    {vex_f_mnem(sse_op, pp)} {rp}{dst}, {rp}{src1}, {rp}{src2}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src2, 1, False, src1, is_256, pp)
+	buf_push_u8(mut b.code, sse_op)
+	emit_modrm_rr(mut b.code, dst, src2)
+}
+
+pub fn x64_vex_f_rrm(
+	b: mut X64Buf,
+	sse_op: Int,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	src1: Int,
+	base: Int,
+	disp: Int,
+) -> Nil {
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		str.push(mut b.asm, "    {vex_f_mnem(sse_op, pp)} {rp}{dst}, {rp}{src1}, {vex_mem_qual(pp, is_256)} {fmt_mem(base, disp)}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, base, 1, False, src1, is_256, pp)
+	buf_push_u8(mut b.code, sse_op)
+	emit_modrm_mem(mut b.code, dst, base, disp)
+}
+
+pub fn x64_vex_f_rrsib(
+	b: mut X64Buf,
+	sse_op: Int,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	src1: Int,
+	base: Int,
+	idx: Int,
+	scale_log2: Int,
+	disp: Int,
+) -> Nil {
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		str.push(mut b.asm, "    {vex_f_mnem(sse_op, pp)} {rp}{dst}, {rp}{src1}, {vex_mem_qual(pp, is_256)} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, idx, base, 1, False, src1, is_256, pp)
+	buf_push_u8(mut b.code, sse_op)
+	emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_vex_sqrt_rr(
+	b: mut X64Buf,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	src: Int,
+) -> Nil {
+	let is_scalar = pp >= 2
+	let vvvv = if is_scalar { dst } else { 0 }
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		if is_scalar {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {rp}{dst}, {rp}{src}\n")
+		} else {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {rp}{src}\n")
+		}
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src, 1, False, vvvv, is_256, pp)
+	buf_push_u8(mut b.code, 0x51)
+	emit_modrm_rr(mut b.code, dst, src)
+}
+
+pub fn x64_vex_sqrt_rm(
+	b: mut X64Buf,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	base: Int,
+	disp: Int,
+) -> Nil {
+	let is_scalar = pp >= 2
+	let vvvv = if is_scalar { dst } else { 0 }
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		if is_scalar {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {rp}{dst}, {vex_mem_qual(pp, is_256)} {fmt_mem(base, disp)}\n")
+		} else {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {vex_mem_qual(pp, is_256)} {fmt_mem(base, disp)}\n")
+		}
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, base, 1, False, vvvv, is_256, pp)
+	buf_push_u8(mut b.code, 0x51)
+	emit_modrm_mem(mut b.code, dst, base, disp)
+}
+
+pub fn x64_vex_sqrt_rsib(
+	b: mut X64Buf,
+	pp: Int,
+	is_256: Bool,
+	dst: Int,
+	base: Int,
+	idx: Int,
+	scale_log2: Int,
+	disp: Int,
+) -> Nil {
+	let is_scalar = pp >= 2
+	let vvvv = if is_scalar { dst } else { 0 }
+	if !b.emit_bin {
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		if is_scalar {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {rp}{dst}, {vex_mem_qual(pp, is_256)} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+		} else {
+			str.push(mut b.asm, "    {vex_f_mnem(0x51, pp)} {rp}{dst}, {vex_mem_qual(pp, is_256)} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+		}
+		return Nil
+	}
+	emit_vex(mut b.code, dst, idx, base, 1, False, vvvv, is_256, pp)
+	buf_push_u8(mut b.code, 0x51)
+	emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_vex_movapd_yy(b: mut X64Buf, dst: Int, src: Int) -> Nil {
+	if !b.emit_bin {
+		str.push(mut b.asm, "    vmovapd ymm{dst}, ymm{src}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src, 1, False, 0, True, 1)
+	buf_push_u8(mut b.code, 0x28)
+	emit_modrm_rr(mut b.code, dst, src)
+}
+
+pub fn x64_vex_movup_rm(
+	b: mut X64Buf,
+	is_pd: Bool,
+	is_256: Bool,
+	dst: Int,
+	base: Int,
+	disp: Int,
+) -> Nil {
+	let pp = if is_pd { 1 } else { 0 }
+	if !b.emit_bin {
+		let ins = if is_pd { "vmovupd" } else { "vmovups" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {rp}{dst}, {pq} {fmt_mem(base, disp)}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, base, 1, False, 0, is_256, pp)
+	buf_push_u8(mut b.code, 0x10)
+	emit_modrm_mem(mut b.code, dst, base, disp)
+}
+
+pub fn x64_vex_movup_mr(
+	b: mut X64Buf,
+	is_pd: Bool,
+	is_256: Bool,
+	base: Int,
+	disp: Int,
+	src: Int,
+) -> Nil {
+	let pp = if is_pd { 1 } else { 0 }
+	if !b.emit_bin {
+		let ins = if is_pd { "vmovupd" } else { "vmovups" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {pq} {fmt_mem(base, disp)}, {rp}{src}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, src, 0, base, 1, False, 0, is_256, pp)
+	buf_push_u8(mut b.code, 0x11)
+	emit_modrm_mem(mut b.code, src, base, disp)
+}
+
+pub fn x64_vex_movup_rsib(
+	b: mut X64Buf,
+	is_pd: Bool,
+	is_256: Bool,
+	dst: Int,
+	base: Int,
+	idx: Int,
+	scale_log2: Int,
+	disp: Int,
+) -> Nil {
+	let pp = if is_pd { 1 } else { 0 }
+	if !b.emit_bin {
+		let ins = if is_pd { "vmovupd" } else { "vmovups" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {rp}{dst}, {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, idx, base, 1, False, 0, is_256, pp)
+	buf_push_u8(mut b.code, 0x10)
+	emit_modrm_sib_scaled(mut b.code, dst, base, idx, scale_log2, disp)
+}
+
+pub fn x64_vex_movup_sibr(
+	b: mut X64Buf,
+	is_pd: Bool,
+	is_256: Bool,
+	base: Int,
+	idx: Int,
+	scale_log2: Int,
+	disp: Int,
+	src: Int,
+) -> Nil {
+	let pp = if is_pd { 1 } else { 0 }
+	if !b.emit_bin {
+		let ins = if is_pd { "vmovupd" } else { "vmovups" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {pq} {fmt_mem_sib(base, idx, scale_log2, disp)}, {rp}{src}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, src, idx, base, 1, False, 0, is_256, pp)
+	buf_push_u8(mut b.code, 0x11)
+	emit_modrm_sib_scaled(mut b.code, src, base, idx, scale_log2, disp)
+}
+
+pub fn x64_vex_shufps_xxxi(
+	b: mut X64Buf,
+	dst: Int,
+	src1: Int,
+	src2: Int,
+	imm8: Int,
+) -> Nil {
+	if !b.emit_bin {
+		str.push(mut b.asm, "    vshufps xmm{dst}, xmm{src1}, xmm{src2}, {imm8}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src2, 1, False, src1, False, 0)
+	buf_push_u8(mut b.code, 0xC6)
+	emit_modrm_rr(mut b.code, dst, src2)
+	buf_push_u8(mut b.code, imm8)
+}
+
+pub fn x64_vex_unpcklpd_xxx(
+	b: mut X64Buf,
+	dst: Int,
+	src1: Int,
+	src2: Int,
+) -> Nil {
+	if !b.emit_bin {
+		str.push(mut b.asm, "    vunpcklpd xmm{dst}, xmm{src1}, xmm{src2}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src2, 1, False, src1, False, 1)
+	buf_push_u8(mut b.code, 0x14)
+	emit_modrm_rr(mut b.code, dst, src2)
+}
+
+pub fn x64_vex_insertf128_yyxi(
+	b: mut X64Buf,
+	dst: Int,
+	src1: Int,
+	src2: Int,
+	imm8: Int,
+) -> Nil {
+	if !b.emit_bin {
+		str.push(mut b.asm, "    vinsertf128 ymm{dst}, ymm{src1}, xmm{src2}, {imm8}\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, src2, 3, False, src1, True, 1)
+	buf_push_u8(mut b.code, 0x18)
+	emit_modrm_rr(mut b.code, dst, src2)
+	buf_push_u8(mut b.code, imm8)
+}
+
+pub fn x64_vex_xorp_yrip_ro(
+	b: mut X64Buf,
+	is_f32: Bool,
+	is_256: Bool,
+	dst: Int,
+	src: Int,
+	ro_off: Int,
+	ro_lbl: StrView,
+) -> Nil {
+	let pp = if is_f32 { 0 } else { 1 }
+	if !b.emit_bin {
+		let ins = if is_f32 { "vxorps" } else { "vxorpd" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {rp}{dst}, {rp}{src}, {pq} [rip + {ro_lbl}]\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, 0, 1, False, src, is_256, pp)
+	buf_push_u8(mut b.code, 0x57)
+	let patch_off = emit_modrm_rip(mut b.code, dst)
+	vec.push(mut b.ro_relocs, ElfRodataReloc(patch_off, ro_off))
+}
+
+pub fn x64_vex_andp_yrip_ro(
+	b: mut X64Buf,
+	is_f32: Bool,
+	is_256: Bool,
+	dst: Int,
+	src: Int,
+	ro_off: Int,
+	ro_lbl: StrView,
+) -> Nil {
+	let pp = if is_f32 { 0 } else { 1 }
+	if !b.emit_bin {
+		let ins = if is_f32 { "vandps" } else { "vandpd" }
+		let rp = if is_256 { "ymm" } else { "xmm" }
+		let pq = if is_256 { "YMMWORD PTR" } else { "XMMWORD PTR" }
+		str.push(mut b.asm, "    {ins} {rp}{dst}, {rp}{src}, {pq} [rip + {ro_lbl}]\n")
+		return Nil
+	}
+	emit_vex(mut b.code, dst, 0, 0, 1, False, src, is_256, pp)
+	buf_push_u8(mut b.code, 0x54)
+	let patch_off = emit_modrm_rip(mut b.code, dst)
+	vec.push(mut b.ro_relocs, ElfRodataReloc(patch_off, ro_off))
+}

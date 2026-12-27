@@ -1,0 +1,108 @@
+import "std:io"
+import "std:os"
+
+pub type Entry {
+	Entry(word: String, count: Int)
+}
+
+fn is_word_byte(b: Int) -> Bool {
+	case b {
+		'a'..='z' | 'A'..='Z' | '0'..='9' | '_' -> True
+		_ -> False
+	}
+}
+
+fn build_vocab() -> Vec(String) {
+	let bases = vec.from([
+			"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+			"iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi",
+			"rho", "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega",
+			"oak", "pine", "maple", "birch", "cedar", "spruce", "ash", "elm",
+		],
+	)
+	let mut vocab = vec.with_capacity(128)
+	for i in 0..<128 {
+		let base = &bases[i % 32]
+		let grp = i / 32
+		if grp == 0 {
+			vec.push(mut vocab, clone(base))
+		} else {
+			vec.push(mut vocab, "{base}{grp}")
+		}
+	}
+	vocab
+}
+
+fn build_corpus(vocab: &Vec(String), n_words: Int) -> String {
+	let mut out = str.with_capacity(n_words * 8)
+	let mut state: U64 = 0x123456789ABCDEF0u64
+	for i in 0..<n_words {
+		state = bit.wrapping_add(bit.wrapping_mul(state, 6364136223846793005u64), 1442695040888963407u64)
+		let r = int(bit.and(bit.shr(state, 33), 0x7FFFu64))
+		let idx = (r * r) % 128
+		if i > 0 {
+			if i % 12 == 0 {
+				str.push(mut out, ", ")
+			} else if i % 29 == 0 {
+				str.push(mut out, ". ")
+			} else {
+				str.push_byte(mut out, 32)
+			}
+		}
+		str.push(mut out, &vocab[idx])
+	}
+	out
+}
+
+fn count_words(text: StrView, counts: mut Map(String, Int)) -> Nil {
+	let n = str.len(text)
+	let mut i = 0
+	while i < n {
+		while i < n && !is_word_byte(text[i]) {
+			i += 1
+		}
+		let start = i
+		while i < n && is_word_byte(text[i]) {
+			i += 1
+		}
+		if i > start {
+			let w = str.view(text, start, i)
+			case map.with_mut(mut counts, w, fn(c) { c += 1 }) {
+				Some(_) -> {}
+				None -> map.set(mut counts, str.to_string(w), 1)
+			}
+		}
+	}
+}
+
+pub fn main() -> Nil {
+	let args = os.args()
+	let n_words = if vec.len(&args) > 1 {
+		option.unwrap_or(result.ok(int.parse(&args[1])), 1500000)
+	} else {
+		1500000
+	}
+	let vocab = build_vocab()
+	let corpus = build_corpus(&vocab, n_words)
+	let mut counts: Map(String, Int) = map.new()
+	count_words(&corpus, mut counts)
+	let mut entries: Vec(Entry) = vec.with_capacity(map.len(&counts))
+	for k in &map.keys(&counts) {
+		let c = counts[k]
+		vec.push(mut entries, Entry(clone(k), c))
+	}
+	vec.sort_by(mut entries, fn(a, b) {
+			if a.count != b.count {
+				b.count - a.count
+			} else {
+				str.cmp(&a.word, &b.word)
+			}
+		},
+	)
+	let mut line = "distinct={vec.len(&entries)}"
+	let top = int.min(5, vec.len(&entries))
+	for i in 0..<top {
+		str.push(mut line, " {entries[i].word}:{entries[i].count}")
+	}
+	io.println(&line)
+}

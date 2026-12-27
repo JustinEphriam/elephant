@@ -1,3 +1,4 @@
+import "std:math"
 import "std:os"
 
 fn ir_type_key(ty: &IrType) -> String {
@@ -10,6 +11,8 @@ fn ir_type_key(ty: &IrType) -> String {
 		IrF32 -> str.to_string("f32")
 		IrF64 -> str.to_string("f64")
 		IrV2F64 -> str.to_string("v2f64")
+		IrV4F32 -> str.to_string("v4f32")
+		IrV4F64 -> str.to_string("v4f64")
 		IrPtr -> str.to_string("p")
 		IrAgg(sz, al, _) -> "a{sz}_{al}"
 	}
@@ -187,7 +190,7 @@ type PtrBase {
 }
 
 type AliasInfo {
-	AliasInfo(bases: Vec(PtrBase), slot_escaped: Vec(Bool))
+	AliasInfo(bases: Vec(PtrBase), slot_escaped: Vec(Bool), param_noalias: Vec(Bool))
 }
 
 type MemTblEntry {
@@ -204,7 +207,8 @@ fn opt_type_bytes(ty: &IrType) -> Int {
 		IrI16 -> 2
 		IrI32 | IrF32 -> 4
 		IrI64 | IrF64 | IrPtr -> 8
-		IrV2F64 -> 16
+		IrV2F64 | IrV4F32 -> 16
+		IrV4F64 -> 32
 		IrAgg(sz, _, _) -> sz
 		IrVoid -> 0
 	}
@@ -280,6 +284,7 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
 	let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
 	let mut mul_stride = vec.repeat(0, nv)
 	let mut slot_escaped = vec.repeat(False, ns)
+	let mut param_noalias = vec.repeat(False, nv)
 	for b in &f.blocks {
 		for inst in &b.insts {
 			case inst.dst {
@@ -346,6 +351,9 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
 				Some(v) -> {
 					if v.id >= 0 && v.id < nv {
 						bases[v.id] = PbParam(v.id, 0, True)
+						if p.noalias {
+							param_noalias[v.id] = True
+						}
 					}
 				}
 				None -> {}
@@ -454,7 +462,7 @@ fn build_alias_info(f: &IrFn) -> AliasInfo {
 			}
 		}
 	}
-	AliasInfo(bases, slot_escaped)
+	AliasInfo(bases, slot_escaped, param_noalias)
 }
 
 fn mark_slot_escaped(bases: &Vec(PtrBase), slot_escaped: mut Vec(Bool), vid: Int) -> Nil {
@@ -539,7 +547,7 @@ fn ptrs_may_alias_resolved(
 				_ -> True
 			}
 		}
-		PbDeref(_, _) -> {
+		PbDeref(k1, id1) -> {
 			case b2 {
 				PbSlot(s2, _, _) -> {
 					if s2 >= 0 && s2 < vec.len(&ai.slot_escaped) {
@@ -549,10 +557,27 @@ fn ptrs_may_alias_resolved(
 					}
 				}
 				PbParam(v2, _, _) -> {
-					case b1 {
-						PbDeref(2, v1) -> v1 != v2
-						_ -> True
+					if k1 == 2 {
+						if id1 == v2 {
+							return False
+						}
+						let np = vec.len(&ai.param_noalias)
+						if (id1 >= 0 && id1 < np && ai.param_noalias[id1])
+							|| (v2 >= 0 && v2 < np && ai.param_noalias[v2]) {
+							return False
+						}
 					}
+					True
+				}
+				PbDeref(k2, id2) -> {
+					if k1 == 2 && k2 == 2 && id1 != id2 {
+						let np = vec.len(&ai.param_noalias)
+						if (id1 >= 0 && id1 < np && ai.param_noalias[id1])
+							|| (id2 >= 0 && id2 < np && ai.param_noalias[id2]) {
+							return False
+						}
+					}
+					True
 				}
 				_ -> True
 			}
@@ -563,9 +588,23 @@ fn ptrs_may_alias_resolved(
 					if v1 == v2 && e1 && e2 && (o1 + sz1 <= o2 || o2 + sz2 <= o1) {
 						return False
 					}
+					let np = vec.len(&ai.param_noalias)
+					if v1 != v2 && ((v1 >= 0 && v1 < np && ai.param_noalias[v1]) || (v2 >= 0 && v2 < np && ai.param_noalias[v2])) {
+						return False
+					}
 					True
 				}
-				PbDeref(2, v2) -> v1 != v2
+				PbDeref(2, v2) -> {
+					if v1 == v2 {
+						return False
+					}
+					let np = vec.len(&ai.param_noalias)
+					if (v1 >= 0 && v1 < np && ai.param_noalias[v1])
+						|| (v2 >= 0 && v2 < np && ai.param_noalias[v2]) {
+						return False
+					}
+					True
+				}
 				PbSlot(_, _, _) -> False
 				_ -> True
 			}
@@ -1206,6 +1245,746 @@ fn licm_split_cond_preheader(f: mut IrFn, pre: Int, h: Int) -> Option(Int) {
 		f.blocks[ph.id].term = TermBr(BlockId(h), old_args)
 	}
 	Some(ph.id)
+}
+
+type Hoisted2dEntry {
+	Hoisted2dEntry(base: Int, inv_row: Int, stride_val: U64, row_ptr: ValueId)
+}
+
+fn is_pure_hoist2d_val(def_blk: &Vec(Int), in_loop: &Vec(Bool), vid: Int) -> Bool {
+	if vid < 0 || vid >= vec.len(def_blk) {
+		return False
+	}
+	let db = def_blk[vid]
+	if db == -1 {
+		return True
+	}
+	db >= 0 && db < vec.len(in_loop) && !in_loop[db]
+}
+
+pub fn hoist_2d_ptr_base_fn(f: mut IrFn) -> Bool {
+	let mut any_changed = False
+	let mut rounds = 0
+	while rounds < 8 {
+		rounds += 1
+		let nb = vec.len(&f.blocks)
+		if nb < 2 {
+			return any_changed
+		}
+		let cfg = build_cfg_info(f)
+		let nv = f.next_val
+		let mut def_blk = vec.repeat(-2, nv)
+		let mut def_idx = vec.repeat(-1, nv)
+		let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+		for p in &f.params {
+			case p.val {
+				Some(v) -> def_blk[v.id] = -1
+				None -> {}
+			}
+		}
+		for bi in 0..<nb {
+			for bp in &f.blocks[bi].params {
+				def_blk[bp.val.id] = bi
+			}
+			let ni = vec.len(&f.blocks[bi].insts)
+			for ii in 0..<ni {
+				case f.blocks[bi].insts[ii].dst {
+					Some(dv) -> {
+						def_blk[dv.id] = bi
+						def_idx[dv.id] = ii
+						case &f.blocks[bi].insts[ii].op {
+							OpConstInt(u) -> const_ints[dv.id] = Some(u)
+							_ -> {}
+						}
+					}
+					None -> {}
+				}
+			}
+		}
+		let mut round_changed = False
+		let nr = vec.len(&cfg.rpo)
+		let mut ri = nr
+		while ri > 0 && !round_changed {
+			ri -= 1
+			let h = cfg.rpo[ri]
+			if h == 0 {
+				continue
+			}
+			let mut back_srcs: Vec(Int) = vec.new()
+			for p in &cfg.preds[h] {
+				if cfg_dominates(&cfg, h, p) {
+					vec.push(mut back_srcs, p)
+				}
+			}
+			if vec.is_empty(&back_srcs) {
+				continue
+			}
+			let mut in_loop = vec.repeat(False, nb)
+			in_loop[h] = True
+			let mut q: Vec(Int) = vec.new()
+			for bs in &back_srcs {
+				if !in_loop[bs] {
+					in_loop[bs] = True
+					vec.push(mut q, bs)
+				}
+			}
+			let mut qi = 0
+			while qi < vec.len(&q) {
+				let cur = q[qi]
+				qi += 1
+				for p in &cfg.preds[cur] {
+					if !in_loop[p] {
+						in_loop[p] = True
+						vec.push(mut q, p)
+					}
+				}
+			}
+			let mut ext_preds: Vec(Int) = vec.new()
+			for p in &cfg.preds[h] {
+				if !in_loop[p] && cfg.rpo_pos[p] >= 0 {
+					vec.push(mut ext_preds, p)
+				}
+			}
+			if vec.len(&ext_preds) != 1 {
+				continue
+			}
+			let pre = ext_preds[0]
+			if !cfg_dominates(&cfg, pre, h) {
+				continue
+			}
+			let mut pre_id = -1
+			let mut hoisted: Vec(Hoisted2dEntry) = vec.new()
+			let mut rewrites: Vec((Int, Int, ValueId, ValueId, U64, Int)) = vec.new()
+			for bi in 0..<nb {
+				if !in_loop[bi] {
+					continue
+				}
+				let ni = vec.len(&f.blocks[bi].insts)
+				for ii in 0..<ni {
+					let (base_v, off_v) = case &f.blocks[bi].insts[ii].op {
+						OpPtrAdd(bv, ov) -> (bv.id, ov.id)
+						_ -> continue
+					}
+					if !is_pure_hoist2d_val(&def_blk, &in_loop, base_v) {
+						continue
+					}
+					if off_v < 0 || off_v >= nv {
+						continue
+					}
+					let odb = def_blk[off_v]
+					let odi = def_idx[off_v]
+					if odb < 0 || odi < 0 || !in_loop[odb] {
+						continue
+					}
+					let mut idx_v = -1
+					let mut stride_u: U64 = 0u64
+					let mut shift_k = -1
+					case &f.blocks[odb].insts[odi].op {
+						OpMul(l, r, _, False) -> {
+							if r.id >= 0 && r.id < nv {
+								case const_ints[r.id] {
+									Some(sv) -> {
+										if sv >= 1u64 && sv <= 4096u64 {
+											idx_v = l.id
+											stride_u = sv
+										}
+									}
+									None -> {}
+								}
+							}
+							if idx_v < 0 && l.id >= 0 && l.id < nv {
+								case const_ints[l.id] {
+									Some(sv) -> {
+										if sv >= 1u64 && sv <= 4096u64 {
+											idx_v = r.id
+											stride_u = sv
+										}
+									}
+									None -> {}
+								}
+							}
+						}
+						OpShl(l, r, False) -> {
+							if r.id >= 0 && r.id < nv {
+								case const_ints[r.id] {
+									Some(sh) -> {
+										if sh >= 1u64 && sh <= 12u64 {
+											idx_v = l.id
+											stride_u = bit.shl(1u64, int(sh))
+											shift_k = int(sh)
+										}
+									}
+									None -> {}
+								}
+							}
+						}
+						_ -> {}
+					}
+					if idx_v < 0 || idx_v >= nv {
+						continue
+					}
+					let idb = def_blk[idx_v]
+					let idi = def_idx[idx_v]
+					if idb < 0 || idi < 0 || !in_loop[idb] {
+						continue
+					}
+					let (inv_row, iv_v) = case &f.blocks[idb].insts[idi].op {
+						OpAdd(a, b, _, False) -> {
+							if is_pure_hoist2d_val(&def_blk, &in_loop, a.id) && b.id >= 0 && b.id < nv && def_blk[b.id] >= 0 && in_loop[def_blk[b.id]] {
+								(a.id, b.id)
+							} else if is_pure_hoist2d_val(&def_blk, &in_loop, b.id) && a.id >= 0 && a.id < nv && def_blk[a.id] >= 0 && in_loop[def_blk[a.id]] {
+								(b.id, a.id)
+							} else {
+								(-1, -1)
+							}
+						}
+						_ -> (-1, -1)
+					}
+					if inv_row < 0 || iv_v < 0 {
+						continue
+					}
+					if pre_id < 0 {
+						if vec.len(&cfg.succs[pre]) == 1 {
+							pre_id = pre
+						} else {
+							case licm_split_cond_preheader(mut f, pre, h) {
+								Some(pid) -> pre_id = pid
+								None -> break
+							}
+						}
+					}
+					let mut found_rp: Option(ValueId) = None
+					for he in &hoisted {
+						if he.base == base_v && he.inv_row == inv_row && he.stride_val == stride_u {
+							found_rp = Some(he.row_ptr)
+							break
+						}
+					}
+					let row_ptr = case found_rp {
+						Some(rp) -> rp
+						None -> {
+							let roff = if shift_k >= 0 {
+								let shv = ir_emit(mut f, BlockId(pre_id), IrI64, OpConstInt(u64(shift_k)))
+								ir_emit(mut f, BlockId(pre_id), IrI64, OpShl(ValueId(inv_row), shv, False))
+							} else {
+								let stv = ir_emit(mut f, BlockId(pre_id), IrI64, OpConstInt(stride_u))
+								ir_emit(mut f, BlockId(pre_id), IrI64, OpMul(ValueId(inv_row), stv, True, False))
+							}
+							let rp = ir_emit(mut f, BlockId(pre_id), IrPtr, OpPtrAdd(ValueId(base_v), roff))
+							vec.push(mut hoisted, Hoisted2dEntry(base_v, inv_row, stride_u, rp))
+							rp
+						}
+					}
+					vec.push(mut rewrites, (bi, ii, row_ptr, ValueId(iv_v), stride_u, shift_k))
+				}
+			}
+			if !vec.is_empty(&rewrites) {
+				let mut cur_bi = -1
+				for bi in 0..<nb {
+					if !in_loop[bi] {
+						continue
+					}
+					let mut has_rw = False
+					for rw in &rewrites {
+						let (rbi, _, _, _, _, _) = rw
+						if rbi == bi {
+							has_rw = True
+							break
+						}
+					}
+					if !has_rw {
+						continue
+					}
+					cur_bi = bi
+					let old_insts = mem.replace(mut f.blocks[bi].insts, vec.new())
+					let ni = vec.len(&old_insts)
+					let mut new_insts: Vec(IrInst) = vec.with_capacity(ni + 8)
+					for ii in 0..<ni {
+						let mut matched: Option((ValueId, ValueId, U64, Int)) = None
+						for rw in &rewrites {
+							let (rbi, rii, rp, iv, su, sk) = rw
+							if rbi == cur_bi && rii == ii {
+								matched = Some((rp, iv, su, sk))
+								break
+							}
+						}
+						case matched {
+							Some((rp, iv, su, sk)) -> {
+								let cv = ir_fresh_val(mut f)
+								let ev = ir_fresh_val(mut f)
+								if sk >= 0 {
+									vec.push(mut new_insts, IrInst(Some(cv), IrI64, OpConstInt(u64(sk))))
+									vec.push(mut new_insts, IrInst(Some(ev), IrI64, OpShl(iv, cv, False)))
+								} else {
+									vec.push(mut new_insts, IrInst(Some(cv), IrI64, OpConstInt(su)))
+									vec.push(mut new_insts, IrInst(Some(ev), IrI64, OpMul(iv, cv, True, False)))
+								}
+								vec.push(mut new_insts, IrInst(old_insts[ii].dst, old_insts[ii].ty, OpPtrAdd(rp, ev)))
+							}
+							None -> vec.push(mut new_insts, clone(&old_insts[ii]))
+						}
+					}
+					f.blocks[bi].insts = new_insts
+				}
+				round_changed = True
+				any_changed = True
+			}
+		}
+		if !round_changed {
+			return any_changed
+		}
+	}
+	any_changed
+}
+
+fn peel_eval_op_pure(
+	op: &IrOp,
+	ty: &IrType,
+	int_vals: &Map(Int, U64),
+	flt_vals: &Map(Int, U64),
+) -> Option((Bool, U64)) {
+	case op {
+		OpConstInt(u) -> Some((False, u))
+		OpConstFloat(bits) -> Some((True, bits))
+		OpFAdd(a, b) -> {
+			if ty == IrF64 {
+				case (map.get(flt_vals, &a.id), map.get(flt_vals, &b.id)) {
+					(Some(ab), Some(bb)) -> Some((True, math.f64_to_bits(math.f64_from_bits(ab) + math.f64_from_bits(bb))))
+					_ -> None
+				}
+			} else {
+				None
+			}
+		}
+		OpFSub(a, b) -> {
+			if ty == IrF64 {
+				case (map.get(flt_vals, &a.id), map.get(flt_vals, &b.id)) {
+					(Some(ab), Some(bb)) -> Some((True, math.f64_to_bits(math.f64_from_bits(ab) - math.f64_from_bits(bb))))
+					_ -> None
+				}
+			} else {
+				None
+			}
+		}
+		OpFMul(a, b) -> {
+			if ty == IrF64 {
+				case (map.get(flt_vals, &a.id), map.get(flt_vals, &b.id)) {
+					(Some(ab), Some(bb)) -> Some((True, math.f64_to_bits(math.f64_from_bits(ab) * math.f64_from_bits(bb))))
+					_ -> None
+				}
+			} else {
+				None
+			}
+		}
+		OpFCmp(pred, a, b, IrF64) -> {
+			case (map.get(flt_vals, &a.id), map.get(flt_vals, &b.id)) {
+				(Some(ab), Some(bb)) -> {
+					let x = math.f64_from_bits(ab)
+					let y = math.f64_from_bits(bb)
+					let r = case pred {
+						FCmpEq -> x == y
+						FCmpNe -> x != y
+						FCmpLt -> x < y
+						FCmpLe -> x <= y
+						FCmpGt -> x > y
+						FCmpGe -> x >= y
+					}
+					Some((False, if r { 1u64 } else { 0u64 }))
+				}
+				_ -> None
+			}
+		}
+		OpAdd(a, b, _, False) -> {
+			if ty == IrI64 {
+				case (map.get(int_vals, &a.id), map.get(int_vals, &b.id)) {
+					(Some(au), Some(bu)) -> Some((False, bit.wrapping_add(au, bu)))
+					_ -> None
+				}
+			} else {
+				None
+			}
+		}
+		OpICmp(pred, a, b, IrI64) -> {
+			case (map.get(int_vals, &a.id), map.get(int_vals, &b.id)) {
+				(Some(au), Some(bu)) -> {
+					let r = case pred {
+						CmpEq -> au == bu
+						CmpNe -> au != bu
+						CmpSlt -> int(au) < int(bu)
+						CmpSle -> int(au) <= int(bu)
+						CmpSgt -> int(au) > int(bu)
+						CmpSge -> int(au) >= int(bu)
+						CmpUlt -> au < bu
+						CmpUle -> au <= bu
+						CmpUgt -> au > bu
+						CmpUge -> au >= bu
+					}
+					Some((False, if r { 1u64 } else { 0u64 }))
+				}
+				_ -> None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn peel_is_pure_op(op: &IrOp) -> Bool {
+	case op {
+		OpConstInt(_)
+		| OpConstFloat(_)
+		| OpFAdd(_, _)
+		| OpFSub(_, _)
+		| OpFMul(_, _)
+		| OpFDiv(_, _)
+		| OpFNeg(_)
+		| OpFAbs(_)
+		| OpFSqrt(_)
+		| OpFCmp(_, _, _, _)
+		| OpAdd(_, _, _, False)
+		| OpSub(_, _, _, False)
+		| OpMul(_, _, _, False)
+		| OpICmp(_, _, _, _)
+		| OpBitAnd(_, _)
+		| OpBitOr(_, _)
+		| OpBitXor(_, _)
+		| OpSelect(_, _, _) -> True
+		_ -> False
+	}
+}
+
+fn peel_remap_vid(vmap: &Map(Int, Int), vid: Int) -> Int {
+	case map.get(vmap, &vid) {
+		Some(nv) -> nv
+		None -> vid
+	}
+}
+
+fn peel_remap_vals(vmap: &Map(Int, Int), vs: &Vec(ValueId)) -> Vec(ValueId) {
+	let mut out: Vec(ValueId) = vec.with_capacity(vec.len(vs))
+	for v in vs {
+		vec.push(mut out, ValueId(peel_remap_vid(vmap, v.id)))
+	}
+	out
+}
+
+pub fn peel_const_first_iter_fn(f: mut IrFn) -> Bool {
+	let nb = vec.len(&f.blocks)
+	if nb < 3 {
+		return False
+	}
+	let cfg = build_cfg_info(f)
+	let nv = f.next_val
+	let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+	let mut const_flts: Vec(Option(U64)) = vec.repeat(None, nv)
+	for bi in 0..<nb {
+		for inst in &f.blocks[bi].insts {
+			case inst.dst {
+				Some(dv) -> {
+					case &inst.op {
+						OpConstInt(u) -> const_ints[dv.id] = Some(u)
+						OpConstFloat(bits) -> const_flts[dv.id] = Some(bits)
+						_ -> {}
+					}
+				}
+				None -> {}
+			}
+		}
+	}
+
+	let mut candidates: Vec((Int, Int, Int, Int, Bool)) = vec.new()
+	for h in 1..<nb {
+		if cfg.rpo_pos[h] < 0 || vec.len(&cfg.preds[h]) != 2 || vec.is_empty(&f.blocks[h].params) {
+			continue
+		}
+		let p0 = cfg.preds[h][0]
+		let p1 = cfg.preds[h][1]
+		let p0_back = cfg_dominates(&cfg, h, p0)
+		let p1_back = cfg_dominates(&cfg, h, p1)
+		if p0_back == p1_back {
+			continue
+		}
+		let pre = if p0_back { p1 } else { p0 }
+		let body = if p0_back { p0 } else { p1 }
+		if vec.len(&cfg.preds[body]) != 1 || cfg.preds[body][0] != h {
+			continue
+		}
+		if vec.len(&f.blocks[h].insts) > 10 || vec.len(&f.blocks[body].insts) > 16 {
+			continue
+		}
+		let mut pure_ok = True
+		for inst in &f.blocks[h].insts {
+			if !peel_is_pure_op(&inst.op) {
+				pure_ok = False
+				break
+			}
+		}
+		for inst in &f.blocks[body].insts {
+			if !peel_is_pure_op(&inst.op) {
+				pure_ok = False
+				break
+			}
+		}
+		if !pure_ok {
+			continue
+		}
+		let (h_cond, h_exit, h_exit_is_then) = case &f.blocks[h].term {
+			TermCondBr(c, tb, _, eb, _) -> {
+				if tb.id == body && eb.id != h && eb.id != body {
+					(c.id, eb.id, False)
+				} else if eb.id == body && tb.id != h && tb.id != body {
+					(c.id, tb.id, True)
+				} else {
+					continue
+				}
+			}
+			_ -> continue
+		}
+		let b_ok = case &f.blocks[body].term {
+			TermCondBr(_, tb, _, eb, _) -> {
+				(tb.id == h && eb.id == h_exit) || (eb.id == h && tb.id == h_exit)
+			}
+			_ -> False
+		}
+		if !b_ok {
+			continue
+		}
+		let init_args_opt = case &f.blocks[pre].term {
+			TermBr(t, args) -> if t.id == h { Some(clone(args)) } else { None }
+			TermCondBr(_, tb, ta, eb, ea) -> {
+				if tb.id == h && eb.id != h {
+					Some(clone(ta))
+				} else if eb.id == h && tb.id != h {
+					Some(clone(ea))
+				} else {
+					None
+				}
+			}
+			_ -> None
+		}
+		let init_args = case init_args_opt {
+			Some(a) -> a
+			None -> continue
+		}
+		if vec.len(&init_args) != vec.len(&f.blocks[h].params) {
+			continue
+		}
+		let mut int_vals: Map(Int, U64) = map.new()
+		let mut flt_vals: Map(Int, U64) = map.new()
+		for v in 0..<nv {
+			case const_ints[v] {
+				Some(u) -> map.set(mut int_vals, v, u)
+				None -> {}
+			}
+			case const_flts[v] {
+				Some(bits) -> map.set(mut flt_vals, v, bits)
+				None -> {}
+			}
+		}
+		let mut all_const = True
+		for k in 0..<vec.len(&init_args) {
+			let av = init_args[k].id
+			let pv = f.blocks[h].params[k].val.id
+			if av < 0 || av >= nv {
+				all_const = False
+				break
+			}
+			case const_ints[av] {
+				Some(u) -> map.set(mut int_vals, pv, u)
+				None -> {
+					case const_flts[av] {
+						Some(bits) -> map.set(mut flt_vals, pv, bits)
+						None -> {
+							all_const = False
+							break
+						}
+					}
+				}
+			}
+		}
+		if !all_const {
+			continue
+		}
+		for inst in &f.blocks[h].insts {
+			case peel_eval_op_pure(&inst.op, &inst.ty, &int_vals, &flt_vals) {
+				Some((is_f, val)) -> {
+					case inst.dst {
+						Some(dv) -> {
+							if is_f {
+								map.set(mut flt_vals, dv.id, val)
+							} else {
+								map.set(mut int_vals, dv.id, val)
+							}
+						}
+						None -> {}
+					}
+				}
+				None -> {}
+			}
+		}
+		let skip_early = case map.get(&int_vals, &h_cond) {
+			Some(u) -> {
+				if h_exit_is_then { u == 0u64 } else { u != 0u64 }
+			}
+			None -> False
+		}
+		if !skip_early {
+			continue
+		}
+		vec.push(mut candidates, (h, body, pre, h_exit, h_exit_is_then))
+		break
+	}
+
+	if vec.is_empty(&candidates) {
+		return False
+	}
+	let (h, body, pre, h_exit, h_exit_is_then) = candidates[0]
+	let peel_bb = ir_add_block(mut f, "peel")
+	let init_args = case mut f.blocks[pre].term {
+		TermBr(t, args) -> {
+			t = peel_bb
+			mem.replace(mut args, vec.new())
+		}
+		TermCondBr(_, tb, ta, eb, ea) -> {
+			if tb.id == h {
+				tb = peel_bb
+				mem.replace(mut ta, vec.new())
+			} else {
+				eb = peel_bb
+				mem.replace(mut ea, vec.new())
+			}
+		}
+		_ -> return False
+	}
+
+	let mut vmap: Map(Int, Int) = map.new()
+	let mut int_vals: Map(Int, U64) = map.new()
+	let mut flt_vals: Map(Int, U64) = map.new()
+	for v in 0..<nv {
+		case const_ints[v] {
+			Some(u) -> map.set(mut int_vals, v, u)
+			None -> {}
+		}
+		case const_flts[v] {
+			Some(bits) -> map.set(mut flt_vals, v, bits)
+			None -> {}
+		}
+	}
+	for k in 0..<vec.len(&init_args) {
+		let pv = f.blocks[h].params[k].val.id
+		let av = init_args[k].id
+		map.set(mut vmap, pv, av)
+		if av >= 0 && av < nv {
+			case const_ints[av] {
+				Some(u) -> map.set(mut int_vals, pv, u)
+				None -> {
+					case const_flts[av] {
+						Some(bits) -> map.set(mut flt_vals, pv, bits)
+						None -> {}
+					}
+				}
+			}
+		}
+	}
+	let h_insts = clone(&f.blocks[h].insts)
+	let b_insts = clone(&f.blocks[body].insts)
+	let h_term_copy = clone(&f.blocks[h].term)
+	let b_term_copy = clone(&f.blocks[body].term)
+	let b_params = clone(&f.blocks[body].params)
+
+	for inst in &h_insts {
+		let mut remapped_op = clone(&inst.op)
+		let mut tmp_repl = opt_make_ident_repl(f.next_val)
+		for k in map.keys(&vmap) {
+			let nv_id = peel_remap_vid(&vmap, k)
+			if k >= 0 && k < vec.len(&tmp_repl) && nv_id >= 0 && nv_id < vec.len(&tmp_repl) {
+				tmp_repl[k] = nv_id
+			}
+		}
+		opt_remap_op(mut remapped_op, &tmp_repl, False)
+		let new_d = ir_fresh_val(mut f)
+		case inst.dst {
+			Some(dv) -> map.set(mut vmap, dv.id, new_d.id)
+			None -> {}
+		}
+		case peel_eval_op_pure(&inst.op, &inst.ty, &int_vals, &flt_vals) {
+			Some((is_f, val)) -> {
+				if is_f {
+					map.set(mut flt_vals, new_d.id, val)
+					case inst.dst {
+						Some(dv) -> map.set(mut flt_vals, dv.id, val)
+						None -> {}
+					}
+					vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), OpConstFloat(val)))
+				} else {
+					map.set(mut int_vals, new_d.id, val)
+					case inst.dst {
+						Some(dv) -> map.set(mut int_vals, dv.id, val)
+						None -> {}
+					}
+					vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), OpConstInt(val)))
+				}
+			}
+			None -> {
+				vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), remapped_op))
+			}
+		}
+	}
+	let b_entry_args = case &h_term_copy {
+		TermCondBr(_, _, ta, _, ea) -> if h_exit_is_then { clone(ea) } else { clone(ta) }
+		_ -> return False
+	}
+	for k in 0..<vec.len(&b_params) {
+		map.set(mut vmap, b_params[k].val.id, peel_remap_vid(&vmap, b_entry_args[k].id))
+	}
+	for inst in &b_insts {
+		let mut remapped_op = clone(&inst.op)
+		let mut tmp_repl = opt_make_ident_repl(f.next_val)
+		for k in map.keys(&vmap) {
+			let nv_id = peel_remap_vid(&vmap, k)
+			if k >= 0 && k < vec.len(&tmp_repl) && nv_id >= 0 && nv_id < vec.len(&tmp_repl) {
+				tmp_repl[k] = nv_id
+			}
+		}
+		opt_remap_op(mut remapped_op, &tmp_repl, False)
+		let new_d = ir_fresh_val(mut f)
+		case inst.dst {
+			Some(dv) -> map.set(mut vmap, dv.id, new_d.id)
+			None -> {}
+		}
+		case peel_eval_op_pure(&inst.op, &inst.ty, &int_vals, &flt_vals) {
+			Some((is_f, val)) -> {
+				if is_f {
+					map.set(mut flt_vals, new_d.id, val)
+					case inst.dst {
+						Some(dv) -> map.set(mut flt_vals, dv.id, val)
+						None -> {}
+					}
+					vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), OpConstFloat(val)))
+				} else {
+					map.set(mut int_vals, new_d.id, val)
+					case inst.dst {
+						Some(dv) -> map.set(mut int_vals, dv.id, val)
+						None -> {}
+					}
+					vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), OpConstInt(val)))
+				}
+			}
+			None -> {
+				vec.push(mut f.blocks[peel_bb.id].insts, IrInst(Some(new_d), clone(&inst.ty), remapped_op))
+			}
+		}
+	}
+	case &b_term_copy {
+		TermCondBr(lc, tb, ta, eb, ea) -> {
+			let rlc = ValueId(peel_remap_vid(&vmap, lc.id))
+			let rta = peel_remap_vals(&vmap, ta)
+			let rea = peel_remap_vals(&vmap, ea)
+			let _ = h_exit
+			f.blocks[peel_bb.id].term = TermCondBr(rlc, tb, rta, eb, rea)
+		}
+		_ -> return False
+	}
+	True
 }
 
 pub fn licm_fn(f: mut IrFn) -> Bool {
@@ -2103,7 +2882,7 @@ fn slr_is_remat(op: &IrOp) -> Bool {
 
 fn slr_is_splittable_ty(ty: &IrType) -> Bool {
 	case ty {
-		IrF64 | IrF32 | IrV2F64 | IrI64 | IrI32 | IrPtr -> True
+		IrF64 | IrF32 | IrV2F64 | IrV4F32 | IrV4F64 | IrI64 | IrI32 | IrPtr -> True
 		_ -> False
 	}
 }
@@ -3815,7 +4594,8 @@ fn memzero_store_bytes(ty: &IrType) -> Int {
 		IrI16 -> 2
 		IrI32 | IrF32 -> 4
 		IrI64 | IrF64 | IrPtr -> 8
-		IrV2F64 -> 16
+		IrV2F64 | IrV4F32 -> 16
+		IrV4F64 -> 32
 		_ -> 0
 	}
 }
@@ -4510,7 +5290,7 @@ pub fn elim_dead_stores_fn(f: mut IrFn) -> Bool {
 
 fn plm_is_promotable_ty(ty: &IrType) -> Bool {
 	case ty {
-		IrI8 | IrI16 | IrI32 | IrI64 | IrF32 | IrF64 | IrV2F64 | IrPtr -> True
+		IrI8 | IrI16 | IrI32 | IrI64 | IrF32 | IrF64 | IrV2F64 | IrV4F32 | IrV4F64 | IrPtr -> True
 		_ -> False
 	}
 }
@@ -5213,6 +5993,813 @@ pub fn promote_loop_mem_fn(f: mut IrFn) -> Bool {
 	any_changed
 }
 
+fn vec_const_i64_small(const_ints: &Vec(Option(U64)), vid: Int) -> Option(Int) {
+	if vid < 0 || vid >= vec.len(const_ints) {
+		return None
+	}
+	case const_ints[vid] {
+		Some(u) -> {
+			let s = if bit.and(u, 0x8000000000000000u64) == 0u64 {
+				int(u)
+			} else {
+				-int(bit.not(u)) - 1
+			}
+			if s >= -64 && s <= 64 {
+				Some(s)
+			} else {
+				None
+			}
+		}
+		None -> None
+	}
+}
+
+fn vec_is_elem_fp_op(op: &IrOp) -> Bool {
+	case op {
+		OpFAdd(_, _)
+		| OpFSub(_, _)
+		| OpFMul(_, _)
+		| OpFDiv(_, _)
+		| OpFSqrt(_)
+		| OpFNeg(_)
+		| OpFAbs(_) -> True
+		_ -> False
+	}
+}
+
+fn vec_operand_ok(
+	vid: Int,
+	def_blk: &Vec(Int),
+	is_vec_val: &Vec(Bool),
+	val_tys: &Vec(IrType),
+	h: Int,
+	elem_ty: &IrType,
+) -> Bool {
+	if vid < 0 || vid >= vec.len(def_blk) {
+		return False
+	}
+	if is_vec_val[vid] {
+		return True
+	}
+	let db = def_blk[vid]
+	db != h && db >= -1 && &val_tys[vid] == elem_ty
+}
+
+fn vec_get_or_splat(
+	f: mut IrFn,
+	vec_pre: BlockId,
+	vec_ty: &IrType,
+	inv_vid: Int,
+	splat_keys: mut Vec(Int),
+	splat_vals: mut Vec(ValueId),
+) -> ValueId {
+	for k in 0..<vec.len(&splat_keys) {
+		if splat_keys[k] == inv_vid {
+			return splat_vals[k]
+		}
+	}
+	let sv = ir_emit(mut f, vec_pre, clone(vec_ty), OpVecSplat(ValueId(inv_vid)))
+	vec.push(mut splat_keys, inv_vid)
+	vec.push(mut splat_vals, sv)
+	sv
+}
+
+fn vec_map_fp_operand(
+	f: mut IrFn,
+	vec_pre: BlockId,
+	vec_ty: &IrType,
+	vid: Int,
+	is_vec_val: &Vec(Bool),
+	vec_map: &Vec(Int),
+	const_flt_bits: &Vec(Option(U64)),
+	elem_ty: &IrType,
+	splat_keys: mut Vec(Int),
+	splat_vals: mut Vec(ValueId),
+) -> ValueId {
+	if is_vec_val[vid] {
+		return ValueId(vec_map[vid])
+	}
+	case const_flt_bits[vid] {
+		Some(bits) -> {
+			let key = -1 - vid
+			for k in 0..<vec.len(&splat_keys) {
+				if splat_keys[k] == key {
+					return splat_vals[k]
+				}
+			}
+			let cv = ir_emit(mut f, vec_pre, clone(elem_ty), OpConstFloat(bits))
+			let sv = ir_emit(mut f, vec_pre, clone(vec_ty), OpVecSplat(cv))
+			vec.push(mut splat_keys, key)
+			vec.push(mut splat_vals, sv)
+			sv
+		}
+		None -> vec_get_or_splat(mut f, vec_pre, vec_ty, vid, mut splat_keys, mut splat_vals)
+	}
+}
+
+pub fn vectorize_loops_fn(f: mut IrFn) -> Bool {
+	let mut any_changed = False
+	let mut rounds = 0
+	while rounds < 8 {
+		rounds += 1
+		let nb = vec.len(&f.blocks)
+		if nb < 2 {
+			return any_changed
+		}
+		let cfg = build_cfg_info(f)
+		let ai = build_alias_info(f)
+		let nv = f.next_val
+		let mut def_blk = vec.repeat(-2, nv)
+		let mut def_idx = vec.repeat(-1, nv)
+		let mut val_tys: Vec(IrType) = vec.repeat(IrVoid, nv)
+		let mut const_ints: Vec(Option(U64)) = vec.repeat(None, nv)
+		let mut const_flts: Vec(Option(U64)) = vec.repeat(None, nv)
+		for p in &f.params {
+			case p.val {
+				Some(v) -> {
+					if v.id >= 0 && v.id < nv {
+						def_blk[v.id] = -1
+						val_tys[v.id] = clone(&p.ty)
+					}
+				}
+				None -> {}
+			}
+		}
+		for bi in 0..<nb {
+			for bp in &f.blocks[bi].params {
+				if bp.val.id >= 0 && bp.val.id < nv {
+					def_blk[bp.val.id] = bi
+					val_tys[bp.val.id] = clone(&bp.ty)
+				}
+			}
+			let ni = vec.len(&f.blocks[bi].insts)
+			for ii in 0..<ni {
+				case f.blocks[bi].insts[ii].dst {
+					Some(dv) -> {
+						if dv.id >= 0 && dv.id < nv {
+							def_blk[dv.id] = bi
+							def_idx[dv.id] = ii
+							val_tys[dv.id] = clone(&f.blocks[bi].insts[ii].ty)
+							case &f.blocks[bi].insts[ii].op {
+								OpConstInt(u) -> const_ints[dv.id] = Some(u)
+								OpConstFloat(bits) -> const_flts[dv.id] = Some(bits)
+								_ -> {}
+							}
+						}
+					}
+					None -> {}
+				}
+			}
+		}
+
+		let mut did_vec = False
+		for h in 1..<nb {
+			if cfg.rpo_pos[h] < 0 {
+				continue
+			}
+			if vec.len(&f.blocks[h].params) != 1 || f.blocks[h].params[0].ty != IrI64 {
+				continue
+			}
+			if vec.len(&cfg.preds[h]) != 2 {
+				continue
+			}
+			let p0 = cfg.preds[h][0]
+			let p1 = cfg.preds[h][1]
+			let pre = if p0 == h && p1 != h {
+				p1
+			} else if p1 == h && p0 != h {
+				p0
+			} else {
+				continue
+			}
+			if !cfg_dominates(&cfg, pre, h) {
+				continue
+			}
+			let iv_id = f.blocks[h].params[0].val.id
+			let (iv_init, pre_is_br, pre_is_then) = case &f.blocks[pre].term {
+				TermBr(t, args) -> {
+					if t.id == h && vec.len(args) == 1 {
+						(args[0], True, False)
+					} else {
+						continue
+					}
+				}
+				TermCondBr(_, tb, ta, eb, ea) -> {
+					if tb.id == h && eb.id != h && vec.len(ta) == 1 {
+						(ta[0], False, True)
+					} else if eb.id == h && tb.id != h && vec.len(ea) == 1 {
+						(ea[0], False, False)
+					} else {
+						continue
+					}
+				}
+				_ -> continue
+			}
+			if iv_init.id < 0 || iv_init.id >= nv || def_blk[iv_init.id] == h || def_blk[iv_init.id] < -1 {
+				continue
+			}
+			let (cond_id, iv_next_id, expect_slt, exit_bb, exit_args) = case &f.blocks[h].term {
+				TermCondBr(c, tb, ta, eb, ea) -> {
+					if tb.id == h && eb.id != h && vec.len(ta) == 1 {
+						(c.id, ta[0].id, True, eb, clone(ea))
+					} else if eb.id == h && tb.id != h && vec.len(ea) == 1 {
+						(c.id, ea[0].id, False, tb, clone(ta))
+					} else {
+						continue
+					}
+				}
+				_ -> continue
+			}
+			if iv_next_id < 0 || iv_next_id >= nv || def_blk[iv_next_id] != h || def_idx[iv_next_id] < 0 {
+				continue
+			}
+			if cond_id < 0 || cond_id >= nv || def_blk[cond_id] != h || def_idx[cond_id] < 0 {
+				continue
+			}
+			let iv_next_idx = def_idx[iv_next_id]
+			let cond_idx = def_idx[cond_id]
+			let is_step_one = case &f.blocks[h].insts[iv_next_idx].op {
+				OpAdd(l, r, _, False) -> {
+					(l.id == iv_id && vec_const_i64_small(&const_ints, r.id) == Some(1))
+						|| (r.id == iv_id && vec_const_i64_small(&const_ints, l.id) == Some(1))
+				}
+				_ -> False
+			}
+			if !is_step_one {
+				continue
+			}
+			let bound_opt = case &f.blocks[h].insts[cond_idx].op {
+				OpICmp(pred, l, r, IrI64) -> {
+					if expect_slt {
+						if pred == CmpSlt && l.id == iv_next_id {
+							Some(r)
+						} else if pred == CmpSgt && r.id == iv_next_id {
+							Some(l)
+						} else {
+							None
+						}
+					} else {
+						if pred == CmpSge && l.id == iv_next_id {
+							Some(r)
+						} else if pred == CmpSle && r.id == iv_next_id {
+							Some(l)
+						} else {
+							None
+						}
+					}
+				}
+				_ -> None
+			}
+			let bound = case bound_opt {
+				Some(b) -> b
+				None -> continue
+			}
+			if bound.id < 0 || bound.id >= nv || def_blk[bound.id] == h || def_blk[bound.id] < -1 {
+				continue
+			}
+
+			let mut used_out = False
+			let mut tmp_u: Vec(Int) = vec.new()
+			for ea in &exit_args {
+				if ea.id >= 0 && ea.id < nv && (ea.id == iv_id || def_blk[ea.id] == h) {
+					used_out = True
+					break
+				}
+			}
+			if used_out {
+				continue
+			}
+			for ob in 0..<nb {
+				if ob == h {
+					continue
+				}
+				for oi in &f.blocks[ob].insts {
+					vec.clear(mut tmp_u)
+					opt_collect_op_uses(&oi.op, mut tmp_u)
+					for u in &tmp_u {
+						if u >= 0 && u < nv && (u == iv_id || def_blk[u] == h) {
+							used_out = True
+							break
+						}
+					}
+					if used_out {
+						break
+					}
+				}
+				if used_out {
+					break
+				}
+				vec.clear(mut tmp_u)
+				opt_collect_term_uses(&f.blocks[ob].term, mut tmp_u)
+				for u in &tmp_u {
+					if u >= 0 && u < nv && (u == iv_id || def_blk[u] == h) {
+						used_out = True
+						break
+					}
+				}
+				if used_out {
+					break
+				}
+			}
+			if used_out {
+				continue
+			}
+
+			let ni = vec.len(&f.blocks[h].insts)
+			let mut n_stores = 0
+			let mut elem_ty = IrVoid
+			let mut stores_ok = True
+			for ii in 0..<ni {
+				case &f.blocks[h].insts[ii].op {
+					OpStore(_, _, sty) -> {
+						if sty != IrF64 && sty != IrF32 {
+							stores_ok = False
+							break
+						}
+						if n_stores == 0 {
+							elem_ty = clone(sty)
+						} else if sty != &elem_ty {
+							stores_ok = False
+							break
+						}
+						n_stores += 1
+					}
+					_ -> {}
+				}
+			}
+			if !stores_ok || n_stores == 0 {
+				continue
+			}
+			let is_f64 = elem_ty == IrF64
+			let elem_bytes = if is_f64 { 8 } else { 4 }
+			let elem_shift = if is_f64 { 3 } else { 2 }
+			let vec_ty = if is_f64 { IrV4F64 } else { IrV4F32 }
+
+			let mut lin_ok = vec.repeat(False, nv)
+			let mut lin_off = vec.repeat(0, nv)
+			lin_ok[iv_id] = True
+			lin_ok[iv_next_id] = True
+			lin_off[iv_next_id] = 1
+			let mut boff_ok = vec.repeat(False, nv)
+			let mut boff_off = vec.repeat(0, nv)
+			let mut ptr_ok = vec.repeat(False, nv)
+			let mut ptr_base = vec.repeat(-1, nv)
+			let mut ptr_off = vec.repeat(0, nv)
+			let mut is_vec_val = vec.repeat(False, nv)
+			let mut is_local_cf = vec.repeat(False, nv)
+			let mut loads_meta: Vec((Int, Int, Int)) = vec.new()
+			let mut stores_meta: Vec((Int, Int, Int)) = vec.new()
+			let mut body_ok = True
+
+			for ii in 0..<ni {
+				if ii == cond_idx {
+					continue
+				}
+				let inst = &f.blocks[h].insts[ii]
+				case &inst.op {
+					OpConstInt(_) -> {}
+					OpConstFloat(_) -> {
+						if &inst.ty != &elem_ty {
+							body_ok = False
+							break
+						}
+						case inst.dst {
+							Some(dv) -> is_local_cf[dv.id] = True
+							None -> {}
+						}
+					}
+					OpAdd(l, r, _, False) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if l.id >= 0 && l.id < nv && lin_ok[l.id] {
+							case vec_const_i64_small(&const_ints, r.id) {
+								Some(k) -> {
+									lin_ok[dv] = True
+									lin_off[dv] = lin_off[l.id] + k
+								}
+								None -> {
+									body_ok = False
+									break
+								}
+							}
+						} else if r.id >= 0 && r.id < nv && lin_ok[r.id] {
+							case vec_const_i64_small(&const_ints, l.id) {
+								Some(k) -> {
+									lin_ok[dv] = True
+									lin_off[dv] = lin_off[r.id] + k
+								}
+								None -> {
+									body_ok = False
+									break
+								}
+							}
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpSub(l, r, _, False) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if l.id >= 0 && l.id < nv && lin_ok[l.id] {
+							case vec_const_i64_small(&const_ints, r.id) {
+								Some(k) -> {
+									lin_ok[dv] = True
+									lin_off[dv] = lin_off[l.id] - k
+								}
+								None -> {
+									body_ok = False
+									break
+								}
+							}
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpShl(l, r, False) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if l.id >= 0 && l.id < nv && lin_ok[l.id] && vec_const_i64_small(&const_ints, r.id) == Some(elem_shift) {
+							boff_ok[dv] = True
+							boff_off[dv] = lin_off[l.id]
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpMul(l, r, _, False) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if l.id >= 0 && l.id < nv && lin_ok[l.id] && vec_const_i64_small(&const_ints, r.id) == Some(elem_bytes) {
+							boff_ok[dv] = True
+							boff_off[dv] = lin_off[l.id]
+						} else if r.id >= 0 && r.id < nv && lin_ok[r.id] && vec_const_i64_small(&const_ints, l.id) == Some(elem_bytes) {
+							boff_ok[dv] = True
+							boff_off[dv] = lin_off[r.id]
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpPtrAdd(base, off) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if base.id >= 0 && base.id < nv && def_blk[base.id] != h && def_blk[base.id] >= -1 && off.id >= 0 && off.id < nv && boff_ok[off.id] {
+							ptr_ok[dv] = True
+							ptr_base[dv] = base.id
+							ptr_off[dv] = boff_off[off.id]
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpPtrAddImm(base, disp) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if base.id >= 0 && base.id < nv && ptr_ok[base.id] && disp % elem_bytes == 0 {
+							ptr_ok[dv] = True
+							ptr_base[dv] = ptr_base[base.id]
+							ptr_off[dv] = ptr_off[base.id] + disp / elem_bytes
+						} else {
+							body_ok = False
+							break
+						}
+					}
+					OpLoad(p, lty) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if lty != &elem_ty || p.id < 0 || p.id >= nv || !ptr_ok[p.id] {
+							body_ok = False
+							break
+						}
+						is_vec_val[dv] = True
+						vec.push(mut loads_meta, (ii, ptr_base[p.id], ptr_off[p.id]))
+					}
+					OpStore(p, v, sty) -> {
+						if sty != &elem_ty || p.id < 0 || p.id >= nv || !ptr_ok[p.id] {
+							body_ok = False
+							break
+						}
+						if !vec_operand_ok(v.id, &def_blk, &is_vec_val, &val_tys, h, &elem_ty) && !is_local_cf[v.id] {
+							body_ok = False
+							break
+						}
+						vec.push(mut stores_meta, (ii, ptr_base[p.id], ptr_off[p.id]))
+					}
+					OpFAdd(l, r) | OpFSub(l, r) | OpFMul(l, r) | OpFDiv(l, r) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if &inst.ty != &elem_ty {
+							body_ok = False
+							break
+						}
+						let lok = vec_operand_ok(l.id, &def_blk, &is_vec_val, &val_tys, h, &elem_ty) || is_local_cf[l.id]
+						let rok = vec_operand_ok(r.id, &def_blk, &is_vec_val, &val_tys, h, &elem_ty) || is_local_cf[r.id]
+						if !lok || !rok {
+							body_ok = False
+							break
+						}
+						is_vec_val[dv] = True
+					}
+					OpFSqrt(v) | OpFNeg(v) | OpFAbs(v) -> {
+						let dv = case inst.dst {
+							Some(d) -> d.id
+							None -> {
+								body_ok = False
+								break
+							}
+						}
+						if &inst.ty != &elem_ty {
+							body_ok = False
+							break
+						}
+						if !vec_operand_ok(v.id, &def_blk, &is_vec_val, &val_tys, h, &elem_ty) && !is_local_cf[v.id] {
+							body_ok = False
+							break
+						}
+						is_vec_val[dv] = True
+					}
+					_ -> {
+						body_ok = False
+						break
+					}
+				}
+			}
+			if !body_ok {
+				continue
+			}
+
+			let mut alias_ok = True
+			for sm in &stores_meta {
+				let (s_idx, s_base, s_off) = sm
+				for lm in &loads_meta {
+					let (l_idx, l_base, l_off) = lm
+					if ptrs_may_alias(&ai, s_base, elem_bytes, l_base, elem_bytes) {
+						if !(s_base == l_base && s_off == l_off && l_idx < s_idx) {
+							alias_ok = False
+							break
+						}
+					}
+				}
+				if !alias_ok {
+					break
+				}
+			}
+			if alias_ok {
+				let ns = vec.len(&stores_meta)
+				for i1 in 0..<ns {
+					let (_, b1, o1) = stores_meta[i1]
+					for i2 in (i1 + 1)..<ns {
+						let (_, b2, o2) = stores_meta[i2]
+						if ptrs_may_alias(&ai, b1, elem_bytes, b2, elem_bytes) {
+							if !(b1 == b2 && o1 == o2) {
+								alias_ok = False
+								break
+							}
+						}
+					}
+					if !alias_ok {
+						break
+					}
+				}
+			}
+			if !alias_ok {
+				continue
+			}
+
+			let orig_insts = clone(&f.blocks[h].insts)
+			let vec_guard = ir_add_block(mut f, "vec_guard")
+			let vec_pre = ir_add_block(mut f, "vec_pre")
+			let vec_bb = ir_add_block(mut f, "vec_bb")
+			let vec_exit = ir_add_block(mut f, "vec_exit")
+			let viv = ir_add_block_param(mut f, vec_bb, IrI64)
+
+			case mut f.blocks[pre].term {
+				TermBr(t, args) -> {
+					t = vec_guard
+					args = vec.new()
+				}
+				TermCondBr(_, tb, ta, eb, ea) -> {
+					if pre_is_then {
+						tb = vec_guard
+						ta = vec.new()
+					} else {
+						eb = vec_guard
+						ea = vec.new()
+					}
+				}
+				_ -> {}
+			}
+
+			let trip = ir_emit(mut f, vec_guard, IrI64, OpSub(bound, iv_init, False, False))
+			let c2 = ir_emit(mut f, vec_guard, IrI64, OpConstInt(2u64))
+			let vtrips = ir_emit(mut f, vec_guard, IrI64, OpShr(trip, c2, False, False))
+			let c0 = ir_emit(mut f, vec_guard, IrI64, OpConstInt(0u64))
+			let has_v = ir_emit(mut f, vec_guard, IrI8, OpICmp(CmpNe, vtrips, c0, IrI64))
+			let mut tail_init_args: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut tail_init_args, iv_init)
+			f.blocks[vec_guard.id].term = TermCondBr(has_v, vec_pre, vec.new(), BlockId(h), tail_init_args)
+
+			let vcount = ir_emit(mut f, vec_pre, IrI64, OpShl(vtrips, c2, False))
+			let vec_end = ir_emit(mut f, vec_pre, IrI64, OpAdd(iv_init, vcount, False, False))
+			let mut splat_keys: Vec(Int) = vec.new()
+			let mut splat_vals: Vec(ValueId) = vec.new()
+			let mut vmap = opt_make_ident_repl(nv)
+			vmap[iv_id] = viv.id
+
+			for ii in 0..<ni {
+				if ii == cond_idx {
+					continue
+				}
+				let oinst = &orig_insts[ii]
+				case &oinst.op {
+					OpConstInt(_) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let nv_d = ir_emit(mut f, vec_bb, clone(&oinst.ty), clone(&oinst.op))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpConstFloat(_) -> {}
+					OpAdd(_, _, _, _)
+					| OpSub(_, _, _, _)
+					| OpMul(_, _, _, _)
+					| OpShl(_, _, _)
+					| OpPtrAdd(_, _)
+					| OpPtrAddImm(_, _) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let mut nop = clone(&oinst.op)
+								opt_remap_op(mut nop, &vmap, False)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&oinst.ty), nop)
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpLoad(p, _) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let np = if p.id >= 0 && p.id < vec.len(&vmap) { ValueId(vmap[p.id]) } else { p }
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpLoad(np, clone(&vec_ty)))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpStore(p, v, _) -> {
+						let np = if p.id >= 0 && p.id < vec.len(&vmap) { ValueId(vmap[p.id]) } else { p }
+						let mv = vec_map_fp_operand(mut f, vec_pre, &vec_ty, v.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+						ir_emit_void(mut f, vec_bb, OpStore(np, mv, clone(&vec_ty)))
+					}
+					OpFAdd(l, r) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let ml = vec_map_fp_operand(mut f, vec_pre, &vec_ty, l.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let mr = vec_map_fp_operand(mut f, vec_pre, &vec_ty, r.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFAdd(ml, mr))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFSub(l, r) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let ml = vec_map_fp_operand(mut f, vec_pre, &vec_ty, l.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let mr = vec_map_fp_operand(mut f, vec_pre, &vec_ty, r.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFSub(ml, mr))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFMul(l, r) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let ml = vec_map_fp_operand(mut f, vec_pre, &vec_ty, l.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let mr = vec_map_fp_operand(mut f, vec_pre, &vec_ty, r.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFMul(ml, mr))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFDiv(l, r) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let ml = vec_map_fp_operand(mut f, vec_pre, &vec_ty, l.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let mr = vec_map_fp_operand(mut f, vec_pre, &vec_ty, r.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFDiv(ml, mr))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFSqrt(v) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let mv = vec_map_fp_operand(mut f, vec_pre, &vec_ty, v.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFSqrt(mv))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFNeg(v) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let mv = vec_map_fp_operand(mut f, vec_pre, &vec_ty, v.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFNeg(mv))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					OpFAbs(v) -> {
+						case oinst.dst {
+							Some(dv) -> {
+								let mv = vec_map_fp_operand(mut f, vec_pre, &vec_ty, v.id, &is_vec_val, &vmap, &const_flts, &elem_ty, mut splat_keys, mut splat_vals)
+								let nv_d = ir_emit(mut f, vec_bb, clone(&vec_ty), OpFAbs(mv))
+								vmap[dv.id] = nv_d.id
+							}
+							None -> {}
+						}
+					}
+					_ -> {}
+				}
+			}
+
+			let mut vpre_args: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut vpre_args, iv_init)
+			f.blocks[vec_pre.id].term = TermBr(vec_bb, vpre_args)
+
+			let c4 = ir_emit(mut f, vec_bb, IrI64, OpConstInt(4u64))
+			let viv_next = ir_emit(mut f, vec_bb, IrI64, OpAdd(viv, c4, False, False))
+			let vcond = ir_emit(mut f, vec_bb, IrI8, OpICmp(CmpNe, viv_next, vec_end, IrI64))
+			let mut vback_args: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut vback_args, viv_next)
+			f.blocks[vec_bb.id].term = TermCondBr(vcond, vec_bb, vback_args, vec_exit, vec.new())
+
+			let has_tail = ir_emit(mut f, vec_exit, IrI8, OpICmp(CmpSlt, vec_end, bound, IrI64))
+			let mut tail_args: Vec(ValueId) = vec.with_capacity(1)
+			vec.push(mut tail_args, vec_end)
+			f.blocks[vec_exit.id].term = TermCondBr(has_tail, BlockId(h), tail_args, exit_bb, exit_args)
+
+			any_changed = True
+			did_vec = True
+			break
+		}
+		if !did_vec {
+			break
+		}
+	}
+	any_changed
+}
+
 fn optimize_fn_level2(f: mut IrFn) -> Nil {
 	let _ = cfg_cleanup_fn(mut f)
 	let _ = copy_slot_elide_fn(mut f)
@@ -5234,6 +6821,11 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
 	if rotate_loops_fn(mut f) {
 		let _ = cfg_cleanup_fn(mut f)
 	}
+	if peel_const_first_iter_fn(mut f) {
+		let _ = sccp_simplify_fn(mut f)
+		let _ = dce_fn(mut f)
+		let _ = cfg_cleanup_fn(mut f)
+	}
 	if loop_bce_overflow_fn(mut f) {
 		let _ = sccp_simplify_fn(mut f)
 		let _ = cfg_cleanup_fn(mut f)
@@ -5250,6 +6842,17 @@ fn optimize_fn_level2(f: mut IrFn) -> Nil {
 			let _ = cfg_cleanup_fn(mut f)
 			let _ = if_convert_select_fn(mut f)
 		}
+	}
+	let _ = licm_fn(mut f)
+	if hoist_2d_ptr_base_fn(mut f) {
+		let _ = dce_fn(mut f)
+		let _ = gvn_cse_fn(mut f)
+	}
+	if vectorize_loops_fn(mut f) {
+		let _ = licm_fn(mut f)
+		let _ = gvn_cse_fn(mut f)
+		let _ = dce_fn(mut f)
+		let _ = cfg_cleanup_fn(mut f)
 	}
 	if iv_strength_reduce_fn(mut f) {
 		let _ = sccp_simplify_fn(mut f)

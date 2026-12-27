@@ -4495,6 +4495,45 @@ fn lower_expr(
 	}
 }
 
+fn type_may_contain_c_ptr(env: &types.TypeEnv, ty: &types.Type, depth: Int) -> Bool {
+	if depth > 6 {
+		return True
+	}
+	if types.is_c_ptr(ty) {
+		return True
+	}
+	case ty {
+		types.TyVec(inner) | types.TySlice(inner) | types.TyBox(inner) | types.TyPool(inner) | types.TyArray(inner, _) -> {
+			type_may_contain_c_ptr(env, inner, depth + 1)
+		}
+		types.TyMap(k, v) -> {
+			type_may_contain_c_ptr(env, k, depth + 1) || type_may_contain_c_ptr(env, v, depth + 1)
+		}
+		types.TyAdt(name, args) -> {
+			for a in args {
+				if type_may_contain_c_ptr(env, a, depth + 1) {
+					return True
+				}
+			}
+			case map.with(&env.types, name, fn(sig) {
+					for v in &sig.variants {
+						for fld in &v.fields {
+							if type_may_contain_c_ptr(env, fld, depth + 1) {
+								return True
+							}
+						}
+					}
+					False
+				},
+			) {
+				Some(r) -> r
+				None -> True
+			}
+		}
+		_ -> False
+	}
+}
+
 fn bind_mono_fn_params(
 	env: &types.TypeEnv,
 	fl: mut FnLower,
@@ -4522,7 +4561,11 @@ fn bind_mono_fn_params(
 				bind_owned_var(env, mut fl, mut f, entry_bb, p.id, &p.name, &p.ty, &LvScalar(pv, p_ir), True)
 			}
 		} else {
-			let pv = ir_add_scalar_param(mut f, &p.name, IrPtr)
+			let pv = if p.mode == ast.ModeMut && !type_may_contain_c_ptr(env, &p.ty, 0) {
+				ir_add_noalias_param(mut f, &p.name, IrPtr)
+			} else {
+				ir_add_scalar_param(mut f, &p.name, IrPtr)
+			}
 			bind_ptr_var(env, mut fl, mut f, entry_bb, p.id, &p.name, &p.ty, pv)
 		}
 	}

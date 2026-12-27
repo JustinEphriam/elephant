@@ -2963,3 +2963,209 @@ test "parallel emit_module_elf and STV_HIDDEN pkg units" {
 	}
 	assert(found_hidden_global, "expected STV_HIDDEN global function symbol in split ELF object")
 }
+
+test "wave14a sib offset displacement folding and noalias hoist" {
+	let src = r#"
+import "std:io"
+
+fn stencil_step(a: &Vec(Float), b: mut Vec(Float), n: Int) -> Nil {
+  let mut i = 1
+  while i < n - 1 {
+    b[i] = 0.25 * a[i - 1] + 0.5 * a[i] + 0.25 * a[i + 1]
+    i += 1
+  }
+}
+
+pub fn main() -> Nil {
+  let a = vec.from([1.0, 2.0, 4.0, 8.0, 16.0])
+  let mut b = vec.repeat(0.0, 5)
+  stencil_step(&a, mut b, 5)
+  io.println("{b[1]}|{b[2]}|{b[3]}")
+}
+"#
+	compile_and_run_diff_src("w14a_stencil_rel", src, False, 0, "2.25|4.5|9\n")
+	compile_and_run_diff_src("w14a_stencil_chk", src, True, 0, "2.25|4.5|9\n")
+
+	let mut m = ir.ir_module_new("el_fn_sib_disp")
+	let mut f = ir.ir_fn_new("el_fn_sib_disp", True, ir.IrF64)
+	let pa = ir.ir_add_noalias_param(mut f, "a", ir.IrPtr)
+	let pb = ir.ir_add_noalias_param(mut f, "b", ir.IrPtr)
+	let i = ir.ir_add_scalar_param(mut f, "i", ir.IrI64)
+	let b0 = ir.ir_add_block(mut f, "entry")
+	let c1 = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpConstInt(1u64))
+	let c8 = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpConstInt(8u64))
+	let im1 = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpSub(i, c1, True, False))
+	let ip1 = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpAdd(i, c1, True, False))
+	let om = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpMul(im1, c8, True, False))
+	let op = ir.ir_emit(mut f, b0, ir.IrI64, ir.OpMul(ip1, c8, True, False))
+	let pm = ir.ir_emit(mut f, b0, ir.IrPtr, ir.OpPtrAdd(pa, om))
+	let pp = ir.ir_emit(mut f, b0, ir.IrPtr, ir.OpPtrAdd(pb, op))
+	let vm = ir.ir_emit(mut f, b0, ir.IrF64, ir.OpLoad(pm, ir.IrF64))
+	let vp = ir.ir_emit(mut f, b0, ir.IrF64, ir.OpLoad(pp, ir.IrF64))
+	let sm = ir.ir_emit(mut f, b0, ir.IrF64, ir.OpFAdd(vm, vp))
+	ir.ir_set_term(mut f, b0, ir.TermRet(Some(sm)))
+	vec.push(mut m.functions, f)
+	let asm = emit_module(&m)
+	assert(str.contains(&asm, "*8 - 8]"), "expected SIB - 8 disp in:\n{asm}")
+	assert(str.contains(&asm, "*8 + 8]"), "expected SIB + 8 disp in:\n{asm}")
+}
+
+fn emit_w14b_vex_enc_ops(b: mut X64Buf) -> Nil {
+	x64_vzeroupper(mut b)
+	x64_vex_f_rrr(mut b, SSE_ADD, 3, False, 2, 1, 0)
+	x64_vex_f_rrr(mut b, SSE_MUL, 2, False, 9, 10, 11)
+	x64_vex_f_rrr(mut b, SSE_SUB, 0, False, 3, 4, 12)
+	x64_vex_f_rrr(mut b, SSE_DIV, 1, True, 13, 2, 14)
+	x64_vex_f_rrr(mut b, SSE_ADD, 1, True, 5, 6, 7)
+	x64_vex_f_rrm(mut b, SSE_ADD, 3, False, 2, 3, REG_RDI, 16)
+	x64_vex_f_rrm(mut b, SSE_MUL, 1, True, 10, 4, REG_R13, 32)
+	x64_vex_f_rrsib(mut b, SSE_ADD, 2, False, 4, 5, REG_R12, REG_R9, 2, 8)
+	x64_vex_f_rrsib(mut b, SSE_SUB, 1, True, 11, 12, REG_R8, REG_R10, 3, 64)
+	x64_vex_sqrt_rr(mut b, 3, False, 3, 4)
+	x64_vex_sqrt_rr(mut b, 2, False, 10, 11)
+	x64_vex_sqrt_rr(mut b, 0, False, 2, 12)
+	x64_vex_sqrt_rr(mut b, 1, True, 5, 13)
+	x64_vex_sqrt_rm(mut b, 3, False, 4, REG_RSI, 8)
+	x64_vex_sqrt_rm(mut b, 1, True, 12, REG_R14, 32)
+	x64_vex_movapd_yy(mut b, 2, 3)
+	x64_vex_movapd_yy(mut b, 11, 14)
+	x64_vex_movup_rm(mut b, False, False, 2, REG_RDI, 0)
+	x64_vex_movup_rm(mut b, True, True, 10, REG_R13, 32)
+	x64_vex_movup_mr(mut b, False, False, REG_RSI, 16, 3)
+	x64_vex_movup_mr(mut b, True, True, REG_R12, 64, 11)
+	x64_vex_movup_rsib(mut b, False, False, 4, REG_R13, REG_R9, 2, 16)
+	x64_vex_movup_rsib(mut b, True, True, 12, REG_R8, REG_R10, 3, -8)
+	x64_vex_movup_sibr(mut b, False, False, REG_RDI, REG_RSI, 2, 0, 5)
+	x64_vex_movup_sibr(mut b, True, True, REG_R11, REG_R14, 3, 32, 13)
+	x64_vex_shufps_xxxi(mut b, 2, 3, 3, 0)
+	x64_vex_shufps_xxxi(mut b, 10, 11, 12, 0)
+	x64_vex_unpcklpd_xxx(mut b, 2, 3, 3)
+	x64_vex_unpcklpd_xxx(mut b, 9, 10, 11)
+	x64_vex_insertf128_yyxi(mut b, 2, 2, 2, 1)
+	x64_vex_insertf128_yyxi(mut b, 10, 10, 12, 1)
+}
+
+test "wave14b vex avx encodings match gnu as and v4f32 v4f64 execute with spills" {
+	let mut bin_buf = x64_buf_new(True)
+	let mut asm_buf = x64_buf_new(False)
+	emit_w14b_vex_enc_ops(mut bin_buf)
+	emit_w14b_vex_enc_ops(mut asm_buf)
+
+	let pid = os.pid()
+	let work_dir = path.join(&os.temp_dir(), "elph_w14b_vex_{pid}")
+	defer {
+		let _ = fs.remove_all(&work_dir)
+	}
+	assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+	let ref_s = path.join(&work_dir, "ref.s")
+	let ref_o = path.join(&work_dir, "ref.o")
+	let ref_bin = path.join(&work_dir, "ref.bin")
+	let asm_text = ".intel_syntax noprefix\n.section .text\n{asm_buf.asm}\n"
+	assert(result.is_ok(&fs.write_file(&ref_s, &asm_text)))
+
+	let mut as_args: Vec(String) = vec.new()
+	vec.push(mut as_args, "--64")
+	vec.push(mut as_args, ref_s)
+	vec.push(mut as_args, "-o")
+	vec.push(mut as_args, clone(&ref_o))
+	case os.exec("as", vec.as_slice(&as_args)) {
+		Ok(st) -> assert_eq(st, 0)
+		Err(e) -> assert(False, "as failed: {e}")
+	}
+
+	let mut oc_args: Vec(String) = vec.new()
+	vec.push(mut oc_args, "-O")
+	vec.push(mut oc_args, "binary")
+	vec.push(mut oc_args, "-j")
+	vec.push(mut oc_args, ".text")
+	vec.push(mut oc_args, ref_o)
+	vec.push(mut oc_args, clone(&ref_bin))
+	case os.exec("objcopy", vec.as_slice(&oc_args)) {
+		Ok(st) -> assert_eq(st, 0)
+		Err(e) -> assert(False, "objcopy failed: {e}")
+	}
+
+	let ref_bytes = case fs.read_bytes(&ref_bin) {
+		Ok(bs) -> bs
+		Err(e) -> {
+			assert(False, "read ref.bin failed: {e}")
+			vec.new()
+		}
+	}
+	assert_eq(vec.len(&bin_buf.code), vec.len(&ref_bytes))
+	for i in 0..<vec.len(&ref_bytes) {
+		assert_eq(bin_buf.code[i], ref_bytes[i])
+	}
+
+	let mut m = ir.ir_module_new("w14b_vec_exec")
+	let mut f64_fn = ir.ir_fn_new("v4f64_spill_test", True, ir.IrVoid)
+	let p_in = ir.ir_add_noalias_param(mut f64_fn, "in_p", ir.IrPtr)
+	let p_out = ir.ir_add_noalias_param(mut f64_fn, "out_p", ir.IrPtr)
+	let s_p = ir.ir_add_scalar_param(mut f64_fn, "s", ir.IrF64)
+	let bb = ir.ir_add_block(mut f64_fn, "entry")
+	let mut vs: Vec(ir.ValueId) = vec.new()
+	for i in 0..<16 {
+		let pi = ir.ir_emit(mut f64_fn, bb, ir.IrPtr, ir.OpPtrAddImm(p_in, i * 32))
+		let lv = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpLoad(pi, ir.IrV4F64))
+		vec.push(mut vs, lv)
+	}
+	let sv = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpVecSplat(s_p))
+	let mut acc = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpFMul(vs[0], sv))
+	for i in 1..<16 {
+		let scaled = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpFMul(vs[i], sv))
+		acc = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpFAdd(acc, scaled))
+	}
+	let sq = ir.ir_emit(mut f64_fn, bb, ir.IrV4F64, ir.OpFSqrt(acc))
+	ir.ir_emit_void(mut f64_fn, bb, ir.OpStore(p_out, sq, ir.IrV4F64))
+	ir.ir_set_term(mut f64_fn, bb, ir.TermRet(None))
+	vec.push(mut m.functions, f64_fn)
+
+	let mut f32_fn = ir.ir_fn_new("v4f32_test", True, ir.IrVoid)
+	let p32_in = ir.ir_add_noalias_param(mut f32_fn, "in_p", ir.IrPtr)
+	let p32_out = ir.ir_add_noalias_param(mut f32_fn, "out_p", ir.IrPtr)
+	let s32 = ir.ir_add_scalar_param(mut f32_fn, "s", ir.IrF32)
+	let bb32 = ir.ir_add_block(mut f32_fn, "entry")
+	let l32 = ir.ir_emit(mut f32_fn, bb32, ir.IrV4F32, ir.OpLoad(p32_in, ir.IrV4F32))
+	let sv32 = ir.ir_emit(mut f32_fn, bb32, ir.IrV4F32, ir.OpVecSplat(s32))
+	let r32 = ir.ir_emit(mut f32_fn, bb32, ir.IrV4F32, ir.OpFMul(l32, sv32))
+	let r32s = ir.ir_emit(mut f32_fn, bb32, ir.IrV4F32, ir.OpFSqrt(r32))
+	ir.ir_emit_void(mut f32_fn, bb32, ir.OpStore(p32_out, r32s, ir.IrV4F32))
+	ir.ir_set_term(mut f32_fn, bb32, ir.TermRet(None))
+	vec.push(mut m.functions, f32_fn)
+
+	assert(result.is_ok(&ir.verify_module(&m)), "w14b vec verify failed")
+	let ra = allocate_regs(&m.functions[0])
+	let mut saw_32 = False
+	for b32 in &ra.spill_is_32 {
+		if b32 {
+			saw_32 = True
+		}
+	}
+	assert(saw_32, "expected 32-byte YMM spill slot under pressure")
+	let asm64 = emit_module(&m)
+	assert(str.contains(&asm64, "vzeroupper"), "expected vzeroupper in YMM fn")
+
+	let elf_o = path.join(&work_dir, "w14b.o")
+	let obj_bytes = emit_module_elf(&m)
+	assert(result.is_ok(&fs.write_bytes(&elf_o, vec.as_slice(&obj_bytes))))
+	let drv_c = path.join(&work_dir, "drv.c")
+	let drv_bin = path.join(&work_dir, "drv")
+	let c_src = "#include <stdio.h>\n#include <math.h>\nextern void v4f64_spill_test(const double* in, double* out, double s);\nextern void v4f32_test(const float* in, float* out, float s);\nint main(void) {{\n  double a[64], out[4];\n  for (int i = 0; i < 64; i++) a[i] = (double)(i + 1);\n  v4f64_spill_test(a, out, 2.0);\n  for (int lane = 0; lane < 4; lane++) {{\n    double acc = 0.0;\n    for (int i = 0; i < 16; i++) acc += a[i * 4 + lane] * 2.0;\n    if (out[lane] != sqrt(acc)) return 1;\n  }}\n  float f[4] = {{1.0f, 4.0f, 9.0f, 16.0f}}, fout[4];\n  v4f32_test(f, fout, 4.0f);\n  for (int lane = 0; lane < 4; lane++) {{\n    if (fout[lane] != sqrtf(f[lane] * 4.0f)) return 2;\n  }}\n  printf(\"ok\\n\");\n  return 0;\n}}\n"
+	assert(result.is_ok(&fs.write_file(&drv_c, c_src)))
+	let mut cc_args: Vec(String) = vec.new()
+	vec.push(mut cc_args, "-std=c11")
+	vec.push(mut cc_args, drv_c)
+	vec.push(mut cc_args, elf_o)
+	vec.push(mut cc_args, "-lm")
+	vec.push(mut cc_args, "-o")
+	vec.push(mut cc_args, clone(&drv_bin))
+	case os.exec("cc", vec.as_slice(&cc_args)) {
+		Ok(st) -> assert_eq(st, 0)
+		Err(e) -> assert(False, "cc failed: {e}")
+	}
+	let empty_args: Vec(String) = vec.new()
+	case os.exec(&drv_bin, vec.as_slice(&empty_args)) {
+		Ok(st) -> assert_eq(st, 0)
+		Err(e) -> assert(False, "run failed: {e}")
+	}
+}
