@@ -18,6 +18,13 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
+- [ ] **In-place mutable `for` loops (`for x in mut xs` / `mut arr` / `mut pool`)** — disjoint `mut` element borrow matching `case mut` (including sibling-field borrows on `mut s.a`), eliminating indexed-loop ceremony and bounds checks.
+- [ ] **Direct `Map` iteration (`for (k, v) in &m` / `mut m` / `m`)** — mirrors `for x in &pool` with `break`/`continue`/`return`/`?` support; `mut m` keeps `k` read-only (`&K`/`Copy`) and binds `v` as `mut V` so keys cannot corrupt hash buckets.
+- [ ] **Scoped mutable local aliases (`let r = mut place`)** — mutable twin of `let v = &place` and `case mut`, freezing the root place for the enclosing block and forbidding temporaries, escaping, and overlapping `mut` aliases.
+- [ ] **Lazy fallback operator (`??`)** — short-circuiting fallback for `Option` (and optionally `Result`, matching `?` and `result.unwrap_or`), avoiding eager evaluation/allocation on the happy path.
+- [ ] **Uniform `&Vec(T)` / `&[T; N]` → `Slice(T)` & bidirectional `String`-literal coercion** — keep `&` explicit at every call site while eliminating `vec.as_slice(&...)` wrappers and `str.to_string("...")` in `Some("x")`, mixed `if`/`case` arms, and `vec.from(["a", owned])`.
+- [ ] **`mem.take(mut x)` & `map.from([...])`** — `mem.take` for the 4 built-in emptyable types (`Option`, `Vec`, `String`, `Map`) replacing `mem.replace(mut x, ...)`, and `map.from([(k, v), ...])` mirroring `vec.from([...])`.
+- [ ] **Indexed `for` loops (`for i, pat in &xs` / `mut xs` / `xs`)** — unparenthesized index + pattern form, preserving `(a, b)` unambiguously for tuple destructuring so `for i, (k, v) in &pairs` composes cleanly.
 - [ ] **User-defined interfaces** *(only if needed)* — static-dispatch `interface`/`impl` resolved at monomorphization; defer until inferred capabilities prove insufficient.
 
 ## 3. Runtime & Standard Library
