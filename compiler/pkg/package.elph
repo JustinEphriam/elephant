@@ -548,22 +548,6 @@ fn expand_embeds_in_stmt(
 			let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
 			Ok(ast.StmtWhileLet(pat, ns, nb, sp))
 		}
-		ast.StmtWhileChain(conds, body, sp) -> {
-			let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> {
-						vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
-					}
-					ast.IfCondLet(pat, s, csp) -> {
-						let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
-						vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
-					}
-				}
-			}
-			let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
-			Ok(ast.StmtWhileChain(out_conds, nb, sp))
-		}
 		ast.StmtFor(pat, iter, body, sp) -> {
 			let niter = case iter {
 				ast.IterRange(s, e, inc, rev) -> {
@@ -579,28 +563,6 @@ fn expand_embeds_in_stmt(
 			Ok(ast.StmtFor(pat, niter, nb, sp))
 		}
 		ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir, mut embed_files)?, sp))
-		ast.StmtFn(f) -> {
-			let ast.FnDef(is_pub, name, params, ret_type, body, sp) = f
-			if str.eq(&name, "embed_str") {
-				return Err(
-					span.diag_new(
-						"cannot define function named `embed_str` (reserved built-in)",
-						sp,
-					),
-				)
-			}
-			let mut out_params: Vec(ast.Param) = vec.with_capacity(vec.len(&params))
-			for p in params {
-				let ast.Param(pname, pmode, pmut, pty, pdef, psp) = p
-				let new_def = case pdef {
-					Some(d) -> Some(expand_embeds_in_expr(d, base_dir, mut embed_files)?)
-					None -> None
-				}
-				vec.push(mut out_params, ast.Param(pname, pmode, pmut, pty, new_def, psp))
-			}
-			let new_body = expand_embeds_in_block(body, base_dir, mut embed_files)?
-			Ok(ast.StmtFn(ast.FnDef(is_pub, name, out_params, ret_type, new_body, sp)))
-		}
 		ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
 	}
 }
@@ -729,27 +691,13 @@ fn expand_embeds_in_expr(
 			}
 			Ok(ast.Expr(ast.EkConstructor(m, name, out_args), sp))
 		}
-		ast.EkRecordUpdate(m, name, base, updates) -> {
-			let nb = expand_embeds_in_expr(box.unbox(base), base_dir, mut embed_files)?
-			let mut out_upds: Vec(ast.ConstructorArg) = vec.with_capacity(vec.len(&updates))
-			for a in updates {
-				let ast.ConstructorArg(lbl, aval) = a
-				let nv = expand_embeds_in_expr(aval, base_dir, mut embed_files)?
-				vec.push(mut out_upds, ast.ConstructorArg(lbl, nv))
-			}
-			Ok(ast.Expr(ast.EkRecordUpdate(m, name, box.new(nb), out_upds), sp))
-		}
 		ast.EkCase(scrut, arms) -> {
 			let ns = expand_embeds_in_expr(box.unbox(scrut), base_dir, mut embed_files)?
 			let mut out_arms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(&arms))
 			for arm in arms {
-				let ast.CaseArm(pat, guard, body, asp) = arm
-				let ng = case guard {
-					Some(g) -> Some(expand_embeds_in_expr(g, base_dir, mut embed_files)?)
-					None -> None
-				}
+				let ast.CaseArm(pat, body, asp) = arm
 				let nb = expand_embeds_in_expr(body, base_dir, mut embed_files)?
-				vec.push(mut out_arms, ast.CaseArm(pat, ng, nb, asp))
+				vec.push(mut out_arms, ast.CaseArm(pat, nb, asp))
 			}
 			Ok(ast.Expr(ast.EkCase(box.new(ns), out_arms), sp))
 		}
@@ -765,26 +713,6 @@ fn expand_embeds_in_expr(
 				None -> None
 			}
 			Ok(ast.Expr(ast.EkIf(box.new(nc), nt, ne), sp))
-		}
-		ast.EkIfChain(conds, then_b, else_b) -> {
-			let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> {
-						vec.push(mut out_conds, ast.IfCondExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
-					}
-					ast.IfCondLet(pat, s, csp) -> {
-						let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
-						vec.push(mut out_conds, ast.IfCondLet(pat, ns, csp))
-					}
-				}
-			}
-			let nt = expand_embeds_in_block(then_b, base_dir, mut embed_files)?
-			let ne = case else_b {
-				Some(eb) -> Some(box.new(expand_embeds_in_expr(box.unbox(eb), base_dir, mut embed_files)?))
-				None -> None
-			}
-			Ok(ast.Expr(ast.EkIfChain(out_conds, nt, ne), sp))
 		}
 		ast.EkBlock(b) -> Ok(ast.Expr(ast.EkBlock(expand_embeds_in_block(b, base_dir, mut embed_files)?), sp))
 		ast.EkSpawn(b) -> Ok(ast.Expr(ast.EkSpawn(expand_embeds_in_block(b, base_dir, mut embed_files)?), sp))
@@ -846,13 +774,13 @@ fn shift_type_expr(te: ast.TypeExpr, off: Int) -> ast.TypeExpr {
 		None -> None
 	}
 	let out_sig = case fsig {
-		Some(ast.FnTypeSig(fparams, fret, is_once)) -> {
+		Some(ast.FnTypeSig(fparams, fret)) -> {
 			let mut out_fp: Vec(ast.FnTypeParam) = vec.with_capacity(vec.len(&fparams))
 			for fp in fparams {
 				let ast.FnTypeParam(pm, pt) = fp
 				vec.push(mut out_fp, ast.FnTypeParam(pm, shift_type_expr(pt, off)))
 			}
-			Some(ast.FnTypeSig(out_fp, box.new(shift_type_expr(box.unbox(fret), off)), is_once))
+			Some(ast.FnTypeSig(out_fp, box.new(shift_type_expr(box.unbox(fret), off))))
 		}
 		None -> None
 	}
@@ -970,21 +898,6 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
 				shift_span(sp, off),
 			)
 		}
-		ast.StmtWhileChain(conds, body, sp) -> {
-			let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(shift_expr(e, off)))
-					ast.IfCondLet(pat, s, csp) -> {
-						vec.push(
-							mut out_conds,
-							ast.IfCondLet(shift_pattern(pat, off), shift_expr(s, off), shift_span(csp, off)),
-						)
-					}
-				}
-			}
-			ast.StmtWhileChain(out_conds, shift_block(body, off), shift_span(sp, off))
-		}
 		ast.StmtFor(pat, iter, body, sp) -> {
 			let niter = case iter {
 				ast.IterRange(st, en, inc, rev) -> {
@@ -1000,7 +913,6 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
 			)
 		}
 		ast.StmtDefer(e, sp) -> ast.StmtDefer(shift_expr(e, off), shift_span(sp, off))
-		ast.StmtFn(f) -> ast.StmtFn(shift_fn_def(f, off))
 		ast.StmtExpr(e) -> ast.StmtExpr(shift_expr(e, off))
 	}
 }
@@ -1074,30 +986,14 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
 			}
 			ast.EkConstructor(m, n, out_args)
 		}
-		ast.EkRecordUpdate(m, n, base, updates) -> {
-			let mut out_upds: Vec(ast.ConstructorArg) = vec.with_capacity(vec.len(&updates))
-			for a in updates {
-				let ast.ConstructorArg(lbl, aval) = a
-				vec.push(
-					mut out_upds,
-					ast.ConstructorArg(shift_label(lbl, off), shift_expr(aval, off)),
-				)
-			}
-			ast.EkRecordUpdate(m, n, box.new(shift_expr(box.unbox(base), off)), out_upds)
-		}
 		ast.EkCase(scrut, arms) -> {
 			let mut out_arms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(&arms))
 			for arm in arms {
-				let ast.CaseArm(pat, guard, body, asp) = arm
-				let ng = case guard {
-					Some(g) -> Some(shift_expr(g, off))
-					None -> None
-				}
+				let ast.CaseArm(pat, body, asp) = arm
 				vec.push(
 					mut out_arms,
 					ast.CaseArm(
 						shift_pattern(pat, off),
-						ng,
 						shift_expr(body, off),
 						shift_span(asp, off),
 					),
@@ -1114,25 +1010,6 @@ fn shift_expr(e: ast.Expr, off: Int) -> ast.Expr {
 				None -> None
 			}
 			ast.EkIf(box.new(shift_expr(box.unbox(cond), off)), shift_block(then_b, off), ne)
-		}
-		ast.EkIfChain(conds, then_b, else_b) -> {
-			let mut out_conds: Vec(ast.IfCond) = vec.with_capacity(vec.len(&conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> vec.push(mut out_conds, ast.IfCondExpr(shift_expr(e, off)))
-					ast.IfCondLet(pat, s, csp) -> {
-						vec.push(
-							mut out_conds,
-							ast.IfCondLet(shift_pattern(pat, off), shift_expr(s, off), shift_span(csp, off)),
-						)
-					}
-				}
-			}
-			let ne = case else_b {
-				Some(eb) -> Some(box.new(shift_expr(box.unbox(eb), off)))
-				None -> None
-			}
-			ast.EkIfChain(out_conds, shift_block(then_b, off), ne)
 		}
 		ast.EkBlock(b) -> ast.EkBlock(shift_block(b, off))
 		ast.EkSpawn(b) -> ast.EkSpawn(shift_block(b, off))
@@ -1367,7 +1244,7 @@ pub fn collect_elph_files_for_mode(
 			vec.push(mut out, full)
 		}
 	}
-	vec.sort_by(mut out, fn(a, b) { str.cmp(a, b) })
+	vec.sort(mut out)
 	Ok(out)
 }
 
@@ -2069,14 +1946,14 @@ fn rewrite_type_expr(
 		vec.push(mut args, rewrite_type_expr(loader, imports, current_pkg, a)?)
 	}
 	let fn_sig = case &te.fn_sig {
-		Some(ast.FnTypeSig(fparams, fret, is_once)) -> {
+		Some(ast.FnTypeSig(fparams, fret)) -> {
 			let mut rparams: Vec(ast.FnTypeParam) = vec.with_capacity(vec.len(fparams))
 			for fp in fparams {
 				let rpt = rewrite_type_expr(loader, imports, current_pkg, &fp.ty)?
 				vec.push(mut rparams, ast.FnTypeParam(fp.mode, rpt))
 			}
 			let rret = box.new(rewrite_type_expr(loader, imports, current_pkg, fret)?)
-			Some(ast.FnTypeSig(rparams, rret, is_once))
+			Some(ast.FnTypeSig(rparams, rret))
 		}
 		None -> None
 	}
@@ -2266,13 +2143,6 @@ fn rewrite_block(
 	block: &ast.Block,
 ) -> Result(ast.Block, String) {
 	push_scope(mut ctx)
-	push_local_fn_scope(mut ctx)
-	for s in &block.stmts {
-		case s {
-			ast.StmtFn(f) -> add_local_fn(mut ctx, &f.name)
-			_ -> {}
-		}
-	}
 	let mut stmts: Vec(ast.Stmt) = vec.with_capacity(vec.len(&block.stmts))
 	for s in &block.stmts {
 		vec.push(mut stmts, rewrite_stmt(loader, imports, mut ctx, s)?)
@@ -2281,7 +2151,6 @@ fn rewrite_block(
 		Some(t) -> Some(box.new(rewrite_expr(loader, imports, mut ctx, t)?))
 		None -> None
 	}
-	pop_local_fn_scope(mut ctx)
 	pop_scope(mut ctx)
 	Ok(ast.Block(stmts, tail, block.span))
 }
@@ -2346,23 +2215,6 @@ fn rewrite_stmt(
 			pop_scope(mut ctx)
 			Ok(ast.StmtWhileLet(rp, rs, rb, sp))
 		}
-		ast.StmtWhileChain(conds, body, sp) -> {
-			push_scope(mut ctx)
-			let mut rconds: Vec(ast.IfCond) = vec.with_capacity(vec.len(conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> vec.push(mut rconds, ast.IfCondExpr(rewrite_expr(loader, imports, mut ctx, e)?))
-					ast.IfCondLet(pat, s, csp) -> {
-						let rs = rewrite_expr(loader, imports, mut ctx, s)?
-						let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
-						vec.push(mut rconds, ast.IfCondLet(rp, rs, csp))
-					}
-				}
-			}
-			let rb = rewrite_block(loader, imports, mut ctx, body)?
-			pop_scope(mut ctx)
-			Ok(ast.StmtWhileChain(rconds, rb, sp))
-		}
 		ast.StmtFor(pat, iter, body, sp) -> {
 			let riter = case iter {
 				ast.IterRange(s, e, inc, rev) -> {
@@ -2382,32 +2234,6 @@ fn rewrite_stmt(
 		}
 		ast.StmtDefer(e, sp) -> {
 			Ok(ast.StmtDefer(rewrite_expr(loader, imports, mut ctx, e)?, sp))
-		}
-		ast.StmtFn(f) -> {
-			let saved_locals = mem.replace(mut ctx.locals, vec.new())
-			let mut params: Vec(ast.Param) = vec.with_capacity(vec.len(&f.params))
-			let mut param_names: Vec(String) = vec.with_capacity(vec.len(&f.params))
-			for p in &f.params {
-				let rdef = case &p.default {
-					Some(d) -> Some(rewrite_expr(loader, imports, mut ctx, d)?)
-					None -> None
-				}
-				let rty = rewrite_type_expr(loader, imports, ctx.current_pkg, &p.ty)?
-				vec.push(mut param_names, clone(&p.name))
-				vec.push(mut params, ast.Param(clone(&p.name), p.mode, p.mutable, rty, rdef, p.span))
-			}
-			push_scope(mut ctx)
-			for pn in &param_names {
-				add_local(mut ctx, pn)
-			}
-			let ret_type = case &f.ret_type {
-				Some(rt) -> Some(rewrite_type_expr(loader, imports, ctx.current_pkg, rt)?)
-				None -> None
-			}
-			let body = rewrite_block(loader, imports, mut ctx, &f.body)?
-			pop_scope(mut ctx)
-			ctx.locals = saved_locals
-			Ok(ast.StmtFn(ast.FnDef(False, clone(&f.name), params, ret_type, body, f.span)))
 		}
 		ast.StmtExpr(e) -> Ok(ast.StmtExpr(rewrite_expr(loader, imports, mut ctx, e)?))
 	}
@@ -2627,29 +2453,15 @@ fn rewrite_expr(
 			}
 			ast.EkConstructor(None, rname, rargs)
 		}
-		ast.EkRecordUpdate(module, name, base, updates) -> {
-			let rname = resolve_ctor_name(loader, imports, ctx.current_pkg, module, name, expr.span)?
-			let rbase = rewrite_expr(loader, imports, mut ctx, base)?
-			let mut rupds: Vec(ast.ConstructorArg) = vec.with_capacity(vec.len(updates))
-			for a in updates {
-				let rv = rewrite_expr(loader, imports, mut ctx, &a.value)?
-				vec.push(mut rupds, ast.ConstructorArg(clone(&a.label), rv))
-			}
-			ast.EkRecordUpdate(None, rname, box.new(rbase), rupds)
-		}
 		ast.EkCase(scrut, arms) -> {
 			let rscrut = rewrite_expr(loader, imports, mut ctx, scrut)?
 			let mut rarms: Vec(ast.CaseArm) = vec.with_capacity(vec.len(arms))
 			for arm in arms {
 				push_scope(mut ctx)
 				let rpat = rewrite_pattern(loader, imports, mut ctx, &arm.pattern)?
-				let rguard = case &arm.guard {
-					Some(g) -> Some(rewrite_expr(loader, imports, mut ctx, g)?)
-					None -> None
-				}
 				let rbody = rewrite_expr(loader, imports, mut ctx, &arm.body)?
 				pop_scope(mut ctx)
-				vec.push(mut rarms, ast.CaseArm(rpat, rguard, rbody, arm.span))
+				vec.push(mut rarms, ast.CaseArm(rpat, rbody, arm.span))
 			}
 			ast.EkCase(box.new(rscrut), rarms)
 		}
@@ -2668,27 +2480,6 @@ fn rewrite_expr(
 				None -> None
 			}
 			ast.EkIf(box.new(rc), rt, re)
-		}
-		ast.EkIfChain(conds, then_b, else_b) -> {
-			push_scope(mut ctx)
-			let mut rconds: Vec(ast.IfCond) = vec.with_capacity(vec.len(conds))
-			for cl in conds {
-				case cl {
-					ast.IfCondExpr(e) -> vec.push(mut rconds, ast.IfCondExpr(rewrite_expr(loader, imports, mut ctx, e)?))
-					ast.IfCondLet(pat, s, csp) -> {
-						let rs = rewrite_expr(loader, imports, mut ctx, s)?
-						let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
-						vec.push(mut rconds, ast.IfCondLet(rp, rs, csp))
-					}
-				}
-			}
-			let rt = rewrite_block(loader, imports, mut ctx, then_b)?
-			pop_scope(mut ctx)
-			let re = case else_b {
-				Some(eb) -> Some(box.new(rewrite_expr(loader, imports, mut ctx, eb)?))
-				None -> None
-			}
-			ast.EkIfChain(rconds, rt, re)
 		}
 		ast.EkBlock(b) -> ast.EkBlock(rewrite_block(loader, imports, mut ctx, b)?)
 		ast.EkSpawn(b) -> ast.EkSpawn(rewrite_block(loader, imports, mut ctx, b)?)
@@ -3444,59 +3235,6 @@ test "package loader test modes skip test files and record deps" {
 	case load_package_from_path_with_mode(&path.join(&root, "root_test.elph"), LoadNoTests) {
 		Ok(loaded) -> assert_eq(vec.len(&loaded.module.tests), 1)
 		Err(e) -> assert(False, "explicit _test.elph file should load tests: {e}")
-	}
-}
-
-test "package loader handles local fn in imported package" {
-	let root = path.join(&os.temp_dir(), "elph_pkg_local_fn_{os.pid()}")
-	defer {
-		let _ = fs.remove_all(&root)
-	}
-	let sub = path.join(&root, "sub")
-	assert(result.is_ok(&fs.mkdir_all(&sub)))
-	assert(result.is_ok(&fs.write_file(
-				&path.join(&sub, "sub.elph"),
-				"const BASE = 10\nfn helper(x: Int) -> Int {{ x + 100 }}\npub fn calc(n: Int) -> Int {{\n  fn helper(x: Int) -> Int {{ if x <= 0 {{ BASE }} else {{ sib(x - 1) }} }}\n  fn sib(y: Int) -> Int {{ helper(y) + 1 }}\n  helper(n)\n}}\npub fn pkg_helper_val() -> Int {{ helper(1) }}\n",
-			),
-		),
-	)
-	assert(result.is_ok(&fs.write_file(
-				&path.join(&root, "main.elph"),
-				"import \"sub\"\npub fn main() -> Int {{ sub.calc(2) + sub.pkg_helper_val() }}\n",
-			),
-		),
-	)
-	case load_package_from_path(&root) {
-		Ok(loaded) -> {
-			let mut found_calc = False
-			for f in &loaded.module.functions {
-				if str.ends_with(&f.name, "calc") {
-					found_calc = True
-					case &f.body.stmts[0] {
-						ast.StmtFn(lf) -> {
-							assert(str.eq(&lf.name, "helper"))
-						}
-						_ -> assert(False, "expected local StmtFn in calc")
-					}
-					case &f.body.tail {
-						Some(te) -> {
-							case &te.kind {
-								ast.EkCall(cal, _) -> {
-									case &cal.kind {
-										ast.EkVar(vn) -> assert(str.eq(vn, "helper"))
-										_ -> assert(False, "expected EkVar callee")
-									}
-								}
-								_ -> assert(False, "expected EkCall tail")
-							}
-						}
-						None -> assert(False, "expected tail call")
-					}
-				}
-			}
-			assert(found_calc)
-		}
-		Err(e) -> assert(False, "unexpected package load error: {e}")
 	}
 }
 

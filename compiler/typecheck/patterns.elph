@@ -161,60 +161,19 @@ pub fn check_case_expected(
 	let prop_exp: Option(types.Type) = case expected {
 		Some(e) -> {
 			case unifier_resolve(mut c.unifier, e) {
-				types.TyOwnedFn(_, _) | types.TyCStr | types.TyStrView | types.TySlice(_) -> Some(clone(e))
+				types.TyOwnedFn(_, _) | types.TyCStr | types.TyStrView | types.TySlice(_) | types.TyNil -> Some(clone(e))
 				_ -> None
 			}
 		}
 		None -> None
 	}
-	let result_ty = unifier_fresh_var(mut c.unifier)
+	let result_ty = case &prop_exp {
+		Some(types.TyNil) -> types.TyNil
+		_ -> unifier_fresh_var(mut c.unifier)
+	}
 	let mut typed_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(arms))
 	let mut had_pat_err = False
 	for arm in arms {
-		let mut guard_pat_opt: Option(types.TypedPattern) = None
-		let mut guard_opt: Option(types.TypedExpr) = None
-		case &arm.guard {
-			Some(g_expr) -> {
-				push_scope(mut c)
-				let guard_tup_modes: Vec(ast.ParamMode) = if !vec.is_empty(&tup_modes) {
-					vec.repeat(ast.ModeRef, vec.len(&tup_modes))
-				} else {
-					vec.new()
-				}
-				case check_pattern_for_guard(
-					mut c, shared,
-					&arm.pattern,
-					&scrut_t.ty,
-					ast.ModeRef,
-					&guard_tup_modes,
-				) {
-					Ok(gp) -> {
-						guard_pat_opt = Some(gp)
-						case check_expr(mut c, shared, g_expr) {
-							Ok(gt) -> {
-								case unifier_unify(mut c.unifier, &types.TyBool, &gt.ty, gt.span) {
-									Ok(_) -> {}
-									Err(d) -> record_error(mut c, d)
-								}
-								case reject_raw_borrow_expr(mut c, shared, &gt) {
-									Ok(_) -> {}
-									Err(d) -> record_error(mut c, d)
-								}
-								guard_opt = Some(gt)
-							}
-							Err(d) -> record_error(mut c, d)
-						}
-					}
-					Err(d) -> {
-						record_error(mut c, d)
-						had_pat_err = True
-					}
-				}
-				pop_scope(mut c)
-			}
-			None -> {}
-		}
-
 		push_scope(mut c)
 		let typed_pat = case check_pattern_with_tuple_modes(
 			mut c, shared,
@@ -225,9 +184,7 @@ pub fn check_case_expected(
 		) {
 			Ok(tp) -> tp
 			Err(d) -> {
-				if option.is_none(&arm.guard) {
-					record_error(mut c, d)
-				}
+				record_error(mut c, d)
 				pop_scope(mut c)
 				had_pat_err = True
 				continue
@@ -247,7 +204,7 @@ pub fn check_case_expected(
 			}
 		}
 		pop_scope(mut c)
-		vec.push(mut typed_arms, types.TypedCaseArm(typed_pat, guard_pat_opt, guard_opt, body_t, arm.span))
+		vec.push(mut typed_arms, types.TypedCaseArm(typed_pat, body_t, arm.span))
 	}
 
 	let mut any_str_view = False
@@ -262,7 +219,7 @@ pub fn check_case_expected(
 	if any_str_view {
 		let mut coerced_arms: Vec(types.TypedCaseArm) = vec.with_capacity(vec.len(&typed_arms))
 		for arm in typed_arms {
-			let types.TypedCaseArm(apat, agpat, agu, abody, asp) = arm
+			let types.TypedCaseArm(apat, abody, asp) = arm
 			let next_body = if !typed_expr_diverges(&abody)
 				&& unifier_resolve(mut c.unifier, &abody.ty) == types.TyString
 				&& is_coercible_str_lit_expr(&abody)
@@ -271,7 +228,7 @@ pub fn check_case_expected(
 			} else {
 				abody
 			}
-			vec.push(mut coerced_arms, types.TypedCaseArm(apat, agpat, agu, next_body, asp))
+			vec.push(mut coerced_arms, types.TypedCaseArm(apat, next_body, asp))
 		}
 		typed_arms = coerced_arms
 	}
@@ -293,11 +250,7 @@ pub fn check_case_expected(
 
 	let mut all_div = True
 	for arm in &typed_arms {
-		let g_div = case &arm.guard {
-			Some(g) -> typed_expr_diverges(g)
-			None -> False
-		}
-		if !g_div && !typed_expr_diverges(&arm.body) {
+		if !typed_expr_diverges(&arm.body) {
 			all_div = False
 			break
 		}
@@ -438,8 +391,6 @@ pub fn check_is_expr(
 		mut typed_arms,
 		types.TypedCaseArm(
 			typed_pat,
-			None,
-			None,
 			types.TypedExpr(types.TekBool(True), types.TyBool, sp),
 			sp,
 		),
@@ -448,8 +399,6 @@ pub fn check_is_expr(
 		mut typed_arms,
 		types.TypedCaseArm(
 			types.TypedPattern(types.TpkWildcard, clone(&scrut_t.ty), sp),
-			None,
-			None,
 			types.TypedExpr(types.TekBool(False), types.TyBool, sp),
 			sp,
 		),
@@ -490,17 +439,6 @@ pub fn check_pattern_with_tuple_modes(
 ) -> Result(types.TypedPattern, span.Diagnostic) {
 	let mut seen: Map(String, span.Span) = map.new()
 	check_pattern_inner(mut c, shared, pat, expected_ty, scrut_mode, tuple_elem_modes, False, mut seen)
-}
-
-fn check_pattern_for_guard(
-	c: mut Checker, shared: &SharedCheckEnv,
-	pat: &ast.Pattern,
-	expected_ty: &types.Type,
-	scrut_mode: ast.ParamMode,
-	tuple_elem_modes: &Vec(ast.ParamMode),
-) -> Result(types.TypedPattern, span.Diagnostic) {
-	let mut seen: Map(String, span.Span) = map.new()
-	check_pattern_inner(mut c, shared, pat, expected_ty, scrut_mode, tuple_elem_modes, True, mut seen)
 }
 
 fn check_pattern_inner(
@@ -679,7 +617,7 @@ fn check_pattern_inner(
 						vec.push(mut missing, clone(k))
 					}
 				}
-				vec.sort_by(mut missing, fn(a, b) { str.cmp(a, b) })
+				vec.sort(mut missing)
 				if !vec.is_empty(&missing) {
 					return Err(
 						span.diag_new(
@@ -696,7 +634,7 @@ fn check_pattern_inner(
 						vec.push(mut extra, clone(k))
 					}
 				}
-				vec.sort_by(mut extra, fn(a, b) { str.cmp(a, b) })
+				vec.sort(mut extra)
 				if !vec.is_empty(&extra) {
 					return Err(
 						span.diag_new(
@@ -1579,7 +1517,6 @@ pub fn check_case_reachability(
 	let mut seen_matrix: Vec(Vec(types.TypedPattern)) = vec.with_capacity(vec.len(arms))
 
 	for arm in arms {
-		let is_guarded = option.is_some(&arm.guard)
 		let mut alts: Vec(types.TypedPattern) = vec.new()
 		expand_pat_or(&arm.pattern, mut alts)
 		let n_alts = vec.len(&alts)
@@ -1594,35 +1531,21 @@ pub fn check_case_reachability(
 						arm.pattern.span,
 					),
 				)
-			} else if !is_guarded {
+			} else {
 				vec.push(mut seen_matrix, q)
 			}
 		} else {
-			let mut arm_seen = if is_guarded {
-				clone(&seen_matrix)
-			} else {
-				vec.new()
-			}
 			let mut any_useful = False
 			let mut redundant_spans: Vec(span.Span) = vec.new()
 			for alt in alts {
 				let asp = alt.span
 				let mut q: Vec(types.TypedPattern) = vec.with_capacity(1)
 				vec.push(mut q, alt)
-				if is_guarded {
-					if matrix_is_useful(&arm_seen, &q, &col_tys, &shared.env) {
-						any_useful = True
-						vec.push(mut arm_seen, q)
-					} else {
-						vec.push(mut redundant_spans, asp)
-					}
+				if matrix_is_useful(&seen_matrix, &q, &col_tys, &shared.env) {
+					any_useful = True
+					vec.push(mut seen_matrix, q)
 				} else {
-					if matrix_is_useful(&seen_matrix, &q, &col_tys, &shared.env) {
-						any_useful = True
-						vec.push(mut seen_matrix, q)
-					} else {
-						vec.push(mut redundant_spans, asp)
-					}
+					vec.push(mut redundant_spans, asp)
 				}
 			}
 			if !any_useful {
@@ -1655,21 +1578,14 @@ pub fn check_exhaustiveness(
 	sp: span.Span,
 ) -> Result(Nil, span.Diagnostic) {
 	let r = unifier_resolve(mut c.unifier, scrut_ty)
-	let mut any_guarded = False
+	let any_guarded = False
 	for a in arms {
-		if option.is_some(&a.guard) {
-			any_guarded = True
-			continue
-		}
 		if is_irrefutable_pattern(&a.pattern, &shared.env) {
 			return Ok(Nil)
 		}
 	}
 	let mut matrix: Vec(Vec(types.TypedPattern)) = vec.with_capacity(vec.len(arms))
 	for a in arms {
-		if option.is_some(&a.guard) {
-			continue
-		}
 		let mut row: Vec(types.TypedPattern) = vec.with_capacity(1)
 		vec.push(mut row, clone(&a.pattern))
 		vec.push(mut matrix, row)

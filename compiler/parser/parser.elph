@@ -751,59 +751,23 @@ fn parse_fn_def(
 	let mut extra_stmts: Vec(ast.Stmt) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
 		let mut_span = if eat(mut p, &lexer.TkMut) {
-			Some(prev_span(&p))
+			let msp = prev_span(&p)
+			return Err(
+				span.diag_with_help(
+					span.diag_new("mutable owned parameters (`mut x: T`) were removed", msp),
+					"use `let mut x = x` in the function body, or `x: mut T` for a mutable borrow",
+				),
+			)
 		} else {
 			None
 		}
 		if is_pattern_param_start(&p) {
-			case mut_span {
-				Some(msp) -> {
-					return Err(
-						span.diag_new(
-							"cannot mark a destructured parameter as `mut`; bind a variable name instead",
-							msp,
-						),
-					)
-				}
-				None -> {}
-			}
-			let pattern = parse_pattern(mut p)?
-			let pstart = pattern.span
-			let _ = expect(mut p, &lexer.TkColon, "`:`")?
-			let mode = if eat(mut p, &lexer.TkAmp) {
-				ast.ModeRef
-			} else if eat(mut p, &lexer.TkMut) {
-				return Err(
-					span.diag_new(
-						"cannot destructure a `mut` parameter directly; bind a variable name and mutate its fields instead",
-						prev_span(&p),
-					),
-				)
-			} else {
-				ast.ModeOwned
-			}
-			let ty = parse_type_expr(mut p)?
-			if check(&p, &lexer.TkEq) {
-				return Err(
-					span.diag_new(
-						"destructured parameters cannot have default values",
-						peek_span(&p),
-					),
-				)
-			}
-			let pspan = span.span_merge(pstart, ty.span)
-			let idx_str = int.to_string(vec.len(&params))
-			let synth_name = "__destruct_param_{idx_str}"
-			vec.push(mut params, ast.Param(clone(&synth_name), mode, False, ty, None, pspan))
-			let rhs = if mode == ast.ModeRef {
-				ast.Expr(
-					ast.EkBorrow(False, box.new(ast.Expr(ast.EkVar(synth_name), pspan))),
-					pspan,
-				)
-			} else {
-				ast.Expr(ast.EkVar(synth_name), pspan)
-			}
-			vec.push(mut extra_stmts, ast.StmtLetPat(pattern, rhs, pspan))
+			return Err(
+				span.diag_with_help(
+					span.diag_new("destructured function parameters were removed", peek_span(&p)),
+					"bind a parameter name and destructure with `let` in the function body",
+				),
+			)
 		} else {
 			let IdentSpan(pname, name_sp) = expect_ident(mut p, "parameter name")?
 			let _ = expect(mut p, &lexer.TkColon, "`:`")?
@@ -836,14 +800,16 @@ fn parse_fn_def(
 				None -> {}
 			}
 			let ty = parse_type_expr(mut p)?
-			let mut end_span = ty.span
-			let default = if eat(mut p, &lexer.TkEq) {
-				let def_expr = parse_expr(mut p, 0)?
-				end_span = def_expr.span
-				Some(def_expr)
-			} else {
-				None
+			let end_span = ty.span
+			if check(&p, &lexer.TkEq) {
+				return Err(
+					span.diag_with_help(
+						span.diag_new("default parameter values were removed", peek_span(&p)),
+						"pass all arguments explicitly at call sites",
+					),
+				)
 			}
+			let default: Option(ast.Expr) = None
 			let pstart = case mut_span {
 				Some(msp) -> msp
 				None -> name_sp
@@ -1023,24 +989,20 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 		}
 		if once_tag == 1 {
 			let start = advance(mut p)
-			let _ = advance(mut p)
-			let sig_span = parse_fn_type_sig(mut p, True)?
-			let FnTypeSigSpan(sig, end) = sig_span
-			return Ok(
-				ast.TypeExpr(
-					None,
-					"__Fn",
-					vec.new(),
-					None,
-					Some(sig),
-					span.span_merge(start, end),
+			return Err(
+				span.diag_with_help(
+					span.diag_new(
+						"`once fn` syntax was removed; the compiler infers at-most-once closure parameters automatically",
+						start,
+					),
+					"write `fn(...)` instead of `once fn(...)`",
 				),
 			)
 		} else if once_tag == 2 {
 			let start = advance(mut p)
 			return Err(
 				span.diag_new(
-					"`once` only applies to second-class `fn(...)` closures, not escaping `Fn(...)`",
+					"`once` was removed; write `Fn(...)` for escaping closures or `fn(...)` for scoped closures",
 					start,
 				),
 			)
@@ -1049,7 +1011,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 
 	if check(&p, &lexer.TkFn) {
 		let start = advance(mut p)
-		let sig_span = parse_fn_type_sig(mut p, False)?
+		let sig_span = parse_fn_type_sig(mut p)?
 		let FnTypeSigSpan(sig, end) = sig_span
 		return Ok(
 			ast.TypeExpr(
@@ -1065,7 +1027,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 
 	if peek_is_upper_named(&p, "Fn") && peek_next_is(&p, &lexer.TkLParen) {
 		let start = advance(mut p)
-		let sig_span = parse_fn_type_sig(mut p, False)?
+		let sig_span = parse_fn_type_sig(mut p)?
 		let FnTypeSigSpan(sig, end) = sig_span
 		return Ok(
 			ast.TypeExpr(
@@ -1145,7 +1107,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 	Ok(ast.TypeExpr(module, name, args, None, None, span.span_merge(start, end)))
 }
 
-fn parse_fn_type_sig(p: mut Parser, is_once: Bool) -> Result(FnTypeSigSpan, span.Diagnostic) {
+fn parse_fn_type_sig(p: mut Parser) -> Result(FnTypeSigSpan, span.Diagnostic) {
 	let _ = expect(mut p, &lexer.TkLParen, "`(`")?
 	let mut params: Vec(ast.FnTypeParam) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
@@ -1166,10 +1128,10 @@ fn parse_fn_type_sig(p: mut Parser, is_once: Bool) -> Result(FnTypeSigSpan, span
 	if eat(mut p, &lexer.TkArrow) {
 		let rty = parse_type_expr(mut p)?
 		let rspan = rty.span
-		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(rty), is_once), rspan))
+		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(rty)), rspan))
 	} else {
 		let nil_ty = ast.TypeExpr(None, "Nil", vec.new(), None, None, rparen)
-		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(nil_ty), is_once), rparen))
+		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(nil_ty)), rparen))
 	}
 }
 
@@ -1199,9 +1161,9 @@ fn parse_block(p: mut Parser) -> Result(ast.Block, span.Diagnostic) {
 		} else if check(&p, &lexer.TkDefer) {
 			vec.push(mut stmts, parse_defer_stmt(mut p)?)
 		} else if check(&p, &lexer.TkPub) && peek_next_is(&p, &lexer.TkFn) {
-			return Err(span.diag_new("local helper `fn` cannot be `pub`", peek_span(&p)))
+			return Err(span.diag_new("local helper `fn` declarations were removed; use a top-level `fn` or `let f = fn(...) {{ ... }}`", peek_span(&p)))
 		} else if check(&p, &lexer.TkFn) && peek_next_is_ident(&p) {
-			vec.push(mut stmts, ast.StmtFn(parse_fn_def(mut p, False, peek_span(&p))?))
+			return Err(span.diag_new("local helper `fn` declarations were removed; use a top-level `fn` or `let f = fn(...) {{ ... }}`", peek_span(&p)))
 		} else {
 			let expr = parse_expr(mut p, 0)?
 			case try_finish_assign(mut p, expr)? {
@@ -1295,94 +1257,29 @@ fn parse_let_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
 	}
 }
 
-type CondParseResult {
-	CondPlain(expr: ast.Expr)
-	CondChain(conds: Vec(ast.IfCond))
-}
-
-fn parse_cond_clauses(p: mut Parser) -> Result(CondParseResult, span.Diagnostic) {
-	let mut clauses: Vec(ast.IfCond) = vec.new()
-	let mut has_let = False
+fn parse_while_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
+	let start = expect(mut p, &lexer.TkWhile, "`while`")?
 	if check(&p, &lexer.TkLet) {
-		has_let = True
-		let lstart = advance(mut p)
+		let _ = advance(mut p)
 		let pat = parse_pattern(mut p)?
 		let _ = expect(mut p, &lexer.TkEq, "`=`")?
 		let scrut = parse_expr(mut p, 7)?
-		let csp = span.span_merge(lstart, scrut.span)
-		vec.push(mut clauses, ast.IfCondLet(pat, scrut, csp))
-	} else {
-		let e = parse_expr(mut p, 6)?
-		vec.push(mut clauses, ast.IfCondExpr(e))
-	}
-	while eat(mut p, &lexer.TkAndAnd) {
-		if check(&p, &lexer.TkLet) {
-			has_let = True
-			let lstart = advance(mut p)
-			let pat = parse_pattern(mut p)?
-			let _ = expect(mut p, &lexer.TkEq, "`=`")?
-			let scrut = parse_expr(mut p, 7)?
-			let csp = span.span_merge(lstart, scrut.span)
-			vec.push(mut clauses, ast.IfCondLet(pat, scrut, csp))
-		} else {
-			let e = parse_expr(mut p, 6)?
-			vec.push(mut clauses, ast.IfCondExpr(e))
-		}
-	}
-	if has_let {
-		if check(&p, &lexer.TkOrOr) {
+		if check(&p, &lexer.TkAndAnd) || check(&p, &lexer.TkOrOr) {
 			return Err(
-				span.diag_new(
-					"cannot combine `||` with `let` in an `if` / `while` chain; parenthesize boolean `||` expressions or use `&&`",
-					peek_span(&p),
+				span.diag_with_help(
+					span.diag_new("`while let` chains were removed", peek_span(&p)),
+					"use a single `while let pat = expr` and an `if` check inside the loop body",
 				),
 			)
 		}
-		return Ok(CondChain(clauses))
+		let body = parse_block(mut p)?
+		let full_span = span.span_merge(start, body.span)
+		return Ok(ast.StmtWhileLet(pat, scrut, body, full_span))
 	}
-	let mut folded = case vec.remove(mut clauses, 0) {
-		ast.IfCondExpr(e) -> e
-		ast.IfCondLet(_, s, _) -> s
-	}
-	for cl in clauses {
-		case cl {
-			ast.IfCondExpr(rhs) -> {
-				let fsp = span.span_merge(folded.span, rhs.span)
-				folded = ast.Expr(ast.EkBinary(ast.BinAnd, box.new(folded), box.new(rhs)), fsp)
-			}
-			ast.IfCondLet(_, _, _) -> {}
-		}
-	}
-	if check(&p, &lexer.TkOrOr) || check(&p, &lexer.TkPipe) {
-		let full = parse_expr_from_lhs(mut p, folded, 0)?
-		return Ok(CondPlain(full))
-	}
-	Ok(CondPlain(folded))
-}
-
-fn parse_while_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
-	let start = expect(mut p, &lexer.TkWhile, "`while`")?
-	let parsed = parse_cond_clauses(mut p)?
+	let cond = parse_expr(mut p, 0)?
 	let body = parse_block(mut p)?
 	let full_span = span.span_merge(start, body.span)
-	case parsed {
-		CondPlain(cond) -> Ok(ast.StmtWhile(cond, body, full_span))
-		CondChain(conds) -> {
-			if vec.len(&conds) == 1 {
-				let mut mconds = conds
-				let single = case vec.remove(mut mconds, 0) {
-					ast.IfCondLet(pat, scrut, _) -> Some((pat, scrut))
-					ast.IfCondExpr(_) -> None
-				}
-				case single {
-					Some((pat, scrut)) -> Ok(ast.StmtWhileLet(pat, scrut, body, full_span))
-					None -> Err(span.diag_new("internal parser error in `while` condition", start))
-				}
-			} else {
-				Ok(ast.StmtWhileChain(conds, body, full_span))
-			}
-		}
-	}
+	Ok(ast.StmtWhile(cond, body, full_span))
 }
 
 fn parse_for_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
@@ -1693,19 +1590,14 @@ fn parse_prefix_and_postfix(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) 
 						),
 					)
 				}
-				let args_res = parse_ctor_arg_list(mut p)?
+				let args = parse_ctor_arg_list(mut p)?
 				let end = prev_span(&p)
 				let ast.Expr(ekind, espan) = expr
 				let full_span = span.span_merge(espan, end)
 				expr = case ekind {
 					ast.EkConstructor(module, name, _) -> {
 						ctor_had_parens = True
-						case args_res {
-							CtorArgPlain(args) -> ast.Expr(ast.EkConstructor(module, name, args), full_span)
-							CtorArgUpdate(base, updates) -> {
-								ast.Expr(ast.EkRecordUpdate(module, name, box.new(base), updates), full_span)
-							}
-						}
+						ast.Expr(ast.EkConstructor(module, name, args), full_span)
 					}
 					_ -> {
 						return Err(span.diag_new("internal parser constructor error", full_span))
@@ -1740,16 +1632,11 @@ fn parse_arg_list(p: mut Parser) -> Result(Vec(ast.CallArg), span.Diagnostic) {
 	let mut args: Vec(ast.CallArg) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
 		if peek_is_ident(&p) && peek_next_is(&p, &lexer.TkColon) {
-			let IdentSpan(label, label_span) = expect_ident(mut p, "argument name")?
-			let _ = advance(mut p)
-			let value = if check(&p, &lexer.TkComma) || check(&p, &lexer.TkRParen) {
-				ast.Expr(ast.EkVar(clone(&label)), label_span)
-			} else {
-				parse_expr(mut p, 0)?
-			}
-			vec.push(
-				mut args,
-				ast.CallArg(Some(ast.LabelInfo(label, label_span)), value),
+			return Err(
+				span.diag_with_help(
+					span.diag_new("labeled function call arguments were removed", peek_span(&p)),
+					"labeled arguments are only supported on record constructors",
+				),
 			)
 		} else {
 			let value = parse_expr(mut p, 0)?
@@ -1763,60 +1650,21 @@ fn parse_arg_list(p: mut Parser) -> Result(Vec(ast.CallArg), span.Diagnostic) {
 	Ok(args)
 }
 
-type CtorArgListResult {
-	CtorArgPlain(args: Vec(ast.ConstructorArg))
-	CtorArgUpdate(base: ast.Expr, updates: Vec(ast.ConstructorArg))
-}
-
-fn parse_ctor_arg_list(p: mut Parser) -> Result(CtorArgListResult, span.Diagnostic) {
-	if eat(mut p, &lexer.TkDotDot) {
-		let dd_sp = prev_span(&p)
-		let base = parse_expr(mut p, 0)?
-		let mut updates: Vec(ast.ConstructorArg) = vec.new()
-		if eat(mut p, &lexer.TkComma) {
-			while !check(&p, &lexer.TkRParen) {
-				if check(&p, &lexer.TkDotDot) {
-					return Err(span.diag_new("duplicate `..` in record update", peek_span(&p)))
-				}
-				if peek_is_ident(&p) && peek_next_is(&p, &lexer.TkColon) {
-					let IdentSpan(label, label_span) = expect_ident(mut p, "field name")?
-					let _ = advance(mut p)
-					let value = if check(&p, &lexer.TkComma) || check(&p, &lexer.TkRParen) {
-						ast.Expr(ast.EkVar(clone(&label)), label_span)
-					} else {
-						parse_expr(mut p, 0)?
-					}
-					vec.push(
-						mut updates,
-						ast.ConstructorArg(Some(ast.LabelInfo(label, label_span)), value),
-					)
-				} else {
-					return Err(
-						span.diag_new("record update fields must be labeled (`field: value`)", peek_span(&p)),
-					)
-				}
-				if !eat(mut p, &lexer.TkComma) {
-					break
-				}
-			}
-		}
-		let _ = expect(mut p, &lexer.TkRParen, "`)`")?
-		if vec.is_empty(&updates) {
-			return Err(
-				span.diag_new(
-					"record update `..` must specify at least one field to update",
-					span.span_merge(dd_sp, base.span),
-				),
-			)
-		}
-		return Ok(CtorArgUpdate(base, updates))
+fn parse_ctor_arg_list(p: mut Parser) -> Result(Vec(ast.ConstructorArg), span.Diagnostic) {
+	if check(&p, &lexer.TkDotDot) {
+		return Err(
+			span.diag_new(
+				"record update syntax (`Type(..rec, field: val)`) was removed; construct the record explicitly",
+				peek_span(&p),
+			),
+		)
 	}
 	let mut args: Vec(ast.ConstructorArg) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
 		if check(&p, &lexer.TkDotDot) {
 			return Err(
 				span.diag_new(
-					"record update `..expr` must be the first argument, e.g. `Type(..rec, field: val)`",
+					"record update syntax (`Type(..rec, field: val)`) was removed; construct the record explicitly",
 					peek_span(&p),
 				),
 			)
@@ -1842,7 +1690,7 @@ fn parse_ctor_arg_list(p: mut Parser) -> Result(CtorArgListResult, span.Diagnost
 		}
 	}
 	let _ = expect(mut p, &lexer.TkRParen, "`)`")?
-	Ok(CtorArgPlain(args))
+	Ok(args)
 }
 
 fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
@@ -2202,60 +2050,23 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 	let mut extra_stmts: Vec(ast.Stmt) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
 		let mut_span = if eat(mut p, &lexer.TkMut) {
-			Some(prev_span(&p))
+			let msp = prev_span(&p)
+			return Err(
+				span.diag_with_help(
+					span.diag_new("mutable owned closure parameters (`mut x: T`) were removed", msp),
+					"use `let mut x = x` in the closure body, or `x: mut T` for a mutable borrow",
+				),
+			)
 		} else {
 			None
 		}
 		if is_pattern_param_start(&p) {
-			case mut_span {
-				Some(msp) -> {
-					return Err(
-						span.diag_new(
-							"cannot mark a destructured closure parameter as `mut`",
-							msp,
-						),
-					)
-				}
-				None -> {}
-			}
-			let pattern = parse_pattern(mut p)?
-			let pstart = pattern.span
-			let mut mode: Option(ast.ParamMode) = None
-			let mut ty: Option(ast.TypeExpr) = None
-			let mut pspan = pstart
-			if eat(mut p, &lexer.TkColon) {
-				let m = if eat(mut p, &lexer.TkAmp) {
-					ast.ModeRef
-				} else if eat(mut p, &lexer.TkMut) {
-					return Err(
-						span.diag_new(
-							"cannot destructure a `mut` parameter directly; bind a variable name and mutate its fields instead",
-							prev_span(&p),
-						),
-					)
-				} else {
-					ast.ModeOwned
-				}
-				let t = parse_type_expr(mut p)?
-				pspan = span.span_merge(pstart, t.span)
-				mode = Some(m)
-				ty = Some(t)
-			}
-			let idx_str = int.to_string(vec.len(&params))
-			let synth_name = "__destruct_param_{idx_str}"
-			vec.push(
-				mut params,
-				ast.ClosureParam(clone(&synth_name), mode, False, ty, pspan),
+			return Err(
+				span.diag_with_help(
+					span.diag_new("destructured closure parameters were removed", peek_span(&p)),
+					"bind a parameter name and destructure with `let` in the closure body",
+				),
 			)
-			let rhs = if mode == Some(ast.ModeRef) {
-				ast.Expr(
-					ast.EkBorrow(False, box.new(ast.Expr(ast.EkVar(synth_name), pspan))),
-					pspan,
-				)
-			} else {
-				ast.Expr(ast.EkVar(synth_name), pspan)
-			}
-			vec.push(mut extra_stmts, ast.StmtLetPat(pattern, rhs, pspan))
 		} else {
 			let IdentSpan(pname, name_sp) = expect_ident(mut p, "closure parameter name")?
 			let mut mode: Option(ast.ParamMode) = None
@@ -2327,7 +2138,15 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 
 fn parse_if_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 	let start = expect(mut p, &lexer.TkIf, "`if`")?
-	let cond_res = parse_cond_clauses(mut p)?
+	if check(&p, &lexer.TkLet) {
+		return Err(
+			span.diag_with_help(
+				span.diag_new("`if let` was removed", peek_span(&p)),
+				"use `case` or `let ... else` instead",
+			),
+		)
+	}
+	let cond = parse_expr(mut p, 0)?
 	let then_branch = parse_block(mut p)?
 	let mut end = then_branch.span
 	let else_branch = if eat(mut p, &lexer.TkElse) {
@@ -2344,11 +2163,7 @@ fn parse_if_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 	} else {
 		None
 	}
-	let kind = case cond_res {
-		CondPlain(cond) -> ast.EkIf(box.new(cond), then_branch, else_branch)
-		CondChain(conds) -> ast.EkIfChain(conds, then_branch, else_branch)
-	}
-	Ok(ast.Expr(kind, span.span_merge(start, end)))
+	Ok(ast.Expr(ast.EkIf(box.new(cond), then_branch, else_branch), span.span_merge(start, end)))
 }
 
 fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
@@ -2360,10 +2175,13 @@ fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 	while !check(&p, &lexer.TkRBrace) {
 		let pattern = parse_pattern(mut p)?
 		let astart = pattern.span
-		let guard = if eat(mut p, &lexer.TkIf) {
-			Some(parse_expr(mut p, 0)?)
-		} else {
-			None
+		if check(&p, &lexer.TkIf) {
+			return Err(
+				span.diag_with_help(
+					span.diag_new("`case` arm `if` guards were removed", peek_span(&p)),
+					"use an `if` / `else` inside the arm body",
+				),
+			)
 		}
 		let _ = expect(mut p, &lexer.TkArrow, "`->`")?
 		let raw_body = parse_expr(mut p, 0)?
@@ -2380,7 +2198,7 @@ fn parse_case_expr(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 			NotAssigned(e) -> e
 		}
 		let aspan = span.span_merge(astart, body.span)
-		vec.push(mut arms, ast.CaseArm(pattern, guard, body, aspan))
+		vec.push(mut arms, ast.CaseArm(pattern, body, aspan))
 		let _ = eat(mut p, &lexer.TkComma)
 	}
 	let end = expect(mut p, &lexer.TkRBrace, "`}}`")?
@@ -2513,16 +2331,12 @@ fn parse_pattern_atom(p: mut Parser) -> Result(ast.Pattern, span.Diagnostic) {
 			}
 		}
 		PadMut -> {
-			let _ = advance(mut p)
-			let IdentSpan(s, id_sp) = expect_ident(mut p, "variable name after `mut` in pattern")?
-			let full_sp = span.span_merge(sp, id_sp)
-			if str.eq(&s, "_") {
-				return Err(span.diag_new("cannot use `mut` on wildcard `_` in pattern", full_sp))
-			}
-			if check(&p, &lexer.TkDot) {
-				return Err(span.diag_new("expected variable name after `mut` in pattern", full_sp))
-			}
-			Ok(ast.Pattern(ast.PkVar(s, True), full_sp))
+			return Err(
+				span.diag_with_help(
+					span.diag_new("`mut` bindings inside owned patterns were removed", sp),
+					"bind the value immutably and use `let mut y = x` if you need to mutate it",
+				),
+			)
 		}
 		PadChar(b) -> {
 			let _ = advance(mut p)
@@ -2681,22 +2495,11 @@ fn parse_ctor_pattern_args(p: mut Parser) -> Result(CtorPatArgs, span.Diagnostic
 			&& p.pos + 2 < vec.len(&p.tokens)
 			&& p.tokens[p.pos + 2].kind == lexer.TkColon
 		{
-			let mut_sp = peek_span(&p)
-			let _ = advance(mut p)
-			let IdentSpan(label, label_span) = expect_ident(mut p, "field name")?
-			let _ = advance(mut p)
-			if !check(&p, &lexer.TkComma) && !check(&p, &lexer.TkRParen) {
-				return Err(
-					span.diag_new(
-						"put `mut` after `:` when renaming a field pattern, e.g. `{label}: mut name`",
-						span.span_merge(mut_sp, label_span),
-					),
-				)
-			}
-			let pat = ast.Pattern(ast.PkVar(clone(&label), True), span.span_merge(mut_sp, label_span))
-			vec.push(
-				mut args,
-				ast.PatternArg(Some(ast.LabelInfo(label, label_span)), pat),
+			return Err(
+				span.diag_with_help(
+					span.diag_new("`mut` bindings inside owned patterns were removed", peek_span(&p)),
+					"bind the field immutably and use `let mut y = x` if you need to mutate it",
+				),
 			)
 		} else if peek_is_ident(&p) && peek_next_is(&p, &lexer.TkColon) {
 			let IdentSpan(label, label_span) = expect_ident(mut p, "field name")?
@@ -2755,7 +2558,7 @@ fn expr_to_assign_target(expr: ast.Expr) -> Result(ast.AssignTarget, span.Diagno
 }
 
 test "parser constructs and error diagnostics" {
-	let valid_src = "import \"../span\"\nimport p \"../ast\"\npub const LIMIT: Int = 10\npub type Pair(a) {{ Pair(first: a, second: a) }}\nfn add(Pair(first:, second:): Pair(Int), bonus: Int = 1) -> Int {{\n  let mut total = first + second * 2\n  total += bonus\n  let _ = total |> int.to_string\n  if total > 10 {{\n    total\n  }} else if total == 10 {{\n    0\n  }} else {{\n    -1\n  }}\n}}\ntest \"smoke\" {{\n  let mut arr = [0; 4]\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + 1 }}\n  let _ = fn(y) {{ y + 1 }}\n  let _ = spawn clone(arr) f(arr[0])\n  let _ = thread.scope {{ 1 }}\n  for i in 0..<4 {{\n    arr[i] = i\n  }}\n  while let Some(v) = Some(1) {{\n    let Some(x) = Some(v) else {{ break }}\n    case x {{\n      -5..=0 | 1 -> arr[0] = 9\n      _ -> break\n    }}\n  }}\n  let msg = \"hi {{1 + 2}}\"\n  assert(!str.is_empty(&msg))\n}}\n"
+	let valid_src = "import \"../span\"\nimport p \"../ast\"\npub const LIMIT: Int = 10\npub type Pair(a) {{ Pair(first: a, second: a) }}\nfn add(pair: Pair(Int), bonus: Int) -> Int {{\n  let Pair(first:, second:) = pair\n  let mut total = first + second * 2\n  total += bonus\n  let _ = total |> int.to_string\n  if total > 10 {{\n    total\n  }} else if total == 10 {{\n    0\n  }} else {{\n    -1\n  }}\n}}\ntest \"smoke\" {{\n  let mut arr = [0; 4]\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + 1 }}\n  let _ = fn(y) {{ y + 1 }}\n  let _ = spawn clone(arr) f(arr[0])\n  let _ = thread.scope {{ 1 }}\n  for i in 0..<4 {{\n    arr[i] = i\n  }}\n  while let Some(v) = Some(1) {{\n    let Some(x) = Some(v) else {{ break }}\n    case x {{\n      -5..=0 | 1 -> arr[0] = 9\n      _ -> break\n    }}\n  }}\n  let msg = \"hi {{1 + 2}}\"\n  assert(!str.is_empty(&msg))\n}}\n"
 	let m = case parse_source(&valid_src) {
 		Ok(mod_ast) -> mod_ast
 		Err(d) -> {
@@ -2857,8 +2660,8 @@ test "parser constructs and error diagnostics" {
 	assert(result.is_err(&parse_source("fn f(t: (Int, Int)) -> Int {{ t.0u8 }}")))
 }
 
-test "parser local helper fn and closures in blocks" {
-	let m = case parse_source("fn outer() -> Int {{\n  fn helper(x: Int) -> Int {{ x + 1 }}\n  let f = fn(y: Int) -> Int {{ y * 2 }}\n  if True {{\n    fn inner(z: Int) -> Int {{ helper(z) }}\n    let _ = inner(1)\n  }}\n  f(helper(2))\n}}\ntest \"t\" {{\n  fn t_helper(a: Int) -> Int {{ a }}\n  assert_eq(t_helper(1), 1)\n}}\n") {
+test "parser pass 4 removal diagnostics and let closures" {
+	let m = case parse_source("fn outer() -> Int {{\n  let f = fn(y: Int) -> Int {{ y * 2 }}\n  f(2)\n}}\n") {
 		Ok(mod) -> mod
 		Err(d) -> {
 			assert(False, "unexpected parse error: {d.message}")
@@ -2866,14 +2669,8 @@ test "parser local helper fn and closures in blocks" {
 		}
 	}
 	assert_eq(vec.len(&m.functions), 1)
-	assert_eq(vec.len(&m.tests), 1)
-	assert_eq(vec.len(&m.functions[0].body.stmts), 3)
-	let is_stmt_fn = case &m.functions[0].body.stmts[0] {
-		ast.StmtFn(_) -> True
-		_ -> False
-	}
-	assert(is_stmt_fn)
-	let is_let_closure = case &m.functions[0].body.stmts[1] {
+	assert_eq(vec.len(&m.functions[0].body.stmts), 1)
+	let is_let_closure = case &m.functions[0].body.stmts[0] {
 		ast.StmtLet(_, _, _, val, _) -> {
 			case &val.kind {
 				ast.EkClosure(_, _, _) -> True
@@ -2883,9 +2680,50 @@ test "parser local helper fn and closures in blocks" {
 		_ -> False
 	}
 	assert(is_let_closure)
+	assert(result.is_ok(&parse_source("fn f(xs: Option(Int)) -> Int {{\n  while let Some(v) = xs {{\n    break\n  }}\n  0\n}}\n")))
+	case parse_source("fn outer() -> Nil {{\n  fn helper(x: Int) -> Int {{ x }}\n}}\n") {
+		Ok(_) -> assert(False, "expected local fn removal error")
+		Err(d) -> assert(str.contains(&d.message, "local helper `fn` declarations were removed"))
+	}
 	case parse_source("fn outer() -> Nil {{\n  pub fn bad() -> Int {{ 1 }}\n}}\n") {
-		Ok(_) -> assert(False, "expected local pub fn error")
-		Err(d) -> assert(str.contains(&d.message, "cannot be `pub`"))
+		Ok(_) -> assert(False, "expected local pub fn removal error")
+		Err(d) -> assert(str.contains(&d.message, "local helper `fn` declarations were removed"))
+	}
+	case parse_source("fn f(x: Int = 1) -> Int {{ x }}\n") {
+		Ok(_) -> assert(False, "expected default param removal error")
+		Err(d) -> assert(str.contains(&d.message, "default parameter values were removed"))
+	}
+	case parse_source("fn f(mut x: Int) -> Int {{ x }}\n") {
+		Ok(_) -> assert(False, "expected mut owned param removal error")
+		Err(d) -> assert(str.contains(&d.message, "mutable owned parameters"))
+	}
+	case parse_source("fn f((a, b): (Int, Int)) -> Int {{ a + b }}\n") {
+		Ok(_) -> assert(False, "expected destructured param removal error")
+		Err(d) -> assert(str.contains(&d.message, "destructured function parameters were removed"))
+	}
+	case parse_source("fn f(x: Int) -> Int {{ g(a: x) }}\n") {
+		Ok(_) -> assert(False, "expected labeled call removal error")
+		Err(d) -> assert(str.contains(&d.message, "labeled function call arguments were removed"))
+	}
+	case parse_source("fn f(o: Option(Int)) -> Int {{\n  if let Some(x) = o {{ x }} else {{ 0 }}\n}}\n") {
+		Ok(_) -> assert(False, "expected if let removal error")
+		Err(d) -> assert(str.contains(&d.message, "`if let` was removed"))
+	}
+	case parse_source("fn f(o: Option(Int)) -> Nil {{\n  while let Some(x) = o && x > 0 {{ }}\n}}\n") {
+		Ok(_) -> assert(False, "expected while let chain removal error")
+		Err(d) -> assert(str.contains(&d.message, "`while let` chains were removed"))
+	}
+	case parse_source("fn f(x: Int) -> Int {{\n  case x {{ n if n > 0 -> n _ -> 0 }}\n}}\n") {
+		Ok(_) -> assert(False, "expected case guard removal error")
+		Err(d) -> assert(str.contains(&d.message, "`case` arm `if` guards were removed"))
+	}
+	case parse_source("fn f(p: Pt) -> Pt {{ Pt(..p, x: 1) }}\n") {
+		Ok(_) -> assert(False, "expected record update removal error")
+		Err(d) -> assert(str.contains(&d.message, "record update syntax"))
+	}
+	case parse_source("fn f(p: (Int, Int)) -> Int {{\n  let (mut a, b) = p\n  a + b\n}}\n") {
+		Ok(_) -> assert(False, "expected mut pattern removal error")
+		Err(d) -> assert(str.contains(&d.message, "`mut` bindings inside owned patterns were removed"))
 	}
 }
 
@@ -2919,11 +2757,19 @@ test "parser parses all examples and compiler sources" {
 	}
 }
 
-test "parser contextual once fn type syntax" {
-	let ok_src = "fn run(f: once fn(Int) -> Int, g: once fn(&String, mut Vec(Int))) -> Int {{\n  let once = f(1)\n  once\n}}\n"
+test "parser contextual once fn removal diagnostic" {
+	let ok_src = "fn run(f: fn(Int) -> Int) -> Int {{\n  let once = f(1)\n  once\n}}\n"
 	assert(result.is_ok(&parse_source(&ok_src)))
+	let bad_once_fn = "fn run(f: once fn(Int) -> Int) -> Int {{ 0 }}\n"
+	case parse_source(&bad_once_fn) {
+		Ok(_) -> assert(False, "expected removal error for once fn")
+		Err(d) -> assert(str.contains(&d.message, "`once fn` syntax was removed"), "got: {d.message}")
+	}
 	let bad_src = "fn run(f: once Fn(Int) -> Int) -> Int {{ 0 }}\n"
-	assert(result.is_err(&parse_source(&bad_src)))
+	case parse_source(&bad_src) {
+		Ok(_) -> assert(False, "expected removal error for once Fn")
+		Err(d) -> assert(str.contains(&d.message, "`once` was removed"), "got: {d.message}")
+	}
 }
 
 test "parser rejects second-class borrows in return field and generic type positions" {

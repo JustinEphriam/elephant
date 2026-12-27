@@ -27,8 +27,6 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `vec.len(v: &Vec(a)) -> Int`
   - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `vec.get_clone(v: &Vec(a), idx: Int) -> Option(a)` *(works for any `a`)*
-  - `vec.get_with(v: &Vec(a), idx: Int, f: once fn(&a) -> b) -> Option(b)` *(zero-copy safe borrow of present element as `&a`)*
-  - `vec.get_with_mut(v: mut Vec(a), idx: Int, f: once fn(mut a) -> b) -> Option(b)` *(zero-copy in-place mutation of present element via `mut a`)*
   - `vec.set(v: mut Vec(a), idx: Int, item: a) -> Nil`
   - `vec.clear(v: mut Vec(a)) -> Nil` *(drops elements while retaining allocated buffer capacity)*
   - `vec.reserve(v: mut Vec(a), additional: Int) -> Nil`
@@ -71,7 +69,6 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `slice.sub(s: Slice(a), start: Int, end: Int) -> Slice(a)`
   - `slice.get(s: Slice(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
   - `slice.get_clone(s: Slice(a), idx: Int) -> Option(a)` *(works for any `a`)*
-  - `slice.get_with(s: Slice(a), idx: Int, f: once fn(&a) -> b) -> Option(b)` *(zero-copy safe borrow of present element as `&a`)*
   - `slice.to_vec(s: Slice(a)) -> Vec(a)` *(clones elements into a new owned `Vec(a)`)*
   - `slice.contains(xs: Slice(a), item: &a) -> Bool` *(requires `a` to be `Eq`)*
   - `slice.each(xs: Slice(a), f: fn(&a) -> Nil) -> Nil`
@@ -106,9 +103,9 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `map.retain(m: mut Map(k, v), pred: fn(&k, &v) -> Bool) -> Nil` *(in-place tombstone removal dropping non-matching keys and values)*
   - `map.fold(m: &Map(k, v), init: b, f: fn(b, &k, &v) -> b) -> b`
   - `map.count(m: &Map(k, v), pred: fn(&k, &v) -> Bool) -> Int`
-  - `map.update(m: mut Map(k, v), key: k, initial: v, f: once fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `initial` as-is when absent without calling `f`; when present, replaces the existing value with `f(old)` without double hashing)*
-  - `map.with(m: &Map(k, v), key: &k, f: once fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
-  - `map.with_mut(m: mut Map(k, v), key: &k, f: once fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*
+  - `map.update(m: mut Map(k, v), key: k, initial: v, f: fn(v) -> v) -> Nil` *(single-lookup read-modify-write: inserts `initial` as-is when absent without calling `f`; when present, replaces the existing value with `f(old)` without double hashing)*
+  - `map.with(m: &Map(k, v), key: &k, f: fn(&v) -> b) -> Option(b)` *(borrows present entry zero-copy as `&v`)*
+  - `map.with_mut(m: mut Map(k, v), key: &k, f: fn(mut v) -> b) -> Option(b)` *(mutates present entry in place via `mut v`)*
 - **Generational Pools (`pool`)**:
   - `pool.new() -> Pool(a)`
   - `pool.with_capacity(cap: Int) -> Pool(a)`
@@ -147,7 +144,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `arena.str(a: &Arena, s: ArenaStr) -> StrView` *(zero-copy view; freezes `a` while live)*
   - `arena.mark(a: mut Arena) -> ArenaMark`
   - `arena.rewind(a: mut Arena, mark: ArenaMark) -> Nil` *(runs Move drops back to `mark`, reclaims bump offset, and invalidates inner scope handles)*
-  - `arena.scope(a: mut Arena, f: once fn(mut Arena) -> b) -> b` *(marks `a`, runs `f`, rewinds `a`, and returns `b`)*
+  - `arena.scope(a: mut Arena, f: fn(mut Arena) -> b) -> b` *(marks `a`, runs `f`, rewinds `a`, and returns `b`)*
   - `arena.reset(a: mut Arena) -> Nil` *(runs Move drops and resets offsets while keeping allocated slabs warm)*
   - `arena.clear(a: mut Arena) -> Nil` *(runs Move drops, resets offsets, and releases overflow slabs beyond the first chunk)*
   - `arena.bytes_used(a: &Arena) -> Int`
@@ -169,7 +166,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `str.push_byte(s: mut String, b: Int) -> Nil`
   - `str.count_byte(s: StrView, b: Int) -> Int`
   - `str.count(s: StrView, needle: StrView) -> Int` *(counts non-overlapping occurrences; empty `needle` returns `0`)*
-  - `str.find_byte(s: StrView, b: Int, from: Int = 0) -> Option(Int)`
+  - `str.find_byte(s: StrView, b: Int, from: Int) -> Option(Int)`
   - `str.find_sub(s: StrView, needle: StrView, from: Int) -> Option(Int)`
   - `str.find(s: StrView, needle: StrView, from: Int = 0) -> Option(Int)`
   - `str.rfind_byte(s: StrView, b: Int) -> Option(Int)`
@@ -231,23 +228,23 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
 - **Option & Result (`option`, `result`)**:
   - `option.is_some(opt: &Option(a)) -> Bool`
   - `option.is_none(opt: &Option(a)) -> Bool`
-  - `option.take(opt: mut Option(a)) -> Option(a)` *(replaces `*opt` with `None` and returns the previous value)*
+  - `option.take(opt: mut Option(a)) -> Option(a)` *(replaces the value inside `opt` with `None` and returns the previous value)*
   - `option.unwrap_or(opt: Option(a), default: a) -> a` *(drops `default` if `opt` is `Some`)*
-  - `option.map(opt: Option(a), f: once fn(a) -> b) -> Option(b)`
-  - `option.and_then(opt: Option(a), f: once fn(a) -> Option(b)) -> Option(b)`
-  - `option.or_else(opt: Option(a), f: once fn() -> Option(a)) -> Option(a)`
-  - `option.unwrap_or_else(opt: Option(a), f: once fn() -> a) -> a`
+  - `option.map(opt: Option(a), f: fn(a) -> b) -> Option(b)`
+  - `option.and_then(opt: Option(a), f: fn(a) -> Option(b)) -> Option(b)`
+  - `option.or_else(opt: Option(a), f: fn() -> Option(a)) -> Option(a)`
+  - `option.unwrap_or_else(opt: Option(a), f: fn() -> a) -> a`
   - `option.ok_or(opt: Option(a), err: e) -> Result(a, e)` *(drops unused `err` if `opt` is `Some`)*
-  - `option.ok_or_else(opt: Option(a), f: once fn() -> e) -> Result(a, e)`
+  - `option.ok_or_else(opt: Option(a), f: fn() -> e) -> Result(a, e)`
   - `result.is_ok(res: &Result(ok, err)) -> Bool`
   - `result.is_err(res: &Result(ok, err)) -> Bool`
   - `result.unwrap_or(res: Result(ok, err), default: ok) -> ok` *(drops unused `default` or `Err` payload)*
   - `result.ok(res: Result(ok, err)) -> Option(ok)` *(drops `Err` payload if `Err`)*
   - `result.err(res: Result(ok, err)) -> Option(err)` *(drops `Ok` payload if `Ok`)*
-  - `result.map(res: Result(ok, err), f: once fn(ok) -> b) -> Result(b, err)`
-  - `result.map_err(res: Result(ok, err), f: once fn(err) -> e2) -> Result(ok, e2)`
-  - `result.and_then(res: Result(ok, err), f: once fn(ok) -> Result(b, err)) -> Result(b, err)`
-  - `result.unwrap_or_else(res: Result(ok, err), f: once fn(err) -> ok) -> ok`
+  - `result.map(res: Result(ok, err), f: fn(ok) -> b) -> Result(b, err)`
+  - `result.map_err(res: Result(ok, err), f: fn(err) -> e2) -> Result(ok, e2)`
+  - `result.and_then(res: Result(ok, err), f: fn(ok) -> Result(b, err)) -> Result(b, err)`
+  - `result.unwrap_or_else(res: Result(ok, err), f: fn(err) -> ok) -> ok`
 - **Concurrency (`spawn`, `thread`, `chan`, `mutex`, `wg`)**:
   - `spawn { ... } -> Thread(a)`: launches a native POSIX OS thread (`pthread`), capturing `Copy` values by copy, outer `&` borrows by reference inside `thread.scope`, and other owned Move values by move.
   - `spawn clone(a, b) { ... }` / `spawn f(args)` / `spawn clone(a, b) f(args)`: ergonomic sugar that clones listed handles (`a`, `b`, ...) into local bindings before moving them into the thread and/or spawns a single function call (`spawn clone(&x)` disambiguates cleanly as a call expression).
@@ -260,8 +257,8 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `chan.recv(c: &Chan(a)) -> Option(a)` *(returns `None` when closed and empty)*
   - `chan.close(c: &Chan(a)) -> Nil`
   - `mutex.new(val: a) -> Mutex(a)`
-  - `mutex.with(m: &Mutex(a), f: once fn(mut a) -> b) -> b` *(acquires the mutex lock for the duration of `f` and returns `f`'s result; `a` and `b` cannot be second-class views or closures)*
-  - `mutex.try_with(m: &Mutex(a), f: once fn(mut a) -> b) -> Option(b)` *(attempts non-blocking trylock, running `f` and returning `Some(res)` if uncontended or `None` if already locked)*
+  - `mutex.with(m: &Mutex(a), f: fn(mut a) -> b) -> b` *(acquires the mutex lock for the duration of `f` and returns `f`'s result; `a` and `b` cannot be second-class views or closures)*
+  - `mutex.try_with(m: &Mutex(a), f: fn(mut a) -> b) -> Option(b)` *(attempts non-blocking trylock, running `f` and returning `Some(res)` if uncontended or `None` if already locked)*
   - `mutex.get(m: &Mutex(a)) -> a` *(requires `a` to be `Copy`)*
   - `mutex.get_clone(m: &Mutex(a)) -> a` *(clones under the lock for any `a`)*
   - `mutex.set(m: &Mutex(a), val: a) -> Nil` *(replaces the guarded value and drops the old value outside the lock)*

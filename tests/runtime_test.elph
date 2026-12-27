@@ -118,11 +118,12 @@ fn rt_defer_try(log: mut String, fail: Bool) -> Result(Int, String) {
 	Ok(x + 1)
 }
 
-fn rt_greet(name: StrView, prefix: String = "Hi", punct: String = "!") -> String {
+fn rt_greet(name: StrView, prefix: String, punct: String) -> String {
 	"{prefix}, {name}{punct}"
 }
 
-fn rt_sum_pair(RtKey(g, id): RtKey) -> Int {
+fn rt_sum_pair(k: RtKey) -> Int {
+	let RtKey(g, id) = k
 	str.len(&g) + id
 }
 
@@ -207,8 +208,8 @@ test "records patterns destructuring labels and defaults" {
 	assert_eq(str.as_view(&uname), "Ada")
 
 	assert_eq(rt_sum_pair(RtKey(str.to_string("grp"), 9)), 12)
-	assert_eq(rt_greet("Bob"), str.to_string("Hi, Bob!"))
-	assert_eq(rt_greet(punct: "?", name: "Eve"), str.to_string("Hi, Eve?"))
+	assert_eq(rt_greet("Bob", "Hi", "!"), str.to_string("Hi, Bob!"))
+	assert_eq(rt_greet("Eve", "Hi", "?"), str.to_string("Hi, Eve?"))
 
 	assert_eq(rt_unwrap_single(Some(RtSingleWrap(str.to_string("ok"), 5))), 7)
 	assert_eq(rt_unwrap_single(None), -1)
@@ -266,17 +267,17 @@ test "views stack arrays indexing and place borrows" {
 	let v: StrView = "world"
 	assert(str.eq(v, "world"))
 
-	let mut arr: [Int; RT_CONST_N] = [10, 20, 30, 40]
-	assert_eq(arr[2], 30)
-	arr[1] = 25
+	let mut nums: [Int; RT_CONST_N] = [10, 20, 30, 40]
+	assert_eq(nums[2], 30)
+	nums[1] = 25
 	let mut extra = 99
-	rt_swap_ints(mut arr[0], mut extra)
-	assert_eq(arr[0], 99)
+	rt_swap_ints(mut nums[0], mut extra)
+	assert_eq(nums[0], 99)
 	assert_eq(extra, 10)
-	assert_eq(arr[1], 25)
-	assert_eq(arr[3], 40)
+	assert_eq(nums[1], 25)
+	assert_eq(nums[3], 40)
 
-	let sl: Slice(Int) = arr.as_slice(&arr)
+	let sl: Slice(Int) = arr.as_slice(&nums)
 	assert_eq(slice.len(sl), 4)
 	assert_eq(slice.get(sl, 1), Some(25))
 
@@ -513,7 +514,8 @@ fn rt_divmod(a: Int, b: Int) -> (Int, Int) {
 	(a / b, a % b)
 }
 
-fn rt_swap((a, b): (a, b)) -> (b, a) {
+fn rt_swap(pair: (a, b)) -> (b, a) {
+	let (a, b) = pair
 	(b, a)
 }
 
@@ -596,7 +598,12 @@ test "anonymous tuples" {
 	}
 	assert_eq(ma + mb, 10)
 
-	assert_eq(rt_apply_pair((3, 4), fn((a, b)) { a * b }), 12)
+	assert_eq(rt_apply_pair((3, 4), fn(pair) {
+				let (a, b) = pair
+				a * b
+			},
+		), 12,
+	)
 
 	let t1 = (1, "hi")
 	let t2 = clone(&t1)
@@ -1909,275 +1916,12 @@ test "irrefutable destructuring patterns in for loops" {
 	assert_eq(asum, 44)
 }
 
-fn rt_guard_check_res(s: StrView, fail: Bool) -> Result(Bool, String) {
-	if fail {
-		Err(str.to_string("guard-err"))
-	} else {
-		Ok(str.len(s) > 3)
-	}
-}
-
-fn rt_guard_diverge_some(opt: Option(String), fail: Bool) -> Result(String, String) {
-	case opt {
-		Some(s) if rt_guard_check_res(&s, fail)? -> Ok(s)
-		Some(s) -> Ok("short:{s}")
-		None -> Ok(str.to_string("none"))
-	}
-}
-
-fn rt_guard_diverge_wild(s: String, fail: Bool) -> Result(String, String) {
-	case s {
-		"" -> Ok(str.to_string("empty"))
-		_ if rt_guard_check_res(&s, fail)? -> Ok(s)
-		_ -> Ok(str.to_string("fallback"))
-	}
-}
-
-fn rt_guard_outer_move(x: Int, outer: String) -> String {
-	let mut flag = outer
-	let _ = case x {
-		1 if str.len(&flag) > 0 -> {
-			let consumed = flag
-			return "moved:{consumed}"
-		}
-		2 if {
-			let _dropped = flag
-			False
-		} -> "never"
-		_ -> "other"
-	}
-	str.to_string("fell-through")
-}
-
-fn rt_guard_outer_move_consume(take_flag: Bool) -> String {
-	let s = str.to_string("outer-owned")
-	case take_flag {
-		True if {
-			let tmp = s
-			str.len(&tmp) > 100
-		} -> str.to_string("yes")
-		_ -> str.to_string("no")
-	}
-}
-
-fn rt_if_chain_early_return(a: Option(String), b: Option(String)) -> String {
-	if let Some(x) = a && str.len(&x) > 0 && let Some(y) = b {
-		if str.eq(&y, "stop") {
-			return "stopped:{x}"
-		}
-		return "{x}+{y}"
-	} else {
-		return str.to_string("miss")
-	}
-}
-
 fn rt_slice_sum(xs: Slice(Int)) -> Int {
 	let mut sum = 0
 	for x in xs {
 		sum += x
 	}
 	sum
-}
-
-fn rt_guard_classify(opt: Option(String)) -> String {
-	case opt {
-		Some(s) if str.len(&s) > 3 -> "long:{s}"
-		Some(s) if str.eq(&s, "ok") -> str.to_string("exact-ok")
-		Some(s) -> "short:{s}"
-		None -> str.to_string("none")
-	}
-}
-
-fn rt_guard_tag_score(v: Int) -> Int {
-	case v {
-		1 | 2 | 3 if v % 2 == 1 -> 10 + v
-		1 | 2 | 3 -> 20 + v
-		_ -> 0
-	}
-}
-
-test "pattern guards owned borrowed mut tuples or and diverging" {
-	assert_eq(rt_guard_classify(Some(str.to_string("hello"))), "long:hello")
-	assert_eq(rt_guard_classify(Some(str.to_string("ok"))), "exact-ok")
-	assert_eq(rt_guard_classify(Some(str.to_string("hi"))), "short:hi")
-	assert_eq(rt_guard_classify(None), "none")
-
-	let ref_opt: Option(String) = Some(str.to_string("elephant"))
-	let rlen = case &ref_opt {
-		Some(s) if str.starts_with(s, "ele") -> str.len(s)
-		Some(_) -> -1
-		None -> -2
-	}
-	assert_eq(rlen, 8)
-	assert_eq(option.is_some(&ref_opt), True)
-
-	let mut mut_opt: Option(Int) = Some(5)
-	case mut mut_opt {
-		Some(n) if n > 10 -> n += 100
-		Some(n) if n > 0 -> n += 1
-		_ -> {}
-	}
-	assert_eq(mut_opt, Some(6))
-
-	let s1 = str.to_string("alpha")
-	let mut n1 = 10
-	let tup_res = case (&s1, mut n1) {
-		(a, b) if str.len(a) == 5 && b > 5 -> {
-			b += 7
-			str.len(a) + b
-		}
-		_ -> 0
-	}
-	assert_eq(tup_res, 22)
-	assert_eq(n1, 17)
-	assert_eq(&s1, &"alpha")
-
-	let own_a: Option(String) = Some(str.to_string("abc"))
-	let own_b: Option(String) = Some(str.to_string("defgh"))
-	let tup_own = case (own_a, own_b) {
-		(Some(x), Some(y)) if str.len(&x) > str.len(&y) -> "{x}>{y}"
-		(Some(x), Some(y)) -> "{x}<={y}"
-		_ -> str.to_string("missing")
-	}
-	assert_eq(&tup_own, &"abc<=defgh")
-
-	assert_eq(rt_guard_tag_score(1), 11)
-	assert_eq(rt_guard_tag_score(2), 22)
-	assert_eq(rt_guard_tag_score(3), 13)
-	assert_eq(rt_guard_tag_score(4), 0)
-
-	let w1 = str.to_string("longer")
-	let wr1 = case w1 {
-		"" -> str.to_string("empty")
-		_ if str.len(&w1) > 4 -> w1
-		_ -> str.to_string("short")
-	}
-	assert_eq(&wr1, &"longer")
-
-	let w2 = str.to_string("hi")
-	let wr2 = case w2 {
-		"" -> str.to_string("empty")
-		_ if str.len(&w2) > 4 -> w2
-		_ -> str.to_string("short")
-	}
-	assert_eq(&wr2, &"short")
-
-	assert_eq(rt_guard_diverge_some(Some(str.to_string("abcdef")), True), Err(str.to_string("guard-err")))
-	assert_eq(rt_guard_diverge_some(Some(str.to_string("abcdef")), False), Ok(str.to_string("abcdef")))
-	assert_eq(rt_guard_diverge_some(Some(str.to_string("ab")), False), Ok(str.to_string("short:ab")))
-	assert_eq(rt_guard_diverge_some(None, True), Ok(str.to_string("none")))
-
-	assert_eq(rt_guard_diverge_wild(str.to_string("abcdef"), True), Err(str.to_string("guard-err")))
-	assert_eq(rt_guard_diverge_wild(str.to_string("abcdef"), False), Ok(str.to_string("abcdef")))
-	assert_eq(rt_guard_diverge_wild(str.to_string("ab"), False), Ok(str.to_string("fallback")))
-	assert_eq(rt_guard_diverge_wild(str.to_string(""), True), Ok(str.to_string("empty")))
-
-	assert_eq(rt_guard_outer_move(1, str.to_string("hi")), "moved:hi")
-	assert_eq(rt_guard_outer_move(2, str.to_string("hi")), "fell-through")
-	assert_eq(rt_guard_outer_move(3, str.to_string("hi")), "fell-through")
-	assert_eq(rt_guard_outer_move_consume(True), "no")
-	assert_eq(rt_guard_outer_move_consume(False), "no")
-}
-
-test "if let and while let chains with short circuit drop flags" {
-	let o1: Option(Int) = Some(10)
-	let o2: Option(Int) = Some(32)
-	let sum = if let Some(a) = o1 && a > 5 && let Some(b) = o2 {
-		a + b
-	} else if let Some(a) = o1 && a <= 5 {
-		a
-	} else {
-		-1
-	}
-	assert_eq(sum, 42)
-
-	let flag = True
-	let o3: Option(String) = Some(str.to_string("world"))
-	let lead_res = if flag && let Some(s) = &o3 && str.len(s) == 5 {
-		"hi {s}"
-	} else {
-		str.to_string("nope")
-	}
-	assert_eq(&lead_res, &"hi world")
-	assert_eq(option.is_some(&o3), True)
-
-	let mut mopt: Option(String) = Some(str.to_string("abc"))
-	let mres = if let Some(s) = mut mopt && str.len(s) > 10 {
-		str.push(mut s, "!")
-		1
-	} else {
-		mopt = Some(str.to_string("replaced"))
-		2
-	}
-	assert_eq(mres, 2)
-	assert_eq(mopt, Some(str.to_string("replaced")))
-
-	let mut mopt2: Option(String) = Some(str.to_string("abcdef"))
-	let mres2 = if let Some(s) = mut mopt2 && str.len(s) > 3 {
-		str.push(mut s, "!")
-		1
-	} else {
-		0
-	}
-	assert_eq(mres2, 1)
-	assert_eq(mopt2, Some(str.to_string("abcdef!")))
-
-	assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), Some(str.to_string("b"))), "a+b")
-	assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), Some(str.to_string("stop"))), "stopped:a")
-	assert_eq(rt_if_chain_early_return(Some(str.to_string("a")), None), "miss")
-	assert_eq(rt_if_chain_early_return(Some(str.to_string("")), Some(str.to_string("b"))), "miss")
-	assert_eq(rt_if_chain_early_return(None, Some(str.to_string("b"))), "miss")
-
-	let p_a: Option(String) = Some(str.to_string("one"))
-	let p_b: Option(String) = Some(str.to_string("two"))
-	let p_c: Option(String) = None
-	let moved_ok = if let Some(x) = p_a && str.len(&x) == 3 && let Some(y) = p_b {
-		"{x}-{y}"
-	} else {
-		str.to_string("bad")
-	}
-	assert_eq(&moved_ok, &"one-two")
-
-	let p_d: Option(String) = Some(str.to_string("drop-on-fail-1"))
-	let moved_fail1 = if let Some(x) = p_d && str.len(&x) == 99 && let Some(y) = p_c {
-		"{x}-{y}"
-	} else {
-		str.to_string("fail1")
-	}
-	assert_eq(&moved_fail1, &"fail1")
-
-	let p_e: Option(String) = Some(str.to_string("drop-on-fail-2"))
-	let p_f: Option(String) = None
-	let moved_fail2 = if let Some(x) = p_e && str.len(&x) > 0 && let Some(y) = p_f {
-		"{x}-{y}"
-	} else {
-		str.to_string("fail2")
-	}
-	assert_eq(&moved_fail2, &"fail2")
-
-	let sv_a: Option(Int) = Some(1)
-	let sv_b: Option(Int) = Some(2)
-	let sv_picked: StrView = if let Some(x) = sv_a && x == 1 && let Some(y) = sv_b {
-		if y == 2 { "matched" } else { "other" }
-	} else {
-		"fallback"
-	}
-	assert_eq(sv_picked, "matched")
-
-	let mut w_items: Vec(Option(String)) = vec.new()
-	vec.push(mut w_items, Some(str.to_string("c")))
-	vec.push(mut w_items, Some(str.to_string("bb")))
-	vec.push(mut w_items, Some(str.to_string("aaa")))
-	let mut w_acc = str.to_string("")
-	let mut w_keep = True
-	while w_keep && let Some(item) = vec.pop(mut w_items) && let Some(text) = item {
-		if str.len(&text) == 2 {
-			w_keep = False
-		}
-		str.push(mut w_acc, &text)
-	}
-	assert_eq(&w_acc, &"aaabb")
-	assert_eq(vec.len(&w_items), 1)
 }
 
 test "str slice str count empty slices and vec from empty" {
@@ -2221,14 +1965,6 @@ fn rt_view_from_opt_case(o: &Option(String)) -> StrView {
 	case o {
 		Some(s) -> str.as_view(s)
 		None -> "none"
-	}
-}
-
-fn rt_view_from_opt_if_let(o: &Option(String)) -> StrView {
-	if let Some(s) = o && str.len(s) > 0 {
-		str.as_view(s)
-	} else {
-		"empty"
 	}
 }
 
@@ -2315,9 +2051,6 @@ test "lifetime-free StrView and Slice function returns" {
 	let none_s: Option(String) = None
 	assert_eq(rt_view_from_opt_case(&some_s), "present")
 	assert_eq(rt_view_from_opt_case(&none_s), "none")
-	assert_eq(rt_view_from_opt_if_let(&some_s), "present")
-	assert_eq(rt_view_from_opt_if_let(&empty_s), "empty")
-	assert_eq(rt_view_from_opt_if_let(&none_s), "empty")
 	assert_eq(rt_view_from_opt_let_else(&some_s), "present")
 	assert_eq(rt_view_from_opt_let_else(&none_s), "missing")
 
@@ -2374,22 +2107,26 @@ type ErgNode {
 	ErgSpanAndCount(span: Int, count: Int)
 }
 
-fn erg_inc_default(mut x: Int = 5) -> Int {
+fn erg_inc_default(x: Int) -> Int {
+	let mut x = x
 	x += 10
 	x
 }
 
-fn erg_append_bang(mut s: String) -> String {
+fn erg_append_bang(s: String) -> String {
+	let mut s = s
 	str.push(mut s, "!")
 	s
 }
 
-fn erg_grow_vec(mut v: Vec(Int), n: Int) -> Vec(Int) {
+fn erg_grow_vec(v: Vec(Int), n: Int) -> Vec(Int) {
+	let mut v = v
 	vec.push(mut v, n)
 	v
 }
 
-fn erg_cond_move_param(mut s: String, take_early: Bool) -> Int {
+fn erg_cond_move_param(s: String, take_early: Bool) -> Int {
+	let mut s = s
 	if take_early {
 		return str.len(&s) + 100
 	}
@@ -2397,7 +2134,8 @@ fn erg_cond_move_param(mut s: String, take_early: Bool) -> Int {
 	str.len(&s)
 }
 
-fn erg_run_twice(mut f: Fn() -> Int) -> Int {
+fn erg_run_twice(f: Fn() -> Int) -> Int {
+	let mut f = f
 	f() + f()
 }
 
@@ -2429,8 +2167,8 @@ fn erg_build_with_try(name: StrView, sp: Int, fail: Bool) -> Result(ErgNode, Str
 	Ok(n)
 }
 
-test "mutable owned params and two-phase borrows" {
-	assert_eq(erg_inc_default(), 15)
+test "two-phase borrows and copy field reads with moves" {
+	assert_eq(erg_inc_default(5), 15)
 	assert_eq(erg_inc_default(2), 12)
 	assert_eq(erg_append_bang(str.to_string("hi")), "hi!")
 	let mut gv = erg_grow_vec(vec.from([1, 2]), 3)
@@ -2447,13 +2185,15 @@ test "mutable owned params and two-phase borrows" {
 	assert_eq(erg_run_twice(counter), 3)
 
 	let nums = vec.from([1, 2, 3, 4])
-	let total = vec.fold(vec.as_slice(&nums), 0, fn(mut acc, x) {
+	let total = vec.fold(vec.as_slice(&nums), 0, fn(acc, x) {
+			let mut acc = acc
 			acc += x
 			acc
 		},
 	)
 	assert_eq(total, 10)
-	let mut inc_fn = Fn(mut x: Int) -> Int {
+	let mut inc_fn = Fn(x: Int) -> Int {
+		let mut x = x
 		x += 7
 		x
 	}
@@ -2501,7 +2241,7 @@ test "mutable owned params and two-phase borrows" {
 	}
 }
 
-fn unify_maybe_call(run: Bool, f: once fn() -> String) -> Option(String) {
+fn unify_maybe_call(run: Bool, f: fn() -> String) -> Option(String) {
 	if run {
 		Some(f())
 	} else {
@@ -2509,11 +2249,11 @@ fn unify_maybe_call(run: Bool, f: once fn() -> String) -> Option(String) {
 	}
 }
 
-fn unify_forward_once(run: Bool, f: once fn() -> String) -> Option(String) {
+fn unify_forward_once(run: Bool, f: fn() -> String) -> Option(String) {
 	unify_maybe_call(run, f)
 }
 
-fn unify_take_with_flag(f: once fn() -> String, bonus: Int) -> String {
+fn unify_take_with_flag(f: fn() -> String, bonus: Int) -> String {
 	let s = f()
 	"{s}:{bonus}"
 }
@@ -2685,69 +2425,6 @@ fn scoped_closure_in_generic(items: &Vec(a), f: fn(&a) -> Int) -> Int {
 	total
 }
 
-test "local nested fn helpers" {
-	fn fib(n: Int) -> Int {
-		if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
-	}
-	assert_eq(fib(10), 55)
-
-	fn even(n: Int) -> Bool {
-		if n == 0 { True } else { odd(n - 1) }
-	}
-	fn odd(n: Int) -> Bool {
-		if n == 0 { False } else { even(n - 1) }
-	}
-	assert(even(8))
-	assert(!even(7))
-	assert(odd(9))
-
-	fn id(x: a) -> a { x }
-	assert_eq(id(42), 42)
-	assert_eq(&id(str.to_string("ok")), "ok")
-
-	fn combine(a: Int, b: Int = 10, c: Int = 100) -> Int {
-		a + b + c
-	}
-	assert_eq(combine(a: 1), 111)
-	assert_eq(combine(a: 1, c: 200), 211)
-
-	fn bump(mut acc: Int, (x, y): (Int, Int)) -> Int {
-		acc += x * y
-		acc
-	}
-	assert_eq(bump(5, (3, 4)), 17)
-
-	fn first_word(s: &String) -> StrView {
-		case str.find_byte(s, ' ') {
-			Some(i) -> str.slice(s, 0, i)
-			None -> str.as_view(s)
-		}
-	}
-	let phrase = str.to_string("elephant lang")
-	assert_eq(first_word(&phrase), "elephant")
-
-	fn outer_h(n: Int) -> Int {
-		fn inner_h(k: Int) -> Int { k * k }
-		inner_h(n) + inner_h(n + 1)
-	}
-	assert_eq(outer_h(3), 25)
-
-	let mut acc = 0
-	for i in 1..=3 {
-		fn sq(x: Int) -> Int { x * x }
-		acc += sq(i)
-	}
-	assert_eq(acc, 14)
-
-	let branched = if True {
-		fn pick(v: Int) -> Int { v + 7 }
-		pick(5)
-	} else {
-		0
-	}
-	assert_eq(branched, 12)
-}
-
 test "scoped let-bound closures" {
 	let mut sum = 0
 	let add = fn(x: Int) { sum += x }
@@ -2827,7 +2504,7 @@ type ErgoCopyTy {
 	EcAgg(sz: Int, abi: ErgoCopyAbi)
 }
 
-test "expr is pattern test, reverse for loops, get_with, and copy ref auto-copy" {
+test "expr is pattern test, reverse for loops, and copy ref auto-copy" {
 	let owned_s = EtStr(str.to_string("hello"))
 	assert(owned_s is EtStr(_))
 	assert(!(owned_s is EtNum(_)))
@@ -2852,8 +2529,8 @@ test "expr is pattern test, reverse for loops, get_with, and copy ref auto-copy"
 	assert((&s_val, 7) is("ok", 7))
 
 	let is = 5
-	fn is(x: Int) -> Int { x + 1 }
-	assert_eq(is(is), 6)
+	let is_fn = fn(x: Int) -> Int { x + 1 }
+	assert_eq(is_fn(is), 6)
 
 	let mut exc: Vec(Int) = vec.new()
 	for i in 0..<5 rev {
@@ -2923,7 +2600,7 @@ test "expr is pattern test, reverse for loops, get_with, and copy ref auto-copy"
 	}
 	assert_eq(owned_out, vec.from([str.to_string("w4"), str.to_string("w2")]))
 
-	fn early_ret_rev() -> String {
+	let early_ret_rev = fn() -> String {
 		let vs = vec.from([str.to_string("first"), str.to_string("second"), str.to_string("third")])
 		for s in vs rev {
 			if &s == "second" {
@@ -2952,52 +2629,7 @@ test "expr is pattern test, reverse for loops, get_with, and copy ref auto-copy"
 	}
 	assert_eq(rev_id_sum, 15)
 
-	let mut gw_words = vec.from([str.to_string("alpha"), str.to_string("beta")])
-	assert_eq(vec.get_with(&gw_words, 0, fn(s) { str.len(s) }), Some(5))
-	assert_eq(vec.get_with(&gw_words, 2, fn(s) { str.len(s) }), None)
-	assert_eq(vec.get_with(&gw_words, -1, fn(s) { str.len(s) }), None)
-	let tag_miss = str.to_string("captured_on_oob")
-	let _ = vec.get_with(&gw_words, 99, fn(s) { str.len(s) + str.len(&tag_miss) })
-	let mut gw_mut_res = vec.get_with_mut(mut gw_words, 1, fn(s) {
-			str.push(mut s, "!")
-			str.len(s)
-		},
-	)
-	assert_eq(gw_mut_res, Some(5))
-	assert_eq(&gw_words[1], "beta!")
-	assert_eq(vec.get_with_mut(mut gw_words, 5, fn(s) {
-				str.push(mut s, "?")
-				0
-			},
-		), None,
-	)
-	assert_eq(slice.get_with(vec.as_slice(&gw_words), 1, fn(s) { str.len(s) }), Some(5))
-	assert_eq(slice.get_with(vec.as_slice(&gw_words), -2, fn(s) { str.len(s) }), None)
-	let moved_tag = str.to_string("once")
-	let moved_res = vec.get_with(
-		&gw_words,
-		0,
-		fn(s: &String) -> String {
-			let mut out = clone(&moved_tag)
-			str.push(mut out, ":")
-			str.push(mut out, str.as_view(s))
-			out
-		},
-	)
-	assert_eq(moved_res, Some(str.to_string("once:alpha")))
-	let moved_tag2 = str.to_string("dropped")
-	let moved_miss = vec.get_with(
-		&gw_words,
-		9,
-		fn(s: &String) -> String {
-			let mut out = clone(&moved_tag2)
-			str.push(mut out, str.as_view(s))
-			out
-		},
-	)
-	assert_eq(moved_miss, None)
-
-	fn copy_roundtrip(r: &ErgoCopyTy, m: mut ErgoCopyTy) -> (ErgoCopyTy, ErgoCopyTy) {
+	let copy_roundtrip = fn(r: &ErgoCopyTy, m: mut ErgoCopyTy) -> (ErgoCopyTy, ErgoCopyTy) {
 		let a: ErgoCopyTy = r
 		let b: ErgoCopyTy = m
 		(a, b)
@@ -3017,103 +2649,7 @@ type MutPatAB {
 	MpB(Int)
 }
 
-fn owned_destruct_param((a, mut b): (Int, Int)) -> Int {
-	b += a
-	b
-}
-
-test "mut in owned destructuring patterns and vec.repeat_with" {
-	let (idx, mut s) = (1, "hi")
-	str.push(mut s, "!")
-	assert_eq(idx, 1)
-	assert_eq(&s, &"hi!")
-
-	let MutPatRec(mut x, y) = MutPatRec(3, 4)
-	x += y
-	assert_eq(x, 7)
-
-	let MutPatRec(mut x:, y:) = MutPatRec(10, 5)
-	x += y
-	assert_eq(x, 15)
-
-	let MutPatRec(x: mut renamed, y: _) = MutPatRec(20, 1)
-	renamed += 2
-	assert_eq(renamed, 22)
-
-	let opt_pair: Option((Int, Int)) = Some((4, 6))
-	let opt_sum = case opt_pair {
-		Some((k, mut v)) -> {
-			v += k
-			v
-		}
-		None -> 0
-	}
-	assert_eq(opt_sum, 10)
-
-	let g_opt: Option(Int) = Some(5)
-	let g_res = case g_opt {
-		Some(mut gv) if gv > 0 -> {
-			gv += 10
-			gv
-		}
-		_ -> 0
-	}
-	assert_eq(g_res, 15)
-
-	let ab_res = case MpB(7) {
-		MpA(mut av) | MpB(mut av) -> {
-			av += 3
-			av
-		}
-	}
-	assert_eq(ab_res, 10)
-
-	let left_s = str.to_string("L")
-	let right_s = str.to_string("R")
-	let mixed = case (&left_s, right_s) {
-		(lx, mut ry) -> {
-			str.push(mut ry, lx)
-			ry
-		}
-	}
-	assert_eq(&mixed, &"RL")
-	assert_eq(&left_s, &"L")
-
-	let else_opt: Option(Int) = Some(8)
-	let Some(mut ev) = else_opt else {
-		assert(False)
-		return Nil
-	}
-	ev += 1
-	assert_eq(ev, 9)
-
-	let mut stack = vec.from([1, 2, 3])
-	let mut wsum = 0
-	while let Some(mut top) = vec.pop(mut stack) {
-		top *= 2
-		wsum += top
-	}
-	assert_eq(wsum, 12)
-
-	let mut pairs: Vec((Int, String)) = vec.new()
-	vec.push(mut pairs, (1, "a"))
-	vec.push(mut pairs, (2, "b"))
-	let mut joined = str.to_string("")
-	for (_, mut ps) in pairs {
-		str.push(mut ps, "!")
-		str.push(mut joined, &ps)
-	}
-	assert_eq(&joined, &"a!b!")
-
-	let mut fsum = 0
-	for mut i in 0..<3 {
-		i += 10
-		fsum += i
-	}
-	assert_eq(fsum, 33)
-
-	assert_eq(owned_destruct_param((5, 9)), 14)
-
+test "vec.repeat_with" {
 	let mut arenas: Vec(Option(Arena)) = vec.repeat_with(3, fn() { None })
 	assert_eq(vec.len(&arenas), 3)
 	let mut ar0 = arena.new()
@@ -3160,76 +2696,6 @@ type UpdPair(a, b) {
 
 type UpdPoint {
 	UpdPoint(x: Int, y: Int)
-}
-
-fn upd_maybe_fail(acc: UpdAccount, fail: Bool) -> Result(UpdAccount, String) {
-	let err_res: Result(Int, String) = if fail { Err("boom") } else { Ok(77) }
-	let next = UpdAccount(
-		..acc,
-		owner: str.concat(&acc.owner, "_v2"),
-		balance: err_res?,
-	)
-	Ok(next)
-}
-
-fn upd_copy_ref(p: &UpdPoint) -> UpdPoint {
-	UpdPoint(..p, x: 99)
-}
-
-test "owned record update moves untouched drops overridden and handles early return" {
-	let mut notes: Vec(String) = vec.new()
-	vec.push(mut notes, "n1")
-	vec.push(mut notes, "n2")
-	let acc = UpdAccount("alice", 100, notes)
-
-	let acc2 = UpdAccount(
-		..acc,
-		balance: acc.balance + 50,
-		owner: str.concat(&acc.owner, "!"),
-	)
-	assert_eq(&acc2.owner, &"alice!")
-	assert_eq(acc2.balance, 150)
-	assert_eq(vec.len(&acc2.notes), 2)
-	assert_eq(&acc2.notes[0], &"n1")
-	assert_eq(&acc2.notes[1], &"n2")
-
-	let balance = 250
-	let acc3 = UpdAccount(..acc2, balance:)
-	assert_eq(&acc3.owner, &"alice!")
-	assert_eq(acc3.balance, 250)
-	assert_eq(vec.len(&acc3.notes), 2)
-
-	let acc4 = UpdAccount(..UpdAccount(..acc3, balance: 1), owner: "bob")
-	assert_eq(&acc4.owner, &"bob")
-	assert_eq(acc4.balance, 1)
-	assert_eq(vec.len(&acc4.notes), 2)
-
-	let p1 = UpdPair(42, str.to_string("keep"))
-	let p2 = UpdPair(..p1, first: True)
-	assert(p2.first)
-	assert_eq(&p2.second, &"keep")
-
-	let pt = UpdPoint(1, 2)
-	let pt2 = upd_copy_ref(&pt)
-	assert_eq(pt.x, 1)
-	assert_eq(pt.y, 2)
-	assert_eq(pt2.x, 99)
-	assert_eq(pt2.y, 2)
-
-	let fail_acc = UpdAccount("charlie", 5, vec.from([str.to_string("m")]))
-	case upd_maybe_fail(fail_acc, True) {
-		Ok(_) -> assert(False)
-		Err(msg) -> assert_eq(&msg, &"boom")
-	}
-	let ok_acc = UpdAccount("dana", 5, vec.from([str.to_string("k")]))
-	case upd_maybe_fail(ok_acc, False) {
-		Ok(res) -> {
-			assert_eq(&res.owner, &"dana_v2")
-			assert_eq(res.balance, 77)
-			assert_eq(&res.notes[0], &"k")
-		}
-		Err(_) -> assert(False)
-	}
 }
 
 type SortItem {
@@ -3695,4 +3161,62 @@ test "unify pass 3 generic ord comparisons selective scope freeze expected views
 	)
 	assert_eq(called, 1)
 	assert_eq(map.get(&counts, "k"), Some(2))
+}
+
+type Pass4FsmState {
+	Pass4Idle
+	Pass4Reading
+	Pass4Failed(reason: String)
+}
+
+type Pass4Fsm {
+	Pass4Fsm(state: Pass4FsmState, buf: String, ok_count: Int, err_count: Int)
+}
+
+fn pass4_fsm_step(m: mut Pass4Fsm, b: Int) -> Nil {
+	case mut m.state {
+		Pass4Idle -> {
+			if b == 65 {
+				str.push_byte(mut m.buf, b)
+				m.state = Pass4Reading
+			} else if b == 33 {
+				m.state = Pass4Failed(str.to_string("err:"))
+			}
+		}
+		Pass4Reading -> {
+			if b == 59 {
+				m.ok_count += 1
+				str.clear(mut m.buf)
+				m.state = Pass4Idle
+			} else {
+				str.push_byte(mut m.buf, b)
+			}
+		}
+		Pass4Failed(reason) -> {
+			if b == 59 {
+				m.err_count += 1
+				str.clear(mut m.buf)
+				str.push_byte(mut reason, 46)
+			} else {
+				str.push_byte(mut reason, b)
+			}
+		}
+	}
+}
+
+test "unify pass 4 single-pass fsm case mut field-granular freeze" {
+	let mut m = Pass4Fsm(Pass4Idle, str.to_string(""), 0, 0)
+	pass4_fsm_step(mut m, 65)
+	pass4_fsm_step(mut m, 66)
+	pass4_fsm_step(mut m, 59)
+	assert_eq(m.ok_count, 1)
+	assert_eq(m.err_count, 0)
+	pass4_fsm_step(mut m, 33)
+	pass4_fsm_step(mut m, 120)
+	pass4_fsm_step(mut m, 59)
+	assert_eq(m.err_count, 1)
+	case &m.state {
+		Pass4Failed(r) -> assert_eq(r, "err:x.")
+		_ -> assert(False, "expected Pass4Failed")
+	}
 }

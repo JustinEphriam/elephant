@@ -40,3 +40,17 @@ Separate from [ROADMAP.md](ROADMAP.md) (which tracks new features, backend miles
 - [x] **A5. Recoverable missing-`&` diagnostic** — recorded missing-`&` errors as recoverable in `typecheck/calls.elph` and treated the argument as if `&` had been written so borrowcheck still runs on the same function and reports use-after-move in one compile.
 - [x] **A6. Rename `wg` shadow in `examples/workers.elph`** — renamed local/param `wg` to `group`.
 - [x] **A7. Clarify `map.update` signature and docs (owner decision a)** — kept behavior unchanged, renamed parameter `default` → `initial` in `STDLIB.md`, and documented that `initial` is inserted as-is when absent without calling `f`.
+
+---
+
+## Pass 4 — Surface-Area Consolidation (from [UNIFY_AUDIT.md](UNIFY_AUDIT.md))
+
+- [x] **#1. Field-granular freezing for `case &`/`case mut` & `let v = &place` (plus binding-free arm release)** — added `case_freeze_paths`, `case_mut_freeze_paths`, and `view_freeze_paths` in `compiler/borrowcheck/state.elph`, checked via `places_overlap` in lockstep with `for_*_freeze_paths`, and released `case mut` freezes inside arms that bind no variables (restoring afterward for balanced pops).
+- [x] **#2. Propagate expected `Nil` into `case`/`if` arms** — prevented `Never` arms (like `None -> break`) from shifting non-`Nil` mismatch spans onto the enclosing `case` header, and avoided duplicate outer errors when block tails fail unification.
+- [x] **#3. Unify `case (&a, mut b)` mental model & spec** — documented tuple scrutinees as ordinary `case` matching with per-element `&`/`mut`/owned modes reusing call-argument aliasing rules.
+- [x] **#4. Tighten Mental Model & split [SPEC.md](SPEC.md) + [SPEC_APPENDIX.md](SPEC_APPENDIX.md)** — added the 3 missing Mental Model one-liners (no unary `*` deref, `?` propagation, strict `Nil` tails) and cut `SPEC.md` §2–§5 down to ~110 lines, moving examples, matrices, provenance rules, drop-flag details, and CLI/FFI details to [SPEC_APPENDIX.md](SPEC_APPENDIX.md).
+- [x] **#5. Remove zero-use function/helper sugar** — removed default function parameters (migrating `std/bytes/bytes.elph` `find_byte`/`find_sub`), labeled function calls (keeping labeled record constructors/patterns), local nested `fn` (`StmtFn`), destructured fn/closure parameters, and `mut x: T` owned parameters (migrating `compiler/ir/pkg_unit.elph:407`).
+- [x] **#6a. Remove zero-use pattern/expression sugar** — removed `if let` / `while let ... &&` chains (keeping plain `while let pat = expr`), `case` arm `if` guards, owned record update (`Type(..rec, field: val)`), `mut` inside owned patterns, and `vec.get_with`/`vec.get_with_mut`/`slice.get_with` (keeping `get`/`get_clone`, `expr is Pat`, `for ... rev`, and `let f = fn(...)`). Stripped dead AST/typecheck/borrowcheck/mono/ir/codegen_c machinery for `IfChain`/`WhileChain`/`CaseArm.guard`.
+- [x] **#7. Infer at-most-once closure parameters & remove `once fn` syntax** — added fixed-point `infer_once_fn_params` in `compiler/typecheck/checker.elph` before body checking and removed the `once fn` keyword (with a clear removal diagnostic).
+- [x] **#8. Reject local variable shadowing of modules at call sites** — added call-site checks in `compiler/typecheck/calls.elph` catching local bindings that shadow built-in or imported modules (`let wg = wg.new(); wg.wait(&wg)`).
+- [x] **Cleanup: migrate 15 trivial `vec.sort_by` sites in `compiler/` to `vec.sort`.**

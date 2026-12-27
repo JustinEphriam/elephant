@@ -363,20 +363,8 @@ test "borrowcheck multi error diagnostic collection" {
 	assert(bc_has_diag(&ds_if, "cannot mutate immutable variable"))
 }
 
-test "borrowcheck pattern guards and if let chain drop flags" {
-	assert_bc_ok("fn f(o: Option(String)) -> String {{ case o {{ Some(s) if str.len(&s) > 2 -> s, _ -> \"no\" }} }}\n")
-	assert_bc_err(
-		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn f(o: Option(String)) -> Int {{ case o {{ Some(s) if take(s) -> 1, _ -> 0 }} }}\n",
-		"cannot move owned value `s` out of a `&` borrow",
-	)
-	assert_bc_err(
-		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\nfn main() -> Nil {{\n  let outer = \"hi\"\n  let o: Option(Int) = Some(1)\n  if let Some(n) = o && n > 0 && take(outer) {{\n    let _ = 1\n  }} else {{\n    let _ = str.len(&outer)\n  }}\n}}\n",
-		"use of partially moved value",
-	)
-	assert_bc_err(
-		"fn f(o: Option(String)) -> Int {{\n  let v: StrView = if let Some(s) = o && str.len(&s) > 0 {{\n    str.as_view(&s)\n  }} else {{\n    \"empty\"\n  }}\n  str.len(v)\n}}\n",
-		"cannot return a view",
-	)
+test "borrowcheck pattern guards and if let removal" {
+	assert_bc_err("fn f(o: Option(String)) -> String {{ case o {{ Some(s) if str.len(&s) > 2 -> s, _ -> \"no\" }} }}\n", "removed")
 }
 
 test "borrowcheck lifetime-free view returns" {
@@ -387,7 +375,6 @@ test "borrowcheck lifetime-free view returns" {
 	assert_bc_ok("fn vec_head(v: &Vec(a)) -> Slice(a) {{ vec.slice(v, 0, 1) }}\n")
 	assert_bc_ok("fn arena_view(a: &Arena, r: ArenaStr) -> StrView {{ arena.str(a, r) }}\n")
 	assert_bc_ok("fn from_opt_case(o: &Option(String)) -> StrView {{\n  case o {{\n    Some(s) -> str.as_view(s)\n    None -> \"\"\n  }}\n}}\n")
-	assert_bc_ok("fn from_opt_if_let(o: &Option(String)) -> StrView {{\n  if let Some(s) = o && str.len(s) > 0 {{\n    str.as_view(s)\n  }} else {{\n    \"\"\n  }}\n}}\n")
 	assert_bc_ok("fn from_opt_let_else(o: &Option(String)) -> StrView {{\n  let Some(s) = o else {{ return \"\" }}\n  str.as_view(s)\n}}\n")
 	assert_bc_ok("fn find_hit(items: &Vec(String), target: StrView) -> StrView {{\n  for s in items {{\n    if str.eq(s, target) {{\n      return str.as_view(s)\n    }}\n  }}\n  \"\"\n}}\n")
 	assert_bc_ok("fn find_pair(pairs: &Vec((String, String)), key: StrView) -> StrView {{\n  for (k, v) in pairs {{\n    if str.eq(k, key) {{\n      return str.as_view(v)\n    }}\n  }}\n  \"\"\n}}\n")
@@ -466,17 +453,7 @@ test "borrowcheck lifetime-free view returns" {
 	)
 }
 
-test "borrowcheck mutable owned params two-phase borrows and copy field reads with moves" {
-	assert_bc_ok("fn bump(mut x: Int) -> Int {{ x += 1\n  x }}\n")
-	assert_bc_ok("fn push_bang(mut v: Vec(Int)) -> Vec(Int) {{ vec.push(mut v, 1)\n  v }}\n")
-	assert_bc_ok("fn replace_str(mut s: String) -> String {{ s = str.to_string(\"new\")\n  s }}\n")
-	assert_bc_ok("fn take(s: String) -> Int {{ str.len(&s) }}\nfn cond_move(mut s: String, flag: Bool) -> Int {{\n  if flag {{\n    return take(s)\n  }}\n  str.push(mut s, \"!\")\n  str.len(&s)\n}}\n")
-	assert_bc_ok("fn sum_vec(xs: &Vec(Int)) -> Int {{ vec.fold(vec.as_slice(xs), 0, fn(mut acc, x) {{ acc += x\n  acc }}) }}\n")
-	assert_bc_err(
-		"fn bad(mut s: String) -> StrView {{ str.as_view(&s) }}\n",
-		"cannot return a view borrowing owned parameter `s` from this function",
-	)
-
+test "borrowcheck two-phase borrows and copy field reads with moves" {
 	assert_bc_ok("fn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([10, 20])\n  vec.push(mut v, vec.len(&v))\n  vec.push(mut v, v[0])\n  let mut m: Map(String, Int) = map.new()\n  map.set(mut m, str.to_string(\"k\"), map.len(&m))\n  let mut s = str.to_string(\"hi\")\n  str.push(mut s, int.to_string(str.len(&s)))\n}}\n")
 	assert_bc_ok("fn pair(a: Int, b: mut Vec(Int)) -> Int {{ vec.push(mut b, a)\n  vec.len(&b) }}\nfn bump(x: mut Int) -> Nil {{ x += 1 }}\nfn main() -> Nil {{\n  let mut v: Vec(Int) = vec.from([1, 2])\n  let _ = pair(v[0], mut v)\n  bump(mut v[vec.len(&v) - 1])\n  let _ = case (mut v, vec.len(&v)) {{\n    (mv, n) -> {{\n      vec.push(mut mv, n)\n      vec.len(mv)\n    }}\n  }}\n}}\n")
 	assert_bc_err(
@@ -565,10 +542,9 @@ test "borrowcheck StrView map lookup provenance aliasing" {
 	)
 }
 
-test "borrowcheck local fn and scoped let closure soundness" {
+test "borrowcheck scoped let closure soundness" {
 	assert_bc_ok("fn main() -> Nil {{\n  let mut sum = 0\n  let add = fn(x: Int) {{ sum += x }}\n  add(10)\n  add(20)\n  assert_eq(sum, 30)\n}}\n")
 	assert_bc_ok("fn both(f: fn() -> Int, g: fn() -> Int) -> Int {{ f() + g() }}\nfn main() -> Nil {{\n  let s = str.to_string(\"hi\")\n  let rd = fn() -> Int {{ str.len(&s) }}\n  let _ = both(rd, rd)\n}}\n")
-	assert_bc_ok("fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let s = str.to_string(\"abc\")\n  let v = head(&s)\n  assert_eq(str.len(v), 1)\n}}\n")
 	assert_bc_ok("fn wrap(xs: &Vec(Int), f: fn(&Int) -> Int) -> Int {{\n  let mut total = 0\n  let accum = fn(x: &Int) {{ total += f(x) }}\n  vec.each(vec.as_slice(xs), accum)\n  total\n}}\n")
 
 	assert_bc_err(
@@ -595,43 +571,19 @@ test "borrowcheck local fn and scoped let closure soundness" {
 		"fn consume(s: String) -> Int {{ str.len(&s) }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let f = fn() -> Int {{ str.len(&s) }}\n  defer {{ let _ = f() }}\n  let _ = consume(s)\n}}\n",
 		"pending `defer`",
 	)
-	assert_bc_err(
-		"fn main() -> Nil {{\n  fn head(s: &String) -> StrView {{ str.slice(s, 0, 1) }}\n  let v = {{\n    let local = str.to_string(\"abc\")\n    head(&local)\n  }}\n  let _ = str.len(v)\n}}\n",
-		"cannot return a view borrowing local variable",
-	)
-	assert_bc_err(
-		"fn f(opt: Option(Int)) -> Int {{\n  case opt {{\n    Some(mut x) if {{\n      x += 1\n      True\n    }} -> x\n    _ -> 0\n  }}\n}}\n",
-		"cannot mutate immutable variable",
-	)
-	assert_bc_err(
-		"type Account {{ Account(owner: String, balance: Int) }}\nfn f(acc: Account) -> Int {{\n  let _next = Account(..acc, balance: 1)\n  acc.balance\n}}\n",
-		"moved",
-	)
-	assert_bc_err(
-		"type Account {{ Account(owner: String, balance: Int) }}\nfn consume(a: Account) -> String {{ clone(&a.owner) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, owner: consume(acc))\n}}\n",
-		"moved",
-	)
 }
 
-test "borrowcheck once fn affine enforcement" {
+test "borrowcheck inferred once fn affine enforcement" {
 	assert_bc_ok(
-		"fn apply(f: once fn() -> String) -> String {{ f() }}\nfn maybe_apply(b: Bool, f: once fn() -> String) -> Option(String) {{\n  if b {{ Some(f()) }} else {{ None }}\n}}\nfn branch_apply(b: Bool, f: once fn() -> String) -> String {{\n  if b {{ f() }} else {{ f() }}\n}}\nfn forward(f: once fn() -> String) -> String {{ apply(f) }}\nfn main() -> Nil {{\n  let s1 = str.to_string(\"a\")\n  let _ = apply(fn() {{ s1 }})\n  let s2 = str.to_string(\"b\")\n  let _ = maybe_apply(False, fn() {{ s2 }})\n  let s3 = str.to_string(\"c\")\n  let _ = forward(fn() {{ s3 }})\n}}\n",
+		"fn apply(f: fn() -> String) -> String {{ f() }}\nfn maybe_apply(b: Bool, f: fn() -> String) -> Option(String) {{\n  if b {{ Some(f()) }} else {{ None }}\n}}\nfn branch_apply(b: Bool, f: fn() -> String) -> String {{\n  if b {{ f() }} else {{ f() }}\n}}\nfn forward(f: fn() -> String) -> String {{ apply(f) }}\nfn fwd_opt(o: Option(String), f: fn(String) -> String) -> Option(String) {{\n  option.map(o, f)\n}}\nfn main() -> Nil {{\n  let s1 = str.to_string(\"a\")\n  let _ = apply(fn() {{ s1 }})\n  let s2 = str.to_string(\"b\")\n  let _ = maybe_apply(False, fn() {{ s2 }})\n  let s3 = str.to_string(\"c\")\n  let _ = forward(fn() {{ s3 }})\n  let s4 = str.to_string(\"d\")\n  let _ = branch_apply(True, fn() {{ s4 }})\n  let s5 = str.to_string(\"e\")\n  let _ = fwd_opt(Some(str.to_string(\"z\")), fn(x) {{ \"{{x}}{{s5}}\" }})\n}}\n",
 	)
 	assert_bc_err(
-		"fn call_twice(f: once fn() -> Int) -> Int {{ f() + f() }}\n",
-		"use of moved value `f`",
+		"fn call_twice(f: fn() -> Int) -> Int {{ f() + f() }}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let _ = call_twice(fn() {{\n    let _ = s\n    1\n  }})\n}}\n",
+		"cannot move",
 	)
 	assert_bc_err(
-		"fn call_in_loop(f: once fn() -> Int) -> Int {{\n  let mut acc = 0\n  for _ in 0..<3 {{\n    acc += f()\n  }}\n  acc\n}}\n",
-		"loop",
-	)
-	assert_bc_err(
-		"fn take_reusable(g: fn() -> Int) -> Int {{ g() }}\nfn bad_cap(f: once fn() -> Int) -> Int {{\n  take_reusable(fn() {{ f() }})\n}}\n",
-		"cannot capture `once fn`",
-	)
-	assert_bc_err(
-		"fn forward(f: once fn() -> Int) -> Int {{ f() }}\nfn bad_fwd(f: once fn() -> Int) -> Int {{\n  let a = forward(f)\n  a + forward(f)\n}}\n",
-		"use of moved value",
+		"fn call_in_loop(f: fn() -> Int) -> Int {{\n  let mut acc = 0\n  for _ in 0..<3 {{\n    acc += f()\n  }}\n  acc\n}}\nfn main() -> Nil {{\n  let s = str.to_string(\"a\")\n  let _ = call_in_loop(fn() {{\n    let _ = s\n    1\n  }})\n}}\n",
+		"cannot move",
 	)
 }
 
@@ -736,5 +688,21 @@ test "unify pass 3 selective thread scope freeze and view return checks" {
 	assert_bc_err(
 		"fn bad(s: String) -> StrView {{ &s }}\n",
 		"cannot return a view borrowing owned parameter",
+	)
+}
+
+test "unify pass 4 field-granular case freezes and unit arm release" {
+	assert_bc_ok(
+		"type State {{\n  Idle\n  Failed(reason: String)\n}}\ntype Machine {{\n  Machine(state: State, cmd: String, errs: Int)\n}}\nfn step(m: mut Machine, b: Int) -> Nil {{\n  case mut m.state {{\n    Idle -> {{\n      str.push_byte(mut m.cmd, b)\n      m.state = Failed(str.to_string(\"\"))\n    }}\n    Failed(reason) -> {{\n      m.errs += 1\n      str.clear(mut m.cmd)\n      str.push_byte(mut reason, b)\n    }}\n  }}\n}}\n",
+	)
+	assert_bc_err(
+		"type State {{\n  Idle\n  Failed(reason: String)\n}}\ntype Machine {{\n  Machine(state: State, cmd: String, errs: Int)\n}}\nfn bad(m: mut Machine) -> Nil {{\n  case mut m.state {{\n    Idle -> {{}}\n    Failed(reason) -> {{\n      str.push_byte(mut reason, 65)\n      m.state = Idle\n    }}\n  }}\n}}\n",
+		"mutably borrowed by `case mut",
+	)
+	assert_bc_ok(
+		"type Pair {{\n  Pair(left: Vec(Int), right: Vec(Int))\n}}\nfn f(p: mut Pair) -> Nil {{\n  case (&p.left, mut p.right) {{\n    (a, b) -> {{\n      let _ = vec.len(a)\n      vec.push(mut b, 1)\n    }}\n  }}\n}}\n",
+	)
+	assert_bc_ok(
+		"type Boxed {{\n  Boxed(a: String, b: Vec(Int))\n}}\nfn f(x: mut Boxed) -> Int {{\n  let v = &x.a\n  vec.push(mut x.b, 1)\n  str.len(v)\n}}\n",
 	)
 }

@@ -616,6 +616,7 @@ fn typecheck_module_internal_partial(
 		}
 	}
 
+	infer_once_fn_params(&module.functions, &fn_ok, mut fns)
 	let mut shared = SharedCheckEnv(env, fns, consts, allow_ffi, clone(trusted_ffi_ranges))
 	let mut c = checker_new()
 	for d in top_errors {
@@ -655,7 +656,7 @@ fn typecheck_module_internal_partial(
 					&cfg.pkg_src_hashes,
 				)
 				let mut pids = map.keys(&cfg.pkg_src_hashes)
-				vec.sort_by(mut pids, fn(a, b) { a - b })
+				vec.sort(mut pids)
 				for pid in &pids {
 					if !map.has(&generic_pkgs, pid) {
 						case map.with(&cfg.pkg_src_hashes, pid, fn(sh) {
@@ -1130,100 +1131,8 @@ pub fn build_fn_sig(
 	BuiltFnSig(sig_opt, sig_clean)
 }
 
-pub fn check_local_fns_in_block(c: mut Checker, shared: &SharedCheckEnv, stmts: &Vec(ast.Stmt)) -> Nil {
-	let n_stmts = vec.len(stmts)
-	let mut entries: Vec(LocalFnEntry) = vec.new()
-	let scope_depth = vec.len(&c.scopes)
-	let lfn_idx = vec.len(&c.local_fn_scopes) - 1
-	for idx in 0..<n_stmts {
-		case &stmts[idx] {
-			ast.StmtFn(f) -> {
-				if lfn_idx >= 0 && map.has(&c.local_fn_scopes[lfn_idx], &f.name) {
-					record_error(
-						mut c,
-						span.diag_new("local function `{f.name}` is already defined in this block", f.span),
-					)
-					continue
-				}
-				let lid = c.next_local_fn_id
-				c.next_local_fn_id += 1
-				let mangled = "{c.current_fn}__local_{lid}_{f.name}"
-				let mut sig_errs: Vec(span.Diagnostic) = vec.new()
-				let BuiltFnSig(sig_opt, sig_clean) = build_fn_sig(&shared.env, &shared.consts, f, mut sig_errs)
-				for d in sig_errs {
-					record_error(mut c, d)
-				}
-				case sig_opt {
-					Some(sig) -> {
-						map.set(mut c.local_fns, clone(&mangled), sig)
-						if lfn_idx >= 0 {
-							map.set(
-								mut c.local_fn_scopes[lfn_idx],
-								clone(&f.name),
-								LocalFnBinding(clone(&mangled), scope_depth),
-							)
-						}
-						vec.push(mut entries, LocalFnEntry(idx, mangled, sig_clean))
-					}
-					None -> {}
-				}
-			}
-			_ -> {}
-		}
-	}
-	if vec.is_empty(&entries) {
-		return Nil
-	}
-	let mut new_outer_vars = clone(&c.outer_unaccessible_vars)
-	for sc in &c.scopes {
-		let ks = map.keys(sc)
-		for k in ks {
-			map.set(mut new_outer_vars, k, Nil)
-		}
-	}
-	for s in stmts {
-		case s {
-			ast.StmtLet(name, _, _, _, _) -> {
-				map.set(mut new_outer_vars, clone(name), Nil)
-			}
-			ast.StmtLetPat(pat, _, _) | ast.StmtLetElse(pat, _, _, _) -> {
-				collect_pattern_bound_names(pat, mut new_outer_vars)
-			}
-			_ -> {}
-		}
-	}
-	for ent in entries {
-		let LocalFnEntry(stmt_idx, mangled, sig_clean) = ent
-		if !sig_clean {
-			continue
-		}
-		case &stmts[stmt_idx] {
-			ast.StmtFn(f) -> {
-				let saved = save_fn_state(mut c)
-				c.outer_unaccessible_vars = clone(&new_outer_vars)
-				let mangled_fn = ast.FnDef(
-					False,
-					mangled,
-					clone(&f.params),
-					clone(&f.ret_type),
-					clone(&f.body),
-					f.span,
-				)
-				let err_before = vec.len(&c.errors)
-				let rec_before = c.recoverable_errors
-				case check_function(mut c, shared, &mangled_fn) {
-					Ok(tf) -> {
-						if (vec.len(&c.errors) - err_before) == (c.recoverable_errors - rec_before) {
-							vec.push(mut c.hoisted_fns, tf)
-						}
-					}
-					Err(d) -> record_error(mut c, d)
-				}
-				restore_fn_state(mut c, saved)
-			}
-			_ -> {}
-		}
-	}
+pub fn check_local_fns_in_block(_c: mut Checker, _shared: &SharedCheckEnv, _stmts: &Vec(ast.Stmt)) -> Nil {
+	Nil
 }
 
 pub fn check_function(c: mut Checker, shared: &SharedCheckEnv, f: &ast.FnDef) -> Result(types.TypedFn, span.Diagnostic) {
@@ -1685,4 +1594,388 @@ pub fn check_fn_with_sig(
 			f.span,
 		),
 	)
+}
+
+fn once_sat_add(a: Int, b: Int) -> Int {
+	let s = a + b
+	if s >= 2 { 2 } else { s }
+}
+
+fn once_pat_binds(pat: &ast.Pattern, target: StrView) -> Bool {
+	case &pat.kind {
+		ast.PkVar(n, _) -> str.eq(n, target)
+		ast.PkOr(alts) -> {
+			for a in alts {
+				if once_pat_binds(a, target) {
+					return True
+				}
+			}
+			False
+		}
+		ast.PkConstructor(_, _, args, _) -> {
+			for a in args {
+				if once_pat_binds(&a.pattern, target) {
+					return True
+				}
+			}
+			False
+		}
+		_ -> False
+	}
+}
+
+fn once_callee_name(callee: &ast.Expr) -> Option(String) {
+	case &callee.kind {
+		ast.EkVar(n) -> Some(clone(n))
+		ast.EkFieldAccess(t, field) -> {
+			case &t.kind {
+				ast.EkVar(m) -> Some("{m}.{field}")
+				_ -> None
+			}
+		}
+		_ -> None
+	}
+}
+
+fn once_count_call(
+	fns: &Map(String, FnSig),
+	current_fn: StrView,
+	param_name: StrView,
+	callee: &ast.Expr,
+	args: &Vec(ast.CallArg),
+) -> Int {
+	let callee_opt = once_callee_name(callee)
+	let mut total = case &callee.kind {
+		ast.EkVar(n) -> if str.eq(n, param_name) { 1 } else { 0 }
+		_ -> once_count_expr(fns, current_fn, param_name, callee)
+	}
+	if total >= 2 {
+		return 2
+	}
+	let sig_opt: Option(FnSig) = case &callee_opt {
+		Some(cn) -> {
+			if str.eq(cn, current_fn) {
+				None
+			} else {
+				map.get_clone(fns, cn)
+			}
+		}
+		None -> None
+	}
+	let argc = vec.len(args)
+	for ai in 0..<argc {
+		let a = &args[ai]
+		let is_bare_param = case &a.value.kind {
+			ast.EkVar(n) -> str.eq(n, param_name)
+			_ -> False
+		}
+		if is_bare_param {
+			let ok_once = if option.is_some(&a.label) {
+				False
+			} else {
+				case &sig_opt {
+					Some(sig) -> {
+						if ai < vec.len(&sig.params) {
+							types.is_once_fn(&sig.params[ai].ty)
+						} else {
+							False
+						}
+					}
+					None -> False
+				}
+			}
+			total = once_sat_add(total, if ok_once { 1 } else { 2 })
+		} else {
+			total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, &a.value))
+		}
+		if total >= 2 {
+			return 2
+		}
+	}
+	total
+}
+
+fn once_count_expr(
+	fns: &Map(String, FnSig),
+	current_fn: StrView,
+	param_name: StrView,
+	expr: &ast.Expr,
+) -> Int {
+	case &expr.kind {
+		ast.EkInt(_, _) | ast.EkFloat(_, _) | ast.EkBool(_) | ast.EkNil | ast.EkString(_) | ast.EkBreak | ast.EkContinue -> 0
+		ast.EkVar(n) -> if str.eq(n, param_name) { 2 } else { 0 }
+		ast.EkStringInterp(parts) -> {
+			let mut t = 0
+			for p in parts {
+				case p {
+					ast.InterpLit(_) -> {}
+					ast.InterpExpr(e) -> t = once_sat_add(t, once_count_expr(fns, current_fn, param_name, e))
+				}
+				if t >= 2 {
+					return 2
+				}
+			}
+			t
+		}
+		ast.EkArrayLit(elems) -> {
+			let mut t = 0
+			for e in elems {
+				t = once_sat_add(t, once_count_expr(fns, current_fn, param_name, e))
+				if t >= 2 {
+					return 2
+				}
+			}
+			t
+		}
+		ast.EkArrayRepeat(v, _) -> once_count_expr(fns, current_fn, param_name, v)
+		ast.EkIndex(target, idx) -> {
+			once_sat_add(
+				once_count_expr(fns, current_fn, param_name, target),
+				once_count_expr(fns, current_fn, param_name, idx),
+			)
+		}
+		ast.EkBorrow(_, inner) | ast.EkUnary(_, inner) | ast.EkTry(inner) | ast.EkFieldAccess(inner, _) -> {
+			once_count_expr(fns, current_fn, param_name, inner)
+		}
+		ast.EkBinary(_, lhs, rhs) -> {
+			once_sat_add(
+				once_count_expr(fns, current_fn, param_name, lhs),
+				once_count_expr(fns, current_fn, param_name, rhs),
+			)
+		}
+		ast.EkCall(callee, args) -> once_count_call(fns, current_fn, param_name, callee, args)
+		ast.EkConstructor(_, _, args) -> {
+			let mut t = 0
+			for a in args {
+				t = once_sat_add(t, once_count_expr(fns, current_fn, param_name, &a.value))
+				if t >= 2 {
+					return 2
+				}
+			}
+			t
+		}
+		ast.EkIs(s, _) -> once_count_expr(fns, current_fn, param_name, s)
+		ast.EkCase(scrut, arms) -> {
+			let s_cnt = once_count_expr(fns, current_fn, param_name, scrut)
+			let mut best = 0
+			for arm in arms {
+				if once_pat_binds(&arm.pattern, param_name) {
+					continue
+				}
+				let b_cnt = once_count_expr(fns, current_fn, param_name, &arm.body)
+				if b_cnt > best {
+					best = b_cnt
+				}
+			}
+			once_sat_add(s_cnt, best)
+		}
+		ast.EkIf(cond, then_b, else_b) -> {
+			let c_cnt = once_count_expr(fns, current_fn, param_name, cond)
+			let t_cnt = once_count_block(fns, current_fn, param_name, then_b)
+			let e_cnt = case else_b {
+				Some(eb) -> once_count_expr(fns, current_fn, param_name, eb)
+				None -> 0
+			}
+			once_sat_add(c_cnt, if t_cnt > e_cnt { t_cnt } else { e_cnt })
+		}
+		ast.EkBlock(b) -> once_count_block(fns, current_fn, param_name, b)
+		ast.EkReturn(v) -> {
+			case v {
+				Some(e) -> once_count_expr(fns, current_fn, param_name, e)
+				None -> 0
+			}
+		}
+		ast.EkSpawn(b) | ast.EkThreadScope(b) -> {
+			if once_count_block(fns, current_fn, param_name, b) > 0 { 2 } else { 0 }
+		}
+		ast.EkClosure(params, _, b) | ast.EkOwnedClosure(params, _, b) -> {
+			for p in params {
+				if str.eq(&p.name, param_name) {
+					return 0
+				}
+			}
+			if once_count_block(fns, current_fn, param_name, b) > 0 { 2 } else { 0 }
+		}
+	}
+}
+
+fn once_count_block(
+	fns: &Map(String, FnSig),
+	current_fn: StrView,
+	param_name: StrView,
+	block: &ast.Block,
+) -> Int {
+	let mut total = 0
+	for s in &block.stmts {
+		case s {
+			ast.StmtLet(name, _, _, val, _) -> {
+				total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, val))
+				if str.eq(name, param_name) {
+					return total
+				}
+			}
+			ast.StmtLetElse(pat, val, else_b, _) -> {
+				total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, val))
+				let e_cnt = once_count_block(fns, current_fn, param_name, else_b)
+				total = once_sat_add(total, e_cnt)
+				if once_pat_binds(pat, param_name) {
+					return total
+				}
+			}
+			ast.StmtLetPat(pat, val, _) -> {
+				total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, val))
+				if once_pat_binds(pat, param_name) {
+					return total
+				}
+			}
+			ast.StmtAssign(target, val, _) -> {
+				if str.eq(&target.root, param_name) {
+					return 2
+				}
+				for st in &target.steps {
+					case st {
+						ast.StepIndex(idx) -> {
+							total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, idx))
+						}
+						ast.StepField(_) -> {}
+					}
+				}
+				total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, val))
+			}
+			ast.StmtWhile(cond, body, _) -> {
+				if once_count_expr(fns, current_fn, param_name, cond) > 0
+					|| once_count_block(fns, current_fn, param_name, body) > 0
+				{
+					return 2
+				}
+			}
+			ast.StmtWhileLet(pat, scrut, body, _) -> {
+				if once_count_expr(fns, current_fn, param_name, scrut) > 0 {
+					return 2
+				}
+				if !once_pat_binds(pat, param_name)
+					&& once_count_block(fns, current_fn, param_name, body) > 0
+				{
+					return 2
+				}
+			}
+			ast.StmtFor(pat, iter, body, _) -> {
+				let ic = case iter {
+					ast.IterRange(a, b, _, _) -> {
+						once_sat_add(
+							once_count_expr(fns, current_fn, param_name, a),
+							once_count_expr(fns, current_fn, param_name, b),
+						)
+					}
+					ast.IterCollection(e, _) -> once_count_expr(fns, current_fn, param_name, e)
+				}
+				if ic > 0 {
+					return 2
+				}
+				if !once_pat_binds(pat, param_name)
+					&& once_count_block(fns, current_fn, param_name, body) > 0
+				{
+					return 2
+				}
+			}
+			ast.StmtDefer(e, _) -> {
+				if once_count_expr(fns, current_fn, param_name, e) > 0 {
+					return 2
+				}
+			}
+			ast.StmtExpr(e) -> {
+				total = once_sat_add(total, once_count_expr(fns, current_fn, param_name, e))
+			}
+		}
+		if total >= 2 {
+			return 2
+		}
+	}
+	case &block.tail {
+		Some(t) -> once_sat_add(total, once_count_expr(fns, current_fn, param_name, t))
+		None -> total
+	}
+}
+
+fn infer_once_fn_params(
+	functions: &Vec(ast.FnDef),
+	fn_ok: &Vec(Bool),
+	fns: mut Map(String, FnSig),
+) -> Nil {
+	let n = vec.len(functions)
+	let mut candidates: Vec(Int) = vec.new()
+	for i in 0..<n {
+		if !fn_ok[i] {
+			continue
+		}
+		let f = &functions[i]
+		let has_fn_param = case map.with(fns, &f.name, fn(sig) {
+				for p in &sig.params {
+					case &p.ty {
+						types.TyFn(_, _, is_once) -> {
+							if !is_once {
+								return True
+							}
+						}
+						_ -> {}
+					}
+				}
+				False
+			},
+		) {
+			Some(b) -> b
+			None -> False
+		}
+		if has_fn_param {
+			vec.push(mut candidates, i)
+		}
+	}
+	if vec.is_empty(&candidates) {
+		return Nil
+	}
+	let mut changed = True
+	while changed {
+		changed = False
+		for idx in &candidates {
+			let f = &functions[idx]
+			let sig_opt = map.get_clone(fns, &f.name)
+			case sig_opt {
+				Some(sig) -> {
+					let FnSig(tp, pnames, params, pdefs, ret, bi, rview, cname) = sig
+					let mut new_params: Vec(types.FnParamType) = vec.with_capacity(vec.len(&params))
+					let mut fn_changed = False
+					let np = vec.len(&params)
+					for pi in 0..<np {
+						let p = &params[pi]
+						let updated_ty = case &p.ty {
+							types.TyFn(fp, fr, is_once) -> {
+								if !is_once && pi < vec.len(&f.params) {
+									let cnt = once_count_block(fns, &f.name, &f.params[pi].name, &f.body)
+									if cnt <= 1 {
+										fn_changed = True
+										types.TyFn(clone(fp), clone(fr), True)
+									} else {
+										clone(&p.ty)
+									}
+								} else {
+									clone(&p.ty)
+								}
+							}
+							_ -> clone(&p.ty)
+						}
+						vec.push(mut new_params, types.FnParamType(p.mode, updated_ty))
+					}
+					if fn_changed {
+						map.set(
+							mut fns,
+							clone(&f.name),
+							FnSig(tp, pnames, new_params, pdefs, ret, bi, rview, cname),
+						)
+						changed = True
+					}
+				}
+				None -> {}
+			}
+		}
+	}
 }

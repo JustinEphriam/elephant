@@ -228,12 +228,6 @@ pub type CheckedExprKind {
 		then_branch: CheckedBlock,
 		else_branch: Option(Box(CheckedExpr)),
 	)
-	CekIfChain(
-		conds: Vec(CheckedIfCond),
-		then_branch: CheckedBlock,
-		then_end_drops: Vec(DropTarget),
-		else_branch: Option(Box(CheckedExpr)),
-	)
 	CekBlock(block: CheckedBlock)
 	CekSpawn(
 		mono_id: Int,
@@ -272,24 +266,9 @@ pub type CheckedExprKind {
 	CekReturn(value: Option(Box(CheckedExpr)), drops: Vec(DropTarget))
 }
 
-pub type CheckedIfCond {
-	CicExpr(expr: CheckedExpr, fail_drops: Vec(DropTarget))
-	CicLet(
-		pattern: CheckedPattern,
-		scrutinee: CheckedExpr,
-		scrutinee_mode: ast.ParamMode,
-		tuple_elem_modes: Vec(ast.ParamMode),
-		fail_drops: Vec(DropTarget),
-		span: span.Span,
-	)
-}
-
 pub type CheckedCaseArm {
 	CheckedCaseArm(
 		pattern: CheckedPattern,
-		guard_pattern: Option(CheckedPattern),
-		guard: Option(CheckedExpr),
-		guard_end_drops: Vec(DropTarget),
 		body: CheckedExpr,
 		end_drops: Vec(DropTarget),
 		restore_scrutinee: Bool,
@@ -420,11 +399,6 @@ pub fn collect_used_vars_in_expr(expr: &CheckedExpr, out: mut Map(Int, Nil)) -> 
 		CekCase(scrutinee, _, _, _, arms) -> {
 			collect_used_vars_in_expr(scrutinee, mut out)
 			for arm in arms {
-				case &arm.guard {
-					Some(g) -> collect_used_vars_in_expr(g, mut out)
-					None -> {}
-				}
-				collect_used_vars_in_drops(&arm.guard_end_drops, mut out)
 				collect_used_vars_in_expr(&arm.body, mut out)
 				collect_used_vars_in_drops(&arm.end_drops, mut out)
 			}
@@ -432,26 +406,6 @@ pub fn collect_used_vars_in_expr(expr: &CheckedExpr, out: mut Map(Int, Nil)) -> 
 		CekIf(cond, then_branch, else_branch) -> {
 			collect_used_vars_in_expr(cond, mut out)
 			collect_used_vars_in_block(then_branch, mut out)
-			case else_branch {
-				Some(eb) -> collect_used_vars_in_expr(eb, mut out)
-				None -> {}
-			}
-		}
-		CekIfChain(conds, then_branch, then_end_drops, else_branch) -> {
-			for cl in conds {
-				case cl {
-					CicExpr(e, fd) -> {
-						collect_used_vars_in_expr(e, mut out)
-						collect_used_vars_in_drops(fd, mut out)
-					}
-					CicLet(_, scrut, _, _, fd, _) -> {
-						collect_used_vars_in_expr(scrut, mut out)
-						collect_used_vars_in_drops(fd, mut out)
-					}
-				}
-			}
-			collect_used_vars_in_block(then_branch, mut out)
-			collect_used_vars_in_drops(then_end_drops, mut out)
 			case else_branch {
 				Some(eb) -> collect_used_vars_in_expr(eb, mut out)
 				None -> {}
@@ -503,11 +457,7 @@ pub fn expr_diverges(expr: &CheckedExpr) -> Bool {
 				return True
 			}
 			for arm in arms {
-				let g_div = case &arm.guard {
-					Some(g) -> expr_diverges(g)
-					None -> False
-				}
-				if !g_div && !expr_diverges(&arm.body) {
+				if !expr_diverges(&arm.body) {
 					return False
 				}
 			}
@@ -516,24 +466,6 @@ pub fn expr_diverges(expr: &CheckedExpr) -> Bool {
 		CekIf(cond, then_branch, else_branch) -> {
 			if expr_diverges(cond) {
 				return True
-			}
-			if !block_diverges(then_branch) {
-				return False
-			}
-			case else_branch {
-				Some(eb) -> expr_diverges(eb)
-				None -> False
-			}
-		}
-		CekIfChain(conds, then_branch, _, else_branch) -> {
-			if !vec.is_empty(conds) {
-				let first_div = case &conds[0] {
-					CicExpr(e, _) -> expr_diverges(e)
-					CicLet(_, s, _, _, _, _) -> expr_diverges(s)
-				}
-				if first_div {
-					return True
-				}
 			}
 			if !block_diverges(then_branch) {
 				return False
@@ -607,37 +539,11 @@ fn checked_expr_has_unscoped_break(expr: &CheckedExpr) -> Bool {
 				None -> False
 			}
 		}
-		CekIfChain(conds, tb, _, eb) -> {
-			for cl in conds {
-				let h = case cl {
-					CicExpr(e, _) -> checked_expr_has_unscoped_break(e)
-					CicLet(_, s, _, _, _, _) -> checked_expr_has_unscoped_break(s)
-				}
-				if h {
-					return True
-				}
-			}
-			if checked_block_has_unscoped_break(tb) {
-				return True
-			}
-			case eb {
-				Some(e) -> checked_expr_has_unscoped_break(e)
-				None -> False
-			}
-		}
 		CekCase(s, _, _, _, arms) -> {
 			if checked_expr_has_unscoped_break(s) {
 				return True
 			}
 			for arm in arms {
-				case &arm.guard {
-					Some(g) -> {
-						if checked_expr_has_unscoped_break(g) {
-							return True
-						}
-					}
-					None -> {}
-				}
 				if checked_expr_has_unscoped_break(&arm.body) {
 					return True
 				}

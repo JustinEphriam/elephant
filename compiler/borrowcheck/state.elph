@@ -24,7 +24,9 @@ pub type VarState {
 		unreassigned_path: Option(UnreassignedPath),
 		decl_span: span.Span,
 		case_freeze_spans: Vec(span.Span),
+		case_freeze_paths: Vec(Vec(Int)),
 		case_mut_freeze_spans: Vec(span.Span),
+		case_mut_freeze_paths: Vec(Vec(Int)),
 		for_freeze_spans: Vec(span.Span),
 		for_freeze_paths: Vec(Vec(Int)),
 		for_mut_freeze_spans: Vec(span.Span),
@@ -32,6 +34,7 @@ pub type VarState {
 		scope_freeze_spans: Vec(span.Span),
 		defer_pin_spans: Vec(span.Span),
 		view_freeze_spans: Vec(span.Span),
+		view_freeze_paths: Vec(Vec(Int)),
 		decl_depth: Int,
 		assign_seq: Int,
 	)
@@ -426,6 +429,9 @@ pub fn add_var(
 			vec.new(),
 			vec.new(),
 			vec.new(),
+			vec.new(),
+			vec.new(),
+			vec.new(),
 			bc.current_depth,
 			0,
 		),
@@ -454,25 +460,29 @@ pub fn check_not_frozen(
 	help: StrView,
 	path: &Vec(Int),
 ) -> Result(Nil, span.Diagnostic) {
-	let cmn = vec.len(&vs.case_mut_freeze_spans)
-	if cmn > 0 {
-		let fsp = vs.case_mut_freeze_spans[cmn - 1]
-		let mut d = span.diag_new(
-			"cannot {verb} `{vs.name}`{suffix} while it is mutably borrowed by `case mut {vs.name}`",
-			sp,
-		)
-		d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
-		return Err(span.diag_with_help(d, help))
+	let cmn_len = vec.len(&vs.case_mut_freeze_spans)
+	for ci in 0..<cmn_len {
+		if places_overlap(&vs.case_mut_freeze_paths[ci], path) {
+			let fsp = vs.case_mut_freeze_spans[ci]
+			let mut d = span.diag_new(
+				"cannot {verb} `{vs.name}`{suffix} while it is mutably borrowed by `case mut {vs.name}`",
+				sp,
+			)
+			d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
+			return Err(span.diag_with_help(d, help))
+		}
 	}
-	let cn = vec.len(&vs.case_freeze_spans)
-	if cn > 0 {
-		let fsp = vs.case_freeze_spans[cn - 1]
-		let mut d = span.diag_new(
-			"cannot {verb} `{vs.name}`{suffix} while it is borrowed by `case &{vs.name}`",
-			sp,
-		)
-		d = span.diag_with_note(d, "borrowed by `case` scrutinee here", fsp)
-		return Err(span.diag_with_help(d, help))
+	let cn_len = vec.len(&vs.case_freeze_spans)
+	for ci in 0..<cn_len {
+		if places_overlap(&vs.case_freeze_paths[ci], path) {
+			let fsp = vs.case_freeze_spans[ci]
+			let mut d = span.diag_new(
+				"cannot {verb} `{vs.name}`{suffix} while it is borrowed by `case &{vs.name}`",
+				sp,
+			)
+			d = span.diag_with_note(d, "borrowed by `case` scrutinee here", fsp)
+			return Err(span.diag_with_help(d, help))
+		}
 	}
 	let fmn_len = vec.len(&vs.for_mut_freeze_spans)
 	for fi in 0..<fmn_len {
@@ -508,15 +518,17 @@ pub fn check_not_frozen(
 		d = span.diag_with_note(d, "frozen by `thread.scope` here", fsp)
 		return Err(span.diag_with_help(d, help))
 	}
-	let vn = vec.len(&vs.view_freeze_spans)
-	if vn > 0 {
-		let fsp = vs.view_freeze_spans[vn - 1]
-		let mut d = span.diag_new(
-			"cannot {verb} `{vs.name}`{suffix} while it is borrowed by a view",
-			sp,
-		)
-		d = span.diag_with_note(d, "view borrows variable here", fsp)
-		return Err(span.diag_with_help(d, help))
+	let vn_len = vec.len(&vs.view_freeze_spans)
+	for vi in 0..<vn_len {
+		if places_overlap(&vs.view_freeze_paths[vi], path) {
+			let fsp = vs.view_freeze_spans[vi]
+			let mut d = span.diag_new(
+				"cannot {verb} `{vs.name}`{suffix} while it is borrowed by a view",
+				sp,
+			)
+			d = span.diag_with_note(d, "view borrows variable here", fsp)
+			return Err(span.diag_with_help(d, help))
+		}
 	}
 	Ok(Nil)
 }
@@ -711,19 +723,21 @@ pub fn check_borrow_var(
 					path,
 				)?
 			} else {
-				let cmn = vec.len(&vs.case_mut_freeze_spans)
-				if cmn > 0 {
-					let fsp = vs.case_mut_freeze_spans[cmn - 1]
-					let mut d = span.diag_new(
-						"cannot borrow `{vs.name}` as `&` while it is mutably borrowed by `case mut {vs.name}`",
-						sp,
-					)
-					d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
-					return Err(span.diag_with_help(
-							d,
-							"borrow `{vs.name}` only after the `case mut` block ends",
-						),
-					)
+				let cmn_len = vec.len(&vs.case_mut_freeze_spans)
+				for ci in 0..<cmn_len {
+					if places_overlap(&vs.case_mut_freeze_paths[ci], path) {
+						let fsp = vs.case_mut_freeze_spans[ci]
+						let mut d = span.diag_new(
+							"cannot borrow `{vs.name}` as `&` while it is mutably borrowed by `case mut {vs.name}`",
+							sp,
+						)
+						d = span.diag_with_note(d, "mutably borrowed by `case mut` here", fsp)
+						return Err(span.diag_with_help(
+								d,
+								"borrow `{vs.name}` only after the `case mut` block ends",
+							),
+						)
+					}
 				}
 				let fmn_len = vec.len(&vs.for_mut_freeze_spans)
 				for fi in 0..<fmn_len {
@@ -934,7 +948,7 @@ pub fn collect_view_sources(bc: &BorrowChecker, expr: &types.TypedExpr) -> Vec(V
 				None -> vec.new()
 			}
 		}
-		types.TekIf(_, then_branch, else_branch) | types.TekIfChain(_, then_branch, else_branch) -> {
+		types.TekIf(_, then_branch, else_branch) -> {
 			let mut out = case &then_branch.tail {
 				Some(t) -> collect_view_sources(bc, t)
 				None -> vec.new()

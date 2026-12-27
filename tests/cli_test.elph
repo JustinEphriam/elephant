@@ -259,14 +259,14 @@ test "cli negative compile diagnostics" {
 		&base,
 		"local_fn_capture_err",
 		"fn main() -> Nil {{\n  let x = 1\n  fn bad() -> Int {{ x }}\n  let _ = bad()\n}}\n",
-		"cannot capture outer variable",
+		"local helper `fn` declarations were removed",
 	)
 
 	cli_assert_check_err(
 		&base,
 		"local_pub_fn_err",
 		"fn main() -> Nil {{\n  pub fn bad() -> Int {{ 1 }}\n}}\n",
-		"cannot be `pub`",
+		"local helper `fn` declarations were removed",
 	)
 
 	cli_assert_check_err(
@@ -405,7 +405,7 @@ test "cli negative compile diagnostics" {
 	cli_assert_check_err(
 		&base,
 		"case_mut_mutate_scrutinee_in_arm",
-		"fn main() -> Nil {{\n  let mut opt: Option(Int) = Some(1)\n  case mut opt {{\n    Some(_) -> opt = None\n    None -> {{}}\n  }}\n}}\n",
+		"fn main() -> Nil {{\n  let mut opt: Option(Int) = Some(1)\n  case mut opt {{\n    Some(n) -> {{\n      let _ = n\n      opt = None\n    }}\n    None -> {{}}\n  }}\n}}\n",
 		"borrowed by",
 	)
 
@@ -1549,51 +1549,16 @@ test "cli negative diagnostics for pattern guards if let chains and empty arrays
 	cli_check_err_case(
 		&repo,
 		&base,
-		"guard_non_exhaustive",
+		"guard_removed",
 		"pub fn f(o: Option(Int)) -> Int {{\n  case o {{\n    Some(x) if x > 0 -> x\n    None -> 0\n  }}\n}}\n",
-		"guards are not counted toward exhaustiveness",
+		"`case` arm `if` guards were removed",
 	)
 	cli_check_err_case(
 		&repo,
 		&base,
-		"guard_unreachable",
-		"pub fn f(o: Option(Int)) -> Int {{\n  case o {{\n    Some(x) -> x\n    Some(x) if x > 0 -> x\n    None -> 0\n  }}\n}}\n",
-		"unreachable `case` arm",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"guard_move_var",
-		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\npub fn f(o: Option(String)) -> Int {{\n  case o {{\n    Some(s) if take(s) -> 1\n    _ -> 0\n  }}\n}}\n",
-		"cannot move owned value `s` out of a `&` borrow",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"guard_mut_var",
-		"pub fn f(o: mut Option(String)) -> Int {{\n  case mut o {{\n    Some(s) if {{\n      str.push(mut s, \"!\")\n      True\n    }} -> 1\n    _ -> 0\n  }}\n}}\n",
-		"cannot take `mut` borrow from a shared `&` parameter",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"if_let_or",
+		"if_let_removed",
 		"pub fn f(a: Option(Int), b: Bool) -> Int {{\n  if let Some(x) = a || b {{ 1 }} else {{ 0 }}\n}}\n",
-		"cannot combine `||` with `let`",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"if_let_cond_move",
-		"fn take(s: String) -> Bool {{ str.len(&s) > 0 }}\npub fn f(o: Option(Int)) -> Int {{\n  let outer = \"hi\"\n  if let Some(n) = o && n > 0 && take(outer) {{\n    1\n  }} else {{\n    str.len(&outer)\n  }}\n}}\n",
-		"use of partially moved value",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"if_let_escape_view",
-		"pub fn f(o: Option(String)) -> Int {{\n  let v: StrView = if let Some(s) = o && str.len(&s) > 0 {{\n    str.as_view(&s)\n  }} else {{\n    \"empty\"\n  }}\n  str.len(v)\n}}\n",
-		"cannot return a view",
+		"`if let` was removed",
 	)
 	cli_check_err_case(
 		&repo,
@@ -1626,16 +1591,9 @@ test "cli negative diagnostics for pattern guards if let chains and empty arrays
 	cli_check_err_case(
 		&repo,
 		&base,
-		"mut_owned_param_ref_err",
-		"pub fn bad(mut x: &Int) -> Int {{ x }}\n",
-		"cannot mark a `&` borrow parameter as `mut`",
-	)
-	cli_check_err_case(
-		&repo,
-		&base,
-		"mut_owned_param_redundant_err",
-		"pub fn bad(mut x: mut Int) -> Int {{ x }}\n",
-		"redundant `mut` before parameter",
+		"mut_owned_param_removed",
+		"pub fn bad(mut x: Int) -> Int {{ x }}\n",
+		"mutable owned parameters (`mut x: T`) were removed",
 	)
 	cli_check_err_case(
 		&repo,
@@ -2359,4 +2317,43 @@ test "cli check reports missing amp and use-after-move in the same function" {
 	assert(out.status != 0, "expected check to fail")
 	assert(str.contains(&out.stderr, "without `&`"), "missing `&` error:\n{out.stderr}")
 	assert(str.contains(&out.stderr, "use of moved value"), "missing use-after-move error:\n{out.stderr}")
+}
+
+test "cli check reports nil mismatch inside case arm on offending call" {
+	let repo = cli_repo_base()
+	let pid = os.pid()
+	let work_dir = path.join(&os.temp_dir(), "elph_nil_arm_{pid}")
+	let src_file = path.join(&work_dir, "main.elph")
+	defer {
+		let _ = fs.remove_all(&work_dir)
+	}
+	assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+	let src = "pub fn main() -> Nil {{\n  let jobs: Chan(Int) = chan.new(4)\n  let results: Chan(Int) = chan.new(4)\n  while True {{\n    case chan.recv(&jobs) {{\n      None -> break\n      Some(x) -> {{\n        let y = x + 1\n        chan.send(&results, y)\n      }}\n    }}\n  }}\n}}\n"
+	assert(result.is_ok(&fs.write_file(&src_file, &src)))
+	let mut chk_args: Vec(String) = vec.new()
+	vec.push(mut chk_args, str.to_string("check"))
+	vec.push(mut chk_args, clone(&src_file))
+	let out = cli_exec_elephant(&repo, &chk_args)
+	assert(out.status != 0, "expected check to fail")
+	assert(str.contains(&out.stderr, "expected `Nil`, found `Bool`"), "missing Nil mismatch:\n{out.stderr}")
+	assert(str.contains(&out.stderr, "main.elph:9:"), "expected error on line 9 (chan.send):\n{out.stderr}")
+}
+
+test "cli check rejects local variable shadowing built-in module" {
+	let repo = cli_repo_base()
+	let pid = os.pid()
+	let work_dir = path.join(&os.temp_dir(), "elph_mod_shadow_{pid}")
+	let src_file = path.join(&work_dir, "main.elph")
+	defer {
+		let _ = fs.remove_all(&work_dir)
+	}
+	assert(result.is_ok(&fs.mkdir_all(&work_dir)))
+	let src = "pub fn main() -> Nil {{\n  let wg = wg.new()\n  wg.wait(&wg)\n}}\n"
+	assert(result.is_ok(&fs.write_file(&src_file, &src)))
+	let mut chk_args: Vec(String) = vec.new()
+	vec.push(mut chk_args, str.to_string("check"))
+	vec.push(mut chk_args, clone(&src_file))
+	let out = cli_exec_elephant(&repo, &chk_args)
+	assert(out.status != 0, "expected check to fail")
+	assert(str.contains(&out.stderr, "shadows built-in module `wg`"), "missing shadow error:\n{out.stderr}")
 }

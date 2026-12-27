@@ -117,183 +117,64 @@ pub fn emit_case(
 	let before_arms = clone(&g.proven_len_vars)
 	let mut joined = clone(&g.proven_len_vars)
 	let n_arms = vec.len(arms)
-	let mut has_guards = False
-	for arm in arms {
-		if option.is_some(&arm.guard) {
-			has_guards = True
-			break
-		}
-	}
-	if has_guards {
-		let matched_v = fresh_tmp(mut g)
+	let last_idx = n_arms - 1
+	for idx in 0..<n_arms {
+		g.proven_len_vars = clone(&before_arms)
 		indent(mut buf, depth)
-		str.push(mut buf, "bool {matched_v} = false;\n")
-		for idx in 0..<n_arms {
-			g.proven_len_vars = clone(&before_arms)
+		if idx == 0 && n_arms == 1 {
+			str.push(mut buf, "{{\n")
+		} else if idx == 0 {
 			let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
-			indent(mut buf, depth)
-			if str.eq(&cond, "true") {
-				str.push(mut buf, "if (!{matched_v}) {{\n")
-			} else {
-				str.push(mut buf, "if (!{matched_v} && ({cond})) {{\n")
-			}
-			case (&arms[idx].guard, &arms[idx].guard_pattern) {
-				(Some(g_expr), Some(g_pat)) -> {
-					let g_res = fresh_tmp(mut g)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "bool {g_res} = false;\n")
-					let g_tmark = vec.len(&g.active_temps)
-					if !is_ptr && !types.is_copy(&prog.env, &scrutinee.ty) && !arms[idx].restore_scrutinee {
-						vec.push(mut g.active_temps, TempDrop(clone(&scrut_expr), clone(&scrutinee.ty)))
-					}
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "{{\n")
-					let g_scrut_expr = if is_ptr { clone(&scrut_expr) } else { "&({scrut_expr})" }
-					emit_pattern_binds(prog, g_pat, &g_scrut_expr, True, False, drop_flags, mut buf, depth + 2)
-					let g_val = emit_expr(mut g, prog, g_expr, drop_flags, ret_sink, mut buf, depth + 2)
-					if !borrowcheck.expr_diverges(g_expr) {
-						indent(mut buf, depth + 2)
-						str.push(mut buf, "{g_res} = {g_val};\n")
-						emit_drops(mut g, prog, &arms[idx].guard_end_drops, drop_flags, ret_sink, mut buf, depth + 2)
-					}
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "}}\n")
-					truncate_temps(mut g, g_tmark)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "if ({g_res}) {{\n")
-					indent(mut buf, depth + 2)
-					str.push(mut buf, "{matched_v} = true;\n")
-					if arms[idx].restore_scrutinee {
-						case scrutinee_moves_var {
-							Some(vid) -> {
-								if map.has(drop_flags, &vid.id) {
-									indent(mut buf, depth + 2)
-									str.push(mut buf, "v_{vid.id}__moved = false;\n")
-								}
-							}
-							None -> {}
-						}
-					}
-					emit_pattern_binds(prog, &arms[idx].pattern, &scrut_expr, is_ptr, is_mut, drop_flags, mut buf, depth + 2)
-					let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 2)
-					if !borrowcheck.expr_diverges(&arms[idx].body) {
-						indent(mut buf, depth + 2)
-						str.push(mut buf, "{res} = {body_val};\n")
-						emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 2)
-						if arms[idx].mark_scrutinee_moved_on_exit {
-							case scrutinee_moves_var {
-								Some(vid) -> {
-									if map.has(drop_flags, &vid.id) {
-										indent(mut buf, depth + 2)
-										str.push(mut buf, "v_{vid.id}__moved = true;\n")
-									}
-								}
-								None -> {}
-							}
-						}
-					}
-					intersect_len_vars(mut joined, &g.proven_len_vars)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "}}\n")
-				}
-				_ -> {
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "{matched_v} = true;\n")
-					if arms[idx].restore_scrutinee {
-						case scrutinee_moves_var {
-							Some(vid) -> {
-								if map.has(drop_flags, &vid.id) {
-									indent(mut buf, depth + 1)
-									str.push(mut buf, "v_{vid.id}__moved = false;\n")
-								}
-							}
-							None -> {}
-						}
-					}
-					emit_pattern_binds(prog, &arms[idx].pattern, &scrut_expr, is_ptr, is_mut, drop_flags, mut buf, depth + 1)
-					let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
-					if !borrowcheck.expr_diverges(&arms[idx].body) {
-						indent(mut buf, depth + 1)
-						str.push(mut buf, "{res} = {body_val};\n")
-						emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
-						if arms[idx].mark_scrutinee_moved_on_exit {
-							case scrutinee_moves_var {
-								Some(vid) -> {
-									if map.has(drop_flags, &vid.id) {
-										indent(mut buf, depth + 1)
-										str.push(mut buf, "v_{vid.id}__moved = true;\n")
-									}
-								}
-								None -> {}
-							}
-						}
-					}
-					intersect_len_vars(mut joined, &g.proven_len_vars)
-				}
-			}
-			indent(mut buf, depth)
-			str.push(mut buf, "}}\n")
+			str.push(mut buf, "if ({cond}) {{\n")
+		} else if idx == last_idx {
+			str.push(mut buf, "else {{\n")
+		} else {
+			let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
+			str.push(mut buf, "else if ({cond}) {{\n")
 		}
-	} else {
-		let last_idx = n_arms - 1
-		for idx in 0..<n_arms {
-			g.proven_len_vars = clone(&before_arms)
-			indent(mut buf, depth)
-			if idx == 0 && n_arms == 1 {
-				str.push(mut buf, "{{\n")
-			} else if idx == 0 {
-				let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
-				str.push(mut buf, "if ({cond}) {{\n")
-			} else if idx == last_idx {
-				str.push(mut buf, "else {{\n")
-			} else {
-				let cond = pattern_cond(prog, &arms[idx].pattern, &scrut_expr, is_ptr)
-				str.push(mut buf, "else if ({cond}) {{\n")
-			}
 
-			if arms[idx].restore_scrutinee {
+		if arms[idx].restore_scrutinee {
+			case scrutinee_moves_var {
+				Some(vid) -> {
+					if map.has(drop_flags, &vid.id) {
+						indent(mut buf, depth + 1)
+						str.push(mut buf, "v_{vid.id}__moved = false;\n")
+					}
+				}
+				None -> {}
+			}
+		}
+		emit_pattern_binds(
+			prog,
+			&arms[idx].pattern,
+			&scrut_expr,
+			is_ptr,
+			is_mut,
+			drop_flags,
+			mut buf,
+			depth + 1,
+		)
+		let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
+		if !borrowcheck.expr_diverges(&arms[idx].body) {
+			indent(mut buf, depth + 1)
+			str.push(mut buf, "{res} = {body_val};\n")
+			emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
+			if arms[idx].mark_scrutinee_moved_on_exit {
 				case scrutinee_moves_var {
 					Some(vid) -> {
 						if map.has(drop_flags, &vid.id) {
 							indent(mut buf, depth + 1)
-							str.push(mut buf, "v_{vid.id}__moved = false;\n")
+							str.push(mut buf, "v_{vid.id}__moved = true;\n")
 						}
 					}
 					None -> {}
 				}
 			}
-			emit_pattern_binds(
-				prog,
-				&arms[idx].pattern,
-				&scrut_expr,
-				is_ptr,
-				is_mut,
-				drop_flags,
-				mut buf,
-				depth + 1,
-			)
-			let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
-			if !borrowcheck.expr_diverges(&arms[idx].body) {
-				indent(mut buf, depth + 1)
-				str.push(mut buf, "{res} = {body_val};\n")
-				emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
-				if arms[idx].mark_scrutinee_moved_on_exit {
-					case scrutinee_moves_var {
-						Some(vid) -> {
-							if map.has(drop_flags, &vid.id) {
-								indent(mut buf, depth + 1)
-								str.push(mut buf, "v_{vid.id}__moved = true;\n")
-							}
-						}
-						None -> {}
-					}
-				}
-			}
-
-			intersect_len_vars(mut joined, &g.proven_len_vars)
-			indent(mut buf, depth)
-			str.push(mut buf, "}}\n")
 		}
+
+		intersect_len_vars(mut joined, &g.proven_len_vars)
+		indent(mut buf, depth)
+		str.push(mut buf, "}}\n")
 	}
 	g.proven_len_vars = joined
 	truncate_temps(mut g, temp_mark)
@@ -544,128 +425,43 @@ fn emit_tuple_case(
 	let before_arms = clone(&g.proven_len_vars)
 	let mut joined = clone(&g.proven_len_vars)
 	let n_arms = vec.len(arms)
-	let mut has_guards = False
-	for arm in arms {
-		if option.is_some(&arm.guard) {
-			has_guards = True
-			break
-		}
-	}
-	if has_guards {
-		let matched_v = fresh_tmp(mut g)
+	let last_idx = n_arms - 1
+	for idx in 0..<n_arms {
+		g.proven_len_vars = clone(&before_arms)
 		indent(mut buf, depth)
-		str.push(mut buf, "bool {matched_v} = false;\n")
-		let guard_modes: Vec(ast.ParamMode) = vec.repeat(ast.ModeRef, ne)
-		let mut guard_elem_exprs: Vec(String) = vec.with_capacity(ne)
-		for ei in 0..<ne {
-			if tuple_elem_modes[ei] != ast.ModeOwned {
-				vec.push(mut guard_elem_exprs, clone(&elem_c_exprs[ei]))
-			} else {
-				vec.push(mut guard_elem_exprs, "&({elem_c_exprs[ei]})")
-			}
-		}
-		for idx in 0..<n_arms {
-			g.proven_len_vars = clone(&before_arms)
+		if idx == 0 && n_arms == 1 {
+			str.push(mut buf, "{{\n")
+		} else if idx == 0 {
 			let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
-			indent(mut buf, depth)
-			if str.eq(&cond, "true") {
-				str.push(mut buf, "if (!{matched_v}) {{\n")
-			} else {
-				str.push(mut buf, "if (!{matched_v} && ({cond})) {{\n")
-			}
-			case (&arms[idx].guard, &arms[idx].guard_pattern) {
-				(Some(g_expr), Some(g_pat)) -> {
-					let g_res = fresh_tmp(mut g)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "bool {g_res} = false;\n")
-					let g_tmark = vec.len(&g.active_temps)
-					for ei in 0..<ne {
-						if tuple_elem_modes[ei] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[ei].ty) {
-							vec.push(mut g.active_temps, TempDrop(clone(&elem_c_exprs[ei]), clone(&elem_exprs[ei].ty)))
-						}
-					}
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "{{\n")
-					emit_tuple_pattern_binds(prog, g_pat, &guard_elem_exprs, &elem_exprs, &guard_modes, drop_flags, mut buf, depth + 2, False)
-					let g_val = emit_expr(mut g, prog, g_expr, drop_flags, ret_sink, mut buf, depth + 2)
-					if !borrowcheck.expr_diverges(g_expr) {
-						indent(mut buf, depth + 2)
-						str.push(mut buf, "{g_res} = {g_val};\n")
-						emit_drops(mut g, prog, &arms[idx].guard_end_drops, drop_flags, ret_sink, mut buf, depth + 2)
-					}
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "}}\n")
-					truncate_temps(mut g, g_tmark)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "if ({g_res}) {{\n")
-					indent(mut buf, depth + 2)
-					str.push(mut buf, "{matched_v} = true;\n")
-					emit_tuple_pattern_binds(prog, &arms[idx].pattern, &elem_c_exprs, &elem_exprs, tuple_elem_modes, drop_flags, mut buf, depth + 2, False)
-					let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 2)
-					if !borrowcheck.expr_diverges(&arms[idx].body) {
-						indent(mut buf, depth + 2)
-						str.push(mut buf, "{res} = {body_val};\n")
-						emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 2)
-					}
-					intersect_len_vars(mut joined, &g.proven_len_vars)
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "}}\n")
-				}
-				_ -> {
-					indent(mut buf, depth + 1)
-					str.push(mut buf, "{matched_v} = true;\n")
-					emit_tuple_pattern_binds(prog, &arms[idx].pattern, &elem_c_exprs, &elem_exprs, tuple_elem_modes, drop_flags, mut buf, depth + 1, False)
-					let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
-					if !borrowcheck.expr_diverges(&arms[idx].body) {
-						indent(mut buf, depth + 1)
-						str.push(mut buf, "{res} = {body_val};\n")
-						emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
-					}
-					intersect_len_vars(mut joined, &g.proven_len_vars)
-				}
-			}
-			indent(mut buf, depth)
-			str.push(mut buf, "}}\n")
+			str.push(mut buf, "if ({cond}) {{\n")
+		} else if idx == last_idx {
+			str.push(mut buf, "else {{\n")
+		} else {
+			let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
+			str.push(mut buf, "else if ({cond}) {{\n")
 		}
-	} else {
-		let last_idx = n_arms - 1
-		for idx in 0..<n_arms {
-			g.proven_len_vars = clone(&before_arms)
-			indent(mut buf, depth)
-			if idx == 0 && n_arms == 1 {
-				str.push(mut buf, "{{\n")
-			} else if idx == 0 {
-				let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
-				str.push(mut buf, "if ({cond}) {{\n")
-			} else if idx == last_idx {
-				str.push(mut buf, "else {{\n")
-			} else {
-				let cond = tuple_pattern_cond(prog, &arms[idx].pattern, &elem_c_exprs, tuple_elem_modes)
-				str.push(mut buf, "else if ({cond}) {{\n")
-			}
 
-			emit_tuple_pattern_binds(
-				prog,
-				&arms[idx].pattern,
-				&elem_c_exprs,
-				&elem_exprs,
-				tuple_elem_modes,
-				drop_flags,
-				mut buf,
-				depth + 1,
-				False,
-			)
-			let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
-			if !borrowcheck.expr_diverges(&arms[idx].body) {
-				indent(mut buf, depth + 1)
-				str.push(mut buf, "{res} = {body_val};\n")
-				emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
-			}
-
-			intersect_len_vars(mut joined, &g.proven_len_vars)
-			indent(mut buf, depth)
-			str.push(mut buf, "}}\n")
+		emit_tuple_pattern_binds(
+			prog,
+			&arms[idx].pattern,
+			&elem_c_exprs,
+			&elem_exprs,
+			tuple_elem_modes,
+			drop_flags,
+			mut buf,
+			depth + 1,
+			False,
+		)
+		let body_val = emit_expr(mut g, prog, &arms[idx].body, drop_flags, ret_sink, mut buf, depth + 1)
+		if !borrowcheck.expr_diverges(&arms[idx].body) {
+			indent(mut buf, depth + 1)
+			str.push(mut buf, "{res} = {body_val};\n")
+			emit_drops(mut g, prog, &arms[idx].end_drops, drop_flags, ret_sink, mut buf, depth + 1)
 		}
+
+		intersect_len_vars(mut joined, &g.proven_len_vars)
+		indent(mut buf, depth)
+		str.push(mut buf, "}}\n")
 	}
 	g.proven_len_vars = joined
 	truncate_temps(mut g, temp_mark)
@@ -1014,373 +810,5 @@ fn pattern_field_expr(
 		"(({val_expr}).data.v{variant_idx}.f{field_idx})"
 	} else {
 		"(({val_expr}).f{field_idx})"
-	}
-}
-
-pub fn emit_if_chain(
-	g: mut Codegen,
-	prog: &mono.MonoProgram,
-	conds: &Vec(borrowcheck.CheckedIfCond),
-	then_branch: &borrowcheck.CheckedBlock,
-	then_end_drops: &Vec(borrowcheck.DropTarget),
-	else_branch: &Option(Box(borrowcheck.CheckedExpr)),
-	res_ty: &types.Type,
-	drop_flags: &Map(Int, Nil),
-	ret_sink: StrView,
-	buf: mut String,
-	depth: Int,
-) -> String {
-	let has_else = option.is_some(else_branch)
-	let res = fresh_tmp(mut g)
-	let ok_var = fresh_tmp(mut g)
-	if has_else {
-		let rcty = mono.c_type_name(res_ty)
-		indent(mut buf, depth)
-		str.push(mut buf, "{rcty} {res} = {{0}};\n")
-		indent(mut buf, depth)
-		str.push(mut buf, "bool {ok_var} = false;\n")
-	}
-	let before_len_vars = clone(&g.proven_len_vars)
-	let mut joined = clone(&g.proven_len_vars)
-	let mut then_reached = False
-	emit_if_chain_step(
-		mut g,
-		prog,
-		conds,
-		0,
-		then_branch,
-		then_end_drops,
-		has_else,
-		&res,
-		&ok_var,
-		drop_flags,
-		ret_sink,
-		mut buf,
-		depth,
-		mut then_reached,
-		mut joined,
-	)
-	case else_branch {
-		Some(eb) -> {
-			g.proven_len_vars = before_len_vars
-			indent(mut buf, depth)
-			str.push(mut buf, "if (!{ok_var}) {{\n")
-			let ev = emit_expr(mut g, prog, eb, drop_flags, ret_sink, mut buf, depth + 1)
-			if !borrowcheck.expr_diverges(eb) {
-				indent(mut buf, depth + 1)
-				str.push(mut buf, "{res} = {ev};\n")
-				if then_reached {
-					intersect_len_vars(mut joined, &g.proven_len_vars)
-				} else {
-					joined = clone(&g.proven_len_vars)
-				}
-			}
-			indent(mut buf, depth)
-			str.push(mut buf, "}}\n")
-			g.proven_len_vars = joined
-			res
-		}
-		None -> {
-			g.proven_len_vars = before_len_vars
-			"el_nil()"
-		}
-	}
-}
-
-fn emit_if_chain_step(
-	g: mut Codegen,
-	prog: &mono.MonoProgram,
-	conds: &Vec(borrowcheck.CheckedIfCond),
-	idx: Int,
-	then_branch: &borrowcheck.CheckedBlock,
-	then_end_drops: &Vec(borrowcheck.DropTarget),
-	has_else: Bool,
-	res_var: StrView,
-	ok_var: StrView,
-	drop_flags: &Map(Int, Nil),
-	ret_sink: StrView,
-	buf: mut String,
-	depth: Int,
-	then_reached: mut Bool,
-	joined: mut Map(Int, types.VarId),
-) -> Nil {
-	if idx >= vec.len(conds) {
-		if has_else {
-			indent(mut buf, depth)
-			str.push(mut buf, "{ok_var} = true;\n")
-		}
-		let then_val = emit_block_contents(mut g, prog, then_branch, drop_flags, ret_sink, mut buf, depth)
-		if !borrowcheck.block_diverges(then_branch) {
-			if has_else {
-				indent(mut buf, depth)
-				str.push(mut buf, "{res_var} = {then_val};\n")
-			}
-			emit_drops(mut g, prog, then_end_drops, drop_flags, ret_sink, mut buf, depth)
-			then_reached = True
-			joined = clone(&g.proven_len_vars)
-		}
-		return Nil
-	}
-	case &conds[idx] {
-		borrowcheck.CicExpr(e, fail_drops) -> {
-			let cv = emit_expr(mut g, prog, e, drop_flags, ret_sink, mut buf, depth)
-			if borrowcheck.expr_diverges(e) {
-				return Nil
-			}
-			indent(mut buf, depth)
-			str.push(mut buf, "if ({cv}) {{\n")
-			emit_if_chain_step(
-				mut g,
-				prog,
-				conds,
-				idx + 1,
-				then_branch,
-				then_end_drops,
-				has_else,
-				res_var,
-				ok_var,
-				drop_flags,
-				ret_sink,
-				mut buf,
-				depth + 1,
-				mut then_reached,
-				mut joined,
-			)
-			indent(mut buf, depth)
-			if vec.is_empty(fail_drops) {
-				str.push(mut buf, "}}\n")
-			} else {
-				str.push(mut buf, "}} else {{\n")
-				emit_drops(mut g, prog, fail_drops, drop_flags, ret_sink, mut buf, depth + 1)
-				indent(mut buf, depth)
-				str.push(mut buf, "}}\n")
-			}
-		}
-		borrowcheck.CicLet(pat, scrutinee, scrutinee_mode, tuple_elem_modes, fail_drops, _) -> {
-			if !vec.is_empty(tuple_elem_modes) {
-				let elem_exprs = case &scrutinee.kind {
-					borrowcheck.CekConstructor(_, _, _, _, elems) -> clone(elems)
-					_ -> return Nil
-				}
-				let ne = vec.len(&elem_exprs)
-				let mut place_drops: Vec(TempDrop) = vec.new()
-				let mut temp_scrut_drops: Vec(TempDrop) = vec.new()
-				let mut elem_c_exprs: Vec(String) = vec.with_capacity(ne)
-				let temp_mark = vec.len(&g.active_temps)
-				for ei in 0..<ne {
-					let ae = &elem_exprs[ei]
-					let e_is_ptr = tuple_elem_modes[ei] != ast.ModeOwned
-					let e_is_mut = tuple_elem_modes[ei] == ast.ModeMut
-					let ce = if e_is_ptr {
-						let mut diverged = False
-						case emit_place_ptr(mut g, prog, ae, e_is_mut, drop_flags, ret_sink, mut buf, depth, mut place_drops, mut diverged) {
-							Some(ptr) -> {
-								let sptr = fresh_tmp(mut g)
-								let scty = mono.c_type_name(&ae.ty)
-								indent(mut buf, depth)
-								if e_is_mut {
-									str.push(mut buf, "{scty}* {sptr} = {ptr};\n")
-								} else {
-									str.push(mut buf, "const {scty}* {sptr} = {ptr};\n")
-								}
-								sptr
-							}
-							None -> {
-								if diverged {
-									truncate_temps(mut g, temp_mark)
-									return Nil
-								}
-								let val = emit_expr(mut g, prog, ae, drop_flags, ret_sink, mut buf, depth)
-								if borrowcheck.expr_diverges(ae) {
-									truncate_temps(mut g, temp_mark)
-									return Nil
-								}
-								let tmp = fresh_tmp(mut g)
-								let scty = mono.c_type_name(&ae.ty)
-								indent(mut buf, depth)
-								str.push(mut buf, "{scty} {tmp} = {val};\n")
-								if !types.is_copy(&prog.env, &ae.ty) {
-									let td = TempDrop(clone(&tmp), clone(&ae.ty))
-									vec.push(mut g.active_temps, clone(&td))
-									vec.push(mut temp_scrut_drops, td)
-								}
-								"&{tmp}"
-							}
-						}
-					} else {
-						let val = emit_expr(mut g, prog, ae, drop_flags, ret_sink, mut buf, depth)
-						if borrowcheck.expr_diverges(ae) {
-							truncate_temps(mut g, temp_mark)
-							return Nil
-						}
-						let tmp = fresh_tmp(mut g)
-						let scty = mono.c_type_name(&ae.ty)
-						indent(mut buf, depth)
-						str.push(mut buf, "{scty} {tmp} = {val};\n")
-						if !types.is_copy(&prog.env, &ae.ty) {
-							vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&ae.ty)))
-						}
-						tmp
-					}
-					if e_is_mut && !expr_is_indexed_place(ae) {
-						case checked_expr_root_var(ae) {
-							Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
-							None -> {}
-						}
-					}
-					vec.push(mut elem_c_exprs, ce)
-				}
-				truncate_temps(mut g, temp_mark)
-				for td in &place_drops {
-					vec.push(mut g.active_temps, clone(td))
-				}
-				for td in &temp_scrut_drops {
-					vec.push(mut g.active_temps, clone(td))
-				}
-				let cond = tuple_pattern_cond(prog, pat, &elem_c_exprs, tuple_elem_modes)
-				indent(mut buf, depth)
-				str.push(mut buf, "if ({cond}) {{\n")
-				emit_tuple_pattern_binds(prog, pat, &elem_c_exprs, &elem_exprs, tuple_elem_modes, drop_flags, mut buf, depth + 1, False)
-				emit_if_chain_step(
-					mut g,
-					prog,
-					conds,
-					idx + 1,
-					then_branch,
-					then_end_drops,
-					has_else,
-					res_var,
-					ok_var,
-					drop_flags,
-					ret_sink,
-					mut buf,
-					depth + 1,
-					mut then_reached,
-					mut joined,
-				)
-				indent(mut buf, depth)
-				str.push(mut buf, "}} else {{\n")
-				for ei in 0..<ne {
-					if tuple_elem_modes[ei] == ast.ModeOwned && !types.is_copy(&prog.env, &elem_exprs[ei].ty) {
-						let d = c_drop_stmt(prog, &elem_exprs[ei].ty, "&{elem_c_exprs[ei]}")
-						if str.len(&d) > 0 {
-							indent(mut buf, depth + 1)
-							str.push(mut buf, "{d};\n")
-						}
-					}
-				}
-				emit_drops(mut g, prog, fail_drops, drop_flags, ret_sink, mut buf, depth + 1)
-				indent(mut buf, depth)
-				str.push(mut buf, "}}\n")
-				truncate_temps(mut g, temp_mark)
-				for td in &temp_scrut_drops {
-					emit_one_temp_drop(prog, td, mut buf, depth)
-				}
-				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
-			} else {
-				let is_ptr = scrutinee_mode != ast.ModeOwned
-				let is_mut = scrutinee_mode == ast.ModeMut
-				let mut place_drops: Vec(TempDrop) = vec.new()
-				let mut temp_scrut_drop: Option(TempDrop) = None
-				let temp_mark = vec.len(&g.active_temps)
-				let scrut_expr = if is_ptr {
-					let mut diverged = False
-					case emit_place_ptr(mut g, prog, scrutinee, is_mut, drop_flags, ret_sink, mut buf, depth, mut place_drops, mut diverged) {
-						Some(ptr) -> {
-							let sptr = fresh_tmp(mut g)
-							let scty = mono.c_type_name(&scrutinee.ty)
-							indent(mut buf, depth)
-							if is_mut {
-								str.push(mut buf, "{scty}* {sptr} = {ptr};\n")
-							} else {
-								str.push(mut buf, "const {scty}* {sptr} = {ptr};\n")
-							}
-							sptr
-						}
-						None -> {
-							if diverged {
-								truncate_temps(mut g, temp_mark)
-								return Nil
-							}
-							let val = emit_expr(mut g, prog, scrutinee, drop_flags, ret_sink, mut buf, depth)
-							if borrowcheck.expr_diverges(scrutinee) {
-								truncate_temps(mut g, temp_mark)
-								return Nil
-							}
-							let tmp = fresh_tmp(mut g)
-							let scty = mono.c_type_name(&scrutinee.ty)
-							indent(mut buf, depth)
-							str.push(mut buf, "{scty} {tmp} = {val};\n")
-							if !types.is_copy(&prog.env, &scrutinee.ty) {
-								temp_scrut_drop = Some(TempDrop(clone(&tmp), clone(&scrutinee.ty)))
-							}
-							"&{tmp}"
-						}
-					}
-				} else {
-					let val = emit_expr(mut g, prog, scrutinee, drop_flags, ret_sink, mut buf, depth)
-					if borrowcheck.expr_diverges(scrutinee) {
-						return Nil
-					}
-					let tmp = fresh_tmp(mut g)
-					let scty = mono.c_type_name(&scrutinee.ty)
-					indent(mut buf, depth)
-					str.push(mut buf, "{scty} {tmp} = {val};\n")
-					tmp
-				}
-				for td in &place_drops {
-					vec.push(mut g.active_temps, clone(td))
-				}
-				case &temp_scrut_drop {
-					Some(td) -> vec.push(mut g.active_temps, clone(td))
-					None -> {}
-				}
-				if is_mut && !expr_is_indexed_place(scrutinee) {
-					case checked_expr_root_var(scrutinee) {
-						Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
-						None -> {}
-					}
-				}
-				let cond = pattern_cond(prog, pat, &scrut_expr, is_ptr)
-				indent(mut buf, depth)
-				str.push(mut buf, "if ({cond}) {{\n")
-				emit_pattern_binds(prog, pat, &scrut_expr, is_ptr, is_mut, drop_flags, mut buf, depth + 1)
-				emit_if_chain_step(
-					mut g,
-					prog,
-					conds,
-					idx + 1,
-					then_branch,
-					then_end_drops,
-					has_else,
-					res_var,
-					ok_var,
-					drop_flags,
-					ret_sink,
-					mut buf,
-					depth + 1,
-					mut then_reached,
-					mut joined,
-				)
-				indent(mut buf, depth)
-				str.push(mut buf, "}} else {{\n")
-				if !is_ptr && !types.is_copy(&prog.env, &scrutinee.ty) {
-					let d = c_drop_stmt(prog, &scrutinee.ty, "&{scrut_expr}")
-					if str.len(&d) > 0 {
-						indent(mut buf, depth + 1)
-						str.push(mut buf, "{d};\n")
-					}
-				}
-				emit_drops(mut g, prog, fail_drops, drop_flags, ret_sink, mut buf, depth + 1)
-				indent(mut buf, depth)
-				str.push(mut buf, "}}\n")
-				truncate_temps(mut g, temp_mark)
-				case &temp_scrut_drop {
-					Some(td) -> emit_one_temp_drop(prog, td, mut buf, depth)
-					None -> {}
-				}
-				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
-			}
-		}
 	}
 }
