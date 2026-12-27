@@ -20,6 +20,7 @@ type ForIterResult {
 		iter: types.TypedExpr,
 		elem_ty: types.Type,
 		borrowed: Bool,
+		is_mut: Bool,
 		iter_kind: types.ForIterKind,
 		iter_var: Option(types.VarId),
 	)
@@ -727,7 +728,7 @@ pub fn reject_raw_borrow_expr(
 	c: mut Checker, shared: &SharedCheckEnv,
 	expr: &types.TypedExpr,
 ) -> Result(Nil, span.Diagnostic) {
-	let resolved = unifier_resolve(mut c.unifier, &expr.ty)
+	let resolved = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &expr.ty)
 	if types.is_copy(&shared.env, &resolved) {
 		return Ok(Nil)
 	}
@@ -1931,7 +1932,7 @@ fn check_for_pat_body(
 	insert_binding(
 		mut c,
 		str.to_string("__for_elem"),
-		BindingInfo(elem_id, clone(elem_ty), var_mode, False),
+		BindingInfo(elem_id, clone(elem_ty), var_mode, var_mode == ast.ModeMut),
 	)
 	push_scope(mut c)
 	let typed_pat = check_pattern(mut c, shared, pat, elem_ty, var_mode)?
@@ -2038,46 +2039,84 @@ pub fn check_for(
 				iter_expr.span,
 			)
 			let expected_vec = types.TyVec(box.new(clone(&init_elem_ty)))
-			let ForIterResult(iter_t, elem_ty, borrowed, iter_kind, iter_var) = case &iter_expr.kind {
+			let ForIterResult(iter_t, elem_ty, borrowed, is_mut, iter_kind, iter_var) = case &iter_expr.kind {
 				ast.EkBorrow(mutable, inner) -> {
-					if mutable {
-						return Err(
-							span.diag_new(
-								"`for` loop only supports `&vec`/`&arr` (borrowed) or `vec`/`slice` (owned/view), not `mut`",
-								iter_expr.span,
-							),
-						)
-					}
 					let it = check_expr(mut c, shared, inner)?
 					let resolved_it = unifier_resolve(mut c.unifier, &it.ty)
-					let mut out_elem = clone(&init_elem_ty)
-					let ik = case resolved_it {
-						types.TyArray(arr_elem, n) -> {
-							out_elem = box.unbox(arr_elem)
-							types.ForArray(n)
+					if mutable {
+						let pl = case types.extract_typed_place(&it) {
+							Some(p) -> p
+							None -> {
+								return Err(
+									span.diag_new(
+										"`for ... in mut` requires a mutable variable, field, or container element",
+										iter_expr.span,
+									),
+								)
+							}
 						}
-						types.TySlice(slice_elem) -> {
-							out_elem = box.unbox(slice_elem)
-							types.ForSlice
+						if pl.mode == ast.ModeRef {
+							return Err(
+								span.diag_new(
+									"cannot mutably iterate through shared `&` borrow `{pl.name}`",
+									iter_expr.span,
+								),
+							)
 						}
-						types.TyPool(pool_elem) -> {
-							out_elem = box.unbox(pool_elem)
-							types.ForPool
+						let mut out_elem = clone(&init_elem_ty)
+						let ik = case resolved_it {
+							types.TyArray(arr_elem, n) -> {
+								out_elem = box.unbox(arr_elem)
+								types.ForArray(n)
+							}
+							types.TyPool(pool_elem) -> {
+								out_elem = box.unbox(pool_elem)
+								types.ForPool
+							}
+							types.TySlice(_) -> {
+								return Err(
+									span.diag_new(
+										"cannot mutably iterate over immutable `Slice`; iterate over `mut vec` or `mut arr` instead",
+										iter_expr.span,
+									),
+								)
+							}
+							_ -> {
+								unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
+								types.ForVec
+							}
 						}
-						_ -> {
-							unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
-							types.ForVec
-						}
-					}
-					let iv: Option(types.VarId) = if ik == types.ForSlice {
-						None
+						ForIterResult(it, out_elem, True, True, ik, Some(pl.id))
 					} else {
-						case types.extract_typed_place(&it) {
-							Some(pl) -> Some(pl.id)
-							None -> None
+						let mut out_elem = clone(&init_elem_ty)
+						let ik = case resolved_it {
+							types.TyArray(arr_elem, n) -> {
+								out_elem = box.unbox(arr_elem)
+								types.ForArray(n)
+							}
+							types.TySlice(slice_elem) -> {
+								out_elem = box.unbox(slice_elem)
+								types.ForSlice
+							}
+							types.TyPool(pool_elem) -> {
+								out_elem = box.unbox(pool_elem)
+								types.ForPool
+							}
+							_ -> {
+								unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
+								types.ForVec
+							}
 						}
+						let iv: Option(types.VarId) = if ik == types.ForSlice {
+							None
+						} else {
+							case types.extract_typed_place(&it) {
+								Some(pl) -> Some(pl.id)
+								None -> None
+							}
+						}
+						ForIterResult(it, out_elem, True, False, ik, iv)
 					}
-					ForIterResult(it, out_elem, True, ik, iv)
 				}
 				_ -> {
 					let it = check_expr(mut c, shared, iter_expr)?
@@ -2102,10 +2141,10 @@ pub fn check_for(
 									),
 								)
 							}
-							ForIterResult(it, box.unbox(arr_elem), True, types.ForArray(n), borrowed_var)
+							ForIterResult(it, box.unbox(arr_elem), True, False, types.ForArray(n), borrowed_var)
 						}
 						types.TySlice(slice_elem) -> {
-							ForIterResult(it, box.unbox(slice_elem), True, types.ForSlice, None)
+							ForIterResult(it, box.unbox(slice_elem), True, False, types.ForSlice, None)
 						}
 						types.TyPool(pool_elem) -> {
 							if option.is_none(&borrowed_var) {
@@ -2116,13 +2155,13 @@ pub fn check_for(
 									),
 								)
 							}
-							ForIterResult(it, box.unbox(pool_elem), True, types.ForPool, borrowed_var)
+							ForIterResult(it, box.unbox(pool_elem), True, False, types.ForPool, borrowed_var)
 						}
 						_ -> {
 							unifier_unify(mut c.unifier, &expected_vec, &it.ty, it.span)?
 							case borrowed_var {
-								Some(vid) -> ForIterResult(it, init_elem_ty, True, types.ForVec, Some(vid))
-								None -> ForIterResult(it, init_elem_ty, False, types.ForVec, None)
+								Some(vid) -> ForIterResult(it, init_elem_ty, True, False, types.ForVec, Some(vid))
+								None -> ForIterResult(it, init_elem_ty, False, False, types.ForVec, None)
 							}
 						}
 					}
@@ -2131,7 +2170,9 @@ pub fn check_for(
 
 			let resolved_elem = unifier_resolve(mut c.unifier, &elem_ty)
 			let copy_preview = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &resolved_elem)
-			let var_mode = if borrowed && !types.is_copy(&shared.env, &copy_preview) {
+			let var_mode = if is_mut {
+				ast.ModeMut
+			} else if borrowed && !types.is_copy(&shared.env, &copy_preview) {
 				ast.ModeRef
 			} else {
 				ast.ModeOwned
@@ -2144,7 +2185,7 @@ pub fn check_for(
 						insert_binding(
 							mut c,
 							clone(&var),
-							BindingInfo(var_id, clone(&resolved_elem), var_mode, False),
+							BindingInfo(var_id, clone(&resolved_elem), var_mode, var_mode == ast.ModeMut),
 						)
 					}
 					c.loop_depth += 1

@@ -800,7 +800,17 @@ fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId)
 				&& !expr_mutates_var(end, var_id)
 				&& block_var_is_monotone_inc(body, var_id)
 		}
-		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForVec(_, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			if var_mode == ast.ModeMut {
+				case checked_expr_root_var(iter) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return False
+						}
+					}
+					None -> {}
+				}
+			}
 			!expr_mutates_var(iter, var_id) && block_var_is_monotone_inc(body, var_id)
 		}
 		borrowcheck.CsExpr(e, _) -> !expr_mutates_var(e, var_id)
@@ -1746,6 +1756,7 @@ pub fn emit_stmt(
 			let it_cty = mono.c_type_name(&iter.ty)
 			let vid = var_id.id
 			if borrowed {
+				let is_mut = var_mode == ast.ModeMut
 				let mut place_drops: Vec(TempDrop) = vec.new()
 				let vec_ptr = case iter_id {
 					Some(tid) -> {
@@ -1763,7 +1774,7 @@ pub fn emit_stmt(
 							mut g,
 							prog,
 							iter,
-							False,
+							is_mut,
 							drop_flags,
 							ret_sink,
 							mut buf,
@@ -1783,7 +1794,11 @@ pub fn emit_stmt(
 				let vp = fresh_tmp(mut g)
 				let iv = fresh_tmp(mut g)
 				indent(mut buf, depth)
-				str.push(mut buf, "const {it_cty}* {vp} = {vec_ptr};\n")
+				if is_mut {
+					str.push(mut buf, "{it_cty}* {vp} = {vec_ptr};\n")
+				} else {
+					str.push(mut buf, "const {it_cty}* {vp} = {vec_ptr};\n")
+				}
 				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
 				indent(mut buf, depth)
 				case iter_kind {
@@ -1819,7 +1834,9 @@ pub fn emit_stmt(
 					}
 				}
 				indent(mut buf, depth + 1)
-				if var_mode == ast.ModeRef {
+				if var_mode == ast.ModeMut {
+					str.push(mut buf, "{elem_cty}* v_{vid} = &{vp}->data[{iv}];\n")
+				} else if var_mode == ast.ModeRef {
 					str.push(mut buf, "const {elem_cty}* v_{vid} = &{vp}->data[{iv}];\n")
 				} else {
 					str.push(mut buf, "{elem_cty} v_{vid} = {vp}->data[{iv}];\n")
@@ -3793,7 +3810,17 @@ pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> 
 				|| expr_mutates_var(end, var_id)
 				|| block_mutates_var(body, var_id)
 		}
-		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForVec(_, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
+			if var_mode == ast.ModeMut {
+				case checked_expr_root_var(iter) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
 			expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
 		}
 		borrowcheck.CsExpr(expr, _) -> expr_mutates_var(expr, var_id)

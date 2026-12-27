@@ -18,7 +18,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **In-place mutable `for` loops (`for x in mut xs` / `mut arr` / `mut pool`)** — disjoint `mut` element borrow matching `case mut` (including sibling-field borrows on `mut s.a`), eliminating indexed-loop ceremony and bounds checks.
 - [ ] **Direct `Map` iteration (`for (k, v) in &m` / `mut m` / `m`)** — mirrors `for x in &pool` with `break`/`continue`/`return`/`?` support; `mut m` keeps `k` read-only (`&K`/`Copy`) and binds `v` as `mut V` so keys cannot corrupt hash buckets.
 - [ ] **Scoped mutable local aliases (`let r = mut place`)** — mutable twin of `let v = &place` and `case mut`, freezing the root place for the enclosing block and forbidding temporaries, escaping, and overlapping `mut` aliases.
 - [ ] **Lazy fallback operator (`??`)** — short-circuiting fallback for `Option` (and optionally `Result`, matching `?` and `result.unwrap_or`), avoiding eager evaluation/allocation on the happy path.

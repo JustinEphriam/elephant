@@ -3369,3 +3369,214 @@ test "unify pass 2 float debug formatting and vec.sort structural Ord" {
 	assert_eq(trees[1], Branch(box.new(Leaf(1)), box.new(Leaf(9))))
 	assert_eq(trees[2], Branch(box.new(Leaf(2)), box.new(Leaf(1))))
 }
+
+type ForMutPt {
+	ForMutPt(x: Int, y: Int)
+}
+
+type ForMutState {
+	ForMutState(a: Vec(Int), b: Vec(Int), total: Int)
+}
+
+type ForMutNode {
+	ForMutNode(val: Int, tag: String)
+}
+
+fn for_mut_apply(xs: mut Vec(a), f: fn(mut a) -> Nil) -> Nil {
+	for x in mut xs {
+		f(mut x)
+	}
+}
+
+fn for_mut_early_exit(xs: mut Vec(Int), fail_at: Int) -> Result(Int, String) {
+	let mut seen = 0
+	for x in mut xs {
+		let tmp = str.to_string("local")
+		let _ = str.len(&tmp)
+		if x == fail_at {
+			let err: Result(Int, String) = Err("stopped")
+			let _ = err?
+		}
+		if x < 0 {
+			continue
+		}
+		x += 100
+		seen += 1
+		if seen == 2 {
+			break
+		}
+	}
+	Ok(seen)
+}
+
+test "for mut in-place mutable iteration over vec array pool and destructuring" {
+	let mut nums = vec.from([1, 2, 3, 4])
+	for x in mut nums {
+		x += 1
+		x *= 2
+	}
+	assert_eq(nums, vec.from([4, 6, 8, 10]))
+
+	let mut acc = 0
+	for x in mut nums rev {
+		acc = acc * 10 + (x / 2)
+		x += acc
+	}
+	assert_eq(acc, 5432)
+	assert_eq(nums[3], 15)
+	assert_eq(nums[2], 62)
+	assert_eq(nums[1], 549)
+	assert_eq(nums[0], 5436)
+
+	let mut words = vec.from([str.to_string("a"), str.to_string("b"), str.to_string("c")])
+	let mut replaced: Vec(String) = vec.new()
+	for s in mut words {
+		str.push(mut s, "!")
+		s = str.concat(&s, "?")
+		let old = mem.replace(mut s, str.concat(&s, "ok"))
+		vec.push(mut replaced, old)
+	}
+	assert_eq(words, vec.from([str.to_string("a!?ok"), str.to_string("b!?ok"), str.to_string("c!?ok")]))
+	assert_eq(replaced, vec.from([str.to_string("a!?"), str.to_string("b!?"), str.to_string("c!?")]))
+
+	let mut pts = vec.from([ForMutPt(1, 2), ForMutPt(3, 4)])
+	for p in mut pts {
+		p.x += p.y
+	}
+	assert_eq(pts[0], ForMutPt(3, 2))
+	assert_eq(pts[1], ForMutPt(7, 4))
+	for ForMutPt(x, y) in mut pts {
+		x += 10
+		y *= 2
+	}
+	assert_eq(pts[0], ForMutPt(13, 4))
+	assert_eq(pts[1], ForMutPt(17, 8))
+	for ForMutPt(x, ..) in mut pts {
+		x += 1
+	}
+	assert_eq(pts[0], ForMutPt(14, 4))
+	assert_eq(pts[1], ForMutPt(18, 8))
+
+	let mut pairs: Vec((String, Int)) = vec.new()
+	vec.push(mut pairs, (str.to_string("x"), 1))
+	vec.push(mut pairs, (str.to_string("y"), 2))
+	for (k, v) in mut pairs {
+		str.push(mut k, "!")
+		v += 10
+	}
+	assert_eq(pairs[0].0, str.to_string("x!"))
+	assert_eq(pairs[0].1, 11)
+	assert_eq(pairs[1].0, str.to_string("y!"))
+	assert_eq(pairs[1].1, 12)
+
+	let mut ipairs: Vec((Int, Int)) = vec.from([(1, 9), (2, 8)])
+	for (a, b) in mut ipairs {
+		mem.swap(mut a, mut b)
+	}
+	assert_eq(ipairs[0].0, 9)
+	assert_eq(ipairs[0].1, 1)
+	assert_eq(ipairs[1].0, 8)
+	assert_eq(ipairs[1].1, 2)
+
+	let mut arr = [1, 2, 3, 4]
+	for x in mut arr {
+		x += 10
+	}
+	assert_eq(arr[0], 11)
+	assert_eq(arr[3], 14)
+	let mut a_ord = 0
+	for x in mut arr rev {
+		a_ord += 1
+		x += a_ord
+	}
+	assert_eq(arr[3], 15)
+	assert_eq(arr[0], 15)
+
+	let mut sarr = [str.to_string("p"), str.to_string("q")]
+	for s in mut sarr {
+		str.push(mut s, "z")
+	}
+	assert_eq(sarr[0], str.to_string("pz"))
+	assert_eq(sarr[1], str.to_string("qz"))
+
+	let mut pl: Pool(ForMutNode) = pool.new()
+	let h0 = pool.insert(mut pl, ForMutNode(1, str.to_string("n0")))
+	let h1 = pool.insert(mut pl, ForMutNode(2, str.to_string("n1")))
+	let h2 = pool.insert(mut pl, ForMutNode(3, str.to_string("n2")))
+	let _ = pool.remove(mut pl, h1)
+	for node in mut pl {
+		node.val += 10
+		str.push(mut node.tag, "*")
+	}
+	assert_eq(pool.get_clone(&pl, h0), Some(ForMutNode(11, str.to_string("n0*"))))
+	assert_eq(pool.get_clone(&pl, h2), Some(ForMutNode(13, str.to_string("n2*"))))
+
+	let mut st = ForMutState(vec.from([1, 2, 3]), vec.new(), 0)
+	for x in mut st.a {
+		x += 1
+		st.total += x
+		vec.push(mut st.b, x)
+	}
+	assert_eq(st.a, vec.from([2, 3, 4]))
+	assert_eq(st.b, vec.from([2, 3, 4]))
+	assert_eq(st.total, 9)
+
+	let mut grid = vec.from([vec.from([1, 2]), vec.from([3, 4])])
+	for row in mut grid {
+		for cell in mut row {
+			cell += 1
+		}
+	}
+	for x in mut grid[1] {
+		x *= 10
+	}
+	assert_eq(grid[0], vec.from([2, 3]))
+	assert_eq(grid[1], vec.from([40, 50]))
+
+	let mut mv: Map(String, Vec(Int)) = map.new()
+	map.set(mut mv, str.to_string("k"), vec.from([1, 2, 3]))
+	for x in mut mv["k"] {
+		x += 5
+	}
+	assert_eq(mv["k"], vec.from([6, 7, 8]))
+
+	let mut opts: Vec(Option(Int)) = vec.from([Some(1), None, Some(4)])
+	for opt in mut opts {
+		case mut opt {
+			Some(v) -> v += 1
+			None -> {}
+		}
+	}
+	assert_eq(opts, vec.from([Some(2), None, Some(5)]))
+
+	let mut e1 = vec.from([-1, 2, 3, 4])
+	case for_mut_early_exit(mut e1, 99) {
+		Ok(n) -> assert_eq(n, 2)
+		Err(_) -> assert(False)
+	}
+	assert_eq(e1, vec.from([-1, 102, 103, 4]))
+
+	let mut e2 = vec.from([1, 99, 3])
+	case for_mut_early_exit(mut e2, 99) {
+		Ok(_) -> assert(False)
+		Err(msg) -> assert_eq(&msg, &"stopped")
+	}
+	assert_eq(e2, vec.from([101, 99, 3]))
+
+	let mut gen_i = vec.from([1, 2, 3])
+	for_mut_apply(mut gen_i, fn(n) { n *= 3 })
+	assert_eq(gen_i, vec.from([3, 6, 9]))
+
+	let mut gen_s = vec.from([str.to_string("a"), str.to_string("b")])
+	for_mut_apply(mut gen_s, fn(s) { str.push(mut s, "!") })
+	assert_eq(gen_s, vec.from([str.to_string("a!"), str.to_string("b!")]))
+
+	let mut cap_v = vec.from([10, 20])
+	let bump_all = fn() {
+		for x in mut cap_v {
+			x += 5
+		}
+	}
+	bump_all()
+	assert_eq(cap_v, vec.from([15, 25]))
+}

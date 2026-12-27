@@ -27,6 +27,8 @@ pub type VarState {
 		case_mut_freeze_spans: Vec(span.Span),
 		for_freeze_spans: Vec(span.Span),
 		for_freeze_paths: Vec(Vec(Int)),
+		for_mut_freeze_spans: Vec(span.Span),
+		for_mut_freeze_paths: Vec(Vec(Int)),
 		scope_freeze_spans: Vec(span.Span),
 		defer_pin_spans: Vec(span.Span),
 		view_freeze_spans: Vec(span.Span),
@@ -422,6 +424,8 @@ pub fn add_var(
 			vec.new(),
 			vec.new(),
 			vec.new(),
+			vec.new(),
+			vec.new(),
 			bc.current_depth,
 			0,
 		),
@@ -469,6 +473,18 @@ pub fn check_not_frozen(
 		)
 		d = span.diag_with_note(d, "borrowed by `case` scrutinee here", fsp)
 		return Err(span.diag_with_help(d, help))
+	}
+	let fmn_len = vec.len(&vs.for_mut_freeze_spans)
+	for fi in 0..<fmn_len {
+		if places_overlap(&vs.for_mut_freeze_paths[fi], path) {
+			let fsp = vs.for_mut_freeze_spans[fi]
+			let mut d = span.diag_new(
+				"cannot {verb} `{vs.name}`{suffix} while it is mutably borrowed by a `for` loop",
+				sp,
+			)
+			d = span.diag_with_note(d, "mutably borrowed by `for` loop here", fsp)
+			return Err(span.diag_with_help(d, help))
+		}
 	}
 	let fn_len = vec.len(&vs.for_freeze_spans)
 	for fi in 0..<fn_len {
@@ -545,6 +561,20 @@ pub fn move_var(bc: mut BorrowChecker, id: types.VarId, sp: span.Span) -> Result
 	let vs = case map.get_clone(&bc.vars, &id.id) {
 		Some(v) -> v
 		None -> return Ok(False)
+	}
+	let fmn_len = vec.len(&vs.for_mut_freeze_spans)
+	if fmn_len > 0 {
+		let fsp = vs.for_mut_freeze_spans[fmn_len - 1]
+		let mut d = span.diag_new(
+			"cannot read `{vs.name}` while it is mutably borrowed by a `for` loop",
+			sp,
+		)
+		d = span.diag_with_note(d, "mutably borrowed by `for` loop here", fsp)
+		return Err(span.diag_with_help(
+				d,
+				"access `{vs.name}` only after the `for` loop ends, or use the loop variable",
+			),
+		)
 	}
 	if vs.is_copy {
 		return Ok(False)
@@ -694,6 +724,22 @@ pub fn check_borrow_var(
 							"borrow `{vs.name}` only after the `case mut` block ends",
 						),
 					)
+				}
+				let fmn_len = vec.len(&vs.for_mut_freeze_spans)
+				for fi in 0..<fmn_len {
+					if places_overlap(&vs.for_mut_freeze_paths[fi], path) {
+						let fsp = vs.for_mut_freeze_spans[fi]
+						let mut d = span.diag_new(
+							"cannot borrow `{vs.name}` as `&` while it is mutably borrowed by a `for` loop",
+							sp,
+						)
+						d = span.diag_with_note(d, "mutably borrowed by `for` loop here", fsp)
+						return Err(span.diag_with_help(
+								d,
+								"borrow `{vs.name}` only after the `for` loop ends",
+							),
+						)
+					}
 				}
 			}
 			Ok(Nil)
