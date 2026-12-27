@@ -3528,3 +3528,92 @@ test "scoped mutable local aliases" {
 	}
 	assert_eq(vals, vec.from([1, 4, 9, 16]))
 }
+
+fn coal_unwrap_or_else(o: Option(a), f: fn() -> a) -> a {
+	o ?? f()
+}
+
+fn coal_div_ret(o: Option(Int)) -> Int {
+	let x = o ?? return 99
+	x * 2
+}
+
+fn coal_div_try(o: Option(Int), err: Result(Int, String)) -> Result(Int, String) {
+	let x = o ?? err?
+	Ok(x + 1)
+}
+
+test "lazy fallback operator coalesce" {
+	let mut calls = 0
+	let fallback_fn = fn(v: Int) -> Int {
+		calls += 1
+		v
+	}
+
+	assert_eq(Some(10) ?? fallback_fn(1), 10)
+	assert_eq(calls, 0)
+	assert_eq(None ?? fallback_fn(22), 22)
+	assert_eq(calls, 1)
+
+	let ok_r: Result(Int, String) = Ok(7)
+	let err_r: Result(Int, String) = Err(str.to_string("dropped error payload"))
+	assert_eq(ok_r ?? fallback_fn(3), 7)
+	assert_eq(calls, 1)
+	assert_eq(err_r ?? fallback_fn(8), 8)
+	assert_eq(calls, 2)
+
+	let n1: Option(Int) = None
+	let n2: Option(Int) = Some(5)
+	let n3: Result(Int, String) = Err(str.to_string("e"))
+	let n4: Result(Int, String) = Err(str.to_string("e2"))
+	assert_eq(n1 ?? n2 ?? 99, 5)
+	assert_eq(n1 ?? n3 ?? 42, 42)
+	assert_eq(n2 ?? n4 ?? 42, 5)
+
+	assert_eq((None ?? 1 + 2), 3)
+	assert_eq((Some(10) ?? 0) > 5, True)
+	assert_eq((None ?? False) || True, True)
+	let sp: Option(String) = None
+	assert_eq(&(sp ?? "pre" <> "fix"), "prefix")
+
+	let fb1 = str.to_string("unused fallback")
+	let got1 = Some(str.to_string("present")) ?? fb1
+	assert_eq(&got1, "present")
+
+	let fb2 = str.to_string("used fallback")
+	let got2 = None ?? fb2
+	assert_eq(&got2, "used fallback")
+
+	let v_ok: Result(Vec(Int), String) = Ok(vec.from([1, 2, 3]))
+	let v_fb = vec.from([9])
+	assert_eq(v_ok ?? v_fb, vec.from([1, 2, 3]))
+
+	let v_err: Result(Vec(Int), String) = Err(str.to_string("err drop"))
+	let v_fb2 = vec.from([8, 9])
+	assert_eq(v_err ?? v_fb2, vec.from([8, 9]))
+
+	assert_eq(coal_div_ret(Some(6)), 12)
+	assert_eq(coal_div_ret(None), 99)
+
+	assert_eq(coal_div_try(Some(4), Err(str.to_string("nope"))), Ok(5))
+	assert_eq(coal_div_try(None, Err(str.to_string("boom"))), Err(str.to_string("boom")))
+
+	let mut loop_sum = 0
+	let items: Vec(Option(Int)) = vec.from([Some(2), None, Some(5), None, Some(100)])
+	for it in items {
+		let x = it ?? continue
+		if x > 50 {
+			break
+		}
+		loop_sum += x
+	}
+	assert_eq(loop_sum, 7)
+
+	let moved_in = str.to_string("moved into once")
+	let unwrapped = coal_unwrap_or_else(None, fn() { moved_in })
+	assert_eq(&unwrapped, "moved into once")
+
+	let mut u: U8 = None ?? 5
+	u += 1
+	assert_eq(u, 6u8)
+}

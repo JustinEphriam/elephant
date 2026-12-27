@@ -1337,6 +1337,7 @@ fn infix_bp(tok: &lexer.Token) -> Option(BpPair) {
 			}
 		}
 		lexer.TkLt | lexer.TkLtEq | lexer.TkGt | lexer.TkGtEq -> Some(BpPair(9, 10))
+		lexer.TkQuestionQuestion -> Some(BpPair(12, 11))
 		lexer.TkConcat -> Some(BpPair(19, 20))
 		lexer.TkPlus -> Some(BpPair(21, 22))
 		lexer.TkMinus -> {
@@ -1428,6 +1429,14 @@ fn parse_expr_from_lhs(
 			let pat = parse_pattern(mut p)?
 			let full_span = span.span_merge(lhs.span, pat.span)
 			lhs = ast.Expr(ast.EkIs(box.new(lhs), pat), full_span)
+			continue
+		}
+
+		if p.tokens[idx].kind == lexer.TkQuestionQuestion {
+			let _ = advance(mut p)
+			let rhs = parse_expr(mut p, bp.r_bp)?
+			let full_span = span.span_merge(lhs.span, rhs.span)
+			lhs = ast.Expr(ast.EkCoalesce(box.new(lhs), box.new(rhs)), full_span)
 			continue
 		}
 
@@ -2804,5 +2813,59 @@ test "parser rejects second-class borrows in return field and generic type posit
 			let help = option.unwrap_or(vec.get_clone(&d.helps, 0), str.to_string(""))
 			assert(str.contains(&help, "Slice(T)"), "got help: {help}")
 		}
+	}
+}
+
+test "parser coalesce precedence and right associativity" {
+	let src = "fn f(a: Option(Int), b: Option(Int), c: Int) -> Int {{\n  let _ = a ?? b ?? c\n  let _ = a ?? b + c\n  let _ = a ?? 0 > 1\n  0\n}}\n"
+	let m = case parse_source(&src) {
+		Ok(mod) -> mod
+		Err(d) -> {
+			assert(False, "unexpected parse error: {d.message}")
+			return Nil
+		}
+	}
+	let stmts = &m.functions[0].body.stmts
+	case &stmts[0] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkCoalesce(_, rhs) -> {
+					case &rhs.kind {
+						ast.EkCoalesce(_, _) -> {}
+						_ -> assert(False, "expected right-associative EkCoalesce")
+					}
+				}
+				_ -> assert(False, "expected EkCoalesce")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
+	}
+	case &stmts[1] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkCoalesce(_, rhs) -> {
+					case &rhs.kind {
+						ast.EkBinary(ast.BinAdd, _, _) -> {}
+						_ -> assert(False, "expected + tighter than ??")
+					}
+				}
+				_ -> assert(False, "expected EkCoalesce")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
+	}
+	case &stmts[2] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkBinary(ast.BinGt, lhs, _) -> {
+					case &lhs.kind {
+						ast.EkCoalesce(_, _) -> {}
+						_ -> assert(False, "expected ?? tighter than >")
+					}
+				}
+				_ -> assert(False, "expected BinGt outer")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
 	}
 }

@@ -1100,6 +1100,9 @@ pub fn check_expr_expected(
 		ast.EkIs(scrutinee, pat) -> {
 			check_is_expr(mut c, shared, scrutinee, pat, expr.span)
 		}
+		ast.EkCoalesce(lhs, rhs) -> {
+			check_coalesce(mut c, shared, lhs, rhs, expected, expr.span)
+		}
 		_ -> check_expr(mut c, shared, expr)
 	}
 }
@@ -1271,6 +1274,10 @@ pub fn check_expr(
 		ast.EkCase(scrutinee, arms) -> check_case(mut c, shared, scrutinee, arms, expr.span)
 		ast.EkIs(scrutinee, pat) -> check_is_expr(mut c, shared, scrutinee, pat, expr.span)
 		ast.EkTry(inner) -> check_try(mut c, shared, inner, expr.span)
+		ast.EkCoalesce(lhs, rhs) -> {
+			let no_exp: Option(types.Type) = None
+			check_coalesce(mut c, shared, lhs, rhs, &no_exp, expr.span)
+		}
 		ast.EkIf(cond, then_b, else_b) -> {
 			let no_exp: Option(types.Type) = None
 			check_if_expected(mut c, shared, cond, then_b, else_b, &no_exp, expr.span)
@@ -2046,6 +2053,151 @@ pub fn check_try(
 	}
 	let disp = types.type_display(&inner_ty)
 	Err(span.diag_new("`?` operator requires `Result` or `Option`, found `{disp}`", sp))
+}
+
+pub fn check_coalesce(
+	c: mut Checker,
+	shared: &SharedCheckEnv,
+	lhs: &ast.Expr,
+	rhs: &ast.Expr,
+	expected: &Option(types.Type),
+	sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+	let lhs_t = check_expr(mut c, shared, lhs)?
+	reject_raw_borrow_expr(mut c, shared, &lhs_t)?
+	let lhs_ty = unifier_resolve(mut c.unifier, &lhs_t.ty)
+	if lhs_ty == types.TyNever {
+		let _ = check_expr_expected(mut c, shared, rhs, expected)?
+		return Ok(lhs_t)
+	}
+	let mut is_result = False
+	let mut ok_ty = types.TyNil
+	let mut err_ty = types.TyNil
+	let mut matched = False
+	case &lhs_ty {
+		types.TyAdt(name, args) -> {
+			if str.eq(name, "Option") && vec.len(args) == 1 {
+				is_result = False
+				ok_ty = clone(&args[0])
+				matched = True
+			} else if str.eq(name, "Result") && vec.len(args) == 2 {
+				is_result = True
+				ok_ty = clone(&args[0])
+				err_ty = clone(&args[1])
+				matched = True
+			}
+		}
+		_ -> {}
+	}
+	if !matched {
+		let disp = types.type_display(&lhs_ty)
+		return Err(
+			span.diag_new("`??` operator requires `Option` or `Result`, found `{disp}`", lhs.span),
+		)
+	}
+	let rhs_exp: Option(types.Type) = Some(unifier_resolve(mut c.unifier, &ok_ty))
+	let rhs_t = check_expr_expected(mut c, shared, rhs, &rhs_exp)?
+	reject_raw_borrow_expr(mut c, shared, &rhs_t)?
+	if rhs_t.ty != types.TyNever {
+		unifier_unify(mut c.unifier, &ok_ty, &rhs_t.ty, rhs_t.span)?
+	}
+	let final_ty = unifier_resolve(mut c.unifier, &ok_ty)
+	if types.is_fn(&final_ty) {
+		return Err(
+			span.diag_new("closures are second-class and cannot escape `??`", sp),
+		)
+	}
+	let v_id = fresh_var_id(mut c)
+	let v_pat = types.TypedPattern(
+		types.TpkVar(v_id, str.to_string("__coal_v"), ast.ModeOwned, False),
+		clone(&final_ty),
+		sp,
+	)
+	let v_expr = types.TypedExpr(
+		types.TekVar(v_id, str.to_string("__coal_v"), ast.ModeOwned),
+		clone(&final_ty),
+		sp,
+	)
+	let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(2)
+	if !is_result {
+		let mut some_targs: Vec(types.Type) = vec.with_capacity(1)
+		vec.push(mut some_targs, clone(&final_ty))
+		let mut some_pats: Vec(types.TypedPattern) = vec.with_capacity(1)
+		vec.push(mut some_pats, v_pat)
+		let some_pat = types.TypedPattern(
+			types.TpkConstructor(
+				str.to_string("Option"),
+				some_targs,
+				0,
+				str.to_string("Some"),
+				some_pats,
+				False,
+			),
+			clone(&lhs_ty),
+			sp,
+		)
+		let mut none_targs: Vec(types.Type) = vec.with_capacity(1)
+		vec.push(mut none_targs, clone(&final_ty))
+		let none_pat = types.TypedPattern(
+			types.TpkConstructor(
+				str.to_string("Option"),
+				none_targs,
+				1,
+				str.to_string("None"),
+				vec.new(),
+				False,
+			),
+			clone(&lhs_ty),
+			sp,
+		)
+		vec.push(mut arms, types.TypedCaseArm(some_pat, v_expr, sp))
+		vec.push(mut arms, types.TypedCaseArm(none_pat, rhs_t, sp))
+	} else {
+		let res_err = unifier_resolve(mut c.unifier, &err_ty)
+		let mut ok_targs: Vec(types.Type) = vec.with_capacity(2)
+		vec.push(mut ok_targs, clone(&final_ty))
+		vec.push(mut ok_targs, clone(&res_err))
+		let mut ok_pats: Vec(types.TypedPattern) = vec.with_capacity(1)
+		vec.push(mut ok_pats, v_pat)
+		let ok_pat = types.TypedPattern(
+			types.TpkConstructor(
+				str.to_string("Result"),
+				ok_targs,
+				0,
+				str.to_string("Ok"),
+				ok_pats,
+				False,
+			),
+			clone(&lhs_ty),
+			sp,
+		)
+		let mut err_targs: Vec(types.Type) = vec.with_capacity(2)
+		vec.push(mut err_targs, clone(&final_ty))
+		vec.push(mut err_targs, clone(&res_err))
+		let mut err_pats: Vec(types.TypedPattern) = vec.with_capacity(1)
+		vec.push(mut err_pats, types.TypedPattern(types.TpkWildcard, res_err, sp))
+		let err_pat = types.TypedPattern(
+			types.TpkConstructor(
+				str.to_string("Result"),
+				err_targs,
+				1,
+				str.to_string("Err"),
+				err_pats,
+				False,
+			),
+			clone(&lhs_ty),
+			sp,
+		)
+		vec.push(mut arms, types.TypedCaseArm(ok_pat, v_expr, sp))
+		vec.push(mut arms, types.TypedCaseArm(err_pat, rhs_t, sp))
+	}
+	Ok(
+		types.TypedExpr(
+			types.TekCase(box.new(lhs_t), ast.ModeOwned, None, vec.new(), vec.new(), arms),
+			final_ty,
+			sp,
+		),
+	)
 }
 
 fn simple_for_var_name(pat: &ast.Pattern) -> Option(String) {
