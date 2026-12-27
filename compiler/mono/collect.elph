@@ -19,11 +19,11 @@ fn res_ty(ok_ty: types.Type, err_ty: types.Type) -> types.Type {
 fn fn1_ty(m: ast.ParamMode, p: types.Type, r: types.Type) -> types.Type {
 	let mut ps: Vec(types.FnParamType) = vec.with_capacity(1)
 	vec.push(mut ps, types.FnParamType(m, p))
-	types.TyFn(ps, box.new(r))
+	types.TyFn(ps, box.new(r), False)
 }
 
 fn fn0_ty(r: types.Type) -> types.Type {
-	types.TyFn(vec.new(), box.new(r))
+	types.TyFn(vec.new(), box.new(r), False)
 }
 
 fn fn2_ty(
@@ -36,7 +36,7 @@ fn fn2_ty(
 	let mut ps: Vec(types.FnParamType) = vec.with_capacity(2)
 	vec.push(mut ps, types.FnParamType(m0, p0))
 	vec.push(mut ps, types.FnParamType(m1, p1))
-	types.TyFn(ps, box.new(r))
+	types.TyFn(ps, box.new(r), False)
 }
 
 fn fn3_ty(
@@ -52,7 +52,7 @@ fn fn3_ty(
 	vec.push(mut ps, types.FnParamType(m0, p0))
 	vec.push(mut ps, types.FnParamType(m1, p1))
 	vec.push(mut ps, types.FnParamType(m2, p2))
-	types.TyFn(ps, box.new(r))
+	types.TyFn(ps, box.new(r), False)
 }
 
 fn tuple2_ty(a: types.Type, b: types.Type) -> types.Type {
@@ -62,7 +62,45 @@ fn tuple2_ty(a: types.Type, b: types.Type) -> types.Type {
 	types.TyAdt("__Tuple2", args)
 }
 
+fn normalize_fn_once(ty: &types.Type) -> Option(types.Type) {
+	case ty {
+		types.TyFn(params, ret, is_once) -> {
+			let mut changed = is_once
+			let mut nparams: Vec(types.FnParamType) = vec.with_capacity(vec.len(params))
+			for fp in params {
+				case normalize_fn_once(&fp.ty) {
+					Some(nt) -> {
+						changed = True
+						vec.push(mut nparams, types.FnParamType(fp.mode, nt))
+					}
+					None -> vec.push(mut nparams, clone(fp))
+				}
+			}
+			let nret = case normalize_fn_once(ret) {
+				Some(nr) -> {
+					changed = True
+					nr
+				}
+				None -> box.unbox(clone(ret))
+			}
+			if changed {
+				Some(types.TyFn(nparams, box.new(nret), False))
+			} else {
+				None
+			}
+		}
+		_ -> None
+	}
+}
+
 pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+	case normalize_fn_once(ty) {
+		Some(norm) -> {
+			collect_type(mut st, env, &norm)
+			return Nil
+		}
+		None -> {}
+	}
 	let tid = types.type_intern(mut st.interner, ty)
 	while vec.len(&st.seen_ids) <= tid.id {
 		vec.push(mut st.seen_ids, False)
@@ -108,7 +146,7 @@ pub fn collect_type(st: mut MonoState, env: &types.TypeEnv, ty: &types.Type) -> 
 			collect_type(mut st, env, k)
 			collect_type(mut st, env, v)
 		}
-		types.TyFn(params, ret) | types.TyOwnedFn(params, ret) -> {
+		types.TyFn(params, ret, _) | types.TyOwnedFn(params, ret) -> {
 			for fp in params {
 				collect_type(mut st, env, &fp.ty)
 			}

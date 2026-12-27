@@ -44,7 +44,7 @@ pub type Type {
 	TyMutex(inner: Box(Type))
 	TyThread(inner: Box(Type))
 	TyChan(inner: Box(Type))
-	TyFn(params: Vec(FnParamType), ret: Box(Type))
+	TyFn(params: Vec(FnParamType), ret: Box(Type), is_once: Bool)
 	TyOwnedFn(params: Vec(FnParamType), ret: Box(Type))
 	TyWaitGroup
 	TyRawPtr
@@ -422,6 +422,7 @@ pub type ViewCoercion {
 	VcVecToSlice
 	VcArrToSlice(len: Int)
 	VcViewToStrRef
+	VcSliceToVecRef
 }
 
 pub type TypedCallArg {
@@ -859,10 +860,14 @@ fn display_inner(ty: &Type, hide_vars: Bool) -> String {
 			let s = display_inner(inner, hide_vars)
 			"Chan({s})"
 		}
-		TyFn(params, ret) -> {
+		TyFn(params, ret, is_once) -> {
 			let ps = display_fn_params(params, hide_vars)
 			let rs = display_inner(ret, hide_vars)
-			"fn({ps}) -> {rs}"
+			if is_once {
+				"once fn({ps}) -> {rs}"
+			} else {
+				"fn({ps}) -> {rs}"
+			}
 		}
 		TyOwnedFn(params, ret) -> {
 			let ps = display_fn_params(params, hide_vars)
@@ -993,7 +998,14 @@ pub fn is_view(ty: &Type) -> Bool {
 
 pub fn is_fn(ty: &Type) -> Bool {
 	case ty {
-		TyFn(_, _) -> True
+		TyFn(_, _, _) -> True
+		_ -> False
+	}
+}
+
+pub fn is_once_fn(ty: &Type) -> Bool {
+	case ty {
+		TyFn(_, _, True) -> True
 		_ -> False
 	}
 }
@@ -1015,7 +1027,7 @@ pub fn contains_view(ty: &Type) -> Bool {
 
 pub fn contains_second_class(ty: &Type) -> Bool {
 	case ty {
-		TyStrView | TySlice(_) | TyFn(_, _) -> True
+		TyStrView | TySlice(_) | TyFn(_, _, _) -> True
 		TyOwnedFn(_, ret) -> contains_second_class(ret)
 		TyVec(inner)
 		| TyArray(inner, _)
@@ -1056,12 +1068,12 @@ pub fn substitute_type(ty: &Type, sub: &Map(String, Type)) -> Type {
 		TyMutex(inner) -> TyMutex(box.new(substitute_type(inner, sub)))
 		TyThread(inner) -> TyThread(box.new(substitute_type(inner, sub)))
 		TyChan(inner) -> TyChan(box.new(substitute_type(inner, sub)))
-		TyFn(params, ret) -> {
+		TyFn(params, ret, is_once) -> {
 			let mut out: Vec(FnParamType) = vec.with_capacity(vec.len(params))
 			for p in params {
 				vec.push(mut out, FnParamType(p.mode, substitute_type(&p.ty, sub)))
 			}
-			TyFn(out, box.new(substitute_type(ret, sub)))
+			TyFn(out, box.new(substitute_type(ret, sub)), is_once)
 		}
 		TyOwnedFn(params, ret) -> {
 			let mut out: Vec(FnParamType) = vec.with_capacity(vec.len(params))
@@ -1229,7 +1241,7 @@ pub fn is_copy(env: &TypeEnv, ty: &Type) -> Bool {
 		| TyRawPtr
 		| TyCStr
 		| TyExtern(_, _)
-		| TyFn(_, _) -> True
+		| TyFn(_, _, False) -> True
 		TyArray(inner, _) -> is_copy(env, inner)
 		TyAdt(name, args) -> {
 			if vec.is_empty(args) {
@@ -1277,7 +1289,7 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth:
 		| TyRawPtr
 		| TyCStr
 		| TyExtern(_, _)
-		| TyFn(_, _) -> True
+		| TyFn(_, _, False) -> True
 		TyArray(inner, _) -> is_copy_inner(env, inner, mut visiting, depth)
 		TyAdt(name, args) -> {
 			if vec.is_empty(args) {
@@ -1399,7 +1411,7 @@ fn supports_structural_fast(
 		| TyChan(_)
 		| TyMutex(_)
 		| TyWaitGroup
-		| TyFn(_, _)
+		| TyFn(_, _, _)
 		| TyOwnedFn(_, _) -> False
 		TySlice(inner) -> {
 			!require_hash && supports_structural_fast(env, inner, require_hash, allow_params, allow_vars)
@@ -1471,7 +1483,7 @@ fn supports_structural_inner(
 		| TyChan(_)
 		| TyMutex(_)
 		| TyWaitGroup
-		| TyFn(_, _)
+		| TyFn(_, _, _)
 		| TyOwnedFn(_, _) -> False
 		TySlice(inner) -> {
 			!require_hash

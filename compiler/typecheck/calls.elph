@@ -324,35 +324,6 @@ fn is_ffi_builtin(kind: types.BuiltinFn) -> Bool {
 	}
 }
 
-fn is_once_closure_builtin(b: &Option(types.BuiltinFn)) -> Bool {
-	case b {
-		Some(kind) -> {
-			case kind {
-				types.BfMutexWith
-				| types.BfMutexTryWith
-				| types.BfArenaScope
-				| types.BfOptionMap
-				| types.BfOptionAndThen
-				| types.BfOptionOrElse
-				| types.BfOptionUnwrapOrElse
-				| types.BfOptionOkOrElse
-				| types.BfResultMap
-				| types.BfResultMapErr
-				| types.BfResultAndThen
-				| types.BfResultUnwrapOrElse
-				| types.BfVecGetWith
-				| types.BfVecGetWithMut
-				| types.BfSliceGetWith
-				| types.BfMapUpdate
-				| types.BfMapWith
-				| types.BfMapWithMut -> True
-				_ -> False
-			}
-		}
-		None -> False
-	}
-}
-
 fn expr_is_non_clonable_fn(c: mut Checker, shared: &SharedCheckEnv, expr: &types.TypedExpr) -> Bool {
 	case &expr.kind {
 		types.TekVar(id, _, _) -> map.has(&c.non_clonable_fn_vars, &id.id)
@@ -609,15 +580,14 @@ pub fn check_call(
 		vec.push(mut inst_vars, fv)
 	}
 
-	let is_once_callee = is_once_closure_builtin(&sig.builtin)
 	let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(vec.len(&ordered_args))
 	let n_ord = vec.len(&ordered_args)
 	for idx in 0..<n_ord {
 		let param_mode = sig.params[idx].mode
 		let expected_ty = types.substitute_type(&sig.params[idx].ty, &sub)
 		let prev_once = c.allow_once_closure_move
-		c.allow_once_closure_move = is_once_callee && types.is_fn(&sig.params[idx].ty)
-		let typed_arg_res = if idx == 1 && is_map_str_lookup_builtin(&sig.builtin) {
+		c.allow_once_closure_move = types.is_once_fn(&sig.params[idx].ty)
+		let typed_arg_res = if idx == 1 && is_map_lookup_builtin(&sig.builtin) {
 			check_map_key_ref_arg(mut c, shared, &ordered_args[idx], &expected_ty)
 		} else {
 			check_call_arg(mut c, shared, &ordered_args[idx], param_mode, &expected_ty)
@@ -673,10 +643,11 @@ fn check_closure_arg_list(
 	}
 	let mut typed_args: Vec(types.TypedCallArg) = vec.with_capacity(act_n)
 	for idx in 0..<act_n {
-		vec.push(
-			mut typed_args,
-			check_call_arg(mut c, shared, &args[idx].value, params[idx].mode, &params[idx].ty)?,
-		)
+		let prev_once = c.allow_once_closure_move
+		c.allow_once_closure_move = types.is_once_fn(&params[idx].ty)
+		let targ_res = check_call_arg(mut c, shared, &args[idx].value, params[idx].mode, &params[idx].ty)
+		c.allow_once_closure_move = prev_once
+		vec.push(mut typed_args, targ_res?)
 	}
 	Ok(typed_args)
 }
@@ -708,7 +679,7 @@ pub fn try_check_closure_var_call(
 			}
 			let resolved_cal = unifier_resolve(mut c.unifier, &info.ty)
 			case resolved_cal {
-				types.TyFn(params, ret) -> {
+				types.TyFn(params, ret, _) -> {
 					let typed_args = check_closure_arg_list(
 						mut c, shared,
 						&params,
@@ -1143,7 +1114,7 @@ pub fn check_str_find_call(
 	)
 }
 
-fn is_map_str_lookup_builtin(b: &Option(types.BuiltinFn)) -> Bool {
+fn is_map_lookup_builtin(b: &Option(types.BuiltinFn)) -> Bool {
 	case b {
 		Some(
 			types.BfMapHas
@@ -1163,6 +1134,73 @@ pub fn check_map_key_ref_arg(
 	expected_ty: &types.Type,
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
 	let r_exp = unifier_resolve(mut c.unifier, expected_ty)
+	case &r_exp {
+		types.TyVec(elem_box) -> {
+			case &arg.kind {
+				ast.EkBorrow(_, _) -> return check_ref_call_arg(mut c, shared, arg, expected_ty)
+				_ -> {}
+			}
+			let inner_t = check_expr(mut c, shared, arg)?
+			let r_inner = unifier_resolve(mut c.unifier, &inner_t.ty)
+			case r_inner {
+				types.TySlice(sl_elem) -> {
+					unifier_unify(mut c.unifier, elem_box, &sl_elem, arg.span)?
+					return Ok(
+						types.TypedCallArg(
+							inner_t,
+							types.PassMove,
+							False,
+							types.VcSliceToVecRef,
+							ast.ModeRef,
+							arg.span,
+						),
+					)
+				}
+				_ -> {}
+			}
+			let DerefBoxResult(deref_box, effective_ty) = maybe_deref_box(
+				mut c,
+				&inner_t.ty,
+				expected_ty,
+			)
+			unifier_unify(mut c.unifier, expected_ty, &effective_ty, arg.span)?
+			case types.extract_typed_place(&inner_t) {
+				Some(types.TypedPlace(_, name, mode, path)) -> {
+					if mode == ast.ModeOwned {
+						let hint = if vec.is_empty(&path) {
+							"cannot pass owned variable `{name}` to `&` parameter without `&` (write `&{name}`)"
+						} else {
+							"cannot pass owned record field to `&` parameter without `&`"
+						}
+						return Err(span.diag_new(&hint, arg.span))
+					}
+					return Ok(
+						types.TypedCallArg(
+							inner_t,
+							types.PassBorrowRef,
+							deref_box,
+							types.VcNone,
+							ast.ModeRef,
+							arg.span,
+						),
+					)
+				}
+				None -> {
+					return Ok(
+						types.TypedCallArg(
+							inner_t,
+							types.PassTempBorrow,
+							deref_box,
+							types.VcNone,
+							ast.ModeRef,
+							arg.span,
+						),
+					)
+				}
+			}
+		}
+		_ -> {}
+	}
 	if r_exp != types.TyString {
 		return check_ref_call_arg(mut c, shared, arg, expected_ty)
 	}
@@ -1428,7 +1466,27 @@ pub fn check_call_arg(
 					let exp_opt: Option(types.Type) = Some(clone(expected_ty))
 					let expr_t = check_expr_expected(mut c, shared, arg, &exp_opt)?
 					reject_raw_borrow_expr(mut c, shared, &expr_t)?
-					unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+					let r_exp_fn = unifier_resolve(mut c.unifier, expected_ty)
+					let r_arg_fn = unifier_resolve(mut c.unifier, &expr_t.ty)
+					case (&r_exp_fn, &r_arg_fn) {
+						(types.TyFn(_, _, True), types.TyFn(ap, ar, False)) -> {
+							let compat_arg = types.TyFn(clone(ap), clone(ar), True)
+							unifier_unify(mut c.unifier, &r_exp_fn, &compat_arg, arg.span)?
+						}
+						(types.TyFn(_, _, False), types.TyFn(_, _, True)) -> {
+							let name_part = case &expr_t.kind {
+								types.TekVar(_, vname, _) -> " `{vname}`"
+								_ -> ""
+							}
+							return Err(
+								span.diag_new(
+									"cannot pass `once fn`{name_part} where reusable `fn` is expected",
+									arg.span,
+								),
+							)
+						}
+						_ -> unifier_unify(mut c.unifier, expected_ty, &expr_t.ty, arg.span)?
+					}
 					Ok(
 						types.TypedCallArg(
 							expr_t,
@@ -1585,9 +1643,7 @@ pub fn check_str_view_call_arg(
 				}
 				case types.extract_typed_place(&expr_t) {
 					Some(types.TypedPlace(id, name, mode, path)) -> {
-						if mode == ast.ModeOwned
-							&& !(vec.is_empty(&path) && map.has(&c.str_lit_vars, &id.id))
-						{
+						if mode == ast.ModeOwned {
 							let hint = if vec.is_empty(&path) {
 								"cannot pass owned variable `{name}` to `StrView` parameter without `&` (write `&{name}`)"
 							} else {
@@ -2001,13 +2057,13 @@ pub fn check_closure_expr(
 ) -> Result(types.TypedCallArg, span.Diagnostic) {
 	let resolved_expected = unifier_resolve(mut c.unifier, expected_ty)
 	let exp_fn_params = case resolved_expected {
-		types.TyFn(ep, er) -> types.TyFn(ep, er)
+		types.TyFn(ep, er, is_once) -> types.TyFn(ep, er, is_once)
 		other -> {
 			let disp = types.type_display(&other)
 			return Err(span.diag_new("closure cannot be passed for parameter of type `{disp}`", sp))
 		}
 	}
-	let types.TyFn(exp_params, exp_ret_box) = exp_fn_params else {
+	let types.TyFn(exp_params, exp_ret_box, exp_is_once) = exp_fn_params else {
 		return Err(span.diag_new("internal closure signature error", sp))
 	}
 	let exp_ret = box.unbox(exp_ret_box)
@@ -2214,7 +2270,7 @@ pub fn check_closure_expr(
 		types.TypedCallArg(
 			types.TypedExpr(
 				types.TekClosure(frame_captures, typed_params, clone(&final_ret), typed_body),
-				types.TyFn(final_params, box.new(final_ret)),
+				types.TyFn(final_params, box.new(final_ret), exp_is_once),
 				sp,
 			),
 			types.PassMove,
@@ -2242,7 +2298,15 @@ pub fn check_let_closure_expr(
 		Some(e) -> {
 			let resolved_e = unifier_resolve(mut c.unifier, e)
 			case resolved_e {
-				types.TyFn(ep, er) -> {
+				types.TyFn(ep, er, exp_is_once) -> {
+					if exp_is_once {
+						return Err(
+							span.diag_new(
+								"cannot bind `once fn` in a `let`; `once fn` is only allowed for function parameters",
+								sp,
+							),
+						)
+					}
 					let e_len = vec.len(&ep)
 					if p_len != e_len {
 						return Err(span.diag_new("closure expects {e_len} parameter(s), found {p_len}", sp))
@@ -2499,7 +2563,7 @@ pub fn check_let_closure_expr(
 	Ok(
 		types.TypedExpr(
 			types.TekClosure(frame_captures, typed_params, clone(&final_ret), typed_body),
-			types.TyFn(final_params, box.new(final_ret)),
+			types.TyFn(final_params, box.new(final_ret), False),
 			sp,
 		),
 	)

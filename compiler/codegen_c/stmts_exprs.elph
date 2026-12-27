@@ -10,16 +10,24 @@ pub fn truncate_temps(g: mut Codegen, mark: Int) -> Nil {
 	}
 }
 
-fn emit_one_temp_drop(
+pub fn emit_one_temp_drop(
 	prog: &mono.MonoProgram,
 	td: &TempDrop,
 	buf: mut String,
 	depth: Int,
 ) -> Nil {
-	let d = c_drop_stmt(prog, &td.ty, "&{td.name}")
-	if str.len(&d) > 0 {
-		indent(mut buf, depth)
-		str.push(mut buf, "{d};\n")
+	case td {
+		TempDrop(name, ty) -> {
+			let d = c_drop_stmt(prog, ty, "&{name}")
+			if str.len(&d) > 0 {
+				indent(mut buf, depth)
+				str.push(mut buf, "{d};\n")
+			}
+		}
+		TempDropClosure(name, mono_id) -> {
+			indent(mut buf, depth)
+			str.push(mut buf, "el_clos_{mono_id}_drop_uncalled({name}.env);\n")
+		}
 	}
 }
 
@@ -2745,6 +2753,16 @@ fn emit_closure_expr(
 	} else {
 		let env_var = fresh_tmp(mut g)
 		let mut fields = ""
+		let mut has_move = False
+		for c in captures {
+			if c.capture_mode == types.ClCapMove {
+				has_move = True
+				break
+			}
+		}
+		if has_move {
+			str.push(mut fields, ".__called = false")
+		}
 		let mut moved_outer: Vec(Int) = vec.new()
 		let nc = vec.len(captures)
 		for i in 0..<nc {
@@ -2764,7 +2782,7 @@ fn emit_closure_expr(
 					}
 				}
 			}
-			if i > 0 {
+			if i > 0 || has_move {
 				str.push(mut fields, ", ")
 			}
 			str.push(mut fields, ".cap_{i} = {field_val}")
@@ -3279,6 +3297,25 @@ pub fn emit_map_key_operand(
 		str.push(mut buf, "ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n")
 		return "&{s_tmp}"
 	}
+	case &expr.ty {
+		types.TySlice(elem_box) -> {
+			let sl_val = emit_expr(mut g, prog, expr, drop_flags, ret_sink, mut buf, depth)
+			if borrowcheck.expr_diverges(expr) {
+				return "NULL"
+			}
+			let sl_tmp = fresh_tmp(mut g)
+			let v_tmp = fresh_tmp(mut g)
+			let sl_cty = mono.c_type_name(&expr.ty)
+			let elem_cty = mono.c_type_name(elem_box)
+			let vec_cty = mono.c_type_name(&types.TyVec(clone(elem_box)))
+			indent(mut buf, depth)
+			str.push(mut buf, "{sl_cty} {sl_tmp} = {sl_val};\n")
+			indent(mut buf, depth)
+			str.push(mut buf, "{vec_cty} {v_tmp} = {{ ({elem_cty}*)({sl_tmp}.data), (size_t)({sl_tmp}.len), 0 }};\n")
+			return "&{v_tmp}"
+		}
+		_ -> {}
+	}
 	emit_borrowed_operand(
 		mut g,
 		prog,
@@ -3333,27 +3370,17 @@ pub fn emit_str_view_operand(
 	}
 }
 
-pub fn emit_drop_uncalled_closure(
-	arg: &borrowcheck.CheckedCallArg,
-	fp_var: StrView,
-	buf: mut String,
-	depth: Int,
-) -> Nil {
-	case &arg.expr.kind {
+fn closure_move_mono_id(expr: &borrowcheck.CheckedExpr) -> Option(Int) {
+	case &expr.kind {
 		borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
-			let mut has_move = False
 			for c in captures {
 				if c.capture_mode == types.ClCapMove {
-					has_move = True
-					break
+					return Some(mono_id)
 				}
 			}
-			if has_move {
-				indent(mut buf, depth)
-				str.push(mut buf, "el_clos_{mono_id}_drop_uncalled({fp_var}.env);\n")
-			}
+			None
 		}
-		_ -> {}
+		_ -> None
 	}
 }
 
@@ -3387,25 +3414,39 @@ pub fn emit_call_args_c(
 					truncate_temps(mut g, temp_mark)
 					return None
 				}
-				if !types.is_copy(&prog.env, &a.expr.ty) {
-					let tmp = fresh_tmp(mut g)
-					let cty = mono.c_type_name(&a.expr.ty)
-					indent(mut buf, depth)
-					str.push(mut buf, "{cty} {tmp} = {val};\n")
-					vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
-					tmp
-				} else if many_args
-					&& a.expr.ty != types.TyNil
-					&& a.expr.ty != types.TyNever
-					&& is_place_like_copy_expr(&a.expr)
-				{
-					let tmp = fresh_tmp(mut g)
-					let cty = mono.c_type_name(&a.expr.ty)
-					indent(mut buf, depth)
-					str.push(mut buf, "{cty} {tmp} = {val};\n")
-					tmp
-				} else {
-					val
+				case closure_move_mono_id(&a.expr) {
+					Some(mono_id) -> {
+						let tmp = fresh_tmp(mut g)
+						let cty = mono.c_type_name(&a.expr.ty)
+						indent(mut buf, depth)
+						str.push(mut buf, "{cty} {tmp} = {val};\n")
+						let td = TempDropClosure(clone(&tmp), mono_id)
+						vec.push(mut post_drops, clone(&td))
+						vec.push(mut g.active_temps, td)
+						tmp
+					}
+					None -> {
+						if !types.is_copy(&prog.env, &a.expr.ty) {
+							let tmp = fresh_tmp(mut g)
+							let cty = mono.c_type_name(&a.expr.ty)
+							indent(mut buf, depth)
+							str.push(mut buf, "{cty} {tmp} = {val};\n")
+							vec.push(mut g.active_temps, TempDrop(clone(&tmp), clone(&a.expr.ty)))
+							tmp
+						} else if many_args
+							&& a.expr.ty != types.TyNil
+							&& a.expr.ty != types.TyNever
+							&& is_place_like_copy_expr(&a.expr)
+						{
+							let tmp = fresh_tmp(mut g)
+							let cty = mono.c_type_name(&a.expr.ty)
+							indent(mut buf, depth)
+							str.push(mut buf, "{cty} {tmp} = {val};\n")
+							tmp
+						} else {
+							val
+						}
+					}
 				}
 			}
 			types.PassTempBorrow -> {
@@ -3523,6 +3564,26 @@ pub fn emit_call_args_c(
 					"ElString {s_tmp} = {{ (char*)({sv_tmp}.data), (size_t)({sv_tmp}.len), 0 }};\n",
 				)
 				"&{s_tmp}"
+			}
+			types.VcSliceToVecRef -> {
+				case &a.expr.ty {
+					types.TySlice(elem_box) -> {
+						let sl_tmp = fresh_tmp(mut g)
+						let v_tmp = fresh_tmp(mut g)
+						let sl_cty = mono.c_type_name(&a.expr.ty)
+						let elem_cty = mono.c_type_name(elem_box)
+						let vec_cty = mono.c_type_name(&types.TyVec(clone(elem_box)))
+						indent(mut buf, depth)
+						str.push(mut buf, "{sl_cty} {sl_tmp} = {carg};\n")
+						indent(mut buf, depth)
+						str.push(
+							mut buf,
+							"{vec_cty} {v_tmp} = {{ ({elem_cty}*)({sl_tmp}.data), (size_t)({sl_tmp}.len), 0 }};\n",
+						)
+						"&{v_tmp}"
+					}
+					_ -> carg
+				}
 			}
 		}
 		vec.push(mut c_args, coerced)

@@ -1,0 +1,30 @@
+# Elephant Unification & Polish Tracker
+
+Separate from [ROADMAP.md](ROADMAP.md) (which tracks new features, backend milestones, and perf work). This file tracks **mental-model consolidation** and **rough-edge fixes** from fresh-eyes language reviews.
+
+## Guiding Principles
+
+1. **Absorb, don't patch.** Every new ergonomic rule or feature should remove or generalize an existing special case, never add one. If a language rule names a specific built-in function, it is a patch, not a principle.
+2. **Track surprise, not feature count.** Periodically have a fresh agent or reader write realistic programs from [SPEC.md](SPEC.md) alone and log every unexpected error or friction point.
+3. **Keep the core spec tiny.** Every rule in [SPEC.md](SPEC.md) should follow from the four-rule mental model in one sentence; API reference lives in [STDLIB.md](STDLIB.md).
+
+---
+
+## Pass 1 — Mental-Model Consolidation
+
+- [x] **Generalized `once fn(...)` closure parameters** — replaced the hardcoded 18-builtin `is_once_closure_builtin` whitelist with a contextual `once fn(...) -> ...` second-class closure parameter type usable by user functions and built-ins alike, with affine borrowcheck tracking, reusable-to-once subtyping, identical 16-byte ABI, and an idempotent caller-side `__called` flag for zero-leak uncalled capture drops (including early `?` exits in subsequent arguments).
+- [x] **Uniform strict `Nil` tail rule** — removed the built-in-only silent `Bool` tail discard (`is_discardable_bool_*`). Mid-block expression statements still discard any result uniformly; `Nil`-expected block tails and `if`/`case` branches must evaluate to `Nil` or diverge for both built-in and user functions (`let _ = ...` to discard explicitly).
+- [x] **One-sentence `String` → `StrView` rule** — removed the `str_lit_vars` special case (`let s = "hi"` passing without `&`). The rule is now strictly: *any named owned `String` (local, parameter, field, element) requires `&`; literals, temporaries, and already-borrowed `&String`/`mut String`/`StrView` convert automatically.*
+- [x] **Removed unused `Copy` field reads after move** — repo-wide scan across ~90k LoC found 0 non-test uses of `Node(scrut, scrut.span)`. Removed `same_expr_copy_readable` from borrowcheck (keeping two-phase borrows and C11 left-to-right `Copy`-place arg materialization intact so `f(b.span, consume(b))` stays sound under C11).
+- [x] **Generalized `Map` lookup key views** — extended `Map` lookups (`has`, `get`, `get_clone`, `remove`, `with`, `with_mut`, `m[k]`) from `String`-only (`StrView`) to all view-backed key types (`&K`, `StrView` for `String`, and `Slice(T)` for `Vec(T)`) zero-allocation across both C and native IR backends.
+- [x] **Split [SPEC.md](SPEC.md) + [STDLIB.md](STDLIB.md)** — moved §6 (built-ins, runtime behavior, and `std:*`) into [STDLIB.md](STDLIB.md) and tightened [SPEC.md](SPEC.md) around the four-rule mental model (including restating two-phase borrows as a single left-to-right reservation principle).
+
+---
+
+## Pass 2 — Rough-Edge Fixes (Opus Review)
+
+- [ ] **Dedicated diagnostic for returning/storing `&T` or `mut T`** — intercept `&` and `mut` in return-type, field, and generic-arg positions in `compiler/parser/parser.elph` instead of `"expected type name, found &"`, suggesting `StrView`, `Slice(T)`, an index, or `Handle`.
+- [ ] **`vec.sort(mut xs)` with inferred structural ordering** — derive structural `Ord` matching `Eq`/`Hash`/`Debug` so comparable types (like `String` and `Int`) sort without writing a `vec.sort_by` comparator closure.
+- [ ] **Run borrowcheck on type-clean functions when other functions fail typecheck** — avoid hiding borrow errors behind unrelated type errors in `compiler/main.elph` while still skipping broken functions to prevent false-positive cascades.
+- [ ] **Format finite whole floats with `.0` in `debug`/`echo`** — avoid printing `0.0` as `0` in `runtime/elephant_rt.h` (`el_debug_float`/`el_debug_f32`) without changing `float.to_string` or benchmark stdout.
+- [ ] **Fix `mem.swap(mut w, mut w)` help text** — stop suggesting `clone(...)` on `UkMut`/`UkMut` conflicts in `compiler/borrowcheck/exprs.elph`; suggest avoiding overlapping `mut` borrows of the same variable.

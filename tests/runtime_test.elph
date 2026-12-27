@@ -262,7 +262,7 @@ test "control flow bare assignment arms and discardable bool" {
 
 test "views stack arrays indexing and place borrows" {
 	let lit = "hello"
-	assert_eq(str.len(lit), 5)
+	assert_eq(str.len(&lit), 5)
 	let v: StrView = "world"
 	assert(str.eq(v, "world"))
 
@@ -394,7 +394,7 @@ test "wrapping arithmetic builtins" {
 
 test "raw string literals" {
 	let plain = r"a\nb {x} }"
-	assert_eq(str.len(plain), 10)
+	assert_eq(str.len(&plain), 10)
 	assert_eq(plain[1], '\\')
 	let quoted = r#"say "hi" \d+"#
 	assert_eq(str.as_view(&quoted), "say \"hi\" \\d+")
@@ -2424,11 +2424,12 @@ fn erg_check_span(sp: Int, fail: Bool) -> Result(Int, String) {
 
 fn erg_build_with_try(name: StrView, sp: Int, fail: Bool) -> Result(ErgNode, String) {
 	let item = ErgItem(str.to_string(name), sp)
-	let n = ErgWrap(item, erg_check_span(item.span, fail)?)
+	let isp = item.span
+	let n = ErgWrap(item, erg_check_span(isp, fail)?)
 	Ok(n)
 }
 
-test "mutable owned params two-phase borrows and copy field reads with moves" {
+test "mutable owned params and two-phase borrows" {
 	assert_eq(erg_inc_default(), 15)
 	assert_eq(erg_inc_default(2), 12)
 	assert_eq(erg_append_bang(str.to_string("hi")), "hi!")
@@ -2477,31 +2478,6 @@ test "mutable owned params two-phase borrows and copy field reads with moves" {
 	str.push(mut buf, int.to_string(str.len(&buf)))
 	assert_eq(&buf, "len=4")
 
-	let item1 = ErgItem(str.to_string("alpha"), 42)
-	let n1 = ErgWrap(item1, item1.span)
-	case &n1 {
-		ErgWrap(it, sp) -> {
-			assert_eq(&it.name, "alpha")
-			assert_eq(sp, 42)
-		}
-		_ -> assert(False, "expected ErgWrap")
-	}
-
-	let item2 = ErgItem(str.to_string("beta"), 77)
-	let n2 = ErgBoxed(box.new(item2), item2.span)
-	case &n2 {
-		ErgBoxed(it, sp) -> {
-			assert_eq(&it.name, "beta")
-			assert_eq(sp, 77)
-		}
-		_ -> assert(False, "expected ErgBoxed")
-	}
-
-	let b1 = box.new(ErgItem(str.to_string("gamma"), 9))
-	let bt = (b1, b1.span)
-	assert_eq(&bt.0.name, "gamma")
-	assert_eq(bt.1, 9)
-
 	let b2 = box.new(ErgItem(str.to_string("delta"), 12))
 	let n3 = ErgSpanAndCount(b2.span, erg_consume_boxed_item(b2))
 	case &n3 {
@@ -2523,6 +2499,91 @@ test "mutable owned params two-phase borrows and copy field reads with moves" {
 		Err(msg) -> assert_eq(&msg, "bad span")
 		Ok(_) -> assert(False, "expected Err")
 	}
+}
+
+fn unify_maybe_call(run: Bool, f: once fn() -> String) -> Option(String) {
+	if run {
+		Some(f())
+	} else {
+		None
+	}
+}
+
+fn unify_forward_once(run: Bool, f: once fn() -> String) -> Option(String) {
+	unify_maybe_call(run, f)
+}
+
+fn unify_take_with_flag(f: once fn() -> String, bonus: Int) -> String {
+	let s = f()
+	"{s}:{bonus}"
+}
+
+fn unify_check_bonus(fail: Bool) -> Result(Int, String) {
+	if fail {
+		Err(str.to_string("boom"))
+	} else {
+		Ok(7)
+	}
+}
+
+fn unify_try_after_once(msg: String, fail: Bool) -> Result(String, String) {
+	Ok(unify_take_with_flag(fn() { msg }, unify_check_bonus(fail)?))
+}
+
+fn unify_pass_reusable(g: fn() -> String) -> Option(String) {
+	unify_maybe_call(True, g)
+}
+
+test "unify pass 1 once fn closures and Map Slice key lookups" {
+	let s1 = str.to_string("moved-called")
+	assert_eq(unify_maybe_call(True, fn() { s1 }), Some(str.to_string("moved-called")))
+
+	let s2 = str.to_string("moved-uncalled")
+	assert_eq(unify_maybe_call(False, fn() { s2 }), None)
+
+	let s3 = str.to_string("fwd-called")
+	assert_eq(unify_forward_once(True, fn() { s3 }), Some(str.to_string("fwd-called")))
+
+	let s4 = str.to_string("fwd-uncalled")
+	assert_eq(unify_forward_once(False, fn() { s4 }), None)
+
+	let base = str.to_string("reuse")
+	let r = fn() -> String { "{base}!" }
+	assert_eq(unify_maybe_call(True, r), Some(str.to_string("reuse!")))
+	assert_eq(unify_pass_reusable(fn() { str.to_string("reused-param") }), Some(str.to_string("reused-param")))
+
+	let v_ok = vec.from([1, 2, 3])
+	let s_ok = str.to_string("ok:{vec.len(&v_ok)}")
+	assert_eq(unify_try_after_once(s_ok, False), Ok(str.to_string("ok:3:7")))
+
+	let v_err = vec.from([4, 5, 6, 7])
+	let s_err = str.to_string("err:{vec.len(&v_err)}")
+	assert_eq(unify_try_after_once(s_err, True), Err(str.to_string("boom")))
+
+	let mut vm: Map(Vec(Int), String) = map.new()
+	map.set(mut vm, vec.from([1, 2]), str.to_string("pair"))
+	map.set(mut vm, vec.from([10, 20, 30]), str.to_string("triple"))
+	let full = vec.from([0, 1, 2, 99])
+	let sl = vec.slice(&full, 1, 3)
+	let sl_miss = vec.slice(&full, 0, 2)
+	assert(map.has(&vm, sl))
+	assert(!map.has(&vm, sl_miss))
+	assert_eq(map.get_clone(&vm, sl), Some(str.to_string("pair")))
+	assert_eq(map.get_clone(&vm, sl_miss), None)
+	assert_eq(&vm[sl], "pair")
+	assert_eq(map.with(&vm, sl, fn(v) { str.len(v) }), Some(4))
+	assert_eq(map.with(&vm, sl_miss, fn(v) { str.len(v) }), None)
+	assert_eq(
+		map.with_mut(mut vm, sl, fn(v) {
+				str.push(mut v, "!")
+				str.len(v)
+			},
+		),
+		Some(5),
+	)
+	assert_eq(&vm[sl], "pair!")
+	assert_eq(map.remove(mut vm, sl), Some(str.to_string("pair!")))
+	assert(!map.has(&vm, sl))
 }
 
 test "str find rfind find_byte and zero-alloc StrView map lookups" {

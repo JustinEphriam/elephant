@@ -1010,9 +1010,46 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 		)
 	}
 
+	if peek_is_ident_named(&p, "once") {
+		let idx_n = peek_idx(&p) + 1
+		let once_tag = if idx_n < vec.len(&p.tokens) {
+			case &p.tokens[idx_n].kind {
+				lexer.TkFn -> 1
+				lexer.TkUpperIdent(un) -> if str.eq(un, "Fn") { 2 } else { 0 }
+				_ -> 0
+			}
+		} else {
+			0
+		}
+		if once_tag == 1 {
+			let start = advance(mut p)
+			let _ = advance(mut p)
+			let sig_span = parse_fn_type_sig(mut p, True)?
+			let FnTypeSigSpan(sig, end) = sig_span
+			return Ok(
+				ast.TypeExpr(
+					None,
+					"__Fn",
+					vec.new(),
+					None,
+					Some(sig),
+					span.span_merge(start, end),
+				),
+			)
+		} else if once_tag == 2 {
+			let start = advance(mut p)
+			return Err(
+				span.diag_new(
+					"`once` only applies to second-class `fn(...)` closures, not escaping `Fn(...)`",
+					start,
+				),
+			)
+		}
+	}
+
 	if check(&p, &lexer.TkFn) {
 		let start = advance(mut p)
-		let sig_span = parse_fn_type_sig(mut p)?
+		let sig_span = parse_fn_type_sig(mut p, False)?
 		let FnTypeSigSpan(sig, end) = sig_span
 		return Ok(
 			ast.TypeExpr(
@@ -1028,7 +1065,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 
 	if peek_is_upper_named(&p, "Fn") && peek_next_is(&p, &lexer.TkLParen) {
 		let start = advance(mut p)
-		let sig_span = parse_fn_type_sig(mut p)?
+		let sig_span = parse_fn_type_sig(mut p, False)?
 		let FnTypeSigSpan(sig, end) = sig_span
 		return Ok(
 			ast.TypeExpr(
@@ -1085,7 +1122,7 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 	Ok(ast.TypeExpr(module, name, args, None, None, span.span_merge(start, end)))
 }
 
-fn parse_fn_type_sig(p: mut Parser) -> Result(FnTypeSigSpan, span.Diagnostic) {
+fn parse_fn_type_sig(p: mut Parser, is_once: Bool) -> Result(FnTypeSigSpan, span.Diagnostic) {
 	let _ = expect(mut p, &lexer.TkLParen, "`(`")?
 	let mut params: Vec(ast.FnTypeParam) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
@@ -1106,10 +1143,10 @@ fn parse_fn_type_sig(p: mut Parser) -> Result(FnTypeSigSpan, span.Diagnostic) {
 	if eat(mut p, &lexer.TkArrow) {
 		let rty = parse_type_expr(mut p)?
 		let rspan = rty.span
-		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(rty)), rspan))
+		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(rty), is_once), rspan))
 	} else {
 		let nil_ty = ast.TypeExpr(None, "Nil", vec.new(), None, None, rparen)
-		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(nil_ty)), rparen))
+		Ok(FnTypeSigSpan(ast.FnTypeSig(params, box.new(nil_ty), is_once), rparen))
 	}
 }
 
@@ -2696,10 +2733,10 @@ fn expr_to_assign_target(expr: ast.Expr) -> Result(ast.AssignTarget, span.Diagno
 
 test "parser constructs and error diagnostics" {
 	let valid_src = "import \"../span\"\nimport p \"../ast\"\npub const LIMIT: Int = 10\npub type Pair(a) {{ Pair(first: a, second: a) }}\nfn add(Pair(first:, second:): Pair(Int), bonus: Int = 1) -> Int {{\n  let mut total = first + second * 2\n  total += bonus\n  let _ = total |> int.to_string\n  if total > 10 {{\n    total\n  }} else if total == 10 {{\n    0\n  }} else {{\n    -1\n  }}\n}}\ntest \"smoke\" {{\n  let mut arr = [0; 4]\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + 1 }}\n  let _ = fn(y) {{ y + 1 }}\n  let _ = spawn clone(arr) f(arr[0])\n  let _ = thread.scope {{ 1 }}\n  for i in 0..<4 {{\n    arr[i] = i\n  }}\n  while let Some(v) = Some(1) {{\n    let Some(x) = Some(v) else {{ break }}\n    case x {{\n      -5..=0 | 1 -> arr[0] = 9\n      _ -> break\n    }}\n  }}\n  let msg = \"hi {{1 + 2}}\"\n  assert(!str.is_empty(&msg))\n}}\n"
-	let m = case parse_source(valid_src) {
+	let m = case parse_source(&valid_src) {
 		Ok(mod_ast) -> mod_ast
 		Err(d) -> {
-			io.eprintln(span.format_diagnostic(valid_src, "valid.elph", &d))
+			io.eprintln(span.format_diagnostic(&valid_src, "valid.elph", &d))
 			assert(False, "expected valid parse")
 			ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty())
 		}
@@ -2759,10 +2796,10 @@ test "parser constructs and error diagnostics" {
 	assert(result.is_err(&parse_source("fn f() -> Option(Int) {{ Some()(1) }}")))
 
 	let ext_src = "extern include \"<stdio.h>\"\nextern link \"sqlite3\"\nextern source \"./shim.c\"\npub extern type Db = \"struct sqlite3\"\nextern type Opaque\npub extern fn my_puts(s: CStr) -> I32 = \"puts\"\nextern fn tick(x: mut Opaque, y: &I32)\n"
-	let em = case parse_source(ext_src) {
+	let em = case parse_source(&ext_src) {
 		Ok(mod_ast) -> mod_ast
 		Err(d) -> {
-			io.eprintln(span.format_diagnostic(ext_src, "ext.elph", &d))
+			io.eprintln(span.format_diagnostic(&ext_src, "ext.elph", &d))
 			assert(False, "expected valid extern parse")
 			ast.Module(vec.new(), vec.new(), vec.new(), vec.new(), vec.new(), ast.extern_decls_empty())
 		}
@@ -2857,4 +2894,11 @@ test "parser parses all examples and compiler sources" {
 			}
 		}
 	}
+}
+
+test "parser contextual once fn type syntax" {
+	let ok_src = "fn run(f: once fn(Int) -> Int, g: once fn(&String, mut Vec(Int))) -> Int {{\n  let once = f(1)\n  once\n}}\n"
+	assert(result.is_ok(&parse_source(&ok_src)))
+	let bad_src = "fn run(f: once Fn(Int) -> Int) -> Int {{ 0 }}\n"
+	assert(result.is_err(&parse_source(&bad_src)))
 }

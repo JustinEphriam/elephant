@@ -215,7 +215,14 @@ fn emit_temp_drop_list(
 	let mut i = vec.len(items)
 	while i > 0 {
 		i -= 1
-		emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, items[i].ptr, &items[i].ty)
+		case &items[i] {
+			TempDropItem(ptr, ty) -> {
+				emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, ptr, ty)
+			}
+			TempDropClosure(env_ptr, drop_fn) -> {
+				emit_call_1_void(mut f, cur_bb, drop_fn, env_ptr, IrPtr)
+			}
+		}
 	}
 }
 
@@ -277,6 +284,32 @@ fn emit_strview_as_str_ref_ptr(
 	sp
 }
 
+fn emit_slice_as_vec_ref_ptr(
+	env: &types.TypeEnv,
+	f: mut IrFn,
+	cur_bb: BlockId,
+	sl_lv: &LoweredVal,
+	sl_ty: &types.Type,
+) -> ValueId {
+	let sl_p = lv_to_ptr(env, mut f, cur_bb, sl_lv, sl_ty)
+	let dp = ir_emit(mut f, cur_bb, IrPtr, OpLoad(sl_p, IrPtr))
+	let lp = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(sl_p, 8))
+	let len_v = ir_emit(mut f, cur_bb, IrI64, OpLoad(lp, IrI64))
+	let z64 = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+	let vec_ty = case sl_ty {
+		types.TySlice(elem_box) -> types.TyVec(clone(elem_box))
+		_ -> types.TyVec(box.new(types.TyInt))
+	}
+	let sl = alloc_slot_for_ty(env, mut f, "sl_as_vec", &vec_ty)
+	let vp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(sl))
+	ir_emit_void(mut f, cur_bb, OpStore(vp, dp, IrPtr))
+	let vp_len = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(vp, 8))
+	ir_emit_void(mut f, cur_bb, OpStore(vp_len, len_v, IrI64))
+	let vp_cap = ir_emit(mut f, cur_bb, IrPtr, OpPtrAddImm(vp, 16))
+	ir_emit_void(mut f, cur_bb, OpStore(vp_cap, z64, IrI64))
+	vp
+}
+
 fn lower_borrowed_key_ptr(
 	ctx: mut LowerCtx, shared: &LowerShared,
 	prog: &mono.MonoProgram,
@@ -295,6 +328,17 @@ fn lower_borrowed_key_ptr(
 			_ -> {}
 		}
 		return Ok(Some(emit_strview_as_str_ref_ptr(&prog.env, mut f, cur_bb, &klv)))
+	}
+	case &key_expr.ty {
+		types.TySlice(_) -> {
+			let klv = lower_expr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, key_expr)?
+			case &klv {
+				LvNever -> return Ok(None)
+				_ -> {}
+			}
+			return Ok(Some(emit_slice_as_vec_ref_ptr(&prog.env, mut f, cur_bb, &klv, &key_expr.ty)))
+		}
+		_ -> {}
 	}
 	let is_ref = case key_borrow {
 		Some(types.PassBorrowRef) -> True
@@ -1721,7 +1765,10 @@ fn lower_tuple_case_expr(
 
 	cur_bb = done_bb
 	for td in &temp_scruts {
-		emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, td.ptr, &td.ty)
+		case td {
+			TempDropItem(ptr, ty) -> emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, ptr, ty)
+			TempDropClosure(env_ptr, drop_fn) -> emit_call_1_void(mut f, cur_bb, drop_fn, env_ptr, IrPtr)
+		}
 	}
 	emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, &place_drops)
 	Ok(copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, res_ptr, res_ty))
@@ -1734,11 +1781,7 @@ fn emit_rev_temp_drops(
 	cur_bb: mut BlockId,
 	items: &Vec(TempDropItem),
 ) -> Nil {
-	let mut i = vec.len(items)
-	while i > 0 {
-		i -= 1
-		emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, items[i].ptr, &items[i].ty)
-	}
+	emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, items)
 }
 
 fn lower_if_chain_step(
@@ -2261,7 +2304,8 @@ fn lower_case_expr(
 
 	cur_bb = done_bb
 	case &temp_scrut {
-		Some(td) -> emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, td.ptr, &td.ty)
+		Some(TempDropItem(ptr, ty)) -> emit_drop_at_ptr(mut ctx, prog, mut f, mut cur_bb, ptr, ty)
+		Some(TempDropClosure(env_ptr, drop_fn)) -> emit_call_1_void(mut f, cur_bb, drop_fn, env_ptr, IrPtr)
 		None -> {}
 	}
 	emit_temp_drop_list(mut ctx, prog, mut f, mut cur_bb, &place_drops)
@@ -2402,7 +2446,6 @@ fn lower_builtin_call(
 			store_lv_to_ptr(&prog.env, mut f, hit_bb, pay_p, &inner_r, &type_args[1])
 			ir_set_term(mut f, hit_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, miss_bb, &args[2], fp)
 			let o32 = ir_emit(mut f, miss_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, miss_bb, OpStore(out_p, o32, IrI32))
 			ir_set_term(mut f, miss_bb, TermBr(done_bb, vec.new()))
@@ -3251,7 +3294,24 @@ fn lower_call_args(
 					}
 					_ -> {}
 				}
-				if !types.is_copy(&prog.env, &a.expr.ty) {
+				let mut handled_clos = False
+				case &a.expr.kind {
+					borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
+						for c in captures {
+							if c.capture_mode == types.ClCapMove {
+								handled_clos = True
+								let fp = lv_to_ptr(&prog.env, mut f, cur_bb, &lv, &a.expr.ty)
+								let env_p = ir_emit(mut f, cur_bb, IrPtr, OpLoad(fp, IrPtr))
+								let td = TempDropClosure(env_p, "el_clos_{mono_id}_drop_uncalled")
+								vec.push(mut post_drops, clone(&td))
+								vec.push(mut fl.active_temps, td)
+								break
+							}
+						}
+					}
+					_ -> {}
+				}
+				if !handled_clos && !types.is_copy(&prog.env, &a.expr.ty) {
 					track_temp = True
 				}
 				lv
@@ -3353,6 +3413,10 @@ fn lower_call_args(
 			types.VcViewToStrRef -> {
 				let sp = emit_strview_as_str_ref_ptr(&prog.env, mut f, cur_bb, &raw_lv)
 				LvScalar(sp, IrPtr)
+			}
+			types.VcSliceToVecRef -> {
+				let vp = emit_slice_as_vec_ref_ptr(&prog.env, mut f, cur_bb, &raw_lv, &a.expr.ty)
+				LvScalar(vp, IrPtr)
 			}
 		}
 		if track_temp {
@@ -3478,7 +3542,7 @@ fn lower_call_expr(
 			let mut pmodes: Vec(ast.ParamMode) = vec.new()
 			let mut ptys: Vec(types.Type) = vec.new()
 			case &fn_ty {
-				types.TyFn(fparams, _) | types.TyOwnedFn(fparams, _) -> {
+				types.TyFn(fparams, _, _) | types.TyOwnedFn(fparams, _) -> {
 					for fp in fparams {
 						vec.push(mut pmodes, fp.mode)
 						vec.push(mut ptys, clone(&fp.ty))
@@ -4476,7 +4540,7 @@ fn lower_expr(
 			let mut pmodes: Vec(ast.ParamMode) = vec.new()
 			let mut ptys: Vec(types.Type) = vec.new()
 			case &callee.ty {
-				types.TyOwnedFn(fparams, _) | types.TyFn(fparams, _) -> {
+				types.TyOwnedFn(fparams, _) | types.TyFn(fparams, _, _) -> {
 					for fp in fparams {
 						vec.push(mut pmodes, fp.mode)
 						vec.push(mut ptys, clone(&fp.ty))
@@ -4609,6 +4673,11 @@ fn lower_mono_closure(
 
 	if !vec.is_empty(&cl.captures) {
 		let elay = compute_closure_env_layout(&prog.env, &cl.captures)
+		if elay.called_off >= 0 {
+			let cp = ir_emit(mut f, entry_bb, IrPtr, OpPtrAddImm(env_param, elay.called_off))
+			let one = ir_emit(mut f, entry_bb, IrI8, OpConstInt(1u64))
+			ir_emit_void(mut f, entry_bb, OpStore(cp, one, IrI8))
+		}
 		let nc = vec.len(&cl.captures)
 		for i in 0..<nc {
 			let c = &cl.captures[i]
@@ -4654,8 +4723,17 @@ fn emit_closure_drop_uncalled_fn(
 	}
 	let mut df = ir_fn_new("{cl.c_name}_drop_uncalled", False, IrVoid)
 	let env_param = ir_add_scalar_param(mut df, "__raw_env", IrPtr)
-	let mut bb = ir_add_block(mut df, "entry")
+	let entry_bb = ir_add_block(mut df, "entry")
 	let elay = compute_closure_env_layout(&prog.env, &cl.captures)
+	let cp = ir_emit(mut df, entry_bb, IrPtr, OpPtrAddImm(env_param, elay.called_off))
+	let called_v = ir_emit(mut df, entry_bb, IrI8, OpLoad(cp, IrI8))
+	let zero = ir_emit(mut df, entry_bb, IrI8, OpConstInt(0u64))
+	let is_called = ir_emit(mut df, entry_bb, IrI8, OpICmp(CmpNe, called_v, zero, IrI8))
+	let ret_bb = ir_add_block(mut df, "ret")
+	let mut bb = ir_add_block(mut df, "drop")
+	ir_set_term(mut df, entry_bb, TermCondBr(is_called, ret_bb, vec.new(), bb, vec.new()))
+	let one = ir_emit(mut df, bb, IrI8, OpConstInt(1u64))
+	ir_emit_void(mut df, bb, OpStore(cp, one, IrI8))
 	let mut i = vec.len(&cl.captures)
 	while i > 0 {
 		i -= 1
@@ -4664,7 +4742,8 @@ fn emit_closure_drop_uncalled_fn(
 			emit_drop_at_ptr(mut ctx, prog, mut df, mut bb, fp, &cl.captures[i].ty)
 		}
 	}
-	ir_set_term(mut df, bb, TermRet(None))
+	ir_set_term(mut df, bb, TermBr(ret_bb, vec.new()))
+	ir_set_term(mut df, ret_bb, TermRet(None))
 	Some(df)
 }
 

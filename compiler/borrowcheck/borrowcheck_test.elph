@@ -78,7 +78,7 @@ fn check_pkg_bc_ok(base: StrView, rel_path: StrView) -> Nil {
 
 test "borrowcheck positive features drop schedules and flags" {
 	let src = "type Pair {{\n  Pair(a: String, b: String)\n}}\nfn take(s: String) -> Int {{ str.len(&s) }}\nfn keep_view(s: &String) -> Int {{ str.len(s) }}\nfn mut_vec(v: mut Vec(String)) -> Nil {{ vec.push(mut v, \"z\") }}\nfn main() -> Nil {{\n  let mut s = \"hello\"\n  let mut cond = True\n  if cond {{\n    let _ = take(s)\n  }}\n  s = \"world\"\n  let v1 = str.as_view(&s)\n  let _ = str.len(v1)\n  defer {{ let _ = str.len(&s) }}\n  let mut xs: Vec(String) = vec.new()\n  vec.push(mut xs, \"a\")\n  mut_vec(mut xs)\n  for item in &xs {{\n    let _ = str.len(item)\n  }}\n  let p = Pair(\"x\", \"y\")\n  case &p {{\n    Pair(a, b) -> {{\n      let _ = str.len(a) + str.len(b)\n    }}\n  }}\n  let mut owned_v: Vec(String) = vec.new()\n  vec.push(mut owned_v, \"k\")\n  for elem in owned_v {{\n    let _ = str.len(&elem)\n  }}\n  for i in 0..<3 {{\n    cond = i < 2\n  }}\n  let base_s = \"abc\"\n  let mut f: Fn(Int) -> Int = Fn(n: Int) -> Int {{ n + str.len(&base_s) }}\n  assert_eq(f(1), 4)\n  let thr_s = \"xyz\"\n  let thr = thread.scope {{\n    let t = spawn {{ keep_view(&thr_s) }}\n    thread.join(t)\n  }}\n  let _ = thr\n  let mut m: Map(String, Vec(Int)) = map.new()\n  m[\"k\"] = vec.new()\n  vec.push(mut m[\"k\"], 7)\n  vec.each(vec.as_slice(&xs), fn(it) {{ let _ = str.len(it) }})\n  Nil\n}}\n"
-	case bc_source(src) {
+	case bc_source(&src) {
 		Ok(cm) -> {
 			assert_eq(vec.len(&cm.functions), 4)
 			assert(vec.len(&cm.functions[3].body.stmts) > 0)
@@ -245,7 +245,7 @@ test "borrowcheck negative diagnostics" {
 
 test "borrowcheck short circuit logical moves drop flags and diverging rhs" {
 	let src = "fn take(s: String) -> Int {{ str.len(&s) }}\nfn check_sc(cond: Bool) -> Bool {{\n  let s1 = \"a\"\n  let b1 = cond && take(s1) > 0\n  let s2 = \"b\"\n  let b2 = cond || take(s2) > 0\n  let s3 = \"c\"\n  let b3 = cond && {{\n    let _ = take(s3)\n    return True\n  }}\n  let _ = take(s3)\n  b1 && b2 && b3\n}}\nfn main() -> Nil {{ Nil }}\n"
-	case bc_source(src) {
+	case bc_source(&src) {
 		Ok(cm) -> {
 			assert_eq(map.len(&cm.functions[1].drop_flag_vars), 2)
 		}
@@ -253,7 +253,7 @@ test "borrowcheck short circuit logical moves drop flags and diverging rhs" {
 	}
 
 	let wild_src = "fn check_wild(c: Bool) -> Result(Int, String) {{\n  let mut x: Result(Int, String) = Err(\"ab\")\n  case x {{\n    Ok(n) -> {{ x = Ok(n + 1) }}\n    _ -> {{\n      if c {{ x = Ok(1) }} else {{ x = Ok(2) }}\n    }}\n  }}\n  x\n}}\nfn cond_reinit(c1: Bool, c2: Bool) -> Nil {{\n  let mut s = \"init\"\n  let _t = s\n  if c1 {{\n    if c2 {{ s = \"leaked\" }}\n  }}\n  Nil\n}}\nfn main() -> Nil {{ Nil }}\n"
-	case bc_source(wild_src) {
+	case bc_source(&wild_src) {
 		Ok(cm) -> {
 			assert(map.len(&cm.functions[1].drop_flag_vars) >= 1)
 		}
@@ -516,7 +516,14 @@ test "borrowcheck mutable owned params two-phase borrows and copy field reads wi
 		"cannot mutably borrow `v`",
 	)
 
-	assert_bc_ok("type Item {{\n  Item(name: String, span: Int)\n}}\ntype Node {{\n  Leaf\n  Wrap(item: Item, span: Int)\n  Boxed(item: Box(Item), span: Int)\n}}\nfn make_node(item: Item, span: Int) -> Node {{ Wrap(item, span) }}\nfn span_add(a: Int, b: Int) -> Int {{ a + b }}\nfn check_span(sp: Int) -> Result(Int, String) {{ Ok(sp) }}\nfn main() -> Result(Nil, String) {{\n  let s1 = Item(str.to_string(\"a\"), 10)\n  let _n1 = Wrap(s1, s1.span)\n  let s2 = Item(str.to_string(\"b\"), 20)\n  let _t = (s2, s2.span)\n  let s3 = Item(str.to_string(\"c\"), 30)\n  let _n3 = make_node(s3, s3.span)\n  let s4 = Item(str.to_string(\"d\"), 40)\n  let _n4 = Boxed(box.new(s4), s4.span)\n  let s5 = Item(str.to_string(\"e\"), 50)\n  let _n5 = Wrap(s5, span_add(s5.span, 1))\n  let b1 = box.new(Item(str.to_string(\"f\"), 60))\n  let _bt = (b1, b1.span)\n  let s6 = Item(str.to_string(\"g\"), 70)\n  let _n6 = Wrap(s6, check_span(s6.span)?)\n  Ok(Nil)\n}}\n")
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\ntype Node {{\n  Wrap(item: Item, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _n = Wrap(scrut, scrut.span)\n}}\n",
+		"use of moved value",
+	)
+	assert_bc_err(
+		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = (scrut, scrut.span)\n}}\n",
+		"use of moved value",
+	)
 	assert_bc_err(
 		"type Item {{\n  Item(name: String, span: Int)\n}}\nfn consume(x: Item) -> Int {{ x.span }}\nfn f(a: Int, b: Int) -> Int {{ a + b }}\nfn main() -> Nil {{\n  let scrut = Item(str.to_string(\"a\"), 1)\n  let _ = f(consume(scrut), scrut.span)\n}}\n",
 		"use of moved value",
@@ -603,5 +610,27 @@ test "borrowcheck local fn and scoped let closure soundness" {
 	assert_bc_err(
 		"type Account {{ Account(owner: String, balance: Int) }}\nfn consume(a: Account) -> String {{ clone(&a.owner) }}\nfn f(acc: Account) -> Account {{\n  Account(..acc, owner: consume(acc))\n}}\n",
 		"moved",
+	)
+}
+
+test "borrowcheck once fn affine enforcement" {
+	assert_bc_ok(
+		"fn apply(f: once fn() -> String) -> String {{ f() }}\nfn maybe_apply(b: Bool, f: once fn() -> String) -> Option(String) {{\n  if b {{ Some(f()) }} else {{ None }}\n}}\nfn branch_apply(b: Bool, f: once fn() -> String) -> String {{\n  if b {{ f() }} else {{ f() }}\n}}\nfn forward(f: once fn() -> String) -> String {{ apply(f) }}\nfn main() -> Nil {{\n  let s1 = str.to_string(\"a\")\n  let _ = apply(fn() {{ s1 }})\n  let s2 = str.to_string(\"b\")\n  let _ = maybe_apply(False, fn() {{ s2 }})\n  let s3 = str.to_string(\"c\")\n  let _ = forward(fn() {{ s3 }})\n}}\n",
+	)
+	assert_bc_err(
+		"fn call_twice(f: once fn() -> Int) -> Int {{ f() + f() }}\n",
+		"use of moved value `f`",
+	)
+	assert_bc_err(
+		"fn call_in_loop(f: once fn() -> Int) -> Int {{\n  let mut acc = 0\n  for _ in 0..<3 {{\n    acc += f()\n  }}\n  acc\n}}\n",
+		"loop",
+	)
+	assert_bc_err(
+		"fn take_reusable(g: fn() -> Int) -> Int {{ g() }}\nfn bad_cap(f: once fn() -> Int) -> Int {{\n  take_reusable(fn() {{ f() }})\n}}\n",
+		"cannot capture `once fn`",
+	)
+	assert_bc_err(
+		"fn forward(f: once fn() -> Int) -> Int {{ f() }}\nfn bad_fwd(f: once fn() -> Int) -> Int {{\n  let a = forward(f)\n  a + forward(f)\n}}\n",
+		"use of moved value",
 	)
 }

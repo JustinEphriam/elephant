@@ -32,28 +32,8 @@ pub fn check_expr_move(
 		types.TekCStrLit(s) -> CekCStrLit(clone(s))
 		types.TekArrayLit(elem_ty, elems) -> {
 			let mut celems: Vec(CheckedExpr) = vec.with_capacity(vec.len(elems))
-			push_copy_readable_frame(mut bc)
-			let mut err_opt: Option(span.Diagnostic) = None
 			for e in elems {
-				case check_expr_move(mut bc, env, e) {
-					Ok(ce) -> {
-						let mut moved_ids: Vec(types.VarId) = vec.new()
-						collect_pure_moved_vars(env, e, mut moved_ids)
-						for mid in moved_ids {
-							mark_copy_readable(mut bc, mid)
-						}
-						vec.push(mut celems, ce)
-					}
-					Err(d) -> {
-						err_opt = Some(d)
-						break
-					}
-				}
-			}
-			pop_copy_readable_frame(mut bc)
-			case err_opt {
-				Some(d) -> return Err(d)
-				None -> {}
+				vec.push(mut celems, check_expr_move(mut bc, env, e)?)
 			}
 			CekArrayLit(clone(elem_ty), celems)
 		}
@@ -492,79 +472,6 @@ fn check_binary_move(
 	)
 }
 
-fn collect_pure_moved_vars(
-	env: &types.TypeEnv,
-	expr: &types.TypedExpr,
-	out: mut Vec(types.VarId),
-) -> Nil {
-	case &expr.kind {
-		types.TekVar(id, _, _) -> {
-			if !types.is_copy(env, &expr.ty) {
-				vec.push(mut out, id)
-			}
-		}
-		types.TekConstructor(_, _, _, _, args) -> {
-			for a in args {
-				collect_pure_moved_vars(env, a, mut out)
-			}
-		}
-		types.TekArrayLit(_, elems) -> {
-			for e in elems {
-				collect_pure_moved_vars(env, e, mut out)
-			}
-		}
-		types.TekCall(types.CalleeBuiltin(types.BfBoxNew, _), args) -> {
-			if !vec.is_empty(args) {
-				collect_pure_moved_vars(env, &args[0].expr, mut out)
-			}
-		}
-		_ -> {}
-	}
-}
-
-fn pure_field_chain_root_inner(expr: &types.TypedExpr, has_field: Bool) -> Option(types.VarId) {
-	case &expr.kind {
-		types.TekFieldAccess(target, _, _) -> pure_field_chain_root_inner(target, True)
-		types.TekVar(id, _, _) -> {
-			if has_field {
-				Some(id)
-			} else {
-				None
-			}
-		}
-		_ -> None
-	}
-}
-
-fn pure_field_chain_root(expr: &types.TypedExpr) -> Option(types.VarId) {
-	pure_field_chain_root_inner(expr, False)
-}
-
-fn build_pure_field_chain(expr: &types.TypedExpr) -> CheckedExpr {
-	case &expr.kind {
-		types.TekFieldAccess(target, field_idx, field_name) -> {
-			CheckedExpr(
-				CekFieldAccess(
-					box.new(build_pure_field_chain(target)),
-					field_idx,
-					clone(field_name),
-					False,
-				),
-				clone(&expr.ty),
-				expr.span,
-			)
-		}
-		types.TekVar(id, name, mode) -> {
-			CheckedExpr(
-				CekVar(id, clone(name), mode, False),
-				clone(&expr.ty),
-				expr.span,
-			)
-		}
-		_ -> CheckedExpr(CekNil, clone(&expr.ty), expr.span)
-	}
-}
-
 fn check_constructor_move(
 	bc: mut BorrowChecker,
 	env: &types.TypeEnv,
@@ -575,28 +482,8 @@ fn check_constructor_move(
 	args: &Vec(types.TypedExpr),
 ) -> Result(CheckedExprKind, span.Diagnostic) {
 	let mut cargs: Vec(CheckedExpr) = vec.with_capacity(vec.len(args))
-	push_copy_readable_frame(mut bc)
-	let mut err_opt: Option(span.Diagnostic) = None
 	for a in args {
-		case check_expr_move(mut bc, env, a) {
-			Ok(ca) -> {
-				let mut moved_ids: Vec(types.VarId) = vec.new()
-				collect_pure_moved_vars(env, a, mut moved_ids)
-				for mid in moved_ids {
-					mark_copy_readable(mut bc, mid)
-				}
-				vec.push(mut cargs, ca)
-			}
-			Err(d) -> {
-				err_opt = Some(d)
-				break
-			}
-		}
-	}
-	pop_copy_readable_frame(mut bc)
-	case err_opt {
-		Some(d) -> return Err(d)
-		None -> {}
+		vec.push(mut cargs, check_expr_move(mut bc, env, a)?)
 	}
 	Ok(CekConstructor(
 			str.to_string(type_name),
@@ -618,19 +505,6 @@ fn check_field_access_move(
 ) -> Result(CheckedExpr, span.Diagnostic) {
 	case types.extract_typed_place(expr) {
 		Some(types.TypedPlace(root_id, _, _, _)) -> {
-			if types.is_copy(env, &expr.ty)
-				&& is_var_moved(bc, root_id)
-				&& is_same_expr_copy_readable(bc, root_id)
-			{
-				case pure_field_chain_root(expr) {
-					Some(pr_id) -> {
-						if pr_id == root_id {
-							return Ok(build_pure_field_chain(expr))
-						}
-					}
-					None -> {}
-				}
-			}
 			ensure_var_usable(bc, root_id, expr.span)?
 			if !types.is_copy(env, &expr.ty) {
 				return Err(span.diag_new(
@@ -1560,6 +1434,26 @@ fn check_call(
 ) -> Result(CheckedExprKind, span.Diagnostic) {
 	check_call_aliasing(bc, env, callee, args, returns_view, call_span)?
 	let cargs = check_call_args_list(mut bc, env, args)?
+	case callee {
+		types.CalleeClosureVar(id, name, _) -> {
+			let is_once = case map.get_clone(&bc.vars, &id.id) {
+				Some(vs) -> types.is_once_fn(&vs.ty)
+				None -> False
+			}
+			if is_once {
+				case ensure_var_usable(bc, id, call_span) {
+					Ok(_) -> {}
+					Err(_) -> {
+						return Err(
+							span.diag_new("`once fn` `{name}` was already called or moved", call_span),
+						)
+					}
+				}
+				let _ = move_var(mut bc, id, call_span)?
+			}
+		}
+		_ -> {}
+	}
 	Ok(CekCall(clone(callee), cargs))
 }
 
@@ -1569,59 +1463,37 @@ fn check_call_args_list(
 	args: &Vec(types.TypedCallArg),
 ) -> Result(Vec(CheckedCallArg), span.Diagnostic) {
 	let mut cargs: Vec(CheckedCallArg) = vec.with_capacity(vec.len(args))
-	push_copy_readable_frame(mut bc)
-	let mut err_opt: Option(span.Diagnostic) = None
 	for a in args {
-		let expr_res = case a.pass_mode {
-			types.PassMove | types.PassTempBorrow -> check_expr_move(mut bc, env, &a.expr)
+		let expr_c = case a.pass_mode {
+			types.PassMove | types.PassTempBorrow -> check_expr_move(mut bc, env, &a.expr)?
 			types.PassBorrowRef -> {
 				if option.is_some(&types.extract_typed_place(&a.expr)) {
-					check_place_borrowed(mut bc, env, &a.expr, False)
+					check_place_borrowed(mut bc, env, &a.expr, False)?
 				} else {
-					check_expr_move(mut bc, env, &a.expr)
+					check_expr_move(mut bc, env, &a.expr)?
 				}
 			}
 			types.PassBorrowMut -> {
 				if option.is_some(&types.extract_typed_place(&a.expr)) {
-					check_place_borrowed(mut bc, env, &a.expr, True)
+					check_place_borrowed(mut bc, env, &a.expr, True)?
 				} else {
-					Err(span.diag_new("`mut` borrow must target a variable or record field", a.span))
+					return Err(span.diag_new("`mut` borrow must target a variable or record field", a.span))
 				}
 			}
 		}
-		case expr_res {
-			Ok(expr_c) -> {
-				if a.pass_mode == types.PassMove || a.pass_mode == types.PassTempBorrow {
-					let mut moved_ids: Vec(types.VarId) = vec.new()
-					collect_pure_moved_vars(env, &a.expr, mut moved_ids)
-					for mid in moved_ids {
-						mark_copy_readable(mut bc, mid)
-					}
-				}
-				let drop_temp = a.pass_mode == types.PassTempBorrow && !types.is_copy(env, &a.expr.ty)
-				vec.push(
-					mut cargs,
-					CheckedCallArg(
-						expr_c,
-						a.pass_mode,
-						a.deref_box,
-						a.view_coercion,
-						a.param_mode,
-						drop_temp,
-						a.span,
-					),
-				)
-			}
-			Err(d) -> {
-				err_opt = Some(d)
-				break
-			}
-		}
-	}
-	pop_copy_readable_frame(mut bc)
-	case err_opt {
-		Some(d) -> return Err(d)
-		None -> {}
+		let drop_temp = a.pass_mode == types.PassTempBorrow && !types.is_copy(env, &a.expr.ty)
+		vec.push(
+			mut cargs,
+			CheckedCallArg(
+				expr_c,
+				a.pass_mode,
+				a.deref_box,
+				a.view_coercion,
+				a.param_mode,
+				drop_temp,
+				a.span,
+			),
+		)
 	}
 	Ok(cargs)
 }
@@ -1768,6 +1640,14 @@ fn check_closure(
 				let _ = move_var(mut bc, cap.outer_id, cap.span)?
 			}
 			types.ClCapMut -> {
+				if types.is_once_fn(&cap.ty) {
+					return Err(
+						span.diag_new(
+							"cannot capture `once fn` `{cap.name}` in a reusable `fn` closure",
+							cap.span,
+						),
+					)
+				}
 				if types.is_fn(&cap.ty) {
 					check_closure_var_live(bc, cap.outer_id, cap.span)?
 					push_closure_var_alias_uses(bc, AliasCtxCall, mut cap_seen, cap.outer_id, &cap.name, cap.span)?

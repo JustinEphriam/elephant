@@ -5,7 +5,7 @@ import "../span"
 import "../types"
 
 type ClosureEnvLayout {
-	ClosureEnvLayout(size: Int, align: Int, field_offsets: Vec(Int))
+	ClosureEnvLayout(size: Int, align: Int, called_off: Int, field_offsets: Vec(Int))
 }
 
 fn compute_closure_env_layout(
@@ -14,10 +14,18 @@ fn compute_closure_env_layout(
 ) -> ClosureEnvLayout {
 	let n = vec.len(captures)
 	if n == 0 {
-		return ClosureEnvLayout(0, 1, vec.new())
+		return ClosureEnvLayout(0, 1, -1, vec.new())
+	}
+	let mut has_move = False
+	for c in captures {
+		if c.capture_mode == types.ClCapMove {
+			has_move = True
+			break
+		}
 	}
 	let mut offs: Vec(Int) = vec.with_capacity(n)
-	let mut off = 0
+	let called_off = if has_move { 0 } else { -1 }
+	let mut off = if has_move { 1 } else { 0 }
 	let mut max_align = 8
 	for c in captures {
 		let mut f_sz = 8
@@ -34,7 +42,7 @@ fn compute_closure_env_layout(
 			max_align = f_al
 		}
 	}
-	ClosureEnvLayout(align_up(off, max_align), max_align, offs)
+	ClosureEnvLayout(align_up(off, max_align), max_align, called_off, offs)
 }
 
 fn emit_call_fn_val(
@@ -86,30 +94,6 @@ fn emit_call_fn_val(
 			OpCallIndirect(call_p, c_args, c_tys, clone(&ret_ir), None),
 		)
 		LvScalar(rv, ret_ir)
-	}
-}
-
-fn emit_drop_uncalled_closure_ir(
-	f: mut IrFn,
-	cur_bb: BlockId,
-	arg: &borrowcheck.CheckedCallArg,
-	fn_struct_ptr: ValueId,
-) -> Nil {
-	case &arg.expr.kind {
-		borrowcheck.CekClosure(mono_id, captures, _, _, _, _, _) -> {
-			let mut has_move = False
-			for c in captures {
-				if c.capture_mode == types.ClCapMove {
-					has_move = True
-					break
-				}
-			}
-			if has_move {
-				let cap_env = ir_emit(mut f, cur_bb, IrPtr, OpLoad(fn_struct_ptr, IrPtr))
-				emit_call_1_void(mut f, cur_bb, "el_clos_{mono_id}_drop_uncalled", cap_env, IrPtr)
-			}
-		}
-		_ -> {}
 	}
 }
 
@@ -2218,7 +2202,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, some_bb, out_vp, &res_val, &type_args[1])
 			ir_set_term(mut f, some_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, none_bb, &args[1], fp)
 			let o32 = ir_emit(mut f, none_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, none_bb, OpStore(out_p, o32, IrI32))
 			ir_set_term(mut f, none_bb, TermBr(done_bb, vec.new()))
@@ -2256,7 +2239,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, some_bb, out_p, &res_val, ret_ty)
 			ir_set_term(mut f, some_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, none_bb, &args[1], fp)
 			let o32 = ir_emit(mut f, none_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, none_bb, OpStore(out_p, o32, IrI32))
 			ir_set_term(mut f, none_bb, TermBr(done_bb, vec.new()))
@@ -2280,7 +2262,6 @@ fn lower_builtin_call_m2(
 			let done_bb = ir_add_block(mut f, "ooe_done")
 			ir_set_term(mut f, cur_bb, TermCondBr(is_some, some_bb, vec.new(), none_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, some_bb, &args[1], fp)
 			ir_emit_void(mut f, some_bb, OpMemcpy(out_p, op, lay.size))
 			ir_set_term(mut f, some_bb, TermBr(done_bb, vec.new()))
 
@@ -2310,7 +2291,6 @@ fn lower_builtin_call_m2(
 			let done_bb = ir_add_block(mut f, "ouoe_done")
 			ir_set_term(mut f, cur_bb, TermCondBr(is_some, some_bb, vec.new(), none_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, some_bb, &args[1], fp)
 			let in_vp = ir_emit(mut f, some_bb, IrPtr, OpPtrAddImm(op, in_lay.variants[0].field_offsets[0]))
 			ir_emit_void(mut f, some_bb, OpMemcpy(out_p, in_vp, size_of(&prog.env, ret_ty)))
 			ir_set_term(mut f, some_bb, TermBr(done_bb, vec.new()))
@@ -2380,7 +2360,6 @@ fn lower_builtin_call_m2(
 			let done_bb = ir_add_block(mut f, "okore_done")
 			ir_set_term(mut f, cur_bb, TermCondBr(is_some, some_bb, vec.new(), none_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, some_bb, &args[1], fp)
 			let z32b = ir_emit(mut f, some_bb, IrI32, OpConstInt(0u64))
 			ir_emit_void(mut f, some_bb, OpStore(out_p, z32b, IrI32))
 			let src_ok = ir_emit(mut f, some_bb, IrPtr, OpPtrAddImm(op, in_lay.variants[0].field_offsets[0]))
@@ -2472,7 +2451,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, ok_bb, dst_ok, &mapped, &type_args[2])
 			ir_set_term(mut f, ok_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, err_bb, &args[1], fp)
 			let o32 = ir_emit(mut f, err_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, err_bb, OpStore(out_p, o32, IrI32))
 			let src_err = ir_emit(mut f, err_bb, IrPtr, OpPtrAddImm(rv, in_lay.variants[1].field_offsets[0]))
@@ -2501,7 +2479,6 @@ fn lower_builtin_call_m2(
 			let done_bb = ir_add_block(mut f, "rme_done")
 			ir_set_term(mut f, cur_bb, TermCondBr(is_ok, ok_bb, vec.new(), err_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, ok_bb, &args[1], fp)
 			let z32b = ir_emit(mut f, ok_bb, IrI32, OpConstInt(0u64))
 			ir_emit_void(mut f, ok_bb, OpStore(out_p, z32b, IrI32))
 			let src_ok = ir_emit(mut f, ok_bb, IrPtr, OpPtrAddImm(rv, in_lay.variants[0].field_offsets[0]))
@@ -2557,7 +2534,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, ok_bb, out_p, &res_val, ret_ty)
 			ir_set_term(mut f, ok_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, err_bb, &args[1], fp)
 			let o32 = ir_emit(mut f, err_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, err_bb, OpStore(out_p, o32, IrI32))
 			let src_err = ir_emit(mut f, err_bb, IrPtr, OpPtrAddImm(rv, in_lay.variants[1].field_offsets[0]))
@@ -2584,7 +2560,6 @@ fn lower_builtin_call_m2(
 			let done_bb = ir_add_block(mut f, "ruoe_done")
 			ir_set_term(mut f, cur_bb, TermCondBr(is_ok, ok_bb, vec.new(), err_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, ok_bb, &args[1], fp)
 			let src_ok = ir_emit(mut f, ok_bb, IrPtr, OpPtrAddImm(rv, in_lay.variants[0].field_offsets[0]))
 			ir_emit_void(mut f, ok_bb, OpMemcpy(out_p, src_ok, size_of(&prog.env, ret_ty)))
 			ir_set_term(mut f, ok_bb, TermBr(done_bb, vec.new()))
@@ -3359,7 +3334,6 @@ fn lower_builtin_call_m2(
 			vec.push(mut na, step_ft)
 			ir_set_term(mut f, step_bb, TermBr(hdr, na))
 
-			emit_drop_uncalled_closure_ir(mut f, ins_bb, &args[3], fp)
 			let have_ft = ir_emit(mut f, ins_bb, IrI8, OpICmp(CmpNe, ft_v, umax, IrI64))
 			let pft = ir_add_block(mut f, "mu_pft")
 			let pidx = ir_add_block(mut f, "mu_pidx")
@@ -3437,7 +3411,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, hit_bb, pay_p, &inner_r, &type_args[2])
 			ir_set_term(mut f, hit_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, miss_bb, &args[2], fp)
 			let o32 = ir_emit(mut f, miss_bb, IrI32, OpConstInt(1u64))
 			ir_emit_void(mut f, miss_bb, OpStore(out_p, o32, IrI32))
 			ir_set_term(mut f, miss_bb, TermBr(done_bb, vec.new()))
@@ -3822,7 +3795,6 @@ fn lower_builtin_call_m2(
 			store_lv_to_ptr(&prog.env, mut f, ok_bb, pay_p, &inner_r, &type_args[1])
 			ir_set_term(mut f, ok_bb, TermBr(done_bb, vec.new()))
 
-			emit_drop_uncalled_closure_ir(mut f, miss_bb, &args[1], fp)
 			emit_option_none_at(mut f, miss_bb, out_p)
 			ir_set_term(mut f, miss_bb, TermBr(done_bb, vec.new()))
 

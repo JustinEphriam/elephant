@@ -1,6 +1,6 @@
 # Elephant (`.elph`) Roadmap
 
-Open work only; completed items are in [CHANGELOG.md](CHANGELOG.md).
+Open work only; completed items are in [CHANGELOG.md](CHANGELOG.md). Mental-model consolidation and fresh-eyes rough-edge fixes are tracked separately in [UNIFY.md](UNIFY.md).
 
 **Goal:** What started as a personal exploration project now has a clear north star: be the **most efficient language per token unit** — measured as **performance per token unit** (maximum runtime and memory efficiency with compile-time safety, minimal boilerplate/syntax tokens, and no comments). Focus areas: ergonomics, second-class borrows, runtime/stdlib, compiler performance, and tooling — all lifetime-free (`'a`), GC-free, and race-free.
 

@@ -329,7 +329,7 @@ pub fn emit_type_debug(
 			)
 			emit_debug_wrapper(mut g, &cname, hl)
 		}
-		types.TyFn(_, _) -> {
+		types.TyFn(_, _, _) -> {
 			str.push(
 				mut g.out,
 				"{hl}void {cname}_debug_into(ElString* out, const {cname}* p) {{\n    (void)p;\n    el_string_push_cstr(out, \"<fn>\");\n}}\n",
@@ -519,7 +519,7 @@ pub fn c_drop_stmt(prog: &mono.MonoProgram, ty: &types.Type, ptr_expr: StrView) 
 		| types.TyRawPtr
 		| types.TyCStr
 		| types.TyExtern(_, _)
-		| types.TyFn(_, _) -> ""
+		| types.TyFn(_, _, _) -> ""
 		types.TyString -> "el_string_drop({ptr_expr})"
 		types.TyArena -> "el_arena_drop({ptr_expr})"
 		types.TyWaitGroup -> "el_wg_drop({ptr_expr})"
@@ -577,7 +577,7 @@ pub fn c_debug_into_stmt(ty: &types.Type, out_ptr: StrView, val_ptr: StrView) ->
 		| types.TyMutex(_)
 		| types.TyThread(_)
 		| types.TyChan(_)
-		| types.TyFn(_, _)
+		| types.TyFn(_, _, _)
 		| types.TyOwnedFn(_, _)
 		| types.TyAdt(_, _) -> {
 			let cname = mono.c_type_name(ty)
@@ -622,7 +622,7 @@ pub fn c_debug_expr(ty: &types.Type, val_ptr: StrView) -> String {
 		| types.TyMutex(_)
 		| types.TyThread(_)
 		| types.TyChan(_)
-		| types.TyFn(_, _)
+		| types.TyFn(_, _, _)
 		| types.TyOwnedFn(_, _)
 		| types.TyAdt(_, _) -> {
 			let cname = mono.c_type_name(ty)
@@ -657,7 +657,7 @@ pub fn c_clone_expr(prog: &mono.MonoProgram, ty: &types.Type, ptr_expr: StrView)
 		| types.TyRawPtr
 		| types.TyCStr
 		| types.TyExtern(_, _)
-		| types.TyFn(_, _) -> "(*({ptr_expr}))"
+		| types.TyFn(_, _, _) -> "(*({ptr_expr}))"
 		types.TyString -> "el_string_clone({ptr_expr})"
 		types.TyArena -> "el_arena_clone({ptr_expr})"
 		types.TyWaitGroup -> "el_wg_clone({ptr_expr})"
@@ -826,6 +826,8 @@ pub fn emit_closure_drop_uncalled(
 	}
 	str.push(mut g.out, "{hl}void {cl.c_name}_drop_uncalled(void* __raw_env) {{\n")
 	str.push(mut g.out, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n    (void)__env;\n")
+	str.push(mut g.out, "    if (__env->__called) return;\n")
+	str.push(mut g.out, "    __env->__called = true;\n")
 	let mut i = vec.len(&cl.captures)
 	while i > 0 {
 		i -= 1
@@ -888,6 +890,16 @@ pub fn emit_closure_fn_with_linkage(
 		str.push(mut body_buf, "    (void)__raw_env;\n")
 	} else {
 		str.push(mut body_buf, "    {cl.c_name}_env* __env = ({cl.c_name}_env*)__raw_env;\n")
+		let mut has_move = False
+		for c in &cl.captures {
+			if c.capture_mode == types.ClCapMove {
+				has_move = True
+				break
+			}
+		}
+		if has_move {
+			str.push(mut body_buf, "    __env->__called = true;\n")
+		}
 		let cn = vec.len(&cl.captures)
 		for i in 0..<cn {
 			let cty = mono.c_type_name(&cl.captures[i].ty)

@@ -37,18 +37,6 @@ pub fn check_block(
 	res
 }
 
-fn is_builtin_call_te(expr: &types.TypedExpr) -> Bool {
-	case &expr.kind {
-		types.TekCall(callee, _) -> {
-			case callee {
-				types.CalleeBuiltin(_, _) -> True
-				_ -> False
-			}
-		}
-		_ -> False
-	}
-}
-
 fn check_let_pat_scrut(
 	c: mut Checker, shared: &SharedCheckEnv,
 	value: &ast.Expr,
@@ -321,22 +309,6 @@ pub fn check_block_slice(
 					return Ok(types.TypedBlock(typed_stmts, None, fallback_ty, block_span))
 				}
 			}
-			let is_nil_exp = case expected {
-				Some(exp) -> unifier_resolve(mut c.unifier, exp) == types.TyNil
-				None -> False
-			}
-			if is_nil_exp && is_discardable_bool_expr(mut c, &te) {
-				if is_builtin_call_te(&te) {
-					vec.push(mut typed_stmts, types.TsExpr(te))
-					let final_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
-					pop_scope(mut c)
-					return Ok(types.TypedBlock(typed_stmts, None, final_ty, block_span))
-				}
-				let coerced = coerce_discardable_bool_to_nil(mut c, te)
-				let final_ty = if stmts_diverge { types.TyNever } else { types.TyNil }
-				pop_scope(mut c)
-				return Ok(types.TypedBlock(typed_stmts, Some(box.new(coerced)), final_ty, block_span))
-			}
 			case expected {
 				Some(exp) -> {
 					case unifier_unify(mut c.unifier, exp, &te.ty, te.span) {
@@ -483,10 +455,6 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 				_ -> {}
 			}
 			let mut val = check_expr_expected(mut c, shared, value, &ann_opt)?
-			let is_plain_str_lit = case &val.kind {
-				types.TekString(_) -> True
-				_ -> False
-			}
 			reject_raw_borrow_expr(mut c, shared, &val)?
 			case &ann_opt {
 				Some(ann) -> {
@@ -535,9 +503,6 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 			check_no_chan_of_thread(&val.ty, &shared.env, sp)?
 			vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
 			let id = fresh_var_id(mut c)
-			if !mutable && is_plain_str_lit && val.ty == types.TyString {
-				map.set(mut c.str_lit_vars, id.id, Nil)
-			}
 			if owned_closure_captures_non_clonable(mut c, shared, &val) {
 				map.set(mut c.non_clonable_fn_vars, id.id, Nil)
 			}
@@ -2227,13 +2192,6 @@ pub fn check_for(
 	}
 }
 
-fn then_tail_is_discardable_bool(c: mut Checker, block: &types.TypedBlock) -> Bool {
-	case &block.tail {
-		Some(t) -> is_discardable_bool_expr(mut c, t)
-		None -> False
-	}
-}
-
 pub fn check_if_expected(
 	c: mut Checker, shared: &SharedCheckEnv,
 	cond: &ast.Expr,
@@ -2296,11 +2254,7 @@ pub fn check_if_expected(
 			}
 			let then_ty = unifier_resolve(mut c.unifier, &then_t.ty)
 			let else_ty = unifier_resolve(mut c.unifier, &else_t.ty)
-			if then_ty == types.TyNil && is_discardable_bool_expr(mut c, &else_t) {
-				else_t = coerce_discardable_bool_to_nil(mut c, else_t)
-			} else if else_ty == types.TyNil && then_tail_is_discardable_bool(mut c, &then_t) {
-				then_t = coerce_discardable_bool_block_to_nil(mut c, then_t)
-			} else if then_ty == types.TyStrView && else_ty == types.TyString && is_coercible_str_lit_expr(&else_t) {
+			if then_ty == types.TyStrView && else_ty == types.TyString && is_coercible_str_lit_expr(&else_t) {
 				else_t = coerce_str_lit_to_view_expr(else_t)
 			} else if else_ty == types.TyStrView && then_ty == types.TyString && is_coercible_str_lit_block(&then_t) {
 				then_t = coerce_str_lit_to_view_block(then_t)
@@ -2447,11 +2401,7 @@ pub fn check_if_chain_expected(
 			}
 			let then_ty = unifier_resolve(mut c.unifier, &then_t.ty)
 			let else_ty = unifier_resolve(mut c.unifier, &else_t.ty)
-			if then_ty == types.TyNil && is_discardable_bool_expr(mut c, &else_t) {
-				else_t = coerce_discardable_bool_to_nil(mut c, else_t)
-			} else if else_ty == types.TyNil && then_tail_is_discardable_bool(mut c, &then_t) {
-				then_t = coerce_discardable_bool_block_to_nil(mut c, then_t)
-			} else if then_ty == types.TyStrView && else_ty == types.TyString && is_coercible_str_lit_expr(&else_t) {
+			if then_ty == types.TyStrView && else_ty == types.TyString && is_coercible_str_lit_expr(&else_t) {
 				else_t = coerce_str_lit_to_view_expr(else_t)
 			} else if else_ty == types.TyStrView && then_ty == types.TyString && is_coercible_str_lit_block(&then_t) {
 				then_t = coerce_str_lit_to_view_block(then_t)

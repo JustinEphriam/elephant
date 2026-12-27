@@ -13,6 +13,7 @@ Completed work, moved out of [ROADMAP.md](ROADMAP.md). Open work lives there.
 
 ## Language
 
+- **Unify Pass 1 (mental-model consolidation; see [UNIFY.md](UNIFY.md))** — replaced the 18-builtin `is_once_closure_builtin` whitelist with contextual `once fn(...) -> ...` closure parameters (affine borrowcheck, reusable-to-once subtyping, identical 16-byte ABI, idempotent caller-side `__called` flag for zero-leak uncalled drops across both C and native IR backends including early `?` exits in subsequent call args); removed built-in-only silent `Bool` tail discard in favor of a uniform strict `Nil` tail rule; removed `str_lit_vars` so named owned `String` values always require `&` for `StrView`; removed unused `same_expr_copy_readable` (`Copy` field reads after move, keeping two-phase borrows intact); generalized `Map` lookup key views to `Slice(T)` for `Vec(T)` keys alongside `StrView` for `String` keys; split `SPEC.md` into core `SPEC.md` + `STDLIB.md`.
 - `if` / `else` expressions; `while`, `for` (borrowed, owned, ranges `..<` / `..=`).
 - Diverging `break` / `continue` / `return` as expressions (`Never` type) and `?` propagation for `Result` / `Option`.
 - Direct indexing, container place borrows, fixed-size arrays `[T; N]`.
