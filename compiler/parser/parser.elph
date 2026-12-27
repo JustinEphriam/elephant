@@ -1085,6 +1085,8 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 		lexer.TkUpperIdent(_) -> 0
 		lexer.TkIdent(_) -> 1
 		lexer.TkNil -> 2
+		lexer.TkAmp -> 4
+		lexer.TkMut -> 5
 		_ -> 3
 	}
 	let tinfo = if tag == 0 {
@@ -1101,6 +1103,27 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 	} else if tag == 2 {
 		let _ = advance(mut p)
 		TypeNameInfo(None, "Nil", sp)
+	} else if tag == 4 || tag == 5 {
+		let kw = if tag == 4 { "&" } else { "mut" }
+		let next_upper = if idx + 1 < vec.len(&p.tokens) {
+			case &p.tokens[idx + 1].kind {
+				lexer.TkUpperIdent(un) -> clone(un)
+				_ -> ""
+			}
+		} else {
+			""
+		}
+		let help = if tag == 4 && next_upper == "String" {
+			"borrows are second-class and cannot be returned or stored; use `StrView`, an owned `String`, an index, or a `Handle`"
+		} else if tag == 4 && next_upper == "Vec" {
+			"borrows are second-class and cannot be returned or stored; use `Slice(T)`, an owned `Vec(T)`, an index, or a `Handle`"
+		} else if tag == 4 {
+			"borrows are second-class and cannot be returned or stored; use an owned value, a view (`StrView`/`Slice(T)`), an index, or a `Handle`"
+		} else {
+			"borrows are second-class and cannot be returned or stored; use an owned value, an index, or a `Handle`"
+		}
+		let d = span.diag_new("cannot use `{kw}` borrow in this type position", sp)
+		return Err(span.diag_with_help(d, &help))
 	} else {
 		let got = lexer.token_kind_display(&p.tokens[idx].kind)
 		return Err(span.diag_new("expected type name, found {got}", sp))
@@ -2901,4 +2924,39 @@ test "parser contextual once fn type syntax" {
 	assert(result.is_ok(&parse_source(&ok_src)))
 	let bad_src = "fn run(f: once Fn(Int) -> Int) -> Int {{ 0 }}\n"
 	assert(result.is_err(&parse_source(&bad_src)))
+}
+
+test "parser rejects second-class borrows in return field and generic type positions" {
+	case parse_source("fn bad(s: &String) -> &String {{ s }}\n") {
+		Ok(_) -> assert(False, "expected error for -> &String")
+		Err(d) -> {
+			assert(str.contains(&d.message, "cannot use `&` borrow in this type position"), "got: {d.message}")
+			let help = option.unwrap_or(vec.get_clone(&d.helps, 0), str.to_string(""))
+			assert(str.contains(&help, "StrView"), "got help: {help}")
+		}
+	}
+	case parse_source("fn bad(x: mut Int) -> mut Int {{ x }}\n") {
+		Ok(_) -> assert(False, "expected error for -> mut Int")
+		Err(d) -> {
+			assert(str.contains(&d.message, "cannot use `mut` borrow in this type position"), "got: {d.message}")
+			let help = option.unwrap_or(vec.get_clone(&d.helps, 0), str.to_string(""))
+			assert(str.contains(&help, "second-class"), "got help: {help}")
+		}
+	}
+	case parse_source("type Bad {{ Bad(x: &String) }}\n") {
+		Ok(_) -> assert(False, "expected error for field &String")
+		Err(d) -> assert(str.contains(&d.message, "cannot use `&` borrow"), "got: {d.message}")
+	}
+	case parse_source("fn bad(xs: Vec(&Int)) -> Nil {{}}\n") {
+		Ok(_) -> assert(False, "expected error for Vec(&Int)")
+		Err(d) -> assert(str.contains(&d.message, "cannot use `&` borrow"), "got: {d.message}")
+	}
+	case parse_source("fn bad(xs: &Vec(Int)) -> &Vec(Int) {{ xs }}\n") {
+		Ok(_) -> assert(False, "expected error for -> &Vec(Int)")
+		Err(d) -> {
+			assert(str.contains(&d.message, "cannot use `&` borrow"), "got: {d.message}")
+			let help = option.unwrap_or(vec.get_clone(&d.helps, 0), str.to_string(""))
+			assert(str.contains(&help, "Slice(T)"), "got help: {help}")
+		}
+	}
 }

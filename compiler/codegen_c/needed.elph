@@ -20,6 +20,7 @@ pub const VEC_OP_GET = 8192
 pub const VEC_OP_GET_CLONE = 16384
 pub const VEC_OP_SORT_BY = 32768
 pub const VEC_OP_REPEAT = 65536
+pub const VEC_OP_SORT = 131072
 
 pub const MAP_OP_NEW = 1
 pub const MAP_OP_WITH_CAPACITY = 2
@@ -43,6 +44,7 @@ const NH_DEBUG: U32 = 1u32
 const NH_EQ: U32 = 2u32
 const NH_HASH: U32 = 4u32
 const NH_CLONE: U32 = 8u32
+const NH_CMP: U32 = 16u32
 
 pub type NeededHelpers {
 	NeededHelpers(
@@ -63,6 +65,7 @@ type NeededBuilder {
 		eq_q: Vec(types.TypeId),
 		hash_q: Vec(types.TypeId),
 		clone_q: Vec(types.TypeId),
+		cmp_q: Vec(types.TypeId),
 	)
 }
 
@@ -97,6 +100,10 @@ pub fn needs_hash(nh: &NeededHelpers, ty: &types.Type) -> Bool {
 
 pub fn needs_clone(nh: &NeededHelpers, ty: &types.Type) -> Bool {
 	has_nh_flag(nh, ty, NH_CLONE)
+}
+
+pub fn needs_cmp(nh: &NeededHelpers, ty: &types.Type) -> Bool {
+	has_nh_flag(nh, ty, NH_CMP)
 }
 
 pub fn needs_drop(ty: &types.Type) -> Bool {
@@ -155,6 +162,7 @@ fn needed_builder_new(prog: &mono.MonoProgram) -> NeededBuilder {
 		vec.new(),
 		vec.new(),
 		vec.new(),
+		vec.new(),
 	)
 }
 
@@ -194,6 +202,15 @@ fn mark_clone(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
 	}
 }
 
+fn mark_cmp(nb: mut NeededBuilder, ty: &types.Type) -> Nil {
+	let tid = types.type_intern(mut nb.interner, ty)
+	grow_needed(mut nb, tid.id)
+	if bit.and(nb.flags[tid.id], NH_CMP) == 0u32 {
+		nb.flags[tid.id] = bit.or(nb.flags[tid.id], NH_CMP)
+		vec.push(mut nb.cmp_q, tid)
+	}
+}
+
 fn mark_vec_op(nb: mut NeededBuilder, elem: &types.Type, flags: Int) -> Nil {
 	let mut full = flags
 	if has_bit(full, VEC_OP_WITH) {
@@ -211,6 +228,9 @@ fn mark_vec_op(nb: mut NeededBuilder, elem: &types.Type, flags: Int) -> Nil {
 	}
 	if has_bit(full, VEC_OP_GET_CLONE) {
 		mark_clone(mut nb, elem)
+	}
+	if has_bit(full, VEC_OP_SORT) {
+		mark_cmp(mut nb, elem)
 	}
 }
 
@@ -451,6 +471,11 @@ fn walk_builtin(
 				mark_eq(mut nb, &type_args[0])
 			}
 		}
+		types.BfVecSort -> {
+			if talen > 0 {
+				mark_vec_op(mut nb, &type_args[0], VEC_OP_SORT)
+			}
+		}
 		types.BfVecSortBy -> {
 			if talen > 0 {
 				mark_vec_op(mut nb, &type_args[0], VEC_OP_SORT_BY)
@@ -686,8 +711,10 @@ fn propagate_adt_fields(
 							mark_eq(mut nb, f)
 						} else if kind == 2 {
 							mark_hash(mut nb, f)
-						} else {
+						} else if kind == 3 {
 							mark_clone(mut nb, f)
+						} else {
+							mark_cmp(mut nb, f)
 						}
 					}
 				}
@@ -702,8 +729,10 @@ fn propagate_adt_fields(
 							mark_eq(mut nb, &cf)
 						} else if kind == 2 {
 							mark_hash(mut nb, &cf)
-						} else {
+						} else if kind == 3 {
 							mark_clone(mut nb, &cf)
+						} else {
+							mark_cmp(mut nb, &cf)
 						}
 					}
 				}
@@ -774,6 +803,17 @@ fn expand_clone_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type
 	}
 }
 
+fn expand_cmp_type(nb: mut NeededBuilder, env: &types.TypeEnv, ty: &types.Type) -> Nil {
+	case ty {
+		types.TyVec(inner)
+		| types.TySlice(inner)
+		| types.TyArray(inner, _)
+		| types.TyBox(inner) -> mark_cmp(mut nb, inner)
+		types.TyAdt(name, args) -> propagate_adt_fields(mut nb, env, name, args, 4)
+		_ -> {}
+	}
+}
+
 fn is_stdlib_vec_elem(ty: &types.Type) -> Bool {
 	case ty {
 		types.TyString -> True
@@ -825,10 +865,12 @@ pub fn compute_needed_helpers(prog: &mono.MonoProgram) -> NeededHelpers {
 	let mut e_head = 0
 	let mut h_head = 0
 	let mut c_head = 0
+	let mut m_head = 0
 	while d_head < vec.len(&nb.debug_q)
 		|| e_head < vec.len(&nb.eq_q)
 		|| h_head < vec.len(&nb.hash_q)
 		|| c_head < vec.len(&nb.clone_q)
+		|| m_head < vec.len(&nb.cmp_q)
 	{
 		while d_head < vec.len(&nb.debug_q) {
 			let tid = nb.debug_q[d_head]
@@ -854,8 +896,14 @@ pub fn compute_needed_helpers(prog: &mono.MonoProgram) -> NeededHelpers {
 			let ty = types.type_clone(&nb.interner, tid)
 			expand_clone_type(mut nb, &prog.env, &ty)
 		}
+		while m_head < vec.len(&nb.cmp_q) {
+			let tid = nb.cmp_q[m_head]
+			m_head += 1
+			let ty = types.type_clone(&nb.interner, tid)
+			expand_cmp_type(mut nb, &prog.env, &ty)
+		}
 	}
 
-	let NeededBuilder(interner, flags, vec_ops, map_ops, _, _, _, _) = nb
+	let NeededBuilder(interner, flags, vec_ops, map_ops, _, _, _, _, _) = nb
 	NeededHelpers(interner, flags, vec_ops, map_ops)
 }

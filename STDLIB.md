@@ -6,7 +6,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
 
 - `clone(x: &a) -> a`
 - `embed_str(path: "relative/path") -> String` *(compile-time UTF-8 file embedding resolved relative to the calling `.elph` file; usable in `const` and expressions, coerces directly to `StrView` without `&`, and emits deduplicated `static const unsigned char[]` byte tables in C11)*
-- `debug(x: &a) -> String` *(compiler-derived structural formatting for any type)*
+- `debug(x: &a) -> String` *(compiler-derived structural formatting for any type; finite whole floats include `.0`, e.g. `0.0`)*
 - `echo(x: &a) -> Nil` *(formats with `debug(&x)` and prints with a newline)*
 - `assert(cond: Bool)` / `assert(cond: Bool, msg: StrView) -> Nil` *(exits with status `1` and source location if `cond` is `False`)*
 - `assert_eq(left, right) -> Nil` / `assert_ne(left, right) -> Nil` *(structural comparison without moving variables; prints `debug` representations on failure and exits with status `1`)*
@@ -44,6 +44,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `vec.contains(xs: Slice(a), item: &a) -> Bool` *(requires `a` to be `Eq`; accepts `&Vec`/`&[T; N]` coercions)*
   - `vec.as_slice(v: &Vec(a)) -> Slice(a)`
   - `vec.slice(v: &Vec(a), start: Int, end: Int) -> Slice(a)`
+  - `vec.sort(v: mut Vec(a)) -> Nil` *(in-place sort requiring structural `Ord`: numbers with NaN-last order, `Bool`, `Nil`, `String`, `StrView`, `Vec`, `Slice`, arrays, `Box`, tuples, and ADTs of orderable fields)*
   - `vec.sort_by(v: mut Vec(a), cmp: fn(&a, &a) -> Int) -> Nil` *(in-place sort; negative `< 0` orders first)*
   - `vec.each(xs: Slice(a), f: fn(&a) -> Nil) -> Nil` *(accepts `&Vec(a)` / `&[T; N]` coercions)*
   - `vec.map(xs: Slice(a), f: fn(&a) -> b) -> Vec(b)`

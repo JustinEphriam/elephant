@@ -154,6 +154,28 @@ fn resolve_backend(explicit: Option(Backend), mode: codegen_c.BuildMode) -> Back
 	}
 }
 
+fn merge_and_sort_diagnostics(
+	tc_errs: Vec(span.Diagnostic),
+	bc_errs: Vec(span.Diagnostic),
+) -> Vec(span.Diagnostic) {
+	let mut all: Vec(span.Diagnostic) = vec.with_capacity(vec.len(&tc_errs) + vec.len(&bc_errs))
+	for d in tc_errs {
+		vec.push(mut all, d)
+	}
+	for d in bc_errs {
+		vec.push(mut all, d)
+	}
+	vec.sort_by(mut all, fn(a, b) {
+			if a.span.start != b.span.start {
+				a.span.start - b.span.start
+			} else {
+				a.span.end - b.span.end
+			}
+		},
+	)
+	all
+}
+
 fn check_loaded_path(
 	input_path: StrView,
 	allow_ffi: Bool,
@@ -164,9 +186,20 @@ fn check_loaded_path(
 		Err(e) -> return Err(e)
 	}
 	let trusted = pkg.trusted_ffi_ranges(&loaded.units)
-	let typed = case typecheck.typecheck_module_all_with_ffi(&loaded.module, allow_ffi, &trusted) {
-		Ok(t) -> t
-		Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+	let partial = typecheck.typecheck_module_all_with_ffi_partial(&loaded.module, allow_ffi, &trusted)
+	let typecheck.FeCheckPartial(typed, _, tc_errs) = partial
+	if !vec.is_empty(&tc_errs) {
+		let has_clean = !vec.is_empty(&typed.functions) || !vec.is_empty(&typed.tests)
+		if has_clean {
+			case borrowcheck.borrowcheck_module_all(&typed) {
+				Ok(_) -> {}
+				Err(bc_errs) -> {
+					let merged = merge_and_sort_diagnostics(tc_errs, bc_errs)
+					return Err(pkg.format_package_diagnostics(&loaded.units, &merged))
+				}
+			}
+		}
+		return Err(pkg.format_package_diagnostics(&loaded.units, &tc_errs))
 	}
 	let checked = case borrowcheck.borrowcheck_module_all(&typed) {
 		Ok(c) -> c
@@ -400,11 +433,21 @@ fn check_path_cached(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String
 				let pkg_src_hashes = compute_pkg_src_hashes(&loaded.units)
 				let embeds_hash = compute_embeds_hash(&loaded.embed_files)
 				let cfg = typecheck.FeCheckCacheCfg(fe_dir, clone(exe_fp), pkg_src_hashes, embeds_hash)
-				let tc_res = case typecheck.typecheck_module_check_only_cached(&loaded.module, allow_ffi, &trusted, &cfg) {
-					Ok(r) -> r
-					Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+				let tc_partial = typecheck.typecheck_module_check_only_cached_partial(&loaded.module, allow_ffi, &trusted, &cfg)
+				let typecheck.FeCheckPartial(typed, pending_ok_files, tc_errs) = tc_partial
+				if !vec.is_empty(&tc_errs) {
+					let has_clean = !vec.is_empty(&typed.functions) || !vec.is_empty(&typed.tests)
+					if has_clean {
+						case borrowcheck.borrowcheck_module_all(&typed) {
+							Ok(_) -> {}
+							Err(bc_errs) -> {
+								let merged = merge_and_sort_diagnostics(tc_errs, bc_errs)
+								return Err(pkg.format_package_diagnostics(&loaded.units, &merged))
+							}
+						}
+					}
+					return Err(pkg.format_package_diagnostics(&loaded.units, &tc_errs))
 				}
-				let typecheck.FeCheckCacheResult(typed, pending_ok_files) = tc_res
 				case borrowcheck.borrowcheck_module_all(&typed) {
 					Ok(_) -> {}
 					Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
@@ -441,9 +484,20 @@ fn check_path_cached(input_path: StrView, allow_ffi: Bool) -> Result(Nil, String
 		_ -> {}
 	}
 
-	let typed = case typecheck.typecheck_module_all_with_ffi(&loaded.module, allow_ffi, &trusted) {
-		Ok(t) -> t
-		Err(ds) -> return Err(pkg.format_package_diagnostics(&loaded.units, &ds))
+	let partial = typecheck.typecheck_module_all_with_ffi_partial(&loaded.module, allow_ffi, &trusted)
+	let typecheck.FeCheckPartial(typed, _, tc_errs) = partial
+	if !vec.is_empty(&tc_errs) {
+		let has_clean = !vec.is_empty(&typed.functions) || !vec.is_empty(&typed.tests)
+		if has_clean {
+			case borrowcheck.borrowcheck_module_all(&typed) {
+				Ok(_) -> {}
+				Err(bc_errs) -> {
+					let merged = merge_and_sort_diagnostics(tc_errs, bc_errs)
+					return Err(pkg.format_package_diagnostics(&loaded.units, &merged))
+				}
+			}
+		}
+		return Err(pkg.format_package_diagnostics(&loaded.units, &tc_errs))
 	}
 	case borrowcheck.borrowcheck_module_all(&typed) {
 		Ok(_) -> Ok(Nil)

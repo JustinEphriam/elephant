@@ -75,6 +75,9 @@ pub fn emit_vec_decls(
 			str.push(mut g.out, "{hl}{opt_name} {vname}_get_clone(const {vname}* v, int64_t idx);\n")
 		}
 	}
+	if has_bit(mask, VEC_OP_SORT) {
+		str.push(mut g.out, "{hl}ElNil {vname}_sort({vname}* v);\n")
+	}
 	if has_bit(mask, VEC_OP_SORT_BY) {
 		let cmp_ty = cmp_fn_ty(inner)
 		if has_value_type(g, &cmp_ty) {
@@ -377,6 +380,15 @@ pub fn emit_vec_heavy_impls(
 		}
 	}
 
+	if has_bit(mask, VEC_OP_SORT) {
+		let c_sib = c_cmp_expr(inner, "&v->data[child]", "&v->data[child + 1]")
+		let c_root = c_cmp_expr(inner, "&v->data[root]", "&v->data[child]")
+		str.push(
+			mut g.out,
+			"{hl}ElNil {vname}_sort({vname}* v) {{\n    size_t n = v->len;\n    if (n < 2) return el_nil();\n    size_t start = n / 2;\n    size_t end = n;\n    while (end > 1) {{\n        if (start > 0) {{\n            start--;\n        }} else {{\n            end--;\n            {c_inner} tmp = v->data[end];\n            v->data[end] = v->data[0];\n            v->data[0] = tmp;\n        }}\n        size_t root = start;\n        while (2 * root + 1 < end) {{\n            size_t child = 2 * root + 1;\n            if (child + 1 < end && ({c_sib}) < 0) {{\n                child++;\n            }}\n            if (({c_root}) < 0) {{\n                {c_inner} tmp = v->data[root];\n                v->data[root] = v->data[child];\n                v->data[child] = tmp;\n                root = child;\n            }} else {{\n                break;\n            }}\n        }}\n    }}\n    return el_nil();\n}}\n",
+		)
+	}
+
 	if has_bit(mask, VEC_OP_SORT_BY) {
 		let cmp_ty = cmp_fn_ty(inner)
 		if has_value_type(g, &cmp_ty) {
@@ -492,6 +504,34 @@ pub fn c_eq_expr(ty: &types.Type, a_ptr: StrView, b_ptr: StrView) -> String {
 			"{cname}_eq({a_ptr}, {b_ptr})"
 		}
 		_ -> "false"
+	}
+}
+
+pub fn c_cmp_expr(ty: &types.Type, a_ptr: StrView, b_ptr: StrView) -> String {
+	case ty {
+		types.TyInt
+		| types.TyI8
+		| types.TyI16
+		| types.TyI32
+		| types.TyU8
+		| types.TyU16
+		| types.TyU32
+		| types.TyU64
+		| types.TyBool -> "((*({a_ptr}) < *({b_ptr})) ? -1 : (*({a_ptr}) > *({b_ptr}) ? 1 : 0))"
+		types.TyFloat -> "el_cmp_f64(*({a_ptr}), *({b_ptr}))"
+		types.TyF32 -> "el_cmp_f32(*({a_ptr}), *({b_ptr}))"
+		types.TyNil | types.TyNever -> "0"
+		types.TyString -> "el_cmp_str({a_ptr}, {b_ptr})"
+		types.TyStrView -> "el_str_view_cmp(*({a_ptr}), *({b_ptr}))"
+		types.TyVec(_)
+		| types.TySlice(_)
+		| types.TyArray(_, _)
+		| types.TyBox(_)
+		| types.TyAdt(_, _) -> {
+			let cname = mono.c_type_name(ty)
+			"{cname}_cmp({a_ptr}, {b_ptr})"
+		}
+		_ -> "0"
 	}
 }
 

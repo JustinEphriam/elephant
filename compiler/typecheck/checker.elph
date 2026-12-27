@@ -160,6 +160,14 @@ fn merge_worker_fn_res(
 	}
 }
 
+pub type FeCheckPartial {
+	FeCheckPartial(
+		module: types.TypedModule,
+		checked_pkg_files: Vec(String),
+		errors: Vec(span.Diagnostic),
+	)
+}
+
 pub fn typecheck_module_check_only_cached(
 	module: &ast.Module,
 	allow_ffi: Bool,
@@ -168,6 +176,16 @@ pub fn typecheck_module_check_only_cached(
 ) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
 	let opt = Some(clone(cache_cfg))
 	typecheck_module_internal(module, allow_ffi, trusted_ffi_ranges, &opt)
+}
+
+pub fn typecheck_module_check_only_cached_partial(
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
+	cache_cfg: &FeCheckCacheCfg,
+) -> FeCheckPartial {
+	let opt = Some(clone(cache_cfg))
+	typecheck_module_internal_partial(module, allow_ffi, trusted_ffi_ranges, &opt)
 }
 
 pub fn typecheck_module_all_with_ffi(
@@ -181,12 +199,36 @@ pub fn typecheck_module_all_with_ffi(
 	Ok(tm)
 }
 
+pub fn typecheck_module_all_with_ffi_partial(
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
+) -> FeCheckPartial {
+	let opt: Option(FeCheckCacheCfg) = None
+	typecheck_module_internal_partial(module, allow_ffi, trusted_ffi_ranges, &opt)
+}
+
 fn typecheck_module_internal(
 	module: &ast.Module,
 	allow_ffi: Bool,
 	trusted_ffi_ranges: &Vec(span.Span),
 	cache_opt: &Option(FeCheckCacheCfg),
 ) -> Result(FeCheckCacheResult, Vec(span.Diagnostic)) {
+	let partial = typecheck_module_internal_partial(module, allow_ffi, trusted_ffi_ranges, cache_opt)
+	let FeCheckPartial(tm, pending_ok_files, errors) = partial
+	if !vec.is_empty(&errors) {
+		Err(errors)
+	} else {
+		Ok(FeCheckCacheResult(tm, pending_ok_files))
+	}
+}
+
+fn typecheck_module_internal_partial(
+	module: &ast.Module,
+	allow_ffi: Bool,
+	trusted_ffi_ranges: &Vec(span.Span),
+	cache_opt: &Option(FeCheckCacheCfg),
+) -> FeCheckPartial {
 	let mut env = types.type_env_new()
 	let mut top_errors: Vec(span.Diagnostic) = vec.new()
 
@@ -389,7 +431,18 @@ fn typecheck_module_internal(
 		Ok(_) -> {}
 		Err(d) -> {
 			vec.push(mut top_errors, d)
-			return Err(top_errors)
+			let empty_ext = types.ExternInfo(
+				clone(&module.externs.includes),
+				clone(&module.externs.links),
+				clone(&module.externs.sources),
+				vec.new(),
+				vec.new(),
+			)
+			return FeCheckPartial(
+				types.TypedModule(env, vec.new(), vec.new(), empty_ext),
+				vec.new(),
+				top_errors,
+			)
 		}
 	}
 	types.finalize_type_env(mut env)
@@ -781,9 +834,6 @@ fn typecheck_module_internal(
 
 	let SharedCheckEnv(final_env, _, _, _, _) = shared
 	let final_errors = mem.replace(mut c.errors, vec.new())
-	if !vec.is_empty(&final_errors) {
-		return Err(final_errors)
-	}
 	let extern_info = types.ExternInfo(
 		clone(&module.externs.includes),
 		clone(&module.externs.links),
@@ -791,11 +841,10 @@ fn typecheck_module_internal(
 		extern_type_infos,
 		extern_fn_infos,
 	)
-	Ok(
-		FeCheckCacheResult(
-			types.TypedModule(final_env, typed_fns, typed_tests, extern_info),
-			pending_ok_files,
-		),
+	FeCheckPartial(
+		types.TypedModule(final_env, typed_fns, typed_tests, extern_info),
+		pending_ok_files,
+		final_errors,
 	)
 }
 
@@ -815,6 +864,7 @@ type SavedFnState {
 		copy_checks: Vec(TypeSpanMsgCheck),
 		map_key_checks: Vec(TypeSpanCheck),
 		eq_checks: Vec(TypeSpanCheck),
+		ord_checks: Vec(TypeSpanCheck),
 		clone_checks: Vec(TypeSpanCheck),
 		current_fn: String,
 		pending_calls: Vec(PendingCall),
@@ -852,6 +902,7 @@ fn save_fn_state(c: mut Checker) -> SavedFnState {
 		mem.replace(mut c.copy_checks, vec.new()),
 		mem.replace(mut c.map_key_checks, vec.new()),
 		mem.replace(mut c.eq_checks, vec.new()),
+		mem.replace(mut c.ord_checks, vec.new()),
 		mem.replace(mut c.clone_checks, vec.new()),
 		mem.replace(mut c.current_fn, ""),
 		mem.replace(mut c.pending_calls, vec.new()),
@@ -889,6 +940,7 @@ fn restore_fn_state(c: mut Checker, saved: SavedFnState) -> Nil {
 		copy_checks,
 		map_key_checks,
 		eq_checks,
+		ord_checks,
 		clone_checks,
 		current_fn,
 		pending_calls,
@@ -922,6 +974,7 @@ fn restore_fn_state(c: mut Checker, saved: SavedFnState) -> Nil {
 	c.copy_checks = copy_checks
 	c.map_key_checks = map_key_checks
 	c.eq_checks = eq_checks
+	c.ord_checks = ord_checks
 	c.clone_checks = clone_checks
 	c.current_fn = current_fn
 	c.pending_calls = pending_calls
@@ -1189,6 +1242,7 @@ pub fn check_fn_with_sig(
 	vec.clear(mut c.copy_checks)
 	vec.clear(mut c.map_key_checks)
 	vec.clear(mut c.eq_checks)
+	vec.clear(mut c.ord_checks)
 	vec.clear(mut c.clone_checks)
 	vec.clear(mut c.pending_calls)
 	c.current_fn = clone(&f.name)
@@ -1424,6 +1478,34 @@ pub fn check_fn_with_sig(
 			continue
 		}
 		note_cap_reqs(mut c, &resolved, CapEq, sp, "`==` / `!=`")
+	}
+
+	let ord_chks = mem.replace(mut c.ord_checks, vec.new())
+	for item in ord_chks {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		if contains_unresolved_var(&resolved) {
+			if had_body_err {
+				continue
+			}
+			let disp = types.type_display_inferred(&resolved)
+			let diag = cannot_infer_diag(
+				&c,
+				"cannot infer element type for `vec.sort` here (inferred `{disp}`); add a type annotation",
+				&resolved,
+				sp,
+				"annotate the `Vec` element type, e.g. `let mut xs: Vec(Int) = vec.new()`",
+			)
+			record_error(mut c, diag)
+			continue
+		}
+		if !types.is_ord_type_allowing_params(&shared.env, &resolved) {
+			let disp = types.type_display(&resolved)
+			let diag = span.diag_new("`vec.sort` is not supported for element type `{disp}`", sp)
+			record_error(mut c, span.diag_with_help(diag, &cap_help(&resolved, CapOrd)))
+			continue
+		}
+		note_cap_reqs(mut c, &resolved, CapOrd, sp, "`vec.sort`")
 	}
 
 	let clone_chks = mem.replace(mut c.clone_checks, vec.new())

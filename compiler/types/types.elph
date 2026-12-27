@@ -120,6 +120,7 @@ pub type BuiltinFn {
 	BfVecSwapRemove
 	BfVecInsert
 	BfVecContains
+	BfVecSort
 	BfVecSortBy
 	BfVecFill
 	BfVecRetain
@@ -1200,6 +1201,9 @@ pub fn finalize_type_env(env: mut TypeEnv) -> Nil {
 		if is_hashable_type(env, &adt_ty) {
 			mask = bit.or(mask, TF_HASH)
 		}
+		if is_ord_type(env, &adt_ty) {
+			mask = bit.or(mask, TF_ORD)
+		}
 		if contains_thread(env, &adt_ty) {
 			mask = bit.or(mask, TF_THREAD)
 		}
@@ -1352,36 +1356,60 @@ fn is_copy_inner(env: &TypeEnv, ty: &Type, visiting: mut Map(Type, Bool), depth:
 }
 
 pub fn is_eq_type(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, False, False, False)
+	supports_structural_fast(env, ty, 0, False, False)
 }
 
 pub fn is_eq_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, False, True, False)
+	supports_structural_fast(env, ty, 0, True, False)
 }
 
 pub fn is_eq_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, False, True, True)
+	supports_structural_fast(env, ty, 0, True, True)
 }
 
 pub fn is_hashable_type(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, True, False, False)
+	supports_structural_fast(env, ty, 1, False, False)
 }
 
 pub fn is_hashable_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, True, True, False)
+	supports_structural_fast(env, ty, 1, True, False)
 }
 
 pub fn is_hashable_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
-	supports_structural_fast(env, ty, True, True, True)
+	supports_structural_fast(env, ty, 1, True, True)
+}
+
+pub fn is_ord_type(env: &TypeEnv, ty: &Type) -> Bool {
+	supports_structural_fast(env, ty, 2, False, False)
+}
+
+pub fn is_ord_type_allowing_params(env: &TypeEnv, ty: &Type) -> Bool {
+	supports_structural_fast(env, ty, 2, True, False)
+}
+
+pub fn is_ord_type_pending(env: &TypeEnv, ty: &Type) -> Bool {
+	supports_structural_fast(env, ty, 2, True, True)
+}
+
+fn structural_flag_for(cap_kind: Int) -> U32 {
+	if cap_kind == 1 {
+		TF_HASH
+	} else if cap_kind == 2 {
+		TF_ORD
+	} else {
+		TF_EQ
+	}
 }
 
 fn supports_structural_fast(
 	env: &TypeEnv,
 	ty: &Type,
-	require_hash: Bool,
+	cap_kind: Int,
 	allow_params: Bool,
 	allow_vars: Bool,
 ) -> Bool {
+	let is_ord = cap_kind == 2
+	let require_hash = cap_kind == 1
 	case ty {
 		TyInt
 		| TyI8
@@ -1394,15 +1422,15 @@ fn supports_structural_fast(
 		| TyBool
 		| TyNil
 		| TyNever
-		| TyString
-		| TyHandle(_)
+		| TyString -> True
+		TyHandle(_)
 		| TyArenaRef(_)
 		| TyArenaSlice(_)
 		| TyArenaStr
 		| TyArenaMark
 		| TyRawPtr
 		| TyCStr
-		| TyExtern(_, _) -> True
+		| TyExtern(_, _) -> !is_ord
 		TyFloat | TyF32 | TyStrView -> !require_hash
 		TyParam(_) -> allow_params
 		TyVar(_) -> allow_vars
@@ -1414,33 +1442,37 @@ fn supports_structural_fast(
 		| TyFn(_, _, _)
 		| TyOwnedFn(_, _) -> False
 		TySlice(inner) -> {
-			!require_hash && supports_structural_fast(env, inner, require_hash, allow_params, allow_vars)
+			!require_hash && supports_structural_fast(env, inner, cap_kind, allow_params, allow_vars)
 		}
-		TyVec(inner) | TyArray(inner, _) | TyBox(inner) | TyPool(inner) -> {
-			supports_structural_fast(env, inner, require_hash, allow_params, allow_vars)
+		TyVec(inner) | TyArray(inner, _) | TyBox(inner) -> {
+			supports_structural_fast(env, inner, cap_kind, allow_params, allow_vars)
+		}
+		TyPool(inner) -> {
+			!is_ord && supports_structural_fast(env, inner, cap_kind, allow_params, allow_vars)
 		}
 		TyMap(k, v) -> {
-			supports_structural_fast(env, k, require_hash, allow_params, allow_vars)
-				&& supports_structural_fast(env, v, require_hash, allow_params, allow_vars)
+			!is_ord
+				&& supports_structural_fast(env, k, cap_kind, allow_params, allow_vars)
+				&& supports_structural_fast(env, v, cap_kind, allow_params, allow_vars)
 		}
 		TyAdt(name, args) -> {
 			if vec.is_empty(args) {
 				case map.get(&env.adt_flags, name) {
 					Some(mask) -> {
-						return tf_has(mask, if require_hash { TF_HASH } else { TF_EQ })
+						return tf_has(mask, structural_flag_for(cap_kind))
 					}
 					None -> {}
 				}
 			} else if is_builtin_generic_adt(name) {
 				for a in args {
-					if !supports_structural_fast(env, a, require_hash, allow_params, allow_vars) {
+					if !supports_structural_fast(env, a, cap_kind, allow_params, allow_vars) {
 						return False
 					}
 				}
 				return True
 			}
 			let mut visiting: Map(Type, Nil) = map.new()
-			supports_structural_inner(env, ty, require_hash, allow_params, allow_vars, mut visiting, 0)
+			supports_structural_inner(env, ty, cap_kind, allow_params, allow_vars, mut visiting, 0)
 		}
 	}
 }
@@ -1448,12 +1480,14 @@ fn supports_structural_fast(
 fn supports_structural_inner(
 	env: &TypeEnv,
 	ty: &Type,
-	require_hash: Bool,
+	cap_kind: Int,
 	allow_params: Bool,
 	allow_vars: Bool,
 	visiting: mut Map(Type, Nil),
 	depth: Int,
 ) -> Bool {
+	let is_ord = cap_kind == 2
+	let require_hash = cap_kind == 1
 	case ty {
 		TyInt
 		| TyI8
@@ -1466,15 +1500,15 @@ fn supports_structural_inner(
 		| TyBool
 		| TyNil
 		| TyNever
-		| TyString
-		| TyHandle(_)
+		| TyString -> True
+		TyHandle(_)
 		| TyArenaRef(_)
 		| TyArenaSlice(_)
 		| TyArenaStr
 		| TyArenaMark
 		| TyRawPtr
 		| TyCStr
-		| TyExtern(_, _) -> True
+		| TyExtern(_, _) -> !is_ord
 		TyFloat | TyF32 | TyStrView -> !require_hash
 		TyParam(_) -> allow_params
 		TyVar(_) -> allow_vars
@@ -1490,18 +1524,30 @@ fn supports_structural_inner(
 				&& supports_structural_inner(
 				env,
 				inner,
-				require_hash,
+				cap_kind,
 				allow_params,
 				allow_vars,
 				mut visiting,
 				depth,
 			)
 		}
-		TyVec(inner) | TyArray(inner, _) | TyBox(inner) | TyPool(inner) -> {
+		TyVec(inner) | TyArray(inner, _) | TyBox(inner) -> {
 			supports_structural_inner(
 				env,
 				inner,
-				require_hash,
+				cap_kind,
+				allow_params,
+				allow_vars,
+				mut visiting,
+				depth,
+			)
+		}
+		TyPool(inner) -> {
+			!is_ord
+				&& supports_structural_inner(
+				env,
+				inner,
+				cap_kind,
 				allow_params,
 				allow_vars,
 				mut visiting,
@@ -1509,11 +1555,12 @@ fn supports_structural_inner(
 			)
 		}
 		TyMap(k, v) -> {
-			supports_structural_inner(env, k, require_hash, allow_params, allow_vars, mut visiting, depth)
+			!is_ord
+				&& supports_structural_inner(env, k, cap_kind, allow_params, allow_vars, mut visiting, depth)
 				&& supports_structural_inner(
 				env,
 				v,
-				require_hash,
+				cap_kind,
 				allow_params,
 				allow_vars,
 				mut visiting,
@@ -1524,7 +1571,7 @@ fn supports_structural_inner(
 			if vec.is_empty(args) {
 				case map.get(&env.adt_flags, name) {
 					Some(mask) -> {
-						return tf_has(mask, if require_hash { TF_HASH } else { TF_EQ })
+						return tf_has(mask, structural_flag_for(cap_kind))
 					}
 					None -> {}
 				}
@@ -1544,7 +1591,7 @@ fn supports_structural_inner(
 								if !supports_structural_inner(
 									env,
 									f,
-									require_hash,
+									cap_kind,
 									allow_params,
 									allow_vars,
 									mut visiting,
@@ -1569,7 +1616,7 @@ fn supports_structural_inner(
 								if !supports_structural_inner(
 									env,
 									&cf,
-									require_hash,
+									cap_kind,
 									allow_params,
 									allow_vars,
 									mut visiting,

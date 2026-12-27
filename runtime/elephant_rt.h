@@ -618,6 +618,16 @@ EL_RT_FN void el_debug_append_float(ElString* out, double f) {
     int written = snprintf(buf, sizeof(buf), "%g", f);
     if (written < 0) el_panic("snprintf failed");
     el_string_push_cstr(out, buf);
+    if (f == f && (f - f) == 0.0) {
+        bool has_dot_or_exp = false;
+        for (int i = 0; i < written && buf[i] != '\0'; i++) {
+            if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E') {
+                has_dot_or_exp = true;
+                break;
+            }
+        }
+        if (!has_dot_or_exp) el_string_push_cstr(out, ".0");
+    }
 }
 
 EL_RT_FN void el_debug_append_f32(ElString* out, float f) {
@@ -659,11 +669,15 @@ EL_RT_FN ElString el_debug_u64(const uint64_t* p) {
 }
 
 EL_RT_FN ElString el_debug_float(const double* p) {
-    return el_float_to_string(*p);
+    ElString out = { NULL, 0, 0 };
+    el_debug_append_float(&out, *p);
+    return out;
 }
 
 EL_RT_FN ElString el_debug_f32(const float* p) {
-    return el_float_to_string((double)(*p));
+    ElString out = { NULL, 0, 0 };
+    el_debug_append_float(&out, (double)(*p));
+    return out;
 }
 
 EL_RT_FN ElString el_debug_bool(const bool* p) {
@@ -797,6 +811,30 @@ EL_RT_FN int64_t el_str_view_cmp(ElStrView a, ElStrView b) {
     }
     if (a.len == b.len) return 0;
     return a.len < b.len ? -1 : 1;
+}
+
+EL_RT_FN int64_t el_cmp_f64(double a, double b) {
+    bool na = (a != a);
+    bool nb = (b != b);
+    if (na || nb) return na == nb ? 0 : (na ? 1 : -1);
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+EL_RT_FN int64_t el_cmp_f32(float a, float b) {
+    bool na = (a != a);
+    bool nb = (b != b);
+    if (na || nb) return na == nb ? 0 : (na ? 1 : -1);
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+EL_RT_FN int64_t el_cmp_str(const ElString* a, const ElString* b) {
+    ElStrView va = { a->data, (int64_t)a->len };
+    ElStrView vb = { b->data, (int64_t)b->len };
+    return el_str_view_cmp(va, vb);
 }
 
 EL_RT_FN bool el_is_space_byte(char c) {
@@ -1054,7 +1092,10 @@ EL_RT_FN ElNil el_str_push_u64(ElString* s, uint64_t n) {
 }
 
 EL_RT_FN ElNil el_str_push_float(ElString* s, double f) {
-    el_debug_append_float(s, f);
+    char buf[64];
+    int written = snprintf(buf, sizeof(buf), "%g", f);
+    if (written < 0) el_panic("snprintf failed");
+    el_string_push_cstr(s, buf);
     return el_nil();
 }
 

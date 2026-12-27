@@ -13,6 +13,16 @@ pub fn emit_box_eq(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
 	)
 }
 
+pub fn emit_box_cmp(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
+	let m = mono.mangle_type(inner)
+	let bname = "El_Box__{m}"
+	let cmp_e = c_cmp_expr(inner, "*a", "*b")
+	str.push(
+		mut g.out,
+		"{hl}int64_t {bname}_cmp(const {bname}* a, const {bname}* b) {{\n    if (*a == *b) return 0;\n    if (!*a) return -1;\n    if (!*b) return 1;\n    return {cmp_e};\n}}\n",
+	)
+}
+
 pub fn emit_box_hash(g: mut Codegen, inner: &types.Type, hl: StrView) -> Nil {
 	let m = mono.mangle_type(inner)
 	let bname = "El_Box__{m}"
@@ -114,6 +124,76 @@ pub fn emit_type_eq(
 							str.push(mut g.out, "            return true;\n        }}\n")
 						}
 						str.push(mut g.out, "        default: return false;\n    }}\n}}\n")
+					}
+					Nil
+				},
+			)
+		}
+		_ -> {}
+	}
+}
+
+pub fn emit_type_cmp(
+	g: mut Codegen,
+	prog: &mono.MonoProgram,
+	ty: &types.Type,
+	hl: StrView,
+) -> Nil {
+	let cname = mono.c_type_name(ty)
+	case ty {
+		types.TyVec(inner) -> {
+			let cmp_e = c_cmp_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}int64_t {cname}_cmp(const {cname}* a, const {cname}* b) {{\n    if (a == b) return 0;\n    size_t n = a->len < b->len ? a->len : b->len;\n    for (size_t i = 0; i < n; i++) {{\n        int64_t c = {cmp_e};\n        if (c != 0) return c;\n    }}\n    if (a->len == b->len) return 0;\n    return a->len < b->len ? -1 : 1;\n}}\n",
+			)
+		}
+		types.TySlice(inner) -> {
+			let cmp_e = c_cmp_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}int64_t {cname}_cmp(const {cname}* a, const {cname}* b) {{\n    if (a == b) return 0;\n    int64_t n = a->len < b->len ? a->len : b->len;\n    for (int64_t i = 0; i < n; i++) {{\n        int64_t c = {cmp_e};\n        if (c != 0) return c;\n    }}\n    if (a->len == b->len) return 0;\n    return a->len < b->len ? -1 : 1;\n}}\n",
+			)
+		}
+		types.TyArray(inner, len) -> {
+			let cmp_e = c_cmp_expr(inner, "&a->data[i]", "&b->data[i]")
+			str.push(
+				mut g.out,
+				"{hl}int64_t {cname}_cmp(const {cname}* a, const {cname}* b) {{\n    if (a == b) return 0;\n    for (size_t i = 0; i < {len}; i++) {{\n        int64_t c = {cmp_e};\n        if (c != 0) return c;\n    }}\n    return 0;\n}}\n",
+			)
+		}
+		types.TyAdt(name, args) -> {
+			let _ = map.with(&prog.env.types, name, fn(sig) {
+					let sub = build_adt_sub(sig, args)
+					str.push(
+						mut g.out,
+						"{hl}int64_t {cname}_cmp(const {cname}* a, const {cname}* b) {{\n    if (a == b) return 0;\n",
+					)
+					let vlen = vec.len(&sig.variants)
+					if vlen == 1 {
+						let flen = vec.len(&sig.variants[0].fields)
+						for fi in 0..<flen {
+							let cf = types.substitute_type(&sig.variants[0].fields[fi], &sub)
+							let cmp_e = c_cmp_expr(&cf, "&a->f{fi}", "&b->f{fi}")
+							str.push(mut g.out, "    {{\n        int64_t c = {cmp_e};\n        if (c != 0) return c;\n    }}\n")
+						}
+						str.push(mut g.out, "    return 0;\n}}\n")
+					} else {
+						str.push(
+							mut g.out,
+							"    if (a->tag != b->tag) return a->tag < b->tag ? -1 : 1;\n    switch (a->tag) {{\n",
+						)
+						for vi in 0..<vlen {
+							str.push(mut g.out, "        case {vi}: {{\n")
+							let flen = vec.len(&sig.variants[vi].fields)
+							for fi in 0..<flen {
+								let cf = types.substitute_type(&sig.variants[vi].fields[fi], &sub)
+								let cmp_e = c_cmp_expr(&cf, "&a->data.v{vi}.f{fi}", "&b->data.v{vi}.f{fi}")
+								str.push(mut g.out, "            {{\n                int64_t c = {cmp_e};\n                if (c != 0) return c;\n            }}\n")
+							}
+							str.push(mut g.out, "            return 0;\n        }}\n")
+						}
+						str.push(mut g.out, "        default: return 0;\n    }}\n}}\n")
 					}
 					Nil
 				},
