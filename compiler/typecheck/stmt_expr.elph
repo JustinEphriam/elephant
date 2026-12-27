@@ -403,12 +403,58 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 				}
 				ast.EkBorrow(is_mut, inner) -> {
 					if is_mut {
-						return Err(
-							span.diag_new(
-								"cannot bind a `mut` borrow in `let`; pass `mut ...` to a function or use `case mut`",
-								sp,
-							),
+						if mutable {
+							return Err(
+								span.diag_new(
+									"redundant `mut` before `{name}`; write `let {name} = mut ...`",
+									sp,
+								),
+							)
+						}
+						let mut val = check_expr_expected(mut c, shared, inner, &ann_opt)?
+						case &ann_opt {
+							Some(ann) -> unifier_unify(mut c.unifier, ann, &val.ty, sp)?
+							None -> {}
+						}
+						val.ty = unifier_resolve(mut c.unifier, &val.ty)
+						if types.is_fn(&val.ty) {
+							return Err(
+								span.diag_new(
+									"closures are second-class and can only be passed directly as function call arguments",
+									sp,
+								),
+							)
+						}
+						case types.extract_typed_place(&val) {
+							Some(pl) -> {
+								if pl.mode == ast.ModeRef {
+									return Err(
+										span.diag_new(
+											"cannot create `mut` alias through shared `&` borrow `{pl.name}`",
+											value.span,
+										),
+									)
+								}
+							}
+							None -> {
+								return Err(
+									span.diag_new(
+										"cannot create `mut` alias to a temporary value; bind it to a mutable variable first",
+										value.span,
+									),
+								)
+							}
+						}
+						check_no_chan_of_thread(&val.ty, &shared.env, sp)?
+						vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
+						let id = fresh_var_id(mut c)
+						insert_binding(
+							mut c,
+							clone(name),
+							BindingInfo(id, clone(&val.ty), ast.ModeMut, True),
 						)
+						let stored_ty = clone(&val.ty)
+						return Ok(types.TsLet(id, clone(name), True, True, stored_ty, val, sp))
 					}
 					if !is_expected_view_ann(&ann_opt) {
 						if mutable {

@@ -35,6 +35,8 @@ pub type VarState {
 		defer_pin_spans: Vec(span.Span),
 		view_freeze_spans: Vec(span.Span),
 		view_freeze_paths: Vec(Vec(Int)),
+		mut_alias_freeze_spans: Vec(span.Span),
+		mut_alias_freeze_paths: Vec(Vec(Int)),
 		decl_depth: Int,
 		assign_seq: Int,
 	)
@@ -432,6 +434,8 @@ pub fn add_var(
 			vec.new(),
 			vec.new(),
 			vec.new(),
+			vec.new(),
+			vec.new(),
 			bc.current_depth,
 			0,
 		),
@@ -530,6 +534,18 @@ pub fn check_not_frozen(
 			return Err(span.diag_with_help(d, help))
 		}
 	}
+	let mn_len = vec.len(&vs.mut_alias_freeze_spans)
+	for mi in 0..<mn_len {
+		if places_overlap(&vs.mut_alias_freeze_paths[mi], path) {
+			let fsp = vs.mut_alias_freeze_spans[mi]
+			let mut d = span.diag_new(
+				"cannot {verb} `{vs.name}`{suffix} while it is mutably borrowed by a local alias",
+				sp,
+			)
+			d = span.diag_with_note(d, "mutably borrowed by local alias here", fsp)
+			return Err(span.diag_with_help(d, help))
+		}
+	}
 	Ok(Nil)
 }
 
@@ -585,6 +601,20 @@ pub fn move_var(bc: mut BorrowChecker, id: types.VarId, sp: span.Span) -> Result
 		return Err(span.diag_with_help(
 				d,
 				"access `{vs.name}` only after the `for` loop ends, or use the loop variable",
+			),
+		)
+	}
+	let mn_len = vec.len(&vs.mut_alias_freeze_spans)
+	if mn_len > 0 {
+		let fsp = vs.mut_alias_freeze_spans[mn_len - 1]
+		let mut d = span.diag_new(
+			"cannot read `{vs.name}` while it is mutably borrowed by a local alias",
+			sp,
+		)
+		d = span.diag_with_note(d, "mutably borrowed by local alias here", fsp)
+		return Err(span.diag_with_help(
+				d,
+				"access `{vs.name}` only after the block containing the `mut` alias ends, or use the alias",
 			),
 		)
 	}
@@ -751,6 +781,22 @@ pub fn check_borrow_var(
 						return Err(span.diag_with_help(
 								d,
 								"borrow `{vs.name}` only after the `for` loop ends",
+							),
+						)
+					}
+				}
+				let mn_len = vec.len(&vs.mut_alias_freeze_spans)
+				for mi in 0..<mn_len {
+					if places_overlap(&vs.mut_alias_freeze_paths[mi], path) {
+						let fsp = vs.mut_alias_freeze_spans[mi]
+						let mut d = span.diag_new(
+							"cannot borrow `{vs.name}` as `&` while it is mutably borrowed by a local alias",
+							sp,
+						)
+						d = span.diag_with_note(d, "mutably borrowed by local alias here", fsp)
+						return Err(span.diag_with_help(
+								d,
+								"borrow `{vs.name}` only after the block containing the `mut` alias ends, or use the alias",
 							),
 						)
 					}

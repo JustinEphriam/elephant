@@ -31,7 +31,7 @@
 - **Per-file imports**: Odin-style directory packages share one flat top-level namespace across files, but `import` declarations are per-file.
 - **String concat is `<>`**, not `++`.
 - **Bare `StrView` / `Slice(a)` function returns** are supported (zero `'a` annotations; returns may only derive from static literals or `&`/`mut`/view params; call sites freeze the union of borrowed/view args). Compound types containing views (`Option(StrView)`, tuples, structs, containers) remain banned.
-- **Local borrows & `mut`**: Read-only scoped local `&` aliases (`let v = &place`) freeze their source until block end; `let v = mut x` remains invalid (`case mut x` binds disjoint `mut` payload borrows in place).
+- **Local borrows & `mut`**: Read-only (`let v = &place`) and exclusive mutable (`let r = mut place`) scoped local aliases freeze their field path until block end; `case mut x` binds disjoint `mut` payload borrows in place.
 - **No partial field moves out of records**: Never move a Move field (`x.field`) out of a binding; destructure (`let Foo(a, b) = x`) or `clone(&x.field)`.
 - **No moving a scrutinee while borrowed by `case &x`**: Call `clone(&x)` inside the arm or match by value.
 - **Avoid conditional partial-move ambiguity**: Extract `Option(String)` via `case &expr.kind { ... }` before returning rather than destructuring `expr` under an `if cond` branch whose fallback arm leaves `expr` moved.

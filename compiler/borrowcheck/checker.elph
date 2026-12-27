@@ -269,6 +269,7 @@ fn check_block_inner(
 	block: &types.TypedBlock,
 	block_depth: Int,
 	block_view_freezes: mut Vec(types.VarId),
+	block_mut_freezes: mut Vec(types.VarId),
 ) -> Result(BlockInnerResult, span.Diagnostic) {
 	let mut stmts: Vec(CheckedStmt) = vec.with_capacity(vec.len(&block.stmts))
 	let mut diverged = False
@@ -281,7 +282,7 @@ fn check_block_inner(
 				}
 			}
 			_ -> {
-				case check_stmt_in_block(mut bc, env, s, mut block_view_freezes) {
+				case check_stmt_in_block(mut bc, env, s, mut block_view_freezes, mut block_mut_freezes) {
 					Ok(cs) -> {
 						if stmt_diverges(&cs) {
 							diverged = True
@@ -293,7 +294,11 @@ fn check_block_inner(
 						case s {
 							types.TsLet(id, name, mutable, is_ref, ty, _, sp) -> {
 								if !map.has(&bc.vars, &id.id) {
-									let mode = if is_ref { ast.ModeRef } else { ast.ModeOwned }
+									let mode = if is_ref {
+										if mutable { ast.ModeMut } else { ast.ModeRef }
+									} else {
+										ast.ModeOwned
+									}
 									add_var(mut bc, env, id, clone(name), clone(ty), mutable, mode, sp)
 								}
 							}
@@ -344,11 +349,18 @@ pub fn check_block(
 	bc.current_depth += 1
 	let block_depth = bc.current_depth
 	let mut block_view_freezes: Vec(types.VarId) = vec.new()
-	let res = check_block_inner(mut bc, env, block, block_depth, mut block_view_freezes)
+	let mut block_mut_freezes: Vec(types.VarId) = vec.new()
+	let res = check_block_inner(mut bc, env, block, block_depth, mut block_view_freezes, mut block_mut_freezes)
 	for id in block_view_freezes {
 		if map.has(&bc.vars, &id.id) {
 			let _ = vec.pop(mut bc.vars[id.id].view_freeze_spans)
 			let _ = vec.pop(mut bc.vars[id.id].view_freeze_paths)
+		}
+	}
+	for id in block_mut_freezes {
+		if map.has(&bc.vars, &id.id) {
+			let _ = vec.pop(mut bc.vars[id.id].mut_alias_freeze_spans)
+			let _ = vec.pop(mut bc.vars[id.id].mut_alias_freeze_paths)
 		}
 	}
 	bc.current_depth -= 1
@@ -377,10 +389,26 @@ fn check_stmt_in_block(
 	env: &types.TypeEnv,
 	stmt: &types.TypedStmt,
 	block_view_freezes: mut Vec(types.VarId),
+	block_mut_freezes: mut Vec(types.VarId),
 ) -> Result(CheckedStmt, span.Diagnostic) {
 	case stmt {
 		types.TsLet(id, name, mutable, is_ref, ty, value, sp) -> {
 			if is_ref {
+				if mutable {
+					let val = check_place_borrowed(mut bc, env, value, True)?
+					case types.extract_typed_place(value) {
+						Some(types.TypedPlace(pid, _, _, ppath)) -> {
+							if map.has(&bc.vars, &pid.id) {
+								vec.push(mut bc.vars[pid.id].mut_alias_freeze_spans, value.span)
+								vec.push(mut bc.vars[pid.id].mut_alias_freeze_paths, clone(&ppath))
+								vec.push(mut block_mut_freezes, pid)
+							}
+						}
+						None -> {}
+					}
+					add_var(mut bc, env, id, clone(name), clone(ty), True, ast.ModeMut, sp)
+					return Ok(CsLet(id, clone(name), True, True, clone(ty), val, sp))
+				}
 				let val = check_place_borrowed(mut bc, env, value, False)?
 				case types.extract_typed_place(value) {
 					Some(types.TypedPlace(pid, pname, _, ppath)) -> {

@@ -772,7 +772,19 @@ fn is_expr_proven_bounded_by_cont(
 
 fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
 	case stmt {
-		borrowcheck.CsLet(_, _, _, _, _, value, _) -> !expr_mutates_var(value, var_id)
+		borrowcheck.CsLet(_, _, mutable, is_ref, _, value, _) -> {
+			if is_ref && mutable {
+				case checked_expr_root_var(value) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return False
+						}
+					}
+					None -> {}
+				}
+			}
+			!expr_mutates_var(value, var_id)
+		}
 		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
 			if target_id.id == var_id.id && vec.is_empty(steps) {
 				case &value.kind {
@@ -1227,7 +1239,7 @@ pub fn emit_stmt(
 					mut g,
 					prog,
 					value,
-					False,
+					mutable,
 					drop_flags,
 					ret_sink,
 					mut buf,
@@ -1238,14 +1250,26 @@ pub fn emit_stmt(
 					Some(ptr) -> {
 						truncate_temps(mut g, temp_mark)
 						indent(mut buf, depth)
-						str.push(mut buf, "const {cty}* v_{id.id} = {ptr};\n")
+						if mutable {
+							str.push(mut buf, "{cty}* v_{id.id} = {ptr};\n")
+							case checked_expr_root_var(value) {
+								Some(rid) -> invalidate_len_vars_for_container(mut g, rid)
+								None -> {}
+							}
+						} else {
+							str.push(mut buf, "const {cty}* v_{id.id} = {ptr};\n")
+						}
 						emit_temp_drops(prog, &post_drops, False, mut buf, depth)
 						return False
 					}
 					None -> {
 						truncate_temps(mut g, temp_mark)
 						indent(mut buf, depth)
-						str.push(mut buf, "const {cty}* v_{id.id} = NULL;\n")
+						if mutable {
+							str.push(mut buf, "{cty}* v_{id.id} = NULL;\n")
+						} else {
+							str.push(mut buf, "const {cty}* v_{id.id} = NULL;\n")
+						}
 						return diverged
 					}
 				}
@@ -3976,7 +4000,19 @@ pub fn block_mutates_var(block: &borrowcheck.CheckedBlock, var_id: types.VarId) 
 
 pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
 	case stmt {
-		borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_mutates_var(value, var_id)
+		borrowcheck.CsLet(_, _, mutable, is_ref, _, value, _) -> {
+			if is_ref && mutable {
+				case checked_expr_root_var(value) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
+			expr_mutates_var(value, var_id)
+		}
 		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
 			if target_id.id == var_id.id {
 				return True
@@ -4184,7 +4220,19 @@ pub fn block_may_resize_var(block: &borrowcheck.CheckedBlock, var_id: types.VarI
 
 pub fn stmt_may_resize_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> Bool {
 	case stmt {
-		borrowcheck.CsLet(_, _, _, _, _, value, _) -> expr_may_resize_var(value, var_id)
+		borrowcheck.CsLet(_, _, mutable, is_ref, _, value, _) -> {
+			if is_ref && mutable {
+				case checked_expr_root_var(value) {
+					Some(rid) -> {
+						if rid.id == var_id.id {
+							return True
+						}
+					}
+					None -> {}
+				}
+			}
+			expr_may_resize_var(value, var_id)
+		}
 		borrowcheck.CsAssign(target_id, _, _, steps, value, _, _, _, _) -> {
 			if target_id.id == var_id.id && vec.is_empty(steps) {
 				return True

@@ -75,7 +75,7 @@ Consequences to keep in mind:
 ## 4. Second-Class Borrows (Zero `'a` Lifetimes)
 
 - **Parameter modes**: `x: T` moves (or copies if `Copy`), `x: &T` borrows shared (pass `&x`), and `x: mut T` borrows exclusively (pass `mut x`).
-- **Scoped aliases & auto-materialization**: `let v = &place` creates a read-only local alias freezing only `place`'s field path; rvalues passed to `&T` materialize temporarily and drop after the call; `&Box(T)`/`mut Box(T)` auto-derefs.
+- **Scoped aliases & auto-materialization**: `let v = &place` creates a read-only local alias and `let r = mut place` creates an exclusive mutable local alias, each freezing only `place`'s field path for the enclosing block; rvalues passed to `&T` materialize temporarily and drop after the call; `&Box(T)`/`mut Box(T)` auto-derefs.
 - **Aliasing & two-phase borrows**: multiple `&x` borrows coexist, while `mut x` is exclusive. Arguments evaluate left to right and a `mut` borrow activates when the call/operation begins, allowing non-conflicting read-only `&`/`Copy` sub-expressions in the same argument list.
 - **Scoped closures (`fn`)**: inline `fn(...) { ... }` and immutable `let f = fn(...) { ... }` capture outer locals by borrow on the stack with zero heap allocation and cannot escape, be bound `let mut`, or be captured by `spawn`.
 - **Inferred at-most-once closures**: the compiler automatically infers when a callee's `fn(...)` parameter is called or forwarded at most once along every path (never in a loop or captured by a reusable `fn`), allowing callers to pass inline closures that move owned outer Move variables directly (no `once fn` keyword).

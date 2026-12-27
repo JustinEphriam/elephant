@@ -18,7 +18,6 @@ Target: Linux `x86_64` only, System V AMD64 ABI, Intel assembly syntax (`.intel_
 
 ## 2. Language Ergonomics
 
-- [ ] **Scoped mutable local aliases (`let r = mut place`)** — mutable twin of `let v = &place` and `case mut`, freezing the root place for the enclosing block and forbidding temporaries, escaping, and overlapping `mut` aliases.
 - [ ] **Lazy fallback operator (`??`)** — short-circuiting fallback for `Option` (and optionally `Result`, matching `?` and `result.unwrap_or`), avoiding eager evaluation/allocation on the happy path.
 - [ ] **Uniform `&Vec(T)` / `&[T; N]` → `Slice(T)` & bidirectional `String`-literal coercion** — keep `&` explicit at every call site while eliminating `vec.as_slice(&...)` wrappers and `str.to_string("...")` in `Some("x")`, mixed `if`/`case` arms, and `vec.from(["a", owned])`.
 - [ ] **`mem.take(mut x)` & `map.from([...])`** — `mem.take` for the 4 built-in emptyable types (`Option`, `Vec`, `String`, `Map`) replacing `mem.replace(mut x, ...)`, and `map.from([(k, v), ...])` mirroring `vec.from([...])`.
