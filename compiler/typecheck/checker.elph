@@ -881,6 +881,7 @@ type SavedFnState {
 		num_op_checks: Vec(TypeSpanMsgCheck),
 		neg_checks: Vec(TypeSpanCheck),
 		num_cast_checks: Vec(TypeSpanCheck),
+		mem_take_checks: Vec(TypeSpanCheck),
 		loop_depth: Int,
 		in_defer: Bool,
 		thread_scope_depth: Option(Int),
@@ -919,6 +920,7 @@ fn save_fn_state(c: mut Checker) -> SavedFnState {
 		mem.replace(mut c.num_op_checks, vec.new()),
 		mem.replace(mut c.neg_checks, vec.new()),
 		mem.replace(mut c.num_cast_checks, vec.new()),
+		mem.replace(mut c.mem_take_checks, vec.new()),
 		c.loop_depth,
 		c.in_defer,
 		c.thread_scope_depth,
@@ -957,6 +959,7 @@ fn restore_fn_state(c: mut Checker, saved: SavedFnState) -> Nil {
 		num_op_checks,
 		neg_checks,
 		num_cast_checks,
+		mem_take_checks,
 		loop_depth,
 		in_defer,
 		thread_scope_depth,
@@ -991,6 +994,7 @@ fn restore_fn_state(c: mut Checker, saved: SavedFnState) -> Nil {
 	c.num_op_checks = num_op_checks
 	c.neg_checks = neg_checks
 	c.num_cast_checks = num_cast_checks
+	c.mem_take_checks = mem_take_checks
 	c.loop_depth = loop_depth
 	c.in_defer = in_defer
 	c.thread_scope_depth = thread_scope_depth
@@ -1181,6 +1185,7 @@ pub fn check_fn_with_sig(
 	vec.clear(mut c.num_op_checks)
 	vec.clear(mut c.neg_checks)
 	vec.clear(mut c.num_cast_checks)
+	vec.clear(mut c.mem_take_checks)
 	vec.clear(mut c.c_ptr_checks)
 	vec.clear(mut c.ffi_value_checks)
 	c.loop_depth = 0
@@ -1311,6 +1316,47 @@ pub fn check_fn_with_sig(
 				mut c,
 				span.diag_new("numeric conversion requires a numeric argument, found `{disp}`", sp),
 			)
+		}
+	}
+
+	let mem_takes = mem.replace(mut c.mem_take_checks, vec.new())
+	for item in mem_takes {
+		let TypeSpanCheck(ty, sp) = item
+		let resolved = unifier_resolve(mut c.unifier, &ty)
+		let ok = case &resolved {
+			types.TyString | types.TyVec(_) | types.TyMap(_, _) | types.TyNever -> True
+			types.TyAdt(name, _) -> str.eq(name, "Option")
+			_ -> False
+		}
+		if !ok {
+			case &resolved {
+				types.TyVar(_) -> {
+					if !had_body_err {
+						let disp = types.type_display_inferred(&resolved)
+						let diag = cannot_infer_diag(
+							&c,
+							"cannot infer type for `mem.take` (inferred `{disp}`); add a type annotation",
+							&resolved,
+							sp,
+							"give the place an explicit type (`Option(...)`, `Vec(...)`, `String`, or `Map(..., ...)`)",
+						)
+						record_error(mut c, diag)
+					}
+				}
+				_ -> {
+					let disp = types.type_display(&resolved)
+					record_error(
+						mut c,
+						span.diag_with_help(
+							span.diag_new(
+								"`mem.take` only supports `Option`, `Vec`, `String`, and `Map`, found `{disp}`",
+								sp,
+							),
+							"use `mem.replace(mut ..., default_value)` for other types",
+						),
+					)
+				}
+			}
 		}
 	}
 
@@ -1870,7 +1916,7 @@ fn once_count_block(
 					return 2
 				}
 			}
-			ast.StmtFor(pat, iter, body, _) -> {
+			ast.StmtFor(index, pat, iter, body, _) -> {
 				let ic = case iter {
 					ast.IterRange(a, b, _, _) -> {
 						once_sat_add(
@@ -1883,7 +1929,12 @@ fn once_count_block(
 				if ic > 0 {
 					return 2
 				}
-				if !once_pat_binds(pat, param_name)
+				let idx_binds = case index {
+					Some(ast.ForIndex(iname, _)) -> str.eq(iname, param_name)
+					None -> False
+				}
+				if !idx_binds
+					&& !once_pat_binds(pat, param_name)
 					&& once_count_block(fns, current_fn, param_name, body) > 0
 				{
 					return 2

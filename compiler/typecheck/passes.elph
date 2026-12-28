@@ -134,13 +134,13 @@ pub fn resolve_stmt(
 			let rbody = resolve_block(mut c, shared, body)?
 			Ok(types.TsWhile(rcond, rbody, sp))
 		}
-		types.TsForRange(var_id, var_name, start, end, inclusive, reversed, body, sp) -> {
+		types.TsForRange(idx_binding, var_id, var_name, start, end, inclusive, reversed, body, sp) -> {
 			let rstart = resolve_expr(mut c, shared, start)?
 			let rend = resolve_expr(mut c, shared, end)?
 			let rbody = resolve_block(mut c, shared, body)?
-			Ok(types.TsForRange(var_id, var_name, rstart, rend, inclusive, reversed, rbody, sp))
+			Ok(types.TsForRange(idx_binding, var_id, var_name, rstart, rend, inclusive, reversed, rbody, sp))
 		}
-		types.TsForVec(var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, reversed, body, sp) -> {
+		types.TsForVec(idx_binding, var_id, var_name, var_mode, elem_ty, iter, borrowed, iter_kind, iter_var, reversed, body, sp) -> {
 			let riter = resolve_expr(mut c, shared, iter)?
 			let relem = resolve_ty_strict(mut c, &elem_ty, sp)?
 			let mut rbody = resolve_block(mut c, shared, body)?
@@ -153,6 +153,7 @@ pub fn resolve_stmt(
 			}
 			Ok(
 				types.TsForVec(
+					idx_binding,
 					var_id,
 					var_name,
 					final_mode,
@@ -167,13 +168,14 @@ pub fn resolve_stmt(
 				),
 			)
 		}
-		types.TsForMap(key_id, key_mode, key_ty, val_id, val_mode, val_ty, iter, borrowed, is_mut, iter_var, reversed, body, sp) -> {
+		types.TsForMap(idx_binding, key_id, key_mode, key_ty, val_id, val_mode, val_ty, iter, borrowed, is_mut, iter_var, reversed, body, sp) -> {
 			let riter = resolve_expr(mut c, shared, iter)?
 			let rkey = resolve_ty_strict(mut c, &key_ty, sp)?
 			let rval = resolve_ty_strict(mut c, &val_ty, sp)?
 			let rbody = resolve_block(mut c, shared, body)?
 			Ok(
 				types.TsForMap(
+					idx_binding,
 					key_id,
 					key_mode,
 					rkey,
@@ -712,8 +714,9 @@ pub fn fix_owned_modes_in_block(
 					sp,
 				)
 			}
-			types.TsForRange(vid, vname, start, end, inc, rev, body, sp) -> {
+			types.TsForRange(idx_binding, vid, vname, start, end, inc, rev, body, sp) -> {
 				types.TsForRange(
+					idx_binding,
 					vid,
 					vname,
 					fix_owned_modes_in_expr(start, to_owned),
@@ -724,8 +727,9 @@ pub fn fix_owned_modes_in_block(
 					sp,
 				)
 			}
-			types.TsForVec(vid, vname, vmode, ety, iter, borrowed, ikind, ivar, rev, body, sp) -> {
+			types.TsForVec(idx_binding, vid, vname, vmode, ety, iter, borrowed, ikind, ivar, rev, body, sp) -> {
 				types.TsForVec(
+					idx_binding,
 					vid,
 					vname,
 					vmode,
@@ -739,8 +743,9 @@ pub fn fix_owned_modes_in_block(
 					sp,
 				)
 			}
-			types.TsForMap(kid, kmode, kty, vid, vmode, vty, iter, borrowed, is_mut, ivar, rev, body, sp) -> {
+			types.TsForMap(idx_binding, kid, kmode, kty, vid, vmode, vty, iter, borrowed, is_mut, ivar, rev, body, sp) -> {
 				types.TsForMap(
+					idx_binding,
 					kid,
 					kmode,
 					kty,
@@ -960,7 +965,7 @@ pub fn collect_moved_vars_in_block(
 				collect_pattern_bound_names(pat, mut inner_shadowed)
 				collect_moved_vars_in_block(body, &inner_shadowed, False, mut out)
 			}
-			ast.StmtFor(pat, iter, body, _) -> {
+			ast.StmtFor(index, pat, iter, body, _) -> {
 				case iter {
 					ast.IterRange(start, end, _, _) -> {
 						collect_moved_vars_in_expr(start, &shadowed, False, mut out)
@@ -972,6 +977,14 @@ pub fn collect_moved_vars_in_block(
 					}
 				}
 				let mut inner_shadowed = clone(&shadowed)
+				case index {
+					Some(ast.ForIndex(iname, _)) -> {
+						if !str.eq(iname, "_") {
+							map.set(mut inner_shadowed, clone(iname), Nil)
+						}
+					}
+					None -> {}
+				}
 				collect_pattern_bound_names(pat, mut inner_shadowed)
 				collect_moved_vars_in_block(body, &inner_shadowed, False, mut out)
 			}
@@ -1132,7 +1145,7 @@ pub fn collect_mutated_vars_in_block(
 				collect_pattern_bound_names(pat, mut inner_shadowed)
 				collect_mutated_vars_in_block(body, &inner_shadowed, mut out)
 			}
-			ast.StmtFor(pat, iter, body, _) -> {
+			ast.StmtFor(index, pat, iter, body, _) -> {
 				case iter {
 					ast.IterRange(start, end, _, _) -> {
 						collect_mutated_vars_in_expr(start, &shadowed, mut out)
@@ -1141,6 +1154,14 @@ pub fn collect_mutated_vars_in_block(
 					ast.IterCollection(col, _) -> collect_mutated_vars_in_expr(col, &shadowed, mut out)
 				}
 				let mut inner_shadowed = clone(&shadowed)
+				case index {
+					Some(ast.ForIndex(iname, _)) -> {
+						if !str.eq(iname, "_") {
+							map.set(mut inner_shadowed, clone(iname), Nil)
+						}
+					}
+					None -> {}
+				}
 				collect_pattern_bound_names(pat, mut inner_shadowed)
 				collect_mutated_vars_in_block(body, &inner_shadowed, mut out)
 			}
@@ -1447,11 +1468,11 @@ fn typed_stmt_has_unscoped_break(stmt: &types.TypedStmt) -> Bool {
 			False
 		}
 		types.TsWhile(cond, _, _) -> typed_expr_has_unscoped_break(cond)
-		types.TsForRange(_, _, start, end, _, _, _, _) -> {
+		types.TsForRange(_, _, _, start, end, _, _, _, _) -> {
 			typed_expr_has_unscoped_break(start) || typed_expr_has_unscoped_break(end)
 		}
-		types.TsForVec(_, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
-		types.TsForMap(_, _, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
+		types.TsForVec(_, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
+		types.TsForMap(_, _, _, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_has_unscoped_break(iter)
 		types.TsDefer(_, _) -> False
 	}
 }
@@ -1498,11 +1519,11 @@ pub fn typed_stmt_diverges(stmt: &types.TypedStmt) -> Bool {
 			typed_expr_diverges(cond)
 				|| (typed_expr_is_true_lit(cond) && !typed_block_has_unscoped_break(body))
 		}
-		types.TsForRange(_, _, start, end, _, _, _, _) -> {
+		types.TsForRange(_, _, _, start, end, _, _, _, _) -> {
 			typed_expr_diverges(start) || typed_expr_diverges(end)
 		}
-		types.TsForVec(_, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_diverges(iter)
-		types.TsForMap(_, _, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_diverges(iter)
+		types.TsForVec(_, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_diverges(iter)
+		types.TsForMap(_, _, _, _, _, _, _, iter, _, _, _, _, _, _) -> typed_expr_diverges(iter)
 		types.TsDefer(_, _) -> False
 	}
 }

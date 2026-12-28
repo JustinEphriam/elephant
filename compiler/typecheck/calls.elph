@@ -296,6 +296,7 @@ fn is_special_mod_fn(qname: StrView) -> Bool {
 		|| str.eq(qname, "bit.wrapping_sub")
 		|| str.eq(qname, "bit.wrapping_mul")
 		|| str.eq(qname, "vec.from")
+		|| str.eq(qname, "map.from")
 }
 
 fn is_ffi_builtin(kind: types.BuiltinFn) -> Bool {
@@ -416,7 +417,7 @@ fn check_vec_from_call(
 					sp,
 				),
 			)
-			vec.push(mut stmts, ast.StmtFor(ast.Pattern(ast.PkWildcard, sp), iter, loop_body, sp))
+			vec.push(mut stmts, ast.StmtFor(None, ast.Pattern(ast.PkWildcard, sp), iter, loop_body, sp))
 			let block_expr = ast.Expr(
 				ast.EkBlock(
 					ast.Block(stmts, Some(box.new(ast.Expr(ast.EkVar(str.to_string("__vec_from_out")), sp))), sp),
@@ -450,6 +451,125 @@ fn check_vec_from_call(
 	}
 }
 
+fn map_call_expr(fn_field: StrView, args: Vec(ast.Expr), sp: span.Span) -> ast.Expr {
+	let callee = ast.Expr(
+		ast.EkFieldAccess(box.new(ast.Expr(ast.EkVar("map"), sp)), str.to_string(fn_field)),
+		sp,
+	)
+	let mut call_args: Vec(ast.CallArg) = vec.with_capacity(vec.len(&args))
+	for a in args {
+		vec.push(mut call_args, ast.CallArg(None, a))
+	}
+	ast.Expr(ast.EkCall(box.new(callee), call_args), sp)
+}
+
+fn check_map_from_call(
+	c: mut Checker, shared: &SharedCheckEnv,
+	args: &Vec(ast.CallArg),
+	sp: span.Span,
+) -> Result(types.TypedExpr, span.Diagnostic) {
+	reject_call_labels(args, "labeled arguments are only supported on user-defined functions")?
+	let argc = vec.len(args)
+	if argc != 1 {
+		return Err(span.diag_new("function `map.from` expects 1 argument, found {argc}", sp))
+	}
+	case &args[0].value.kind {
+		ast.EkArrayLit(elems) -> {
+			let n = vec.len(elems)
+			if n == 0 {
+				return check_expr(mut c, shared, &map_call_expr("new", vec.new(), sp))
+			}
+			let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
+			vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(n), None), sp))
+			let mut stmts: Vec(ast.Stmt) = vec.with_capacity(n * 2 + 1)
+			vec.push(
+				mut stmts,
+				ast.StmtLet(
+					str.to_string("__map_from_out"),
+					True,
+					None,
+					map_call_expr("with_capacity", cap_args, sp),
+					sp,
+				),
+			)
+			for e in elems {
+				let handled_tup = case &e.kind {
+					ast.EkConstructor(None, cname, cargs) -> {
+						if str.starts_with(cname, "__Tuple") {
+							if str.eq(cname, "__Tuple2") && vec.len(cargs) == 2 {
+								let mut set_args: Vec(ast.Expr) = vec.with_capacity(3)
+								vec.push(
+									mut set_args,
+									ast.Expr(
+										ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), e.span))),
+										e.span,
+									),
+								)
+								vec.push(mut set_args, clone(&cargs[0].value))
+								vec.push(mut set_args, clone(&cargs[1].value))
+								vec.push(mut stmts, ast.StmtExpr(map_call_expr("set", set_args, e.span)))
+								True
+							} else {
+								return Err(
+									span.diag_new("`map.from` entries must be `(key, value)` 2-tuples", e.span),
+								)
+							}
+						} else {
+							False
+						}
+					}
+					_ -> False
+				}
+				if !handled_tup {
+					let mut pat_args: Vec(ast.PatternArg) = vec.with_capacity(2)
+					vec.push(
+						mut pat_args,
+						ast.PatternArg(None, ast.Pattern(ast.PkVar(str.to_string("__map_from_k"), False), e.span)),
+					)
+					vec.push(
+						mut pat_args,
+						ast.PatternArg(None, ast.Pattern(ast.PkVar(str.to_string("__map_from_v"), False), e.span)),
+					)
+					let pat = ast.Pattern(
+						ast.PkConstructor(None, str.to_string("__Tuple2"), pat_args, False),
+						e.span,
+					)
+					vec.push(mut stmts, ast.StmtLetPat(pat, clone(e), e.span))
+					let mut set_args: Vec(ast.Expr) = vec.with_capacity(3)
+					vec.push(
+						mut set_args,
+						ast.Expr(
+							ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), e.span))),
+							e.span,
+						),
+					)
+					vec.push(mut set_args, ast.Expr(ast.EkVar(str.to_string("__map_from_k")), e.span))
+					vec.push(mut set_args, ast.Expr(ast.EkVar(str.to_string("__map_from_v")), e.span))
+					vec.push(mut stmts, ast.StmtExpr(map_call_expr("set", set_args, e.span)))
+				}
+			}
+			let block_expr = ast.Expr(
+				ast.EkBlock(
+					ast.Block(stmts, Some(box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), sp))), sp),
+				),
+				sp,
+			)
+			check_expr(mut c, shared, &block_expr)
+		}
+		_ -> {
+			Err(
+				span.diag_with_help(
+					span.diag_new(
+						"`map.from` expects an array literal of `(key, value)` pairs such as `map.from([(\"a\", 1), (\"b\", 2)])`",
+						args[0].value.span,
+					),
+					"to build a `Map` dynamically, use `map.new()` with `map.set`",
+				),
+			)
+		}
+	}
+}
+
 pub fn check_call(
 	c: mut Checker, shared: &SharedCheckEnv,
 	callee: &ast.Expr,
@@ -469,6 +589,7 @@ pub fn check_call(
 						let is_special_bi = str.eq(&full, "arr.as_slice")
 							|| str.eq(&full, "arr.slice")
 							|| str.eq(&full, "vec.from")
+							|| str.eq(&full, "map.from")
 							|| str.eq(&full, "str.find")
 							|| str.eq(&full, "str.find_byte")
 							|| str.starts_with(&full, "bit.")
@@ -503,6 +624,9 @@ pub fn check_call(
 			}
 			if str.eq(&resolved_name, "vec.from") {
 				return check_vec_from_call(mut c, shared, args, sp)
+			}
+			if str.eq(&resolved_name, "map.from") {
+				return check_map_from_call(mut c, shared, args, sp)
 			}
 			if str.eq(&resolved_name, "assert") {
 				return check_assert_call(mut c, shared, args, sp)
@@ -910,7 +1034,7 @@ pub fn record_call_checks(
 	}
 	let check_no_views = case &sig.builtin {
 		None -> True
-		Some(types.BfDebug | types.BfEcho | types.BfDisplay) -> False
+		Some(types.BfDebug | types.BfEcho | types.BfDisplay | types.BfMemTake) -> False
 		Some(_) -> n_inst > 0
 	}
 	if check_no_views {
@@ -929,6 +1053,11 @@ pub fn record_call_checks(
 	case &sig.builtin {
 		Some(kind) -> {
 			case kind {
+				types.BfMemTake -> {
+					if n_inst > 0 {
+						vec.push(mut c.mem_take_checks, TypeSpanCheck(clone(&inst_vars[0]), sp))
+					}
+				}
 				types.BfMapNew
 				| types.BfMapWithCapacity
 				| types.BfMapSet

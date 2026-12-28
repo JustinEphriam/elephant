@@ -807,12 +807,12 @@ fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId)
 		borrowcheck.CsWhile(cond, body, _) -> {
 			!expr_mutates_var(cond, var_id) && block_var_is_monotone_inc(body, var_id)
 		}
-		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+		borrowcheck.CsForRange(_, _, _, start, end, _, _, body, _) -> {
 			!expr_mutates_var(start, var_id)
 				&& !expr_mutates_var(end, var_id)
 				&& block_var_is_monotone_inc(body, var_id)
 		}
-		borrowcheck.CsForVec(_, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForVec(_, _, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
 			if var_mode == ast.ModeMut {
 				case checked_expr_root_var(iter) {
 					Some(rid) -> {
@@ -825,7 +825,7 @@ fn stmt_var_is_monotone_inc(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId)
 			}
 			!expr_mutates_var(iter, var_id) && block_var_is_monotone_inc(body, var_id)
 		}
-		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
+		borrowcheck.CsForMap(_, _, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
 			if is_mut {
 				case checked_expr_root_var(iter) {
 					Some(rid) -> {
@@ -1222,9 +1222,9 @@ pub fn emit_stmt(
 		borrowcheck.CsLet(_, _, _, _, _, _, sp) -> sp
 		borrowcheck.CsAssign(_, _, _, _, _, _, _, _, sp) -> sp
 		borrowcheck.CsWhile(_, _, sp) -> sp
-		borrowcheck.CsForRange(_, _, _, _, _, _, _, sp) -> sp
-		borrowcheck.CsForVec(_, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
-		borrowcheck.CsForMap(_, _, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsForRange(_, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsForVec(_, _, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
+		borrowcheck.CsForMap(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, sp) -> sp
 		borrowcheck.CsExpr(e, _) -> e.span
 	}
 	emit_line_directive(mut g, stmt_span, mut buf)
@@ -1643,7 +1643,7 @@ pub fn emit_stmt(
 			str.push(mut buf, "}}\n")
 			borrowcheck.stmt_diverges(stmt)
 		}
-		borrowcheck.CsForRange(var_id, _, start, end, inclusive, reversed, body, _) -> {
+		borrowcheck.CsForRange(idx_binding, var_id, _, start, end, inclusive, reversed, body, _) -> {
 			invalidate_len_vars_for_stmt(mut g, stmt)
 			let sval = emit_expr(mut g, prog, start, drop_flags, ret_sink, mut buf, depth)
 			if borrowcheck.expr_diverges(start) {
@@ -1659,6 +1659,15 @@ pub fn emit_stmt(
 			let etmp = fresh_tmp(mut g)
 			indent(mut buf, depth)
 			str.push(mut buf, "int64_t {etmp} = {eval};\n")
+			let range_cnt = case idx_binding {
+				Some(_) -> {
+					let ct = fresh_tmp(mut g)
+					indent(mut buf, depth)
+					str.push(mut buf, "int64_t {ct} = 0;\n")
+					Some(ct)
+				}
+				None -> None
+			}
 			let vid = var_id.id
 			if reversed {
 				if inclusive {
@@ -1692,6 +1701,18 @@ pub fn emit_stmt(
 			} else {
 				indent(mut buf, depth)
 				str.push(mut buf, "for (int64_t v_{vid} = {stmp}; v_{vid} < {etmp}; v_{vid}++) {{\n")
+			}
+			case idx_binding {
+				Some(types.ForIdxBinding(iv_id, _)) -> {
+					case &range_cnt {
+						Some(ct) -> {
+							indent(mut buf, depth + 1)
+							str.push(mut buf, "int64_t v_{iv_id.id} = {ct}++;\n")
+						}
+						None -> {}
+					}
+				}
+				None -> {}
 			}
 			let saved_ranges = clone(&g.proven_ranges)
 			let saved_len_bounds = clone(&g.proven_len_bounds)
@@ -1774,6 +1795,7 @@ pub fn emit_stmt(
 			False
 		}
 		borrowcheck.CsForVec(
+			idx_binding,
 			var_id,
 			_,
 			var_mode,
@@ -1838,6 +1860,19 @@ pub fn emit_stmt(
 					str.push(mut buf, "const {it_cty}* {vp} = {vec_ptr};\n")
 				}
 				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+				let pool_cnt = if iter_kind == types.ForPool {
+					case idx_binding {
+						Some(_) -> {
+							let ct = fresh_tmp(mut g)
+							indent(mut buf, depth)
+							str.push(mut buf, "int64_t {ct} = 0;\n")
+							Some(ct)
+						}
+						None -> None
+					}
+				} else {
+					None
+				}
 				indent(mut buf, depth)
 				case iter_kind {
 					types.ForArray(alen) -> {
@@ -1870,6 +1905,16 @@ pub fn emit_stmt(
 						indent(mut buf, depth + 1)
 						str.push(mut buf, "if (!{vp}->occupied[{iv}]) continue;\n")
 					}
+				}
+				case idx_binding {
+					Some(types.ForIdxBinding(iv_id, _)) -> {
+						indent(mut buf, depth + 1)
+						case &pool_cnt {
+							Some(ct) -> str.push(mut buf, "int64_t v_{iv_id.id} = {ct}++;\n")
+							None -> str.push(mut buf, "int64_t v_{iv_id.id} = (int64_t){iv};\n")
+						}
+					}
+					None -> {}
 				}
 				indent(mut buf, depth + 1)
 				if var_mode == ast.ModeMut {
@@ -1905,6 +1950,13 @@ pub fn emit_stmt(
 					str.push(mut buf, "while (v_{it_id}.len > 0) {{\n")
 					indent(mut buf, depth + 1)
 					str.push(mut buf, "v_{it_id}.len--;\n")
+					case idx_binding {
+						Some(types.ForIdxBinding(iv_id, _)) -> {
+							indent(mut buf, depth + 1)
+							str.push(mut buf, "int64_t v_{iv_id.id} = (int64_t)v_{it_id}.len;\n")
+						}
+						None -> {}
+					}
 					indent(mut buf, depth + 1)
 					str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{it_id}.len];\n")
 					if map.has(drop_flags, &vid) {
@@ -1913,6 +1965,13 @@ pub fn emit_stmt(
 					}
 				} else {
 					str.push(mut buf, "while (v_{ix_id} < v_{it_id}.len) {{\n")
+					case idx_binding {
+						Some(types.ForIdxBinding(iv_id, _)) -> {
+							indent(mut buf, depth + 1)
+							str.push(mut buf, "int64_t v_{iv_id.id} = (int64_t)v_{ix_id};\n")
+						}
+						None -> {}
+					}
 					indent(mut buf, depth + 1)
 					str.push(mut buf, "{elem_cty} v_{vid} = v_{it_id}.data[v_{ix_id}];\n")
 					if map.has(drop_flags, &vid) {
@@ -1933,6 +1992,7 @@ pub fn emit_stmt(
 			False
 		}
 		borrowcheck.CsForMap(
+			idx_binding,
 			key_id,
 			_,
 			key_ty,
@@ -1999,6 +2059,15 @@ pub fn emit_stmt(
 					str.push(mut buf, "const {it_cty}* {mp} = {map_ptr};\n")
 				}
 				emit_temp_drops(prog, &place_drops, False, mut buf, depth)
+				let map_cnt = case idx_binding {
+					Some(_) -> {
+						let ct = fresh_tmp(mut g)
+						indent(mut buf, depth)
+						str.push(mut buf, "int64_t {ct} = 0;\n")
+						Some(ct)
+					}
+					None -> None
+				}
 				indent(mut buf, depth)
 				if reversed {
 					str.push(mut buf, "for (size_t {iv} = {mp}->cap; {iv}-- > 0; ) {{\n")
@@ -2007,6 +2076,18 @@ pub fn emit_stmt(
 				}
 				indent(mut buf, depth + 1)
 				str.push(mut buf, "if ({mp}->states[{iv}] != 1) continue;\n")
+				case idx_binding {
+					Some(types.ForIdxBinding(iv_id, _)) -> {
+						case &map_cnt {
+							Some(ct) -> {
+								indent(mut buf, depth + 1)
+								str.push(mut buf, "int64_t v_{iv_id.id} = {ct}++;\n")
+							}
+							None -> {}
+						}
+					}
+					None -> {}
+				}
 				indent(mut buf, depth + 1)
 				str.push(mut buf, "const {k_cty}* v_{kid} = &{mp}->keys[{iv}];\n")
 				indent(mut buf, depth + 1)
@@ -2031,6 +2112,15 @@ pub fn emit_stmt(
 				let iv = fresh_tmp(mut g)
 				indent(mut buf, depth)
 				str.push(mut buf, "{it_cty} v_{it_id} = {ival};\n")
+				let map_own_cnt = case idx_binding {
+					Some(_) -> {
+						let ct = fresh_tmp(mut g)
+						indent(mut buf, depth)
+						str.push(mut buf, "int64_t {ct} = 0;\n")
+						Some(ct)
+					}
+					None -> None
+				}
 				indent(mut buf, depth)
 				if reversed {
 					str.push(mut buf, "for (size_t {iv} = v_{it_id}.cap; {iv}-- > 0; ) {{\n")
@@ -2041,6 +2131,18 @@ pub fn emit_stmt(
 				str.push(mut buf, "if (v_{it_id}.states[{iv}] != 1) continue;\n")
 				indent(mut buf, depth + 1)
 				str.push(mut buf, "v_{it_id}.states[{iv}] = 0;\n")
+				case idx_binding {
+					Some(types.ForIdxBinding(iv_id, _)) -> {
+						case &map_own_cnt {
+							Some(ct) -> {
+								indent(mut buf, depth + 1)
+								str.push(mut buf, "int64_t v_{iv_id.id} = {ct}++;\n")
+							}
+							None -> {}
+						}
+					}
+					None -> {}
+				}
 				indent(mut buf, depth + 1)
 				str.push(mut buf, "{k_cty} v_{kid} = v_{it_id}.keys[{iv}];\n")
 				if map.has(drop_flags, &kid) {
@@ -4032,12 +4134,12 @@ pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> 
 		borrowcheck.CsWhile(cond, body, _) -> {
 			expr_mutates_var(cond, var_id) || block_mutates_var(body, var_id)
 		}
-		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+		borrowcheck.CsForRange(_, _, _, start, end, _, _, body, _) -> {
 			expr_mutates_var(start, var_id)
 				|| expr_mutates_var(end, var_id)
 				|| block_mutates_var(body, var_id)
 		}
-		borrowcheck.CsForVec(_, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForVec(_, _, _, var_mode, _, iter, _, _, _, _, _, body, _, _, _) -> {
 			if var_mode == ast.ModeMut {
 				case checked_expr_root_var(iter) {
 					Some(rid) -> {
@@ -4050,7 +4152,7 @@ pub fn stmt_mutates_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) -> 
 			}
 			expr_mutates_var(iter, var_id) || block_mutates_var(body, var_id)
 		}
-		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
+		borrowcheck.CsForMap(_, _, _, _, _, _, _, iter, _, is_mut, _, _, body, _, _, _) -> {
 			if is_mut {
 				case checked_expr_root_var(iter) {
 					Some(rid) -> {
@@ -4252,15 +4354,15 @@ pub fn stmt_may_resize_var(stmt: &borrowcheck.CheckedStmt, var_id: types.VarId) 
 		borrowcheck.CsWhile(cond, body, _) -> {
 			expr_may_resize_var(cond, var_id) || block_may_resize_var(body, var_id)
 		}
-		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+		borrowcheck.CsForRange(_, _, _, start, end, _, _, body, _) -> {
 			expr_may_resize_var(start, var_id)
 				|| expr_may_resize_var(end, var_id)
 				|| block_may_resize_var(body, var_id)
 		}
-		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForVec(_, _, _, _, _, iter, _, _, _, _, _, body, _, _, _) -> {
 			expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
 		}
-		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, _, _, _, body, _, _, _) -> {
+		borrowcheck.CsForMap(_, _, _, _, _, _, _, iter, _, _, _, _, body, _, _, _) -> {
 			expr_may_resize_var(iter, var_id) || block_may_resize_var(body, var_id)
 		}
 		borrowcheck.CsExpr(expr, _) -> expr_may_resize_var(expr, var_id)

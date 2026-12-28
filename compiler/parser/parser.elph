@@ -1256,7 +1256,25 @@ fn parse_while_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
 
 fn parse_for_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
 	let start = expect(mut p, &lexer.TkFor, "`for`")?
-	let pattern = parse_pattern(mut p)?
+	let first_pat = parse_pattern(mut p)?
+	let mut index: Option(ast.ForIndex) = None
+	let pattern = if eat(mut p, &lexer.TkComma) {
+		index = case &first_pat.kind {
+			ast.PkVar(name, mutable) -> {
+				if mutable {
+					return Err(span.diag_new("`for` loop index cannot be `mut`", first_pat.span))
+				}
+				Some(ast.ForIndex(clone(name), first_pat.span))
+			}
+			ast.PkWildcard -> Some(ast.ForIndex(str.to_string("_"), first_pat.span))
+			_ -> {
+				return Err(span.diag_new("`for` loop index must be a variable name or `_`", first_pat.span))
+			}
+		}
+		parse_pattern(mut p)?
+	} else {
+		first_pat
+	}
 	let _ = expect(mut p, &lexer.TkIn, "`in`")?
 	let first = parse_expr(mut p, 0)?
 	let is_range_lt = eat(mut p, &lexer.TkDotDotLt)
@@ -1285,7 +1303,7 @@ fn parse_for_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
 	}
 	let body = parse_block(mut p)?
 	let full_span = span.span_merge(start, body.span)
-	Ok(ast.StmtFor(pattern, iter, body, full_span))
+	Ok(ast.StmtFor(index, pattern, iter, body, full_span))
 }
 
 fn parse_defer_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
@@ -2863,5 +2881,49 @@ test "parser coalesce precedence and right associativity" {
 			}
 		}
 		_ -> assert(False, "expected StmtLet")
+	}
+}
+
+test "parser indexed for loops" {
+	let src = "fn f(xs: &Vec(Int), pairs: &Vec((String, Int))) -> Nil {{\n  for i, x in xs {{}}\n  for i, (k, v) in pairs {{}}\n  for _, x in xs rev {{}}\n}}\n"
+	let m = case parse_source(&src) {
+		Ok(mod) -> mod
+		Err(d) -> {
+			assert(False, "unexpected parse error: {d.message}")
+			return Nil
+		}
+	}
+	let stmts = &m.functions[0].body.stmts
+	assert_eq(vec.len(stmts), 3)
+	case &stmts[0] {
+		ast.StmtFor(Some(ast.ForIndex(iname, _)), _, _, _, _) -> assert_eq(str.as_view(iname), "i")
+		_ -> assert(False, "expected indexed StmtFor")
+	}
+	case &stmts[1] {
+		ast.StmtFor(Some(ast.ForIndex(iname, _)), pat, _, _, _) -> {
+			assert_eq(str.as_view(iname), "i")
+			case &pat.kind {
+				ast.PkConstructor(_, cname, _, _) -> assert_eq(str.as_view(cname), "__Tuple2")
+				_ -> assert(False, "expected tuple pattern after index")
+			}
+		}
+		_ -> assert(False, "expected indexed tuple StmtFor")
+	}
+	case &stmts[2] {
+		ast.StmtFor(Some(ast.ForIndex(iname, _)), _, ast.IterCollection(_, rev), _, _) -> {
+			assert_eq(str.as_view(iname), "_")
+			assert(rev)
+		}
+		_ -> assert(False, "expected wildcard indexed rev StmtFor")
+	}
+	let bad_mut = "fn f(xs: &Vec(Int)) -> Nil {{\n  for mut i, x in xs {{}}\n}}\n"
+	case parse_source(&bad_mut) {
+		Ok(_) -> assert(False, "expected error for mut index")
+		Err(d) -> assert(str.contains(&d.message, "removed"))
+	}
+	let bad_tup = "fn f(xs: &Vec(Int)) -> Nil {{\n  for (a, b), x in xs {{}}\n}}\n"
+	case parse_source(&bad_tup) {
+		Ok(_) -> assert(False, "expected error for tuple index")
+		Err(d) -> assert(str.contains(&d.message, "variable name or `_`"))
 	}
 }

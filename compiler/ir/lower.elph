@@ -789,7 +789,7 @@ fn lower_stmt(
 				Ok(False)
 			}
 		}
-		borrowcheck.CsForRange(var_id, var_name, start, end, inclusive, reversed, body, _) -> {
+		borrowcheck.CsForRange(idx_binding, var_id, var_name, start, end, inclusive, reversed, body, _) -> {
 			let s_lv = lower_expr(mut ctx, shared, prog, mut fl, mut f, mut cur_bb, start)?
 			case &s_lv {
 				LvNever -> return Ok(True)
@@ -806,6 +806,16 @@ fn lower_stmt(
 			let var_slot = ir_add_slot(mut f, var_name, 8, 8)
 			let vp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(var_slot))
 			map.set(mut fl.vars, var_id.id, VarLoc(var_slot, types.TyInt, IrI64, False))
+			let range_cnt_p: Option(ValueId) = case idx_binding {
+				Some(_) -> {
+					let cs = ir_add_slot(mut f, "__for_cnt", 8, 8)
+					let cp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(cs))
+					let zc = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+					ir_emit_void(mut f, cur_bb, OpStore(cp, zc, IrI64))
+					Some(cp)
+				}
+				None -> None
+			}
 
 			let entry_pred = if inclusive { CmpSle } else { CmpSlt }
 			let enter_cond = ir_emit(mut f, cur_bb, IrI8, OpICmp(entry_pred, s_val, e_val, IrI64))
@@ -826,6 +836,23 @@ fn lower_stmt(
 			} else {
 				ir_emit_void(mut f, cur_bb, OpStore(vp, s_val, IrI64))
 				ir_set_term(mut f, cur_bb, TermCondBr(enter_cond, body_bb, vec.new(), exit_bb, vec.new()))
+			}
+
+			case idx_binding {
+				Some(types.ForIdxBinding(iv_id, iname)) -> {
+					case range_cnt_p {
+						Some(cp) -> {
+							let cur_cnt = ir_emit(mut f, body_bb, IrI64, OpLoad(cp, IrI64))
+							let cnt_lv = LvScalar(cur_cnt, IrI64)
+							bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &cnt_lv, False)
+							let one_c = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
+							let next_cnt = ir_emit(mut f, body_bb, IrI64, OpAdd(cur_cnt, one_c, True, False))
+							ir_emit_void(mut f, body_bb, OpStore(cp, next_cnt, IrI64))
+						}
+						None -> {}
+					}
+				}
+				None -> {}
 			}
 
 			vec.push(mut fl.loops, LoopTarget(exit_bb, step_bb, 0))
@@ -864,6 +891,7 @@ fn lower_stmt(
 			Ok(False)
 		}
 		borrowcheck.CsForVec(
+			idx_binding,
 			var_id,
 			var_name,
 			var_mode,
@@ -935,6 +963,19 @@ fn lower_stmt(
 				let exit_bb = ir_add_block(mut f, "forv_exit")
 
 				let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+				let pool_cnt_p: Option(ValueId) = if is_pool {
+					case idx_binding {
+						Some(_) -> {
+							let cs = ir_add_slot(mut f, "__for_cnt", 8, 8)
+							let cp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(cs))
+							ir_emit_void(mut f, cur_bb, OpStore(cp, zero, IrI64))
+							Some(cp)
+						}
+						None -> None
+					}
+				} else {
+					None
+				}
 				let mut init_a: Vec(ValueId) = vec.with_capacity(1)
 				vec.push(mut init_a, if reversed { len_val } else { zero })
 				ir_set_term(mut f, cur_bb, TermBr(hdr_bb, init_a))
@@ -973,6 +1014,25 @@ fn lower_stmt(
 					idx_v
 				}
 
+				case idx_binding {
+					Some(types.ForIdxBinding(iv_id, iname)) -> {
+						case pool_cnt_p {
+							Some(cp) -> {
+								let cur_cnt = ir_emit(mut f, body_bb, IrI64, OpLoad(cp, IrI64))
+								let cnt_lv = LvScalar(cur_cnt, IrI64)
+								bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &cnt_lv, False)
+								let one_c = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
+								let next_cnt = ir_emit(mut f, body_bb, IrI64, OpAdd(cur_cnt, one_c, True, False))
+								ir_emit_void(mut f, body_bb, OpStore(cp, next_cnt, IrI64))
+							}
+							None -> {
+								let ei_lv = LvScalar(elem_idx, IrI64)
+								bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &ei_lv, False)
+							}
+						}
+					}
+					None -> {}
+				}
 				let off = ir_emit(mut f, body_bb, IrI64, OpMul(elem_idx, stride, True, False))
 				let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_ptr, off))
 				if var_mode == ast.ModeRef || var_mode == ast.ModeMut {
@@ -1044,6 +1104,13 @@ fn lower_stmt(
 					let one = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
 					let new_len = ir_emit(mut f, body_bb, IrI64, OpSub(cur_len, one, True, False))
 					ir_emit_void(mut f, body_bb, OpStore(len_p, new_len, IrI64))
+					case idx_binding {
+						Some(types.ForIdxBinding(iv_id, iname)) -> {
+							let nl_lv = LvScalar(new_len, IrI64)
+							bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &nl_lv, False)
+						}
+						None -> {}
+					}
 					let off = ir_emit(mut f, body_bb, IrI64, OpMul(new_len, stride, True, False))
 					let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
 					let elv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, ep, elem_ty)
@@ -1053,6 +1120,13 @@ fn lower_stmt(
 					let cond = ir_emit(mut f, hdr_bb, IrI8, OpICmp(CmpSlt, cur_idx, len_v, IrI64))
 					ir_set_term(mut f, hdr_bb, TermCondBr(cond, body_bb, vec.new(), exit_bb, vec.new()))
 
+					case idx_binding {
+						Some(types.ForIdxBinding(iv_id, iname)) -> {
+							let ci_lv = LvScalar(cur_idx, IrI64)
+							bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &ci_lv, False)
+						}
+						None -> {}
+					}
 					let off = ir_emit(mut f, body_bb, IrI64, OpMul(cur_idx, stride, True, False))
 					let ep = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(data_p, off))
 					let elv = copy_from_ptr_to_lv(&prog.env, mut f, body_bb, ep, elem_ty)
@@ -1081,6 +1155,7 @@ fn lower_stmt(
 			}
 		}
 		borrowcheck.CsForMap(
+			idx_binding,
 			key_id,
 			_,
 			key_ty,
@@ -1155,6 +1230,15 @@ fn lower_stmt(
 			let exit_bb = ir_add_block(mut f, "form_exit")
 
 			let zero = ir_emit(mut f, cur_bb, IrI64, OpConstInt(0u64))
+			let map_cnt_p: Option(ValueId) = case idx_binding {
+				Some(_) -> {
+					let cs = ir_add_slot(mut f, "__for_cnt", 8, 8)
+					let cp = ir_emit(mut f, cur_bb, IrPtr, OpSlotAddr(cs))
+					ir_emit_void(mut f, cur_bb, OpStore(cp, zero, IrI64))
+					Some(cp)
+				}
+				None -> None
+			}
 			let mut init_a: Vec(ValueId) = vec.with_capacity(1)
 			vec.push(mut init_a, if reversed { cap_val } else { zero })
 			ir_set_term(mut f, cur_bb, TermBr(hdr_bb, init_a))
@@ -1182,6 +1266,22 @@ fn lower_stmt(
 			if !borrowed {
 				let zero8 = ir_emit(mut f, body_bb, IrI8, OpConstInt(0u64))
 				ir_emit_void(mut f, body_bb, OpStore(sp, zero8, IrI8))
+			}
+			case idx_binding {
+				Some(types.ForIdxBinding(iv_id, iname)) -> {
+					case map_cnt_p {
+						Some(cp) -> {
+							let cur_cnt = ir_emit(mut f, body_bb, IrI64, OpLoad(cp, IrI64))
+							let cnt_lv = LvScalar(cur_cnt, IrI64)
+							bind_owned_var(&prog.env, mut fl, mut f, body_bb, iv_id, iname, &types.TyInt, &cnt_lv, False)
+							let one_c = ir_emit(mut f, body_bb, IrI64, OpConstInt(1u64))
+							let next_cnt = ir_emit(mut f, body_bb, IrI64, OpAdd(cur_cnt, one_c, True, False))
+							ir_emit_void(mut f, body_bb, OpStore(cp, next_cnt, IrI64))
+						}
+						None -> {}
+					}
+				}
+				None -> {}
 			}
 			let k_off = ir_emit(mut f, body_bb, IrI64, OpMul(elem_idx, k_stride, False, False))
 			let kp = ir_emit(mut f, body_bb, IrPtr, OpPtrAdd(keys_p, k_off))
@@ -2087,6 +2187,22 @@ fn lower_builtin_call(
 			let p0 = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &type_args[0])
 			let old_lv = copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, p0, &type_args[0])
 			store_lv_to_ptr(&prog.env, mut f, cur_bb, p0, &arg_lvs[1], &type_args[0])
+			Ok(old_lv)
+		}
+		types.BfMemTake -> {
+			let p0 = lv_to_arg_val(&prog.env, mut f, cur_bb, &arg_lvs[0], &type_args[0])
+			let old_lv = copy_from_ptr_to_lv(&prog.env, mut f, cur_bb, p0, &type_args[0])
+			let lay = layout_of(&prog.env, &type_args[0])
+			ir_emit_void(mut f, cur_bb, OpMemzero(p0, lay.size))
+			case &type_args[0] {
+				types.TyAdt(name, _) -> {
+					if str.eq(name, "Option") {
+						let one32 = ir_emit(mut f, cur_bb, IrI32, OpConstInt(1u64))
+						ir_emit_void(mut f, cur_bb, OpStore(p0, one32, IrI32))
+					}
+				}
+				_ -> {}
+			}
 			Ok(old_lv)
 		}
 		types.BfVecNew -> Ok(emit_vec_new(&prog.env, mut f, cur_bb, ret_ty))

@@ -548,7 +548,7 @@ fn expand_embeds_in_stmt(
 			let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
 			Ok(ast.StmtWhileLet(pat, ns, nb, sp))
 		}
-		ast.StmtFor(pat, iter, body, sp) -> {
+		ast.StmtFor(index, pat, iter, body, sp) -> {
 			let niter = case iter {
 				ast.IterRange(s, e, inc, rev) -> {
 					let ns = expand_embeds_in_expr(s, base_dir, mut embed_files)?
@@ -560,7 +560,7 @@ fn expand_embeds_in_stmt(
 				}
 			}
 			let nb = expand_embeds_in_block(body, base_dir, mut embed_files)?
-			Ok(ast.StmtFor(pat, niter, nb, sp))
+			Ok(ast.StmtFor(index, pat, niter, nb, sp))
 		}
 		ast.StmtDefer(e, sp) -> Ok(ast.StmtDefer(expand_embeds_in_expr(e, base_dir, mut embed_files)?, sp))
 		ast.StmtExpr(e) -> Ok(ast.StmtExpr(expand_embeds_in_expr(e, base_dir, mut embed_files)?))
@@ -903,7 +903,11 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
 				shift_span(sp, off),
 			)
 		}
-		ast.StmtFor(pat, iter, body, sp) -> {
+		ast.StmtFor(index, pat, iter, body, sp) -> {
+			let nidx = case index {
+				Some(ast.ForIndex(iname, isp)) -> Some(ast.ForIndex(iname, shift_span(isp, off)))
+				None -> None
+			}
 			let niter = case iter {
 				ast.IterRange(st, en, inc, rev) -> {
 					ast.IterRange(shift_expr(st, off), shift_expr(en, off), inc, rev)
@@ -911,6 +915,7 @@ fn shift_stmt(s: ast.Stmt, off: Int) -> ast.Stmt {
 				ast.IterCollection(e, rev) -> ast.IterCollection(shift_expr(e, off), rev)
 			}
 			ast.StmtFor(
+				nidx,
 				shift_pattern(pat, off),
 				niter,
 				shift_block(body, off),
@@ -2226,7 +2231,7 @@ fn rewrite_stmt(
 			pop_scope(mut ctx)
 			Ok(ast.StmtWhileLet(rp, rs, rb, sp))
 		}
-		ast.StmtFor(pat, iter, body, sp) -> {
+		ast.StmtFor(index, pat, iter, body, sp) -> {
 			let riter = case iter {
 				ast.IterRange(s, e, inc, rev) -> {
 					let rs = rewrite_expr(loader, imports, mut ctx, s)?
@@ -2238,10 +2243,18 @@ fn rewrite_stmt(
 				}
 			}
 			push_scope(mut ctx)
+			case index {
+				Some(ast.ForIndex(iname, _)) -> {
+					if !str.eq(iname, "_") {
+						add_local(mut ctx, iname)
+					}
+				}
+				None -> {}
+			}
 			let rp = rewrite_pattern(loader, imports, mut ctx, pat)?
 			let rb = rewrite_block(loader, imports, mut ctx, body)?
 			pop_scope(mut ctx)
-			Ok(ast.StmtFor(rp, riter, rb, sp))
+			Ok(ast.StmtFor(clone(index), rp, riter, rb, sp))
 		}
 		ast.StmtDefer(e, sp) -> {
 			Ok(ast.StmtDefer(rewrite_expr(loader, imports, mut ctx, e)?, sp))

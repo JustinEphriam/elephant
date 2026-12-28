@@ -3618,6 +3618,299 @@ test "lazy fallback operator coalesce" {
 	assert_eq(u, 6u8)
 }
 
+fn take_opt_generic(o: mut Option(a)) -> Option(a) {
+	mem.take(mut o)
+}
+
+fn take_vec_generic(v: mut Vec(a)) -> Vec(a) {
+	mem.take(mut v)
+}
+
+fn take_map_generic(m: mut Map(k, v)) -> Map(k, v) {
+	mem.take(mut m)
+}
+
+type TakeHolder {
+	TakeHolder(items: Vec(String), label: String)
+}
+
+type IdxPt {
+	IdxPt(x: Int, y: Int)
+}
+
+fn map_from_try(ok: Bool) -> Result(Map(String, String), String) {
+	let m = map.from([
+			(str.to_string("a"), str.to_string("one")),
+			(str.to_string("b"), if ok { str.to_string("two") } else { return Err(str.to_string("fail")) }),
+		],
+	)
+	Ok(m)
+}
+
+test "mem.take and map.from" {
+	let mut opt_s: Option(String) = Some(str.to_string("hello"))
+	let taken_s = take_opt_generic(mut opt_s)
+	assert_eq(&taken_s, &Some(str.to_string("hello")))
+	assert_eq(&opt_s, &None)
+	let taken_none = mem.take(mut opt_s)
+	assert_eq(&taken_none, &None)
+	assert_eq(&opt_s, &None)
+
+	let mut v: Vec(String) = vec.from([str.to_string("a"), str.to_string("b")])
+	let tv = take_vec_generic(mut v)
+	assert_eq(vec.len(&tv), 2)
+	assert_eq(&tv[0], "a")
+	assert_eq(vec.len(&v), 0)
+	let tv_empty = mem.take(mut v)
+	assert_eq(vec.len(&tv_empty), 0)
+	vec.push(mut v, str.to_string("reused"))
+	assert_eq(vec.len(&v), 1)
+	assert_eq(&v[0], "reused")
+
+	let mut s = str.to_string("world")
+	let ts = mem.take(mut s)
+	assert_eq(&ts, "world")
+	assert_eq(str.len(&s), 0)
+	assert_eq(&s, "")
+	assert_eq(str.as_view(&s), "")
+	assert(s < "a")
+	let s_clone = clone(&s)
+	assert_eq(&s_clone, "")
+	assert_eq(str.starts_with(&s, ""), True)
+	assert_eq(str.contains(&s, "x"), False)
+	let ts_empty = mem.take(mut s)
+	assert_eq(&ts_empty, "")
+	str.push(mut s, "again")
+	assert_eq(&s, "again")
+
+	let mut m: Map(String, Vec(Int)) = map.new()
+	map.set(mut m, str.to_string("k"), vec.from([1, 2, 3]))
+	let tm = take_map_generic(mut m)
+	assert_eq(map.len(&tm), 1)
+	assert_eq(map.len(&m), 0)
+	assert_eq(map.has(&m, "k"), False)
+	map.set(mut m, str.to_string("k2"), vec.from([4]))
+	assert_eq(map.len(&m), 1)
+
+	let mut holder = TakeHolder(vec.from([str.to_string("x")]), str.to_string("lbl"))
+	let h_items = mem.take(mut holder.items)
+	let h_label = mem.take(mut holder.label)
+	assert_eq(vec.len(&h_items), 1)
+	assert_eq(&h_label, "lbl")
+	assert_eq(vec.len(&holder.items), 0)
+	assert_eq(str.len(&holder.label), 0)
+
+	let mut vs: Vec(String) = vec.from([str.to_string("slot0"), str.to_string("slot1")])
+	let e0 = mem.take(mut vs[0])
+	assert_eq(&e0, "slot0")
+	assert_eq(&vs[0], "")
+	assert_eq(&vs[1], "slot1")
+
+	let empty_m: Map(String, Int) = map.from([])
+	assert_eq(map.len(&empty_m), 0)
+	assert(map.is_empty(&empty_m))
+
+	let pair = (str.to_string("c"), 3)
+	let m1 = map.from([
+			(str.to_string("a"), 1),
+			(str.to_string("b"), 2),
+			pair,
+		],
+	)
+	assert_eq(map.len(&m1), 3)
+	assert_eq(map.get(&m1, "a"), Some(1))
+	assert_eq(map.get(&m1, "b"), Some(2))
+	assert_eq(map.get(&m1, "c"), Some(3))
+
+	let dup = map.from([
+			(str.to_string("k"), str.to_string("first")),
+			(str.to_string("k"), str.to_string("second")),
+		],
+	)
+	assert_eq(map.len(&dup), 1)
+	assert_eq(&dup["k"], "second")
+
+	let nested = map.from([
+			(str.to_string("outer"), map.from([(str.to_string("inner"), 42)])),
+		],
+	)
+	assert_eq(nested["outer"]["inner"], 42)
+
+	assert_eq(result.is_ok(&map_from_try(True)), True)
+	assert_eq(result.is_err(&map_from_try(False)), True)
+}
+
+test "indexed for loops across all iterables and rev" {
+	let mut acc = 0
+	let mut r_idxs: Vec(Int) = vec.new()
+	for i, x in 10..<13 {
+		vec.push(mut r_idxs, i)
+		acc += x
+	}
+	assert_eq(&r_idxs, &vec.from([0, 1, 2]))
+	assert_eq(acc, 33)
+
+	let mut rr_idxs: Vec(Int) = vec.new()
+	let mut rr_vals: Vec(Int) = vec.new()
+	for i, x in 10..=12 rev {
+		vec.push(mut rr_idxs, i)
+		vec.push(mut rr_vals, x)
+	}
+	assert_eq(&rr_idxs, &vec.from([0, 1, 2]))
+	assert_eq(&rr_vals, &vec.from([12, 11, 10]))
+
+	let mut vs = vec.from([10, 20, 30])
+	let mut v_sum = 0
+	for i, x in &vs {
+		assert_eq(x, vs[i])
+		v_sum += i * x
+	}
+	assert_eq(v_sum, 80)
+
+	let mut v_rev_idxs: Vec(Int) = vec.new()
+	for i, x in &vs rev {
+		assert_eq(x, vs[i])
+		vec.push(mut v_rev_idxs, i)
+	}
+	assert_eq(&v_rev_idxs, &vec.from([2, 1, 0]))
+
+	for i, x in mut vs {
+		x += i * 100
+	}
+	assert_eq(&vs, &vec.from([10, 120, 230]))
+
+	for i, x in mut vs rev {
+		x += i
+	}
+	assert_eq(&vs, &vec.from([10, 121, 232]))
+
+	let mut sl_idxs: Vec(Int) = vec.new()
+	for i, x in vec.as_slice(&vs) rev {
+		assert_eq(x, vs[i])
+		vec.push(mut sl_idxs, i)
+	}
+	assert_eq(&sl_idxs, &vec.from([2, 1, 0]))
+
+	let own_v = vec.from([str.to_string("z"), str.to_string("y"), str.to_string("x")])
+	let mut own_idxs: Vec(Int) = vec.new()
+	for i, s in own_v {
+		vec.push(mut own_idxs, i)
+		if i == 1 {
+			assert_eq(&s, "y")
+		}
+	}
+	assert_eq(&own_idxs, &vec.from([0, 1, 2]))
+
+	let own_vr = vec.from([str.to_string("a"), str.to_string("b"), str.to_string("c")])
+	let mut own_ridxs: Vec(Int) = vec.new()
+	for i, s in own_vr rev {
+		vec.push(mut own_ridxs, i)
+		if i == 2 {
+			assert_eq(&s, "c")
+		}
+	}
+	assert_eq(&own_ridxs, &vec.from([2, 1, 0]))
+
+	let mut arr = [5, 6, 7]
+	for i, x in mut arr {
+		x += i
+	}
+	assert_eq(arr[0], 5)
+	assert_eq(arr[1], 7)
+	assert_eq(arr[2], 9)
+	let mut arr_ridxs: Vec(Int) = vec.new()
+	for i, _ in &arr rev {
+		vec.push(mut arr_ridxs, i)
+	}
+	assert_eq(&arr_ridxs, &vec.from([2, 1, 0]))
+
+	let mut pl: Pool(Int) = pool.new()
+	let _h0 = pool.insert(mut pl, 10)
+	let h1 = pool.insert(mut pl, 20)
+	let _h2 = pool.insert(mut pl, 30)
+	let _ = pool.remove(mut pl, h1)
+	let mut p_idxs: Vec(Int) = vec.new()
+	for i, x in mut pl {
+		vec.push(mut p_idxs, i)
+		x += i
+	}
+	assert_eq(&p_idxs, &vec.from([0, 1]))
+	let mut p_vals: Vec(Int) = vec.new()
+	for _, x in &pl {
+		vec.push(mut p_vals, x)
+	}
+	assert_eq(&p_vals, &vec.from([10, 31]))
+	let mut pr_idxs: Vec(Int) = vec.new()
+	for i, x in &pl rev {
+		vec.push(mut pr_idxs, i)
+		if i == 0 {
+			assert_eq(x, 31)
+		}
+	}
+	assert_eq(&pr_idxs, &vec.from([0, 1]))
+
+	let mut mp = map.from([
+			(str.to_string("a"), 1),
+			(str.to_string("b"), 2),
+			(str.to_string("c"), 3),
+		],
+	)
+	let mut m_idxs: Vec(Int) = vec.new()
+	let mut m_sum = 0
+	for i, (k, v) in mut mp {
+		vec.push(mut m_idxs, i)
+		if str.len(k) == 1 {
+			v += 10
+		}
+		m_sum += v
+	}
+	assert_eq(&m_idxs, &vec.from([0, 1, 2]))
+	assert_eq(m_sum, 36)
+
+	let mut mb_idxs: Vec(Int) = vec.new()
+	for i, (_, v) in &mp rev {
+		vec.push(mut mb_idxs, i)
+		if v == 12 {
+			continue
+		}
+	}
+	assert_eq(&mb_idxs, &vec.from([0, 1, 2]))
+
+	let mut mo_idxs: Vec(Int) = vec.new()
+	for i, _ in mp {
+		vec.push(mut mo_idxs, i)
+		if i == 1 {
+			break
+		}
+	}
+	assert_eq(&mo_idxs, &vec.from([0, 1]))
+
+	let mut pairs = vec.from([(str.to_string("p"), 10), (str.to_string("q"), 20)])
+	for i, (k, v) in mut pairs {
+		assert_eq(str.len(k), 1)
+		v += i
+	}
+	assert_eq(pairs[0].1, 10)
+	assert_eq(pairs[1].1, 21)
+
+	let mut pts = vec.from([IdxPt(1, 2), IdxPt(3, 4)])
+	for i, IdxPt(x, y) in mut pts {
+		x += i
+		y += i * 10
+	}
+	assert_eq(pts[0], IdxPt(1, 2))
+	assert_eq(pts[1], IdxPt(4, 14))
+
+	let outer_i = 77
+	let mut captured = 0
+	for outer_i, x in &vs {
+		let h = spawn { outer_i * 10 + x }
+		captured += thread.join(h)
+	}
+	assert_eq(outer_i, 77)
+	assert_eq(captured, 393)
+}
+
 fn unif_view_vec(v: &Vec(Int)) -> Slice(Int) {
 	v
 }

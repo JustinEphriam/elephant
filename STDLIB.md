@@ -13,6 +13,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
 - **Memory movement (`mem`)**:
   - `mem.swap(a: mut a, b: mut a) -> Nil` *(swaps two non-overlapping `mut` places without cloning)*
   - `mem.replace(place: mut a, val: a) -> a` *(replaces `place` with `val` and returns the previous value)*
+  - `mem.take(place: mut a) -> a` *(moves out the value from `Option`, `Vec`, `String`, or `Map`, leaving `None` or an empty zero-allocation value in place)*
 - **Vectors (`vec`)**:
   - `vec.new() -> Vec(a)`
   - `vec.with_capacity(cap: Int) -> Vec(a)`
@@ -84,6 +85,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
 - **Maps (`map`)**: *(key type `k` must be hashable — primitives other than `Float`/`StrView`, plus structs/ADTs/arrays/`Vec`/`Box`/`Map` built from hashable types. Read/lookup/remove operations (`map.has`, `map.get`, `map.get_clone`, `map.remove`, `map.with`, `map.with_mut`, and `m[k]`) accept borrowed or view forms of the key zero-allocation: `&k` for any key type, `StrView` / string literals for `String`, and `Slice(a)` for `Vec(a)`. `map.set` and `map.update` require an owned key.)*
   - `map.new() -> Map(k, v)`
   - `map.with_capacity(cap: Int) -> Map(k, v)`
+  - `map.from([(k, v), ...]) -> Map(k, v)` *(builds a `Map` from an array literal of `(key, value)` pairs, pre-sized to its length; `map.from([])` returns an empty `Map`)*
   - `map.set(m: mut Map(k, v), key: k, val: v) -> Nil`
   - `map.has(m: &Map(k, v), key: &k) -> Bool`
   - `map.get(m: &Map(k, v), key: &k) -> Option(v)` *(requires `v` to be `Copy`)*

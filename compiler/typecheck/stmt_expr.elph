@@ -724,7 +724,7 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 				),
 			)
 		}
-		ast.StmtFor(pat, iter, body, sp) -> check_for(mut c, shared, pat, iter, body, sp)
+		ast.StmtFor(index, pat, iter, body, sp) -> check_for(mut c, shared, index, pat, iter, body, sp)
 		ast.StmtDefer(expr, sp) -> {
 			let prev_in_defer = c.in_defer
 			let prev_loop_depth = c.loop_depth
@@ -2313,8 +2313,40 @@ fn simple_for_var_name(pat: &ast.Pattern) -> Option(String) {
 	}
 }
 
+fn find_ast_pat_var_span(pat: &ast.Pattern, target: StrView) -> Option(span.Span) {
+	case &pat.kind {
+		ast.PkVar(name, _) -> {
+			if str.eq(name, target) {
+				Some(pat.span)
+			} else {
+				None
+			}
+		}
+		ast.PkOr(alts) -> {
+			for alt in alts {
+				case find_ast_pat_var_span(alt, target) {
+					Some(sp) -> return Some(sp)
+					None -> {}
+				}
+			}
+			None
+		}
+		ast.PkConstructor(_, _, args, _) -> {
+			for arg in args {
+				case find_ast_pat_var_span(&arg.pattern, target) {
+					Some(sp) -> return Some(sp)
+					None -> {}
+				}
+			}
+			None
+		}
+		_ -> None
+	}
+}
+
 fn check_for_pat_body(
 	c: mut Checker, shared: &SharedCheckEnv,
+	idx_binding: &Option(types.ForIdxBinding),
 	elem_id: types.VarId,
 	elem_ty: &types.Type,
 	var_mode: ast.ParamMode,
@@ -2328,6 +2360,12 @@ fn check_for_pat_body(
 		BindingInfo(elem_id, clone(elem_ty), var_mode, var_mode == ast.ModeMut),
 	)
 	push_scope(mut c)
+	case idx_binding {
+		Some(types.ForIdxBinding(iv_id, iname)) -> {
+			insert_binding(mut c, clone(iname), BindingInfo(iv_id, types.TyInt, ast.ModeOwned, False))
+		}
+		None -> {}
+	}
 	let typed_pat = check_pattern(mut c, shared, pat, elem_ty, var_mode)?
 	let check_arm = types.TypedCaseArm(
 		clone(&typed_pat),
@@ -2390,6 +2428,7 @@ fn check_for_pat_body(
 fn check_for_map_body(
 	c: mut Checker,
 	shared: &SharedCheckEnv,
+	idx_binding: &Option(types.ForIdxBinding),
 	key_id: types.VarId,
 	key_ty: &types.Type,
 	val_id: types.VarId,
@@ -2431,6 +2470,12 @@ fn check_for_map_body(
 		BindingInfo(val_id, clone(val_ty), val_mode, is_mut),
 	)
 	push_scope(mut c)
+	case idx_binding {
+		Some(types.ForIdxBinding(iv_id, iname)) -> {
+			insert_binding(mut c, clone(iname), BindingInfo(iv_id, types.TyInt, ast.ModeOwned, False))
+		}
+		None -> {}
+	}
 	let typed_pat = check_pattern_with_tuple_modes(mut c, shared, pat, &tup_ty, ast.ModeOwned, &tup_modes)?
 	let check_arm = types.TypedCaseArm(
 		clone(&typed_pat),
@@ -2503,6 +2548,7 @@ fn check_for_map_body(
 fn finish_for_map(
 	c: mut Checker,
 	shared: &SharedCheckEnv,
+	idx_binding: &Option(types.ForIdxBinding),
 	pat: &ast.Pattern,
 	iter_t: types.TypedExpr,
 	k_ty: types.Type,
@@ -2529,6 +2575,7 @@ fn finish_for_map(
 	let body_t = check_for_map_body(
 		mut c,
 		shared,
+		idx_binding,
 		key_id,
 		&key_ty,
 		val_id,
@@ -2540,6 +2587,7 @@ fn finish_for_map(
 	)?
 	Ok(
 		types.TsForMap(
+			clone(idx_binding),
 			key_id,
 			key_mode,
 			key_ty,
@@ -2559,11 +2607,30 @@ fn finish_for_map(
 
 pub fn check_for(
 	c: mut Checker, shared: &SharedCheckEnv,
+	index: &Option(ast.ForIndex),
 	pat: &ast.Pattern,
 	iter: &ast.ForIter,
 	body: &ast.Block,
 	sp: span.Span,
 ) -> Result(types.TypedStmt, span.Diagnostic) {
+	let idx_binding: Option(types.ForIdxBinding) = case index {
+		Some(ast.ForIndex(iname, _)) -> {
+			if str.eq(iname, "_") {
+				None
+			} else {
+				case find_ast_pat_var_span(pat, iname) {
+					Some(dup_sp) -> {
+						return Err(
+							span.diag_new("duplicate variable binding `{iname}` in `for` loop", dup_sp),
+						)
+					}
+					None -> {}
+				}
+				Some(types.ForIdxBinding(fresh_var_id(mut c), clone(iname)))
+			}
+		}
+		None -> None
+	}
 	case iter {
 		ast.IterRange(start, end, inclusive, reversed) -> {
 			let start_t = check_expr(mut c, shared, start)?
@@ -2574,6 +2641,12 @@ pub fn check_for(
 			case simple_for_var_name(pat) {
 				Some(var) -> {
 					push_scope(mut c)
+					case &idx_binding {
+						Some(types.ForIdxBinding(iv_id, iname)) -> {
+							insert_binding(mut c, clone(iname), BindingInfo(iv_id, types.TyInt, ast.ModeOwned, False))
+						}
+						None -> {}
+					}
 					if !str.eq(&var, "_") {
 						insert_binding(mut c, clone(&var), BindingInfo(var_id, types.TyInt, ast.ModeOwned, False))
 					}
@@ -2583,11 +2656,11 @@ pub fn check_for(
 					c.loop_depth -= 1
 					pop_scope(mut c)
 					let body_t = body_res?
-					Ok(types.TsForRange(var_id, var, start_t, end_t, inclusive, reversed, body_t, sp))
+					Ok(types.TsForRange(idx_binding, var_id, var, start_t, end_t, inclusive, reversed, body_t, sp))
 				}
 				None -> {
-					let body_t = check_for_pat_body(mut c, shared, var_id, &types.TyInt, ast.ModeOwned, pat, body)?
-					Ok(types.TsForRange(var_id, str.to_string("__for_elem"), start_t, end_t, inclusive, reversed, body_t, sp))
+					let body_t = check_for_pat_body(mut c, shared, &idx_binding, var_id, &types.TyInt, ast.ModeOwned, pat, body)?
+					Ok(types.TsForRange(idx_binding, var_id, str.to_string("__for_elem"), start_t, end_t, inclusive, reversed, body_t, sp))
 				}
 			}
 		}
@@ -2621,6 +2694,7 @@ pub fn check_for(
 								return finish_for_map(
 									mut c,
 									shared,
+									&idx_binding,
 									pat,
 									it,
 									box.unbox(k_ty),
@@ -2668,6 +2742,7 @@ pub fn check_for(
 								return finish_for_map(
 									mut c,
 									shared,
+									&idx_binding,
 									pat,
 									it,
 									box.unbox(k_ty),
@@ -2721,6 +2796,7 @@ pub fn check_for(
 							return finish_for_map(
 								mut c,
 								shared,
+								&idx_binding,
 								pat,
 								it,
 								box.unbox(k_ty),
@@ -2788,6 +2864,12 @@ pub fn check_for(
 			case simple_for_var_name(pat) {
 				Some(var) -> {
 					push_scope(mut c)
+					case &idx_binding {
+						Some(types.ForIdxBinding(iv_id, iname)) -> {
+							insert_binding(mut c, clone(iname), BindingInfo(iv_id, types.TyInt, ast.ModeOwned, False))
+						}
+						None -> {}
+					}
 					if !str.eq(&var, "_") {
 						insert_binding(
 							mut c,
@@ -2803,6 +2885,7 @@ pub fn check_for(
 					let body_t = body_res?
 					Ok(
 						types.TsForVec(
+							idx_binding,
 							var_id,
 							var,
 							var_mode,
@@ -2818,9 +2901,10 @@ pub fn check_for(
 					)
 				}
 				None -> {
-					let body_t = check_for_pat_body(mut c, shared, var_id, &resolved_elem, var_mode, pat, body)?
+					let body_t = check_for_pat_body(mut c, shared, &idx_binding, var_id, &resolved_elem, var_mode, pat, body)?
 					Ok(
 						types.TsForVec(
+							idx_binding,
 							var_id,
 							str.to_string("__for_elem"),
 							var_mode,
