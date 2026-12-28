@@ -848,6 +848,52 @@ fn is_vec_slice_match(vec_ty: &types.Type, slice_ty: &types.Type) -> Bool {
 	}
 }
 
+fn is_array_slice_match(arr_ty: &types.Type, slice_ty: &types.Type) -> Bool {
+	case arr_ty {
+		types.TyArray(e1, _) -> {
+			case slice_ty {
+				types.TySlice(e2) -> e1 == e2
+				_ -> False
+			}
+		}
+		_ -> False
+	}
+}
+
+fn ty_contains_slice(ty: &types.Type) -> Bool {
+	case ty {
+		types.TySlice(_) -> True
+		types.TyVec(inner)
+		| types.TyArray(inner, _)
+		| types.TyBox(inner)
+		| types.TyPool(inner)
+		| types.TyHandle(inner)
+		| types.TyArenaRef(inner)
+		| types.TyArenaSlice(inner)
+		| types.TyMutex(inner)
+		| types.TyThread(inner)
+		| types.TyChan(inner) -> ty_contains_slice(inner)
+		types.TyMap(k, v) -> ty_contains_slice(k) || ty_contains_slice(v)
+		types.TyFn(params, ret, _) | types.TyOwnedFn(params, ret) -> {
+			for p in params {
+				if ty_contains_slice(&p.ty) {
+					return True
+				}
+			}
+			ty_contains_slice(ret)
+		}
+		types.TyAdt(_, args) -> {
+			for a in args {
+				if ty_contains_slice(a) {
+					return True
+				}
+			}
+			False
+		}
+		_ -> False
+	}
+}
+
 pub fn type_mismatch_diag(
 	expected: &types.Type,
 	found: &types.Type,
@@ -875,7 +921,7 @@ pub fn type_mismatch_diag(
 	} else if expected == types.TyStrView && found == types.TyString {
 		diag = span.diag_with_help(
 			diag,
-			"borrow the `String` as a `StrView` with `str.as_view(&...)`",
+			"borrow the `String` as a `StrView` with `&...` or `str.as_view(&...)`",
 		)
 	} else if expected == types.TyCStr && found == types.TyString {
 		diag = span.diag_with_help(
@@ -895,21 +941,30 @@ pub fn type_mismatch_diag(
 	} else if is_vec_slice_match(found, expected) {
 		diag = span.diag_with_help(
 			diag,
-			"borrow the `Vec` as a `Slice` with `vec.as_slice(&...)`",
+			"borrow the `Vec` as a `Slice` with `&...` or `vec.as_slice(&...)`",
 		)
-	} else if expected == types.TyString && (types.is_numeric(found) || found == types.TyBool) {
+	} else if is_array_slice_match(found, expected) {
 		diag = span.diag_with_help(
 			diag,
-			"format values as `String` using string interpolation `\"{{...}}\"` or `int.to_string(...)`",
+			"borrow the array as a `Slice` with `&...` or `arr.as_slice(&...)`",
 		)
+	} else if expected == types.TyString && (types.is_numeric(found) || found == types.TyBool) {
+		let help_msg = case found {
+			types.TyInt -> "format values as `String` using string interpolation `\"{{...}}\"` or `int.to_string(...)`"
+			types.TyU64 -> "format values as `String` using string interpolation `\"{{...}}\"` or `u64.to_string(...)`"
+			types.TyFloat -> "format values as `String` using string interpolation `\"{{...}}\"` or `float.to_string(...)`"
+			types.TyBool -> "format values as `String` using string interpolation `\"{{...}}\"` or `bool.to_string(...)`"
+			_ -> "format values as `String` using string interpolation `\"{{...}}\"`"
+		}
+		diag = span.diag_with_help(diag, &help_msg)
 	} else if adt_first_arg_eq(expected, "Option", 1, found) {
 		diag = span.diag_with_help(diag, "wrap the value in `Some(...)`")
 	} else if adt_first_arg_eq(found, "Option", 1, expected) {
-		diag = span.diag_with_help(diag, "unwrap the `Option` using `case`, `let Some(...) else`, or `?`")
+		diag = span.diag_with_help(diag, "unwrap the `Option` using `case`, `let Some(...) else`, `??`, or `?`")
 	} else if adt_first_arg_eq(expected, "Result", 2, found) {
 		diag = span.diag_with_help(diag, "wrap the value in `Ok(...)`")
 	} else if adt_first_arg_eq(found, "Result", 2, expected) {
-		diag = span.diag_with_help(diag, "handle the `Result` using `case`, `let Ok(...) else`, or `?`")
+		diag = span.diag_with_help(diag, "handle the `Result` using `case`, `let Ok(...) else`, `??`, or `?`")
 	} else if expected == types.TyNil && found != types.TyNil {
 		diag = span.diag_with_help(
 			diag,
@@ -926,11 +981,13 @@ pub fn cap_help(ty: &types.Type, cap: Cap) -> String {
 				"floating-point types are not hashable because `NaN != NaN`; use integer keys or format into a `String`"
 			} else if ty_contains_str_view(ty) {
 				"`StrView` is a borrowed view and cannot be a `Map` key; convert with `str.to_string(...)`"
+			} else if ty_contains_slice(ty) {
+				"`Slice` is a borrowed view and cannot be a `Map` key; convert with `slice.to_vec(...)`"
 			} else {
-				"`Map` keys must be integers, `Bool`, `String`, or ADTs/records of hashable fields"
+				"`Map` keys must be integers, `Bool`, `String`, `Vec`, arrays, `Box`, `Handle`, tuples, or ADTs/records of hashable fields"
 			}
 		}
-		CapEq -> "`==` / `!=` supports primitives, `String`, `StrView`, `Vec`, `Option`, `Result`, and comparable ADTs"
+		CapEq -> "`==` / `!=` supports primitives, `String`, `StrView`, `Vec`, `Slice`, arrays, `Box`, `Handle`, tuples, `Option`, `Result`, and comparable ADTs"
 		CapOrd -> "`<` / `<=` / `>` / `>=` and `vec.sort` support numbers, `Bool`, `String`, `StrView`, `Vec`, `Slice`, arrays, `Box`, and ADTs/tuples of orderable fields"
 		CapClone -> "`Thread` and `Arena` values represent unique runtime resources and cannot be cloned"
 		CapNoThread -> "`Thread` handles cannot be stored inside `Chan`, `Mutex`, or `Arena`"

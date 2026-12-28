@@ -1439,7 +1439,7 @@ fn check_call_args_list(
 				if option.is_some(&types.extract_typed_place(&a.expr)) {
 					check_place_borrowed(mut bc, env, &a.expr, True)?
 				} else {
-					return Err(span.diag_new("`mut` borrow must target a variable or record field", a.span))
+					return Err(span.diag_new("`mut` borrow must target a variable, record field, or container element", a.span))
 				}
 			}
 		}
@@ -2213,19 +2213,50 @@ fn check_case(
 		} else {
 			0
 		}
-		let release_mut_arm = !is_tup_borrow
-			&& is_borrowed
-			&& is_mut
-			&& !pattern_binds_any(&arm.pattern)
-		if release_mut_arm {
-			case scrutinee_var {
-				Some(vid) -> {
-					if map.has(&bc.vars, &vid.id) {
-						let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
-						let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_paths)
+		let release_arm_freezes = !pattern_binds_any(&arm.pattern)
+		if release_arm_freezes {
+			if is_tup_borrow {
+				for ti in 0..<vec.len(tuple_elem_modes) rev {
+					let em = tuple_elem_modes[ti]
+					if em != ast.ModeOwned {
+						case tuple_elem_vars[ti] {
+							Some(vid) -> {
+								if map.has(&bc.vars, &vid.id) {
+									if em == ast.ModeMut {
+										let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+										let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_paths)
+									} else {
+										let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+										let _ = vec.pop(mut bc.vars[vid.id].case_freeze_paths)
+									}
+								}
+							}
+							None -> {}
+						}
 					}
 				}
-				None -> {}
+			} else if is_borrowed {
+				case scrutinee_var {
+					Some(vid) -> {
+						if map.has(&bc.vars, &vid.id) {
+							if is_mut {
+								let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_spans)
+								let _ = vec.pop(mut bc.vars[vid.id].case_mut_freeze_paths)
+							} else {
+								let _ = vec.pop(mut bc.vars[vid.id].case_freeze_spans)
+								let _ = vec.pop(mut bc.vars[vid.id].case_freeze_paths)
+							}
+						}
+					}
+					None -> {}
+				}
+			}
+			for si in 0..<vec.len(&scrut_view_srcs) rev {
+				let src = &scrut_view_srcs[si]
+				if map.has(&bc.vars, &src.id.id) {
+					let _ = vec.pop(mut bc.vars[src.id.id].view_freeze_spans)
+					let _ = vec.pop(mut bc.vars[src.id.id].view_freeze_paths)
+				}
 			}
 		}
 		let res = check_case_arm_inner(
@@ -2241,15 +2272,49 @@ fn check_case(
 			&elem_borrow_srcs,
 			arm_depth,
 		)
-		if release_mut_arm {
-			case scrutinee_var {
-				Some(vid) -> {
-					if map.has(&bc.vars, &vid.id) {
-						vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
-						vec.push(mut bc.vars[vid.id].case_mut_freeze_paths, clone(&scrut_freeze_path))
+		if release_arm_freezes {
+			for src in &scrut_view_srcs {
+				if map.has(&bc.vars, &src.id.id) {
+					vec.push(mut bc.vars[src.id.id].view_freeze_spans, scrutinee.span)
+					vec.push(mut bc.vars[src.id.id].view_freeze_paths, clone(&src.path))
+				}
+			}
+			if is_tup_borrow {
+				let nt = vec.len(tuple_elem_modes)
+				for ti in 0..<nt {
+					let em = tuple_elem_modes[ti]
+					if em != ast.ModeOwned {
+						case tuple_elem_vars[ti] {
+							Some(vid) -> {
+								if map.has(&bc.vars, &vid.id) {
+									if em == ast.ModeMut {
+										vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+										vec.push(mut bc.vars[vid.id].case_mut_freeze_paths, clone(&elem_freeze_paths[ti]))
+									} else {
+										vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+										vec.push(mut bc.vars[vid.id].case_freeze_paths, clone(&elem_freeze_paths[ti]))
+									}
+								}
+							}
+							None -> {}
+						}
 					}
 				}
-				None -> {}
+			} else if is_borrowed {
+				case scrutinee_var {
+					Some(vid) -> {
+						if map.has(&bc.vars, &vid.id) {
+							if is_mut {
+								vec.push(mut bc.vars[vid.id].case_mut_freeze_spans, scrutinee.span)
+								vec.push(mut bc.vars[vid.id].case_mut_freeze_paths, clone(&scrut_freeze_path))
+							} else {
+								vec.push(mut bc.vars[vid.id].case_freeze_spans, scrutinee.span)
+								vec.push(mut bc.vars[vid.id].case_freeze_paths, clone(&scrut_freeze_path))
+							}
+						}
+					}
+					None -> {}
+				}
 			}
 		}
 		bc.current_depth -= 1

@@ -837,6 +837,7 @@ pub fn emit_spawn_fn_with_linkage(
 	let tname = mono.c_type_name(&thread_ty)
 	str.push(mut body_buf, "    {sp.c_name}_arg* __arg = ({sp.c_name}_arg*)raw;\n")
 	str.push(mut body_buf, "    {tname}_State* __state = __arg->state;\n")
+	let active_flags = active_c_drop_flags(prog, &sp.body, &sp.capture_end_drops, &sp.drop_flag_vars)
 	let cn = vec.len(&sp.captures)
 	for i in 0..<cn {
 		let cty = mono.c_type_name(&sp.captures[i].ty)
@@ -844,7 +845,7 @@ pub fn emit_spawn_fn_with_linkage(
 		case sp.captures[i].capture_mode {
 			types.CapCopy | types.CapMove -> {
 				str.push(mut body_buf, "    {cty} v_{vid} = __arg->cap_{i};\n")
-				if sp.captures[i].capture_mode == types.CapMove && map.has(&sp.drop_flag_vars, &vid) {
+				if sp.captures[i].capture_mode == types.CapMove && map.has(&active_flags, &vid) {
 					str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
 				}
 			}
@@ -859,7 +860,7 @@ pub fn emit_spawn_fn_with_linkage(
 		mut g,
 		prog,
 		&sp.body,
-		&sp.drop_flag_vars,
+		&active_flags,
 		"__state->result",
 		mut body_buf,
 		1,
@@ -874,7 +875,7 @@ pub fn emit_spawn_fn_with_linkage(
 			mut g,
 			prog,
 			&sp.capture_end_drops,
-			&sp.drop_flag_vars,
+			&active_flags,
 			"__state->result",
 			mut body_buf,
 			1,
@@ -882,6 +883,246 @@ pub fn emit_spawn_fn_with_linkage(
 	}
 	str.push(mut body_buf, "    return NULL;\n}}\n\n")
 	str.push(mut g.out, &body_buf)
+}
+
+fn active_c_drop_flags(
+	prog: &mono.MonoProgram,
+	body: &borrowcheck.CheckedBlock,
+	outer_drops: &Vec(borrowcheck.DropTarget),
+	raw_flags: &Map(Int, Nil),
+) -> Map(Int, Nil) {
+	if map.is_empty(raw_flags) {
+		return map.new()
+	}
+	let mut out: Map(Int, Nil) = map.new()
+	collect_active_flags_block(prog, raw_flags, body, mut out)
+	if !borrowcheck.block_diverges(body) {
+		collect_active_flags_drops(prog, raw_flags, outer_drops, mut out)
+	}
+	out
+}
+
+fn collect_active_flags_drops(
+	prog: &mono.MonoProgram,
+	raw_flags: &Map(Int, Nil),
+	drops: &Vec(borrowcheck.DropTarget),
+	out: mut Map(Int, Nil),
+) -> Nil {
+	for d in drops {
+		case &d.kind {
+			borrowcheck.DkVar -> {
+				if map.has(raw_flags, &d.id.id) && !types.is_copy(&prog.env, &d.ty) {
+					let stmt = c_drop_stmt(prog, &d.ty, "&v_{d.id.id}")
+					if str.len(&stmt) > 0 {
+						map.set(mut out, d.id.id, Nil)
+					}
+				}
+			}
+			borrowcheck.DkDefer(expr, _) -> {
+				collect_active_flags_expr(prog, raw_flags, expr, mut out)
+			}
+			borrowcheck.DkOwnedVecSlice(_, _) -> {}
+		}
+	}
+}
+
+fn collect_active_flags_block(
+	prog: &mono.MonoProgram,
+	raw_flags: &Map(Int, Nil),
+	block: &borrowcheck.CheckedBlock,
+	out: mut Map(Int, Nil),
+) -> Nil {
+	let mut diverged = False
+	for s in &block.stmts {
+		collect_active_flags_stmt(prog, raw_flags, s, mut out)
+		if borrowcheck.stmt_diverges(s) {
+			diverged = True
+			break
+		}
+	}
+	if diverged {
+		return Nil
+	}
+	case &block.tail {
+		Some(tail) -> {
+			collect_active_flags_expr(prog, raw_flags, tail, mut out)
+		}
+		None -> {}
+	}
+	if !borrowcheck.block_diverges(block) {
+		collect_active_flags_drops(prog, raw_flags, &block.end_drops, mut out)
+	}
+}
+
+fn collect_active_flags_stmt(
+	prog: &mono.MonoProgram,
+	raw_flags: &Map(Int, Nil),
+	stmt: &borrowcheck.CheckedStmt,
+	out: mut Map(Int, Nil),
+) -> Nil {
+	case stmt {
+		borrowcheck.CsLet(_, _, _, _, _, value, _) -> {
+			collect_active_flags_expr(prog, raw_flags, value, mut out)
+		}
+		borrowcheck.CsAssign(_, _, _, steps, value, pre_drop, _, _, _) -> {
+			collect_active_flags_expr(prog, raw_flags, value, mut out)
+			if borrowcheck.expr_diverges(value) {
+				return Nil
+			}
+			for step in steps {
+				case step {
+					borrowcheck.CpsIndex(index, _, _, _, _, _) -> {
+						collect_active_flags_expr(prog, raw_flags, index, mut out)
+						if borrowcheck.expr_diverges(index) {
+							return Nil
+						}
+					}
+					borrowcheck.CpsField(_, _, _, _) -> {}
+				}
+			}
+			case pre_drop {
+				Some(d) -> {
+					let mut tmp: Vec(borrowcheck.DropTarget) = vec.with_capacity(1)
+					vec.push(mut tmp, clone(d))
+					collect_active_flags_drops(prog, raw_flags, &tmp, mut out)
+				}
+				None -> {}
+			}
+		}
+		borrowcheck.CsWhile(cond, body, _) -> {
+			collect_active_flags_expr(prog, raw_flags, cond, mut out)
+			if !borrowcheck.expr_diverges(cond) {
+				collect_active_flags_block(prog, raw_flags, body, mut out)
+			}
+		}
+		borrowcheck.CsForRange(_, _, start, end, _, _, body, _) -> {
+			collect_active_flags_expr(prog, raw_flags, start, mut out)
+			if borrowcheck.expr_diverges(start) {
+				return Nil
+			}
+			collect_active_flags_expr(prog, raw_flags, end, mut out)
+			if !borrowcheck.expr_diverges(end) {
+				collect_active_flags_block(prog, raw_flags, body, mut out)
+			}
+		}
+		borrowcheck.CsForVec(_, _, _, _, iter, _, _, _, _, _, body, item_end_drops, outer_drops, _) -> {
+			collect_active_flags_expr(prog, raw_flags, iter, mut out)
+			if borrowcheck.expr_diverges(iter) {
+				return Nil
+			}
+			collect_active_flags_block(prog, raw_flags, body, mut out)
+			if !borrowcheck.block_diverges(body) {
+				collect_active_flags_drops(prog, raw_flags, item_end_drops, mut out)
+			}
+			collect_active_flags_drops(prog, raw_flags, outer_drops, mut out)
+		}
+		borrowcheck.CsForMap(_, _, _, _, _, _, iter, _, _, _, _, body, item_end_drops, outer_drops, _) -> {
+			collect_active_flags_expr(prog, raw_flags, iter, mut out)
+			if borrowcheck.expr_diverges(iter) {
+				return Nil
+			}
+			collect_active_flags_block(prog, raw_flags, body, mut out)
+			if !borrowcheck.block_diverges(body) {
+				collect_active_flags_drops(prog, raw_flags, item_end_drops, mut out)
+			}
+			collect_active_flags_drops(prog, raw_flags, outer_drops, mut out)
+		}
+		borrowcheck.CsExpr(expr, _) -> {
+			collect_active_flags_expr(prog, raw_flags, expr, mut out)
+		}
+	}
+}
+
+fn collect_active_flags_expr(
+	prog: &mono.MonoProgram,
+	raw_flags: &Map(Int, Nil),
+	expr: &borrowcheck.CheckedExpr,
+	out: mut Map(Int, Nil),
+) -> Nil {
+	case &expr.kind {
+		borrowcheck.CekArrayLit(_, elems) -> {
+			for e in elems {
+				collect_active_flags_expr(prog, raw_flags, e, mut out)
+			}
+		}
+		borrowcheck.CekArrayRepeat(_, value, _) -> {
+			collect_active_flags_expr(prog, raw_flags, value, mut out)
+		}
+		borrowcheck.CekIndex(target, index, _, _, _, _) -> {
+			collect_active_flags_expr(prog, raw_flags, target, mut out)
+			collect_active_flags_expr(prog, raw_flags, index, mut out)
+		}
+		borrowcheck.CekUnary(_, inner) | borrowcheck.CekFieldAccess(inner, _, _, _) -> {
+			collect_active_flags_expr(prog, raw_flags, inner, mut out)
+		}
+		borrowcheck.CekTry(inner, _, _, early_drops) -> {
+			collect_active_flags_expr(prog, raw_flags, inner, mut out)
+			if !borrowcheck.expr_diverges(inner) {
+				collect_active_flags_drops(prog, raw_flags, early_drops, mut out)
+			}
+		}
+		borrowcheck.CekBinary(_, lhs, rhs, _, _, _, _) -> {
+			collect_active_flags_expr(prog, raw_flags, lhs, mut out)
+			collect_active_flags_expr(prog, raw_flags, rhs, mut out)
+		}
+		borrowcheck.CekCall(_, args) -> {
+			for a in args {
+				collect_active_flags_expr(prog, raw_flags, &a.expr, mut out)
+			}
+		}
+		borrowcheck.CekOwnedClosureCall(callee, _, _, args) -> {
+			collect_active_flags_expr(prog, raw_flags, callee, mut out)
+			for a in args {
+				collect_active_flags_expr(prog, raw_flags, &a.expr, mut out)
+			}
+		}
+		borrowcheck.CekConstructor(_, _, _, _, args) -> {
+			for a in args {
+				collect_active_flags_expr(prog, raw_flags, a, mut out)
+			}
+		}
+		borrowcheck.CekCase(scrutinee, _, _, _, arms) -> {
+			collect_active_flags_expr(prog, raw_flags, scrutinee, mut out)
+			if borrowcheck.expr_diverges(scrutinee) {
+				return Nil
+			}
+			for arm in arms {
+				collect_active_flags_expr(prog, raw_flags, &arm.body, mut out)
+				if !borrowcheck.expr_diverges(&arm.body) {
+					collect_active_flags_drops(prog, raw_flags, &arm.end_drops, mut out)
+				}
+			}
+		}
+		borrowcheck.CekIf(cond, then_branch, else_branch) -> {
+			collect_active_flags_expr(prog, raw_flags, cond, mut out)
+			if borrowcheck.expr_diverges(cond) {
+				return Nil
+			}
+			collect_active_flags_block(prog, raw_flags, then_branch, mut out)
+			case else_branch {
+				Some(eb) -> collect_active_flags_expr(prog, raw_flags, eb, mut out)
+				None -> {}
+			}
+		}
+		borrowcheck.CekBlock(b) | borrowcheck.CekThreadScope(b) -> {
+			collect_active_flags_block(prog, raw_flags, b, mut out)
+		}
+		borrowcheck.CekBreak(drops) | borrowcheck.CekContinue(drops) -> {
+			collect_active_flags_drops(prog, raw_flags, drops, mut out)
+		}
+		borrowcheck.CekReturn(val_opt, drops) -> {
+			case val_opt {
+				Some(v) -> {
+					collect_active_flags_expr(prog, raw_flags, v, mut out)
+					if !borrowcheck.expr_diverges(v) {
+						collect_active_flags_drops(prog, raw_flags, drops, mut out)
+					}
+				}
+				None -> collect_active_flags_drops(prog, raw_flags, drops, mut out)
+			}
+		}
+		_ -> {}
+	}
 }
 
 pub fn emit_spawn_fn(g: mut Codegen, prog: &mono.MonoProgram, sp: &mono.MonoSpawn) -> Nil {
@@ -966,6 +1207,7 @@ pub fn emit_closure_fn_with_linkage(
 	str.push(mut g.out, "{sig} {{\n")
 	let mut body_buf = str.with_capacity(512)
 
+	let active_flags = active_c_drop_flags(prog, &cl.body, &cl.param_end_drops, &cl.drop_flag_vars)
 	if vec.is_empty(&cl.captures) {
 		str.push(mut body_buf, "    (void)__raw_env;\n")
 	} else {
@@ -993,7 +1235,7 @@ pub fn emit_closure_fn_with_linkage(
 				}
 				types.ClCapMove -> {
 					str.push(mut body_buf, "    {cty} v_{vid} = __env->cap_{i};\n")
-					if map.has(&cl.drop_flag_vars, &vid) {
+					if map.has(&active_flags, &vid) {
 						str.push(mut body_buf, "    bool v_{vid}__moved = false;\n")
 					}
 				}
@@ -1002,7 +1244,7 @@ pub fn emit_closure_fn_with_linkage(
 	}
 
 	for p in &cl.params {
-		if p.mode == ast.ModeOwned && map.has(&cl.drop_flag_vars, &p.id.id) {
+		if p.mode == ast.ModeOwned && map.has(&active_flags, &p.id.id) {
 			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
 		}
 	}
@@ -1011,7 +1253,7 @@ pub fn emit_closure_fn_with_linkage(
 		mut g,
 		prog,
 		&cl.body,
-		&cl.drop_flag_vars,
+		&active_flags,
 		&cl.ret_type,
 		&cl.param_end_drops,
 		mut body_buf,
@@ -1119,8 +1361,9 @@ pub fn emit_owned_closure_fn_with_linkage(
 		}
 	}
 
+	let active_flags = active_c_drop_flags(prog, &oc.body, &oc.param_end_drops, &oc.drop_flag_vars)
 	for p in &oc.params {
-		if p.mode == ast.ModeOwned && map.has(&oc.drop_flag_vars, &p.id.id) {
+		if p.mode == ast.ModeOwned && map.has(&active_flags, &p.id.id) {
 			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
 		}
 	}
@@ -1129,7 +1372,7 @@ pub fn emit_owned_closure_fn_with_linkage(
 		mut g,
 		prog,
 		&oc.body,
-		&oc.drop_flag_vars,
+		&active_flags,
 		&oc.ret_type,
 		&oc.param_end_drops,
 		mut body_buf,
@@ -1172,8 +1415,9 @@ pub fn emit_fn_with_linkage(
 	str.push(mut g.out, "{sig} {{\n")
 	let mut body_buf = str.with_capacity(512)
 
+	let active_flags = active_c_drop_flags(prog, &f.body, &f.param_end_drops, &f.drop_flag_vars)
 	for p in &f.params {
-		if p.mode == ast.ModeOwned && map.has(&f.drop_flag_vars, &p.id.id) {
+		if p.mode == ast.ModeOwned && map.has(&active_flags, &p.id.id) {
 			str.push(mut body_buf, "    bool v_{p.id.id}__moved = false;\n")
 		}
 	}
@@ -1182,7 +1426,7 @@ pub fn emit_fn_with_linkage(
 		mut g,
 		prog,
 		&f.body,
-		&f.drop_flag_vars,
+		&active_flags,
 		&f.ret_type,
 		&f.param_end_drops,
 		mut body_buf,

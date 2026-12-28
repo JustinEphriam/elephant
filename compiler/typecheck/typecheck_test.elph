@@ -389,7 +389,7 @@ test "typecheck scoped let closures" {
 	)
 	assert_tc_err(
 		"fn outer() -> Nil {{\n  let f = fn(x: Int) -> Int {{ x }}\n  let g = f\n  let _ = g(1)\n}}\n",
-		"second-class",
+		"cannot be moved or aliased",
 	)
 	assert_tc_err(
 		"fn outer() -> Int {{\n  let f = {{\n    let g = fn(x: Int) -> Int {{ x }}\n    g\n  }}\n  let _ = f\n  0\n}}\n",
@@ -624,4 +624,75 @@ test "uniform slice view coercions and bidirectional string literals" {
 		"fn take(xs: Slice(Int)) -> Int {{ slice.len(xs) }}\nfn main() -> Nil {{\n  let arr = [1, 2, 3]\n  let _ = take(arr)\n}}\n",
 		"write `&arr`",
 	)
+}
+
+test "owned closure hints for misplaced fn closures" {
+	case tc_source("fn make(n: Int) -> Fn(Int) -> Int {{\n  fn(x) {{ x + n }}\n}}\n") {
+		Ok(_) -> assert(False, "expected error for lowercase fn in return position")
+		Err(d) -> {
+			assert(str.contains(&d.message, "closures can only be passed directly"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
+	case tc_source("fn main() -> Nil {{\n  let f: Fn(Int) -> Int = fn(x) {{ x }}\n  let _ = f\n}}\n") {
+		Ok(_) -> assert(False, "expected error for lowercase fn assigned to Fn")
+		Err(d) -> {
+			assert(str.contains(&d.message, "closure cannot be assigned"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
+	case tc_source("fn f(x: Option(Int)) -> Bool {{\n  x is Some(v)\n}}\n") {
+		Ok(_) -> assert(False, "expected binding error in is")
+		Err(d) -> {
+			assert(!str.contains(&d.message, "if let"))
+			assert(str.contains(&d.message, "let ... else"))
+		}
+	}
+	case tc_source("fn make() -> fn(Int) -> Int {{\n  Fn(x: Int) -> Int {{ x }}\n}}\n") {
+		Ok(_) -> assert(False, "expected error returning scoped fn")
+		Err(d) -> {
+			assert(str.contains(&d.message, "scoped closure type"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
+	case tc_source("fn main() -> Nil {{\n  let _: String = 1.5\n}}\n") {
+		Ok(_) -> assert(False, "expected Float to String mismatch")
+		Err(d) -> {
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "float.to_string"))
+			assert(!str.contains(&d.helps[0], "int.to_string"))
+		}
+	}
+	case tc_source("fn main() -> Nil {{\n  let a: [Int; 2] = [1, 2]\n  let _: Slice(Int) = a\n}}\n") {
+		Ok(_) -> assert(False, "expected array to Slice mismatch")
+		Err(d) -> {
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "&..."))
+		}
+	}
+	case tc_source("fn mk_map(k: a) -> Int {{\n  let mut m = map.new()\n  map.set(mut m, k, 1)\n  map.len(&m)\n}}\nfn main() -> Nil {{\n  let a: [Int; 2] = [1, 2]\n  let sl: Slice(Int) = &a\n  let _ = mk_map(sl)\n}}\n") {
+		Ok(_) -> assert(False, "expected Slice Map key error")
+		Err(d) -> {
+			assert(str.contains(&d.message, "view"))
+		}
+	}
+	assert(str.contains(&cap_help(&types.TySlice(box.new(types.TyInt)), CapHash), "slice.to_vec"))
+	case tc_source("fn main() -> Nil {{\n  let f = fn(x: Int) {{ x }}\n  let _r = mut f\n}}\n") {
+		Ok(_) -> assert(False, "expected mut alias closure error")
+		Err(d) -> {
+			assert(str.contains(&d.message, "cannot be borrowed or aliased"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
+	case tc_source("fn main() -> Nil {{\n  let f = fn(x: Int) {{ x }}\n  let _g = f\n}}\n") {
+		Ok(_) -> assert(False, "expected closure alias error")
+		Err(d) -> {
+			assert(str.contains(&d.message, "cannot be moved or aliased"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
+	case tc_source("fn main() -> Nil {{\n  let f = fn(x: Int) {{ x }}\n  let _ = if True {{ f }} else {{ f }}\n}}\n") {
+		Ok(_) -> assert(False, "expected escaping closure error")
+		Err(d) -> {
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "Fn("))
+		}
+	}
 }

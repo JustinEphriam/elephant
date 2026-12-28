@@ -126,7 +126,7 @@ test "borrowcheck negative diagnostics" {
 		"cannot move owned field `s` out of temporary record; destructure with `let Type(...) = ...` / `case`, or bind the record first",
 	)
 	assert_bc_err(
-		"type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  let mut b = Boxed(\"x\")\n  case &b {{ Boxed(_) -> {{ b.s = \"y\" }} }}\n}}\n",
+		"type Boxed {{ Boxed(s: String) }}\nfn main() -> Nil {{\n  let mut b = Boxed(\"x\")\n  case &b {{ Boxed(s) -> {{\n    b.s = \"y\"\n    let _ = str.len(s)\n  }} }}\n}}\n",
 		"borrowed by `case &b`",
 	)
 	assert_bc_err(
@@ -697,7 +697,7 @@ test "unify pass 4 field-granular case freezes and unit arm release" {
 	)
 	assert_bc_err(
 		"type State {{\n  Idle\n  Failed(reason: String)\n}}\ntype Machine {{\n  Machine(state: State, cmd: String, errs: Int)\n}}\nfn bad(m: mut Machine) -> Nil {{\n  case mut m.state {{\n    Idle -> {{}}\n    Failed(reason) -> {{\n      str.push_byte(mut reason, 65)\n      m.state = Idle\n    }}\n  }}\n}}\n",
-		"mutably borrowed by `case mut",
+		"mutably borrowed by a `case mut` scrutinee",
 	)
 	assert_bc_ok(
 		"type Pair {{\n  Pair(left: Vec(Int), right: Vec(Int))\n}}\nfn f(p: mut Pair) -> Nil {{\n  case (&p.left, mut p.right) {{\n    (a, b) -> {{\n      let _ = vec.len(a)\n      vec.push(mut b, 1)\n    }}\n  }}\n}}\n",
@@ -803,4 +803,37 @@ test "lazy fallback operator coalesce moves and drop flags" {
 		"fn bad(opt: Option(String)) -> Int {{\n  let _ = opt ?? str.to_string(\"x\")\n  case opt {{\n    Some(_) -> 1\n    None -> 0\n  }}\n}}\n",
 		"use of moved value",
 	)
+}
+
+test "case ref releases binding-free arms, wording polish, and deduplicated view return error" {
+	assert_bc_ok(
+		"type Tok {{\n  LParen\n  Num(Int)\n}}\ntype Parser {{\n  Parser(tokens: Vec(Tok), idx: Int)\n}}\nfn advance(p: mut Parser) -> Int {{\n  p.idx += 1\n  p.idx\n}}\nfn ok(p: mut Parser) -> Int {{\n  case &p.tokens[p.idx] {{\n    LParen -> advance(mut p)\n    Num(n) -> n\n  }}\n}}\nfn ok_view() -> Int {{\n  let mut v = vec.from([Some(1), None])\n  case &vec.as_slice(&v)[0] {{\n    None -> {{\n      vec.push(mut v, Some(2))\n      0\n    }}\n    Some(_) -> 1\n  }}\n}}\n",
+	)
+	assert_bc_err(
+		"type Tok {{\n  Name(String)\n  Eof\n}}\ntype Parser {{\n  Parser(tokens: Vec(Tok), idx: Int)\n}}\nfn bad(p: mut Parser) -> Int {{\n  case &p.tokens[p.idx] {{\n    Name(s) -> {{\n      vec.push(mut p.tokens, Eof)\n      str.len(s)\n    }}\n    Eof -> 0\n  }}\n}}\n",
+		"a `case &` scrutinee",
+	)
+	assert_bc_err(
+		"fn bad(o: mut Option(Int)) -> Int {{\n  case mut o {{\n    Some(n) -> {{\n      n += 1\n      case o {{\n        Some(k) -> k\n        None -> 0\n      }}\n    }}\n    None -> 0\n  }}\n}}\n",
+		"mutably borrowed by `case mut o`",
+	)
+	let src = "fn bad() -> StrView {{\n  let s = str.to_string(\"local\")\n  str.as_view(&s)\n}}\n"
+	case parser.parse_source(&src) {
+		Ok(m) -> {
+			case typecheck.typecheck_module(&m) {
+				Ok(tm) -> {
+					case borrowcheck_module_all(&tm) {
+						Ok(_) -> assert(False, "expected escaping view error")
+						Err(errs) -> {
+							assert_eq(vec.len(&errs), 1)
+							assert(str.contains(&errs[0].message, "from this function"))
+							assert(!str.contains(&errs[0].message, "from this block"))
+						}
+					}
+				}
+				Err(d) -> assert(False, "unexpected typecheck error: {d.message}")
+			}
+		}
+		Err(d) -> assert(False, "unexpected parse error: {d.message}")
+	}
 }

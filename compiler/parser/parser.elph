@@ -750,7 +750,7 @@ fn parse_fn_def(
 	let mut params: Vec(ast.Param) = vec.new()
 	let mut extra_stmts: Vec(ast.Stmt) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
-		let mut_span = if eat(mut p, &lexer.TkMut) {
+		if eat(mut p, &lexer.TkMut) {
 			let msp = prev_span(&p)
 			return Err(
 				span.diag_with_help(
@@ -758,8 +758,6 @@ fn parse_fn_def(
 					"use `let mut x = x` in the function body, or `x: mut T` for a mutable borrow",
 				),
 			)
-		} else {
-			None
 		}
 		if is_pattern_param_start(&p) {
 			return Err(
@@ -778,27 +776,6 @@ fn parse_fn_def(
 			} else {
 				ast.ModeOwned
 			}
-			case mut_span {
-				Some(msp) -> {
-					if mode == ast.ModeRef {
-						return Err(
-							span.diag_new(
-								"cannot mark a `&` borrow parameter as `mut`; use `{pname}: mut ...` for an exclusive mutable borrow",
-								msp,
-							),
-						)
-					}
-					if mode == ast.ModeMut {
-						return Err(
-							span.diag_new(
-								"redundant `mut` before parameter `{pname}: mut ...`; use `{pname}: mut ...` for a mutable borrow or `mut {pname}: ...` for a mutable owned parameter",
-								msp,
-							),
-						)
-					}
-				}
-				None -> {}
-			}
 			let ty = parse_type_expr(mut p)?
 			let end_span = ty.span
 			if check(&p, &lexer.TkEq) {
@@ -810,13 +787,8 @@ fn parse_fn_def(
 				)
 			}
 			let default: Option(ast.Expr) = None
-			let pstart = case mut_span {
-				Some(msp) -> msp
-				None -> name_sp
-			}
-			let is_mut = option.is_some(&mut_span)
-			let pspan = span.span_merge(pstart, end_span)
-			vec.push(mut params, ast.Param(pname, mode, is_mut, ty, default, pspan))
+			let pspan = span.span_merge(name_sp, end_span)
+			vec.push(mut params, ast.Param(pname, mode, False, ty, default, pspan))
 		}
 		if !eat(mut p, &lexer.TkComma) {
 			break
@@ -1325,7 +1297,6 @@ fn parse_defer_stmt(p: mut Parser) -> Result(ast.Stmt, span.Diagnostic) {
 
 fn infix_bp(tok: &lexer.Token) -> Option(BpPair) {
 	case &tok.kind {
-		lexer.TkPipe -> Some(BpPair(1, 2))
 		lexer.TkOrOr -> Some(BpPair(3, 4))
 		lexer.TkAndAnd -> Some(BpPair(5, 6))
 		lexer.TkEqEq | lexer.TkNotEq -> Some(BpPair(7, 8))
@@ -1338,6 +1309,7 @@ fn infix_bp(tok: &lexer.Token) -> Option(BpPair) {
 		}
 		lexer.TkLt | lexer.TkLtEq | lexer.TkGt | lexer.TkGtEq -> Some(BpPair(9, 10))
 		lexer.TkQuestionQuestion -> Some(BpPair(12, 11))
+		lexer.TkPipe -> Some(BpPair(13, 14))
 		lexer.TkConcat -> Some(BpPair(19, 20))
 		lexer.TkPlus -> Some(BpPair(21, 22))
 		lexer.TkMinus -> {
@@ -1798,7 +1770,7 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 										"unexpected token inside string interpolation",
 										peek_span(&sub),
 									),
-									"escape literal `{{` / `}}` in strings as `{{{{` / `}}}}`",
+									"escape literal `{{` / `}}` in strings as `{{{{` / `}}}}`, or use a raw string (`r\"...\"` / `r#\"...\"#`)",
 								),
 							)
 						}
@@ -2029,8 +2001,8 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 			if p.tokens[idx].kind == lexer.TkLet {
 				return Err(
 					span.diag_with_help(
-						span.diag_new("`let` binding condition is only allowed at the top level of `if` / `while` chains with `&&`", sp),
-						"write `if let Pat = expr && cond {{ ... }}` instead of combining `let` with `||` or parentheses",
+						span.diag_new("`let` is a statement and cannot be used inside an expression", sp),
+						"use `case`, `let pat = expr else {{ ... }}`, or `while let pat = expr {{ ... }}`",
 					),
 				)
 			}
@@ -2058,7 +2030,7 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 	let mut params: Vec(ast.ClosureParam) = vec.new()
 	let mut extra_stmts: Vec(ast.Stmt) = vec.new()
 	while !check(&p, &lexer.TkRParen) {
-		let mut_span = if eat(mut p, &lexer.TkMut) {
+		if eat(mut p, &lexer.TkMut) {
 			let msp = prev_span(&p)
 			return Err(
 				span.diag_with_help(
@@ -2066,8 +2038,6 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 					"use `let mut x = x` in the closure body, or `x: mut T` for a mutable borrow",
 				),
 			)
-		} else {
-			None
 		}
 		if is_pattern_param_start(&p) {
 			return Err(
@@ -2089,39 +2059,13 @@ fn parse_closure_rest(p: mut Parser) -> Result(ClosureRest, span.Diagnostic) {
 				} else {
 					ast.ModeOwned
 				}
-				case mut_span {
-					Some(msp) -> {
-						if m == ast.ModeRef {
-							return Err(
-								span.diag_new(
-									"cannot mark a `&` borrow parameter as `mut`; use `{pname}: mut ...` for an exclusive mutable borrow",
-									msp,
-								),
-							)
-						}
-						if m == ast.ModeMut {
-							return Err(
-								span.diag_new(
-									"redundant `mut` before parameter `{pname}: mut ...`; use `{pname}: mut ...` for a mutable borrow or `mut {pname}: ...` for a mutable owned parameter",
-									msp,
-								),
-							)
-						}
-					}
-					None -> {}
-				}
 				let t = parse_type_expr(mut p)?
 				end_sp = t.span
 				mode = Some(m)
 				ty = Some(t)
 			}
-			let pstart = case mut_span {
-				Some(msp) -> msp
-				None -> name_sp
-			}
-			let is_mut = option.is_some(&mut_span)
-			let pspan = span.span_merge(pstart, end_sp)
-			vec.push(mut params, ast.ClosureParam(pname, mode, is_mut, ty, pspan))
+			let pspan = span.span_merge(name_sp, end_sp)
+			vec.push(mut params, ast.ClosureParam(pname, mode, False, ty, pspan))
 		}
 		if !eat(mut p, &lexer.TkComma) {
 			break
@@ -2615,7 +2559,7 @@ test "parser constructs and error diagnostics" {
 	case parse_source("fn f() -> String {{\n  \"hi {{1 2}}\"\n}}") {
 		Ok(_) -> assert(False, "expected interp parse error")
 		Err(d) -> {
-			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "{{{{"))
+			assert(vec.len(&d.helps) > 0 && str.contains(&d.helps[0], "{{{{") && str.contains(&d.helps[0], "r\"...\""))
 		}
 	}
 	case parse_source("fn f() -> Int {{ let = 1 }}") {
@@ -2628,6 +2572,13 @@ test "parser constructs and error diagnostics" {
 	assert(result.is_ok(&parse_source("fn f() -> String {{ return \"a\nb\" }}")))
 	assert(result.is_ok(&parse_source("fn f(s: String) -> Nil {{ let _ = spawn clone(s) \"hi {{s}}\" }}")))
 	assert(result.is_ok(&parse_source("fn f() -> Nil {{ let _ = [return] }}")))
+	case parse_source("fn f(o: Option(Int)) -> Nil {{\n  let _ = (let Some(x) = o)\n}}") {
+		Ok(_) -> assert(False, "expected let-in-expr error")
+		Err(d) -> {
+			assert(!str.contains(&d.message, "if let"))
+			assert(vec.len(&d.helps) > 0 && !str.contains(&d.helps[0], "if let"))
+		}
+	}
 	assert(result.is_err(&parse_source("fn f() -> Option(Int) {{ Some()(1) }}")))
 
 	let ext_src = "extern include \"<stdio.h>\"\nextern link \"sqlite3\"\nextern source \"./shim.c\"\npub extern type Db = \"struct sqlite3\"\nextern type Opaque\npub extern fn my_puts(s: CStr) -> I32 = \"puts\"\nextern fn tick(x: mut Opaque, y: &I32)\n"
@@ -2817,7 +2768,7 @@ test "parser rejects second-class borrows in return field and generic type posit
 }
 
 test "parser coalesce precedence and right associativity" {
-	let src = "fn f(a: Option(Int), b: Option(Int), c: Int) -> Int {{\n  let _ = a ?? b ?? c\n  let _ = a ?? b + c\n  let _ = a ?? 0 > 1\n  0\n}}\n"
+	let src = "fn f(a: Option(Int), b: Option(Int), c: Int) -> Int {{\n  let _ = a ?? b ?? c\n  let _ = a ?? b + c\n  let _ = a ?? 0 > 1\n  let _ = c |> f1 |> f2 ?? 0\n  let _ = c |> f1 == 5\n  let _ = c + 1 |> f1\n  0\n}}\n"
 	let m = case parse_source(&src) {
 		Ok(mod) -> mod
 		Err(d) -> {
@@ -2864,6 +2815,51 @@ test "parser coalesce precedence and right associativity" {
 					}
 				}
 				_ -> assert(False, "expected BinGt outer")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
+	}
+	case &stmts[3] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkCoalesce(lhs, _) -> {
+					case &lhs.kind {
+						ast.EkCall(_, args) -> {
+							assert_eq(vec.len(args), 1)
+						}
+						_ -> assert(False, "expected |> tighter than ??")
+					}
+				}
+				_ -> assert(False, "expected EkCoalesce outer")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
+	}
+	case &stmts[4] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkBinary(ast.BinEq, lhs, _) -> {
+					case &lhs.kind {
+						ast.EkCall(_, _) -> {}
+						_ -> assert(False, "expected |> tighter than ==")
+					}
+				}
+				_ -> assert(False, "expected BinEq outer")
+			}
+		}
+		_ -> assert(False, "expected StmtLet")
+	}
+	case &stmts[5] {
+		ast.StmtLet(_, _, _, val, _) -> {
+			case &val.kind {
+				ast.EkCall(_, args) -> {
+					assert_eq(vec.len(args), 1)
+					case &args[0].value.kind {
+						ast.EkBinary(ast.BinAdd, _, _) -> {}
+						_ -> assert(False, "expected + tighter than |>")
+					}
+				}
+				_ -> assert(False, "expected EkCall outer")
 			}
 		}
 		_ -> assert(False, "expected StmtLet")

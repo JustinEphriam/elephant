@@ -241,13 +241,7 @@ fn check_fn(
 			p.span,
 		)
 	}
-	let body = check_block(mut bc, env, &f.body)?
-	if !block_diverges(&body) && types.is_view(&f.ret_type) {
-		case &f.body.tail {
-			Some(t) -> reject_escaping_fn_return_view(&bc, t)?
-			None -> {}
-		}
-	}
+	let body = check_block_with_mode(mut bc, env, &f.body, types.is_view(&f.ret_type))?
 	let param_end_drops = pop_scope_drops(mut bc)
 	Ok(CheckedFn(
 			f.is_pub,
@@ -268,6 +262,7 @@ fn check_block_inner(
 	env: &types.TypeEnv,
 	block: &types.TypedBlock,
 	block_depth: Int,
+	is_fn_ret_view: Bool,
 	block_view_freezes: mut Vec(types.VarId),
 	block_mut_freezes: mut Vec(types.VarId),
 ) -> Result(BlockInnerResult, span.Diagnostic) {
@@ -315,6 +310,11 @@ fn check_block_inner(
 				Ok(ct) -> {
 					if expr_diverges(&ct) {
 						diverged = True
+					} else if is_fn_ret_view {
+						case reject_escaping_fn_return_view(bc, t) {
+							Ok(_) -> {}
+							Err(e) -> bc_record_error(mut bc, e)
+						}
 					} else {
 						case reject_escaping_view(bc, t, block_depth) {
 							Ok(_) -> {}
@@ -340,17 +340,26 @@ fn check_block_inner(
 	Ok(BlockInnerResult(stmts, tail, end_drops))
 }
 
-pub fn check_block(
+fn check_block_with_mode(
 	bc: mut BorrowChecker,
 	env: &types.TypeEnv,
 	block: &types.TypedBlock,
+	is_fn_ret_view: Bool,
 ) -> Result(CheckedBlock, span.Diagnostic) {
 	push_scope(mut bc)
 	bc.current_depth += 1
 	let block_depth = bc.current_depth
 	let mut block_view_freezes: Vec(types.VarId) = vec.new()
 	let mut block_mut_freezes: Vec(types.VarId) = vec.new()
-	let res = check_block_inner(mut bc, env, block, block_depth, mut block_view_freezes, mut block_mut_freezes)
+	let res = check_block_inner(
+		mut bc,
+		env,
+		block,
+		block_depth,
+		is_fn_ret_view,
+		mut block_view_freezes,
+		mut block_mut_freezes,
+	)
 	for id in block_view_freezes {
 		if map.has(&bc.vars, &id.id) {
 			let _ = vec.pop(mut bc.vars[id.id].view_freeze_spans)
@@ -373,6 +382,14 @@ pub fn check_block(
 			Err(e)
 		}
 	}
+}
+
+pub fn check_block(
+	bc: mut BorrowChecker,
+	env: &types.TypeEnv,
+	block: &types.TypedBlock,
+) -> Result(CheckedBlock, span.Diagnostic) {
+	check_block_with_mode(mut bc, env, block, False)
 }
 
 fn build_outer_id_set(vars: &Map(Int, VarState)) -> Map(Int, Nil) {
