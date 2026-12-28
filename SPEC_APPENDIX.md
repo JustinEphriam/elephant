@@ -66,6 +66,10 @@ for item in &items {
   io.println(item)
 }
 
+for i, item in &items {
+  io.println("{i}: {item}")
+}
+
 for owned in items {
   consume(owned)
 }
@@ -224,3 +228,4 @@ To keep the surface area compact around the four-rule mental model, the followin
 - Owned record update syntax (`Type(..rec, field: val)`)
 - `mut` bindings inside owned patterns (`let (a, mut b) = ...`)
 - `vec.get_with`, `vec.get_with_mut`, and `slice.get_with`
+- `option.take` (replaced by `mem.take` for `Option`, `Vec`, `String`, and `Map`)

@@ -23,7 +23,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - `vec.retain(v: mut Vec(a), pred: fn(&a) -> Bool) -> Nil` *(in-place O(N) filter dropping non-matching elements with zero cloning)*
   - `vec.push(v: mut Vec(a), item: a) -> Nil`
   - `vec.with(v: Vec(a), item: a) -> Vec(a)`
-  - `vec.from([e1, e2, ...]) -> Vec(a)` / `vec.from([val; N]) -> Vec(a)` *(builds a `Vec` from a non-empty array literal or `Copy` repeat literal, pre-sized to its length; other expressions are rejected)*
+  - `vec.from([e1, e2, ...]) -> Vec(a)` / `vec.from([val; N]) -> Vec(a)` *(builds a `Vec` from an array literal or `Copy` repeat literal, pre-sized to its length; `vec.from([])` returns an empty `Vec`; other expressions are rejected)*
   - `vec.pop(v: mut Vec(a)) -> Option(a)`
   - `vec.len(v: &Vec(a)) -> Int`
   - `vec.get(v: &Vec(a), idx: Int) -> Option(a)` *(requires `a` to be `Copy`)*
@@ -63,7 +63,7 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
   - Indexing (`v[i] -> Int` byte, `xs[i] -> T`, `&xs[i]`, `case &xs[i]`), `for x in xs`, `==`/`!=` on `StrView` (including mixed `StrView` / `String` comparisons), and `"{v}"` string interpolation are supported natively; `Slice(a)` elements are strictly immutable.
   - Call-site `String` → `StrView` coercion *(see [SPEC.md](SPEC.md) §4.6)*: any named owned `String` requires `&`; literals, temporaries, and already-borrowed `&String`/`mut String`/`StrView` convert automatically.
   - `slice.as_str_view(s: Slice(U8)) -> StrView`: zero-copy, provenance-preserving byte-slice-to-`StrView` cast (freezes the backing buffer while the view is live and cannot escape its owner).
-  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter—or in expected `Slice(a)` return and branch positions (`if`, `if let`, `case`, `return`)—produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
+  - Call-site `&Vec(a)` / `&[T; N]` coercion to `Slice(a)`: passing `&v`, `&arr`, `&Vec`/`&[T; N]` parameters, or temporary `[...]` arrays to any parameter expecting `Slice(a)` coerces automatically under the same borrow/aliasing rules without needing `vec.as_slice` / `arr.as_slice`. Passing `&[]` or `[]` directly to a `Slice(a)` parameter—or in expected `Slice(a)` return and branch positions (`if`, `case`, `return`)—produces an empty zero-allocation slice (`slice.empty()`), and `vec.from([])` produces an empty `Vec(a)` (empty fixed-size arrays like `let a = []` remain rejected).
   - `slice.len(s: Slice(a)) -> Int`
   - `slice.empty() -> Slice(a)`
   - `slice.is_empty(s: Slice(a)) -> Bool`
