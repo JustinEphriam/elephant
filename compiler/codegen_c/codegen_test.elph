@@ -934,3 +934,46 @@ pub fn main() -> Nil {
 	assert_eq(str.trim(&out_chk), "\"3|0\"")
 	assert_eq(str.trim(&out_rel), "\"3|0\"")
 }
+
+test "codegen release elides bounds checks for indexed for loops" {
+	let src = r#"
+fn sum_vec_idx(xs: &Vec(Int)) -> Int {
+  let mut s = 0
+  for i, x in xs {
+    s += xs[i] + x
+  }
+  s
+}
+
+fn sum_vec_idx_rev(xs: &Vec(Int)) -> Int {
+  let mut s = 0
+  for i, x in xs rev {
+    s += xs[i] + x
+  }
+  s
+}
+
+fn sum_arr_idx(a: &[Int; 3]) -> Int {
+  let mut s = 0
+  for i, x in a {
+    s += a[i] + x
+  }
+  s
+}
+
+pub fn main() -> Nil {
+  let xs = vec.from([1, 2, 3])
+  let a: [Int; 3] = [4, 5, 6]
+  echo("{sum_vec_idx(&xs)}|{sum_vec_idx_rev(&xs)}|{sum_arr_idx(&a)}")
+}
+"#
+	let c_rel = compile_source_to_c_mode(&src, BmRelease)
+	let vf_body = extract_c_fn_body(&c_rel, "static int64_t el_fn_sum_vec_idx(")
+	assert(!str.contains(&vf_body, "El_Vec__Int_ptr_const("), "unexpected checked read in sum_vec_idx:\n{vf_body}")
+	let vr_body = extract_c_fn_body(&c_rel, "static int64_t el_fn_sum_vec_idx_rev(")
+	assert(!str.contains(&vr_body, "El_Vec__Int_ptr_const("), "unexpected checked read in sum_vec_idx_rev:\n{vr_body}")
+	let af_body = extract_c_fn_body(&c_rel, "static int64_t el_fn_sum_arr_idx(")
+	assert(!str.contains(&af_body, "el_panic("), "unexpected bounds panic in sum_arr_idx:\n{af_body}")
+	let out = cc_and_run("idx_for_bce_rel", &c_rel, &vec.new())
+	assert_eq(str.trim(&out), "\"12|12|30\"")
+}

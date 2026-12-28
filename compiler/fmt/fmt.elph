@@ -579,7 +579,7 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 	let mut emitted_any = False
 	let mut prev_tok_idx = -1
 	let mut prev_unary_minus = False
-	let mut expect_header_brace = False
+	let mut header_brace_depth = -1
 	let mut in_extern = False
 	let mut after_top_brace = False
 	let mut at_line_start = False
@@ -614,7 +614,10 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 			let gap = scan_gap(source, prev_tok.span.end, tok.span.start)
 			let has_comments = option.is_some(&gap.inline_comment) || !vec.is_empty(&gap.standalone_comments)
 
-			let suppress_for_kr_open = tok.kind == lexer.TkLBrace && expect_header_brace && !has_comments
+			let suppress_for_kr_open = tok.kind == lexer.TkLBrace
+				&& header_brace_depth >= 0
+				&& vec.len(&open_stack) == header_brace_depth
+				&& !has_comments
 			let suppress_for_else = prev_tok.kind == lexer.TkRBrace && tok.kind == lexer.TkElse && !has_comments
 			let force_nl_after_ml_open = (prev_tok.kind == lexer.TkLBrace && is_multiline[prev_tok_idx])
 				|| (prev_tok.kind == lexer.TkLBrace && tok.kind != lexer.TkRBrace && vec.is_empty(&open_stack))
@@ -720,8 +723,10 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 			if tok.kind == lexer.TkRBrace && vec.is_empty(&open_stack) {
 				after_top_brace = True
 			}
-			if tok.kind == lexer.TkRBrace {
-				expect_header_brace = False
+			if tok.kind == lexer.TkRBrace && header_brace_depth >= vec.len(&open_stack) {
+				header_brace_depth = -1
+			} else if header_brace_depth > vec.len(&open_stack) {
+				header_brace_depth = -1
 			}
 			prev_unary_minus = False
 			prev_tok_idx = i
@@ -741,17 +746,19 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 				}
 			}
 			if prev_tok_idx >= 0 && gap_has_newline(source, toks[prev_tok_idx].span.end, tok.span.start) {
-				if tok.kind != lexer.TkLBrace {
-					expect_header_brace = False
+				if tok.kind != lexer.TkLBrace && header_brace_depth >= vec.len(&open_stack) {
+					header_brace_depth = -1
 				}
 				in_extern = False
 			}
 			push_tabs(mut out, cur_indent)
 			if tok.kind == lexer.TkLBrace {
+				if header_brace_depth == vec.len(&open_stack) {
+					header_brace_depth = -1
+				}
 				let fml = is_multiline[i]
 				let inner = if fml { cur_indent + 1 } else { cur_indent }
 				vec.push(mut open_stack, OpenFrame(FRAME_BRACE, cur_indent, inner, False, fml))
-				expect_header_brace = False
 			} else if tok.kind == lexer.TkLParen {
 				let fml = is_multiline[i]
 				let inner = if fml { base_indent + 1 } else { base_indent }
@@ -773,10 +780,12 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 				str.push_byte(mut out, 32)
 			}
 			if tok.kind == lexer.TkLBrace {
+				if header_brace_depth == vec.len(&open_stack) {
+					header_brace_depth = -1
+				}
 				let fml = is_multiline[i]
 				let inner = if fml { base_indent + 1 } else { base_indent }
 				vec.push(mut open_stack, OpenFrame(FRAME_BRACE, base_indent, inner, False, fml))
-				expect_header_brace = False
 			} else if tok.kind == lexer.TkLParen {
 				let fml = is_multiline[i]
 				let inner = if fml { base_indent + 1 } else { base_indent }
@@ -792,28 +801,36 @@ pub fn format_source(source: StrView) -> Result(String, span.Diagnostic) {
 			in_extern = True
 		}
 		if is_header_keyword(&tok.kind) && !in_extern {
-			expect_header_brace = True
+			if header_brace_depth < 0 {
+				header_brace_depth = vec.len(&open_stack)
+			}
 		} else if tok.kind == lexer.TkArrow && !in_extern {
-			expect_header_brace = True
+			if header_brace_depth < 0 {
+				header_brace_depth = vec.len(&open_stack)
+			}
 		} else if tok.kind == lexer.TkIn && !in_extern {
-			expect_header_brace = True
+			if header_brace_depth < 0 {
+				header_brace_depth = vec.len(&open_stack)
+			}
 		} else if tok.kind == lexer.TkIdent("test") && vec.is_empty(&open_stack) {
-			expect_header_brace = True
+			if header_brace_depth < 0 {
+				header_brace_depth = vec.len(&open_stack)
+			}
 		} else if tok.kind == lexer.TkIdent("scope") && prev_tok_idx >= 0 && toks[prev_tok_idx].kind == lexer.TkDot {
-			expect_header_brace = True
-		} else if tok.kind == lexer.TkComma || tok.kind == lexer.TkRParen || tok.kind == lexer.TkRBracket {
-			if expect_header_brace && !vec.is_empty(&open_stack) {
-				let top_k = open_stack[vec.len(&open_stack) - 1].kind
-				if top_k == FRAME_PAREN && tok.kind == lexer.TkRParen {
-					let _ = 0
-				} else if top_k == FRAME_BRACE {
-					let _ = 0
-				} else {
-					expect_header_brace = False
-				}
+			if header_brace_depth < 0 {
+				header_brace_depth = vec.len(&open_stack)
+			}
+		} else if tok.kind == lexer.TkComma {
+			if header_brace_depth == vec.len(&open_stack)
+				&& !vec.is_empty(&open_stack)
+				&& open_stack[vec.len(&open_stack) - 1].kind != FRAME_BRACE
+			{
+				header_brace_depth = -1
 			}
 		} else if tok.kind == lexer.TkEq {
-			expect_header_brace = False
+			if header_brace_depth == vec.len(&open_stack) {
+				header_brace_depth = -1
+			}
 		}
 
 		let cur_unary_minus = tok.kind == lexer.TkMinus

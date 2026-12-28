@@ -1924,7 +1924,63 @@ pub fn emit_stmt(
 				} else {
 					str.push(mut buf, "{elem_cty} v_{vid} = {vp}->data[{iv}];\n")
 				}
+				let saved_ranges = clone(&g.proven_ranges)
+				let saved_len_bounds = clone(&g.proven_len_bounds)
+				let saved_len_bound_off = clone(&g.proven_len_bound_off)
+				let saved_min_const = clone(&g.proven_min_const)
+				case idx_binding {
+					Some(types.ForIdxBinding(iv_id, _)) -> {
+						if iter_kind != types.ForPool {
+							map.set(mut g.proven_min_const, iv_id.id, 0)
+							case iter_kind {
+								types.ForArray(alen) -> {
+									if alen > 0 {
+										map.set(
+											mut g.proven_ranges,
+											iv_id.id,
+											IntRange(ast.signed_pos(0u64), ast.signed_pos(u64(alen - 1))),
+										)
+									}
+								}
+								types.ForVec | types.ForSlice -> {
+									let cont_id_opt: Option(types.VarId) = case &iter.kind {
+										borrowcheck.CekVar(cid, _, _, _) -> Some(cid)
+										borrowcheck.CekCall(
+											types.CalleeBuiltin(types.BfVecAsSlice | types.BfArrAsSlice, _),
+											cargs,
+										) -> {
+											if vec.len(cargs) == 1 {
+												case &cargs[0].expr.kind {
+													borrowcheck.CekVar(cid, _, _, _) -> Some(cid)
+													_ -> None
+												}
+											} else {
+												None
+											}
+										}
+										_ -> None
+									}
+									case cont_id_opt {
+										Some(cid) -> {
+											if !block_may_resize_var(body, cid) {
+												map.set(mut g.proven_len_bounds, iv_id.id, cid)
+												map.set(mut g.proven_len_bound_off, iv_id.id, LenBound(cid, 0))
+											}
+										}
+										None -> {}
+									}
+								}
+								types.ForPool -> {}
+							}
+						}
+					}
+					None -> {}
+				}
 				let _ = emit_block_contents(mut g, prog, body, drop_flags, ret_sink, mut buf, depth + 1)
+				g.proven_ranges = saved_ranges
+				g.proven_len_bounds = saved_len_bounds
+				g.proven_len_bound_off = saved_len_bound_off
+				g.proven_min_const = saved_min_const
 				indent(mut buf, depth)
 				str.push(mut buf, "}}\n")
 				emit_drops(mut g, prog, outer_drops, drop_flags, ret_sink, mut buf, depth)

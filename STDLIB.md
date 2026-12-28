@@ -231,7 +231,6 @@ Companion to the core language spec in [SPEC.md](SPEC.md).
 - **Option & Result (`option`, `result`)**:
   - `option.is_some(opt: &Option(a)) -> Bool`
   - `option.is_none(opt: &Option(a)) -> Bool`
-  - `option.take(opt: mut Option(a)) -> Option(a)` *(replaces the value inside `opt` with `None` and returns the previous value)*
   - `option.unwrap_or(opt: Option(a), default: a) -> a` *(drops `default` if `opt` is `Some`)*
   - `option.map(opt: Option(a), f: fn(a) -> b) -> Option(b)`
   - `option.and_then(opt: Option(a), f: fn(a) -> Option(b)) -> Option(b)`

@@ -39,7 +39,7 @@
 - **No `Option<&T>` or slice references**: Pass `&Option(T)` and `(items: &Vec(T), start_idx: Int, ...)`.
 - **Closure kinds**: Non-escaping borrowed closures use `fn(...)` (inline or scoped `let f = fn(...) { ... }`, callable without `mut`); escaping heap closures use `Fn(...)`. Calling an `Fn` variable requires `let mut f` since calling borrows it as `mut`. Local non-capturing `fn helper(...) { ... }` declarations are allowed inside blocks and hoisted for mutual recursion.
 - **Syntax details**: Statements are newline-delimited (no `;`), `thread.scope { ... }` takes no parentheses, and literal `{`/`}` inside string literals must be escaped as `{{`/`}}`.
-- **Moving out of `mut` / `Vec`**: Use `mem.replace(mut place, dummy)` and `option.take(mut vec[i])`.
+- **Moving out of `mut` / `Vec`**: Use `mem.take(mut place)` for `Option`/`Vec`/`String`/`Map`, or `mem.replace(mut place, dummy)` for other types.
 - **Memoize recursive ADT type walks**: Mutually recursive ADTs (`CheckedExpr`/`CheckedBlock`/`CheckedStmt`/`DropTarget`) must memoize visited types across calls rather than removing from `visiting` on exit, or traversal becomes exponential.
 - **No `Option(StrView)` & `path.stem`/`path.basename` return `StrView`**: Use `""` sentinel `StrView` (or `Option(String)`), and convert `path.stem`/`path.basename` via `str.to_string(...)` when an owned `String` is needed.
 - **Float formatting**: `float.to_string` uses `%g` (6 sig digits); codegen uses full 16/15-digit `float.format` + scientific scaling so `nbody.elph` matches IEEE-754 double precision. Use `v - v != 0.0` for `Inf`.

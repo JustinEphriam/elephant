@@ -136,7 +136,7 @@ pub fn resolve_user_call_args(
 	let mut resolved: Vec(ast.Expr) = vec.with_capacity(paramc)
 	let n_defaults = vec.len(&sig.param_defaults)
 	for i in 0..<paramc {
-		case option.take(mut slots[i]) {
+		case mem.take(mut slots[i]) {
 			Some(expr) -> vec.push(mut resolved, expr)
 			None -> {
 				let pushed = if i < n_defaults {
@@ -463,6 +463,191 @@ fn map_call_expr(fn_field: StrView, args: Vec(ast.Expr), sp: span.Span) -> ast.E
 	ast.Expr(ast.EkCall(box.new(callee), call_args), sp)
 }
 
+fn build_map_from_tuple_case(
+	c: mut Checker,
+	out_id: types.VarId,
+	et: types.TypedExpr,
+	k_ty: &types.Type,
+	v_ty: &types.Type,
+	tup_ty: &types.Type,
+	sp: span.Span,
+) -> types.TypedExpr {
+	let k_id = fresh_var_id(mut c)
+	let v_id = fresh_var_id(mut c)
+	let mut pat_args: Vec(types.TypedPattern) = vec.with_capacity(2)
+	vec.push(
+		mut pat_args,
+		types.TypedPattern(
+			types.TpkVar(k_id, str.to_string("__map_from_k"), ast.ModeOwned, False),
+			clone(k_ty),
+			sp,
+		),
+	)
+	vec.push(
+		mut pat_args,
+		types.TypedPattern(
+			types.TpkVar(v_id, str.to_string("__map_from_v"), ast.ModeOwned, False),
+			clone(v_ty),
+			sp,
+		),
+	)
+	let mut bi_targs: Vec(types.Type) = vec.with_capacity(2)
+	vec.push(mut bi_targs, clone(k_ty))
+	vec.push(mut bi_targs, clone(v_ty))
+	let pat = types.TypedPattern(
+		types.TpkConstructor(
+			str.to_string("__Tuple2"),
+			clone(&bi_targs),
+			0,
+			str.to_string("__Tuple2"),
+			pat_args,
+			False,
+		),
+		clone(tup_ty),
+		sp,
+	)
+	let map_ty = types.TyMap(box.new(clone(k_ty)), box.new(clone(v_ty)))
+	let mut call_args: Vec(types.TypedCallArg) = vec.with_capacity(3)
+	vec.push(
+		mut call_args,
+		types.TypedCallArg(
+			types.TypedExpr(
+				types.TekVar(out_id, str.to_string("__map_from_out"), ast.ModeOwned),
+				map_ty,
+				sp,
+			),
+			types.PassBorrowMut,
+			False,
+			types.VcNone,
+			ast.ModeMut,
+			sp,
+		),
+	)
+	vec.push(
+		mut call_args,
+		types.TypedCallArg(
+			types.TypedExpr(
+				types.TekVar(k_id, str.to_string("__map_from_k"), ast.ModeOwned),
+				clone(k_ty),
+				sp,
+			),
+			types.PassMove,
+			False,
+			types.VcNone,
+			ast.ModeOwned,
+			sp,
+		),
+	)
+	vec.push(
+		mut call_args,
+		types.TypedCallArg(
+			types.TypedExpr(
+				types.TekVar(v_id, str.to_string("__map_from_v"), ast.ModeOwned),
+				clone(v_ty),
+				sp,
+			),
+			types.PassMove,
+			False,
+			types.VcNone,
+			ast.ModeOwned,
+			sp,
+		),
+	)
+	let set_call = types.TypedExpr(
+		types.TekCall(types.CalleeBuiltin(types.BfMapSet, bi_targs), call_args),
+		types.TyNil,
+		sp,
+	)
+	let mut arms: Vec(types.TypedCaseArm) = vec.with_capacity(1)
+	vec.push(mut arms, types.TypedCaseArm(pat, set_call, sp))
+	types.TypedExpr(
+		types.TekCase(box.new(et), ast.ModeOwned, None, vec.new(), vec.new(), arms),
+		types.TyNil,
+		sp,
+	)
+}
+
+fn check_map_from_entries(
+	c: mut Checker,
+	shared: &SharedCheckEnv,
+	elems: &Vec(ast.Expr),
+	out_id: types.VarId,
+	k_ty: &types.Type,
+	v_ty: &types.Type,
+	stmts: mut Vec(types.TypedStmt),
+) -> Result(Nil, span.Diagnostic) {
+	for e in elems {
+		let handled_tup = case &e.kind {
+			ast.EkConstructor(None, cname, cargs) -> {
+				if str.starts_with(cname, "__Tuple") {
+					if str.eq(cname, "__Tuple2") && vec.len(cargs) == 2 {
+						let mut set_args: Vec(ast.Expr) = vec.with_capacity(3)
+						vec.push(
+							mut set_args,
+							ast.Expr(
+								ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), e.span))),
+								e.span,
+							),
+						)
+						vec.push(mut set_args, clone(&cargs[0].value))
+						vec.push(mut set_args, clone(&cargs[1].value))
+						let set_e = check_expr(mut c, shared, &map_call_expr("set", set_args, e.span))?
+						vec.push(mut stmts, types.TsExpr(set_e))
+						True
+					} else {
+						return Err(
+							span.diag_new("`map.from` entries must be `(key, value)` 2-tuples", e.span),
+						)
+					}
+				} else {
+					False
+				}
+			}
+			_ -> False
+		}
+		if !handled_tup {
+			let et = check_expr(mut c, shared, e)?
+			let rt = unifier_resolve(mut c.unifier, &et.ty)
+			let preview_ty = unifier_resolve_defaulting_numeric_preview(mut c.unifier, &rt)
+			case &preview_ty {
+				types.TyNever -> vec.push(mut stmts, types.TsExpr(et))
+				types.TyAdt(cname, targs) -> {
+					if !str.eq(cname, "__Tuple2") || vec.len(targs) != 2 {
+						let disp = types.type_display(&preview_ty)
+						return Err(
+							span.diag_new(
+								"`map.from` entries must be `(key, value)` 2-tuples, found `{disp}`",
+								e.span,
+							),
+						)
+					}
+					unifier_unify(mut c.unifier, k_ty, &targs[0], e.span)?
+					unifier_unify(mut c.unifier, v_ty, &targs[1], e.span)?
+					vec.push(mut stmts, types.TsExpr(build_map_from_tuple_case(mut c, out_id, et, &targs[0], &targs[1], &rt, e.span)))
+				}
+				types.TyVar(_) -> {
+					let mut tup_args: Vec(types.Type) = vec.with_capacity(2)
+					vec.push(mut tup_args, clone(k_ty))
+					vec.push(mut tup_args, clone(v_ty))
+					let tup_ty = types.TyAdt(str.to_string("__Tuple2"), tup_args)
+					unifier_unify(mut c.unifier, &tup_ty, &rt, e.span)?
+					vec.push(mut stmts, types.TsExpr(build_map_from_tuple_case(mut c, out_id, et, k_ty, v_ty, &tup_ty, e.span)))
+				}
+				_ -> {
+					let disp = types.type_display(&preview_ty)
+					return Err(
+						span.diag_new(
+							"`map.from` entries must be `(key, value)` 2-tuples, found `{disp}`",
+							e.span,
+						),
+					)
+				}
+			}
+		}
+	}
+	Ok(Nil)
+}
+
 fn check_map_from_call(
 	c: mut Checker, shared: &SharedCheckEnv,
 	args: &Vec(ast.CallArg),
@@ -481,80 +666,39 @@ fn check_map_from_call(
 			}
 			let mut cap_args: Vec(ast.Expr) = vec.with_capacity(1)
 			vec.push(mut cap_args, ast.Expr(ast.EkInt(u64(n), None), sp))
-			let mut stmts: Vec(ast.Stmt) = vec.with_capacity(n * 2 + 1)
+			let init_expr = check_expr(mut c, shared, &map_call_expr("with_capacity", cap_args, sp))?
+			let map_ty = unifier_resolve(mut c.unifier, &init_expr.ty)
+			let (k_ty, v_ty) = case &map_ty {
+				types.TyMap(kb, vb) -> (box.unbox(clone(kb)), box.unbox(clone(vb)))
+				_ -> return Err(span.diag_new("internal error: expected Map type in `map.from`", sp))
+			}
+			let out_id = fresh_var_id(mut c)
+			let mut stmts: Vec(types.TypedStmt) = vec.with_capacity(n + 1)
 			vec.push(
 				mut stmts,
-				ast.StmtLet(
-					str.to_string("__map_from_out"),
-					True,
-					None,
-					map_call_expr("with_capacity", cap_args, sp),
+				types.TsLet(out_id, str.to_string("__map_from_out"), True, False, clone(&map_ty), init_expr, sp),
+			)
+			push_scope(mut c)
+			insert_binding(
+				mut c,
+				str.to_string("__map_from_out"),
+				BindingInfo(out_id, clone(&map_ty), ast.ModeOwned, True),
+			)
+			let entries_res = check_map_from_entries(mut c, shared, elems, out_id, &k_ty, &v_ty, mut stmts)
+			pop_scope(mut c)
+			entries_res?
+			let tail = types.TypedExpr(
+				types.TekVar(out_id, str.to_string("__map_from_out"), ast.ModeOwned),
+				clone(&map_ty),
+				sp,
+			)
+			Ok(
+				types.TypedExpr(
+					types.TekBlock(types.TypedBlock(stmts, Some(box.new(tail)), clone(&map_ty), sp)),
+					map_ty,
 					sp,
 				),
 			)
-			for e in elems {
-				let handled_tup = case &e.kind {
-					ast.EkConstructor(None, cname, cargs) -> {
-						if str.starts_with(cname, "__Tuple") {
-							if str.eq(cname, "__Tuple2") && vec.len(cargs) == 2 {
-								let mut set_args: Vec(ast.Expr) = vec.with_capacity(3)
-								vec.push(
-									mut set_args,
-									ast.Expr(
-										ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), e.span))),
-										e.span,
-									),
-								)
-								vec.push(mut set_args, clone(&cargs[0].value))
-								vec.push(mut set_args, clone(&cargs[1].value))
-								vec.push(mut stmts, ast.StmtExpr(map_call_expr("set", set_args, e.span)))
-								True
-							} else {
-								return Err(
-									span.diag_new("`map.from` entries must be `(key, value)` 2-tuples", e.span),
-								)
-							}
-						} else {
-							False
-						}
-					}
-					_ -> False
-				}
-				if !handled_tup {
-					let mut pat_args: Vec(ast.PatternArg) = vec.with_capacity(2)
-					vec.push(
-						mut pat_args,
-						ast.PatternArg(None, ast.Pattern(ast.PkVar(str.to_string("__map_from_k"), False), e.span)),
-					)
-					vec.push(
-						mut pat_args,
-						ast.PatternArg(None, ast.Pattern(ast.PkVar(str.to_string("__map_from_v"), False), e.span)),
-					)
-					let pat = ast.Pattern(
-						ast.PkConstructor(None, str.to_string("__Tuple2"), pat_args, False),
-						e.span,
-					)
-					vec.push(mut stmts, ast.StmtLetPat(pat, clone(e), e.span))
-					let mut set_args: Vec(ast.Expr) = vec.with_capacity(3)
-					vec.push(
-						mut set_args,
-						ast.Expr(
-							ast.EkBorrow(True, box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), e.span))),
-							e.span,
-						),
-					)
-					vec.push(mut set_args, ast.Expr(ast.EkVar(str.to_string("__map_from_k")), e.span))
-					vec.push(mut set_args, ast.Expr(ast.EkVar(str.to_string("__map_from_v")), e.span))
-					vec.push(mut stmts, ast.StmtExpr(map_call_expr("set", set_args, e.span)))
-				}
-			}
-			let block_expr = ast.Expr(
-				ast.EkBlock(
-					ast.Block(stmts, Some(box.new(ast.Expr(ast.EkVar(str.to_string("__map_from_out")), sp))), sp),
-				),
-				sp,
-			)
-			check_expr(mut c, shared, &block_expr)
 		}
 		_ -> {
 			Err(
@@ -1590,8 +1734,7 @@ pub fn check_assert_eq_call(
 			|| r == types.TyNever
 			|| unifier_is_int_var(mut c.unifier, &r)
 			|| unifier_is_float_var(mut c.unifier, &r)
-	)
-	{
+	) {
 		if types.is_eq_type_pending(&shared.env, &r) {
 			vec.push(mut c.eq_checks, TypeSpanCheck(clone(&r), sp))
 		} else {
@@ -3331,7 +3474,7 @@ pub fn check_constructor(
 	for slot in &field_to_arg {
 		case slot {
 			Some(arg_idx) -> {
-				case option.take(mut checked_by_arg[arg_idx]) {
+				case mem.take(mut checked_by_arg[arg_idx]) {
 					Some(te) -> vec.push(mut typed_args, te)
 					None -> {}
 				}
