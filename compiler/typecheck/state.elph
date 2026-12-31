@@ -50,14 +50,6 @@ pub type LocalFnBinding {
 	LocalFnBinding(mangled: String, scope_depth: Int)
 }
 
-pub type OwnedClosureFrame {
-	OwnedClosureFrame(
-		base_scope_depth: Int,
-		captures: Vec(types.TypedOwnedClosureCapture),
-		captured_map: Map(Int, BindingInfo),
-	)
-}
-
 pub type SharedCheckEnv {
 	SharedCheckEnv(
 		env: types.TypeEnv,
@@ -100,8 +92,6 @@ pub type Checker {
 		thread_scope_depth: Option(Int),
 		spawn_frames: Vec(SpawnFrame),
 		closure_frames: Vec(ClosureFrame),
-		owned_closure_frames: Vec(OwnedClosureFrame),
-		non_clonable_fn_vars: Map(Int, Nil),
 		allow_once_closure_move: Bool,
 		current_type_params: Map(String, Nil),
 		no_chan_thread_checks: Vec(TypeSpanCheck),
@@ -192,8 +182,6 @@ pub fn checker_new() -> Checker {
 		None,
 		vec.new(),
 		vec.new(),
-		vec.new(),
-		map.new(),
 		False,
 		map.new(),
 		vec.new(),
@@ -279,20 +267,15 @@ pub fn lookup_or_capture_binding(
 		Some(db) -> db
 		None -> return None
 	}
-	if vec.is_empty(&c.spawn_frames)
-		&& vec.is_empty(&c.closure_frames)
-		&& vec.is_empty(&c.owned_closure_frames)
-	{
+	if vec.is_empty(&c.spawn_frames) && vec.is_empty(&c.closure_frames) {
 		return Some(init_info)
 	}
 	let mut cur_info = init_info
 	let mut cur_origin_depth = init_depth
 	let mut si = 0
 	let mut ci = 0
-	let mut oi = 0
 	let n_spawn = vec.len(&c.spawn_frames)
 	let n_closure = vec.len(&c.closure_frames)
-	let n_owned = vec.len(&c.owned_closure_frames)
 
 	while True {
 		let mut next_kind = -1
@@ -305,11 +288,6 @@ pub fn lookup_or_capture_binding(
 			if c.closure_frames[ci].base_scope_depth < next_depth {
 				next_kind = 1
 				next_depth = c.closure_frames[ci].base_scope_depth
-			}
-		}
-		if oi < n_owned {
-			if c.owned_closure_frames[oi].base_scope_depth < next_depth {
-				next_kind = 2
 			}
 		}
 		if next_kind < 0 {
@@ -432,47 +410,6 @@ pub fn lookup_or_capture_binding(
 			cur_info = inner_info
 			cur_origin_depth = base_depth
 			ci += 1
-		} else {
-			let base_depth = c.owned_closure_frames[oi].base_scope_depth
-			if cur_origin_depth >= base_depth {
-				oi += 1
-				continue
-			}
-			case map.get_clone(&c.owned_closure_frames[oi].captured_map, &cur_info.id.id) {
-				Some(existing) -> {
-					cur_info = existing
-					cur_origin_depth = base_depth
-					oi += 1
-					continue
-				}
-				None -> {}
-			}
-			let resolved_ty = unifier_resolve(mut c.unifier, &cur_info.ty)
-			let is_cp = types.is_copy(&shared.env, &resolved_ty)
-			let cap_mode = if is_cp { types.CapCopy } else { types.CapMove }
-			let inner_mode = if cur_info.mutable { ast.ModeMut } else { ast.ModeRef }
-			let inner_id = fresh_var_id(mut c)
-			let cap = types.TypedOwnedClosureCapture(
-				cur_info.id,
-				inner_id,
-				clone(name),
-				clone(&cur_info.ty),
-				cur_info.mode,
-				cap_mode,
-				cur_info.mutable,
-				sp,
-			)
-			let inner_info = BindingInfo(
-				inner_id,
-				clone(&cur_info.ty),
-				inner_mode,
-				cur_info.mutable,
-			)
-			vec.push(mut c.owned_closure_frames[oi].captures, cap)
-			map.set(mut c.owned_closure_frames[oi].captured_map, cur_info.id.id, clone(&inner_info))
-			cur_info = inner_info
-			cur_origin_depth = base_depth
-			oi += 1
 		}
 	}
 	Some(cur_info)

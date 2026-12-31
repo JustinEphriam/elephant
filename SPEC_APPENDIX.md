@@ -159,7 +159,6 @@ Because `maybe_apply` and `forward` invoke or forward `f` at most once along eve
 | `Mutex(a)`, `Chan(a)`, `WaitGroup` | No | No | No | No | Yes (shared handle) |
 | `Thread(a)` | No | No | No | No | No |
 | `fn(...)` (2nd-class) | No | No | No | No | No |
-| `Fn(...)` (owned escaping) | No | No | No | No | Unless capturing `Arena`/`Thread` |
 
 - `==`, `Ord` (`<`/`<=`/`>`/`>=`), and `Map` lookup operations accept optional `&` on operands without moving them.
 - Inferred capabilities propagate transitively across generic calls (including mutual recursion) and fail at the instantiating call site with a note pointing at the requirement.

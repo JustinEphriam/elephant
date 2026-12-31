@@ -80,12 +80,6 @@ pub fn check_expr_move(
 		types.TekClosure(captures, params, ret_type, body) -> {
 			check_closure(mut bc, env, captures, params, ret_type, body)?
 		}
-		types.TekOwnedClosure(captures, params, ret_type, body) -> {
-			check_owned_closure(mut bc, env, captures, params, ret_type, body)?
-		}
-		types.TekOwnedClosureCall(callee, is_place, args) -> {
-			check_owned_closure_call(mut bc, env, callee, is_place, args, expr.span)?
-		}
 		types.TekThreadScope(body) -> {
 			let mut ref_caps: Map(Int, span.Span) = map.new()
 			collect_scope_ref_captures_block(bc, body, mut ref_caps)
@@ -1089,22 +1083,6 @@ pub fn collect_expr_alias_uses(
 			}
 			collect_call_arg_list_uses(bc, env, args, mut out)
 		}
-		types.TekOwnedClosureCall(callee, is_place, args) -> {
-			if is_place {
-				case types.extract_typed_place(callee) {
-					Some(types.TypedPlace(pid, pname, _, ppath)) -> {
-						if map.has(&bc.vars, &pid.id) {
-							vec.push(mut out, AliasUse(pid, ppath, UkMut, expr.span, pname))
-						}
-						collect_place_index_uses(bc, env, callee, mut out)
-					}
-					None -> collect_expr_alias_uses(bc, env, callee, mut out)
-				}
-			} else {
-				collect_expr_alias_uses(bc, env, callee, mut out)
-			}
-			collect_call_arg_list_uses(bc, env, args, mut out)
-		}
 		types.TekConstructor(_, _, _, _, args) -> {
 			for a in args {
 				collect_expr_alias_uses(bc, env, a, mut out)
@@ -1120,14 +1098,6 @@ pub fn collect_expr_alias_uses(
 						types.ClCapMut -> UkMut
 						types.ClCapRef -> UkRef
 					}
-					vec.push(mut out, AliasUse(cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name)))
-				}
-			}
-		}
-		types.TekOwnedClosure(captures, _, _, _) -> {
-			for cap in captures {
-				if map.has(&bc.vars, &cap.outer_id.id) {
-					let uk = if types.is_copy(env, &cap.ty) { UkCopyMove } else { UkMove }
 					vec.push(mut out, AliasUse(cap.outer_id, vec.new(), uk, cap.span, clone(&cap.name)))
 				}
 			}
@@ -1460,26 +1430,6 @@ fn check_call_args_list(
 	Ok(cargs)
 }
 
-fn check_owned_closure_call(
-	bc: mut BorrowChecker,
-	env: &types.TypeEnv,
-	callee: &types.TypedExpr,
-	is_place: Bool,
-	args: &Vec(types.TypedCallArg),
-	call_span: span.Span,
-) -> Result(CheckedExprKind, span.Diagnostic) {
-	let dummy_callee = types.CalleeUser("", vec.new())
-	check_call_aliasing_inner(bc, env, &dummy_callee, is_place, callee, args, False, call_span)?
-	let callee_c = if is_place {
-		check_place_borrowed(mut bc, env, callee, True)?
-	} else {
-		check_expr_move(mut bc, env, callee)?
-	}
-	let drop_temp_callee = if is_place { False } else { !types.is_copy(env, &callee.ty) }
-	let cargs = check_call_args_list(mut bc, env, args)?
-	Ok(CekOwnedClosureCall(box.new(callee_c), is_place, drop_temp_callee, cargs))
-}
-
 fn record_scope_ref_cap(
 	bc: &BorrowChecker,
 	id: Int,
@@ -1603,14 +1553,8 @@ fn collect_scope_ref_captures_expr(
 			}
 			collect_scope_ref_captures_block(bc, body, mut out)
 		}
-		types.TekClosure(_, _, _, body) | types.TekOwnedClosure(_, _, _, body) -> {
+		types.TekClosure(_, _, _, body) -> {
 			collect_scope_ref_captures_block(bc, body, mut out)
-		}
-		types.TekOwnedClosureCall(callee, _, args) -> {
-			collect_scope_ref_captures_expr(bc, callee, mut out)
-			for a in args {
-				collect_scope_ref_captures_expr(bc, &a.expr, mut out)
-			}
 		}
 		types.TekReturn(val_opt) -> {
 			case val_opt {
@@ -1842,96 +1786,6 @@ fn check_closure(
 	let param_end_drops = pop_scope_drops(mut inner_bc)
 	bc.next_synth_id = inner_bc.next_synth_id
 	Ok(CekClosure(
-			0,
-			checked_captures,
-			clone(params),
-			clone(ret_type),
-			body_c,
-			param_end_drops,
-			clone(&inner_bc.drop_flag_vars),
-		),
-	)
-}
-
-fn check_owned_closure(
-	bc: mut BorrowChecker,
-	env: &types.TypeEnv,
-	captures: &Vec(types.TypedOwnedClosureCapture),
-	params: &Vec(types.TypedParam),
-	ret_type: &types.Type,
-	body: &types.TypedBlock,
-) -> Result(CheckedExprKind, span.Diagnostic) {
-	let mut checked_captures: Vec(CheckedOwnedClosureCapture) = vec.with_capacity(vec.len(captures))
-	for cap in captures {
-		let moves_outer = case cap.capture_mode {
-			types.CapMove -> {
-				ensure_var_usable(bc, cap.outer_id, cap.span)?
-				move_var(mut bc, cap.outer_id, cap.span)?
-			}
-			types.CapCopy -> {
-				ensure_var_usable(bc, cap.outer_id, cap.span)?
-				False
-			}
-			types.CapRef -> {
-				check_borrow_var(bc, cap.outer_id, False, cap.span, &vec.new())?
-				False
-			}
-		}
-		vec.push(
-			mut checked_captures,
-			CheckedOwnedClosureCapture(
-				cap.outer_id,
-				cap.inner_id,
-				clone(&cap.name),
-				clone(&cap.ty),
-				cap.outer_mode,
-				cap.capture_mode,
-				cap.mutable,
-				moves_outer,
-				cap.span,
-			),
-		)
-	}
-
-	let mut inner_bc = bc_new(bc.next_synth_id)
-	push_scope(mut inner_bc)
-	let mut cap_ids: Map(Int, Nil) = map.new()
-	for cap in &checked_captures {
-		map.set(mut cap_ids, cap.inner_id.id, Nil)
-		let mode = if cap.mutable { ast.ModeMut } else { ast.ModeRef }
-		add_var(
-			mut inner_bc,
-			env,
-			cap.inner_id,
-			clone(&cap.name),
-			clone(&cap.ty),
-			cap.mutable,
-			mode,
-			cap.span,
-		)
-	}
-	for p in params {
-		add_var(
-			mut inner_bc,
-			env,
-			p.id,
-			clone(&p.name),
-			clone(&p.ty),
-			p.mutable || p.mode == ast.ModeMut,
-			p.mode,
-			p.span,
-		)
-	}
-	let body_c = check_block(mut inner_bc, env, body)?
-	let raw_param_end_drops = pop_scope_drops(mut inner_bc)
-	let mut param_end_drops: Vec(DropTarget) = vec.new()
-	for d in raw_param_end_drops {
-		if !map.has(&cap_ids, &d.id.id) {
-			vec.push(mut param_end_drops, d)
-		}
-	}
-	bc.next_synth_id = inner_bc.next_synth_id
-	Ok(CekOwnedClosure(
 			0,
 			checked_captures,
 			clone(params),

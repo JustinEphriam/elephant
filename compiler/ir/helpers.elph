@@ -796,32 +796,6 @@ fn ensure_drop_helper(
 			ir_emit_void(mut hf, bb, OpMemzero(ptr_param, 72))
 			ir_set_term(mut hf, bb, TermRet(None))
 		}
-		types.TyOwnedFn(_, _) -> {
-			let env_p = ir_emit(mut hf, bb, IrPtr, OpLoad(ptr_param, IrPtr))
-			let null_p = ir_emit(mut hf, bb, IrPtr, OpConstNull)
-			let has_env = ir_emit(mut hf, bb, IrI8, OpICmp(CmpNe, env_p, null_p, IrPtr))
-			let chk_df_bb = ir_add_block(mut hf, "ofd_df")
-			let call_df_bb = ir_add_block(mut hf, "ofd_call")
-			let done_bb = ir_add_block(mut hf, "ofd_done")
-			ir_set_term(mut hf, bb, TermCondBr(has_env, chk_df_bb, vec.new(), done_bb, vec.new()))
-
-			let df_pp = ir_emit(mut hf, chk_df_bb, IrPtr, OpPtrAddImm(ptr_param, 16))
-			let df_p = ir_emit(mut hf, chk_df_bb, IrPtr, OpLoad(df_pp, IrPtr))
-			let null_p2 = ir_emit(mut hf, chk_df_bb, IrPtr, OpConstNull)
-			let has_df = ir_emit(mut hf, chk_df_bb, IrI8, OpICmp(CmpNe, df_p, null_p2, IrPtr))
-			ir_set_term(mut hf, chk_df_bb, TermCondBr(has_df, call_df_bb, vec.new(), done_bb, vec.new()))
-
-			ir_emit_void(
-				mut hf,
-				call_df_bb,
-				OpCallIndirect(df_p, vec1_val(env_p), vec1_ir_ty(IrPtr), IrVoid, None),
-			)
-			ir_set_term(mut hf, call_df_bb, TermBr(done_bb, vec.new()))
-
-			let null_p3 = ir_emit(mut hf, done_bb, IrPtr, OpConstNull)
-			ir_emit_void(mut hf, done_bb, OpStore(ptr_param, null_p3, IrPtr))
-			ir_set_term(mut hf, done_bb, TermRet(None))
-		}
 		types.TyMutex(inner) -> {
 			let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(ptr_param, IrPtr))
 			let null_p = ir_emit(mut hf, bb, IrPtr, OpConstNull)
@@ -974,7 +948,6 @@ fn emit_drop_at_ptr(
 		| types.TyAdt(_, _)
 		| types.TyMap(_, _)
 		| types.TyPool(_)
-		| types.TyOwnedFn(_, _)
 		| types.TyMutex(_)
 		| types.TyChan(_)
 		| types.TyThread(_) -> {
@@ -1366,35 +1339,6 @@ fn ensure_clone_helper(
 			let ret_ptr = ir_emit(mut hf, done_bb, IrPtr, OpSlotAddr(dst_slot))
 			ir_set_term(mut hf, done_bb, TermRet(Some(ret_ptr)))
 		}
-		types.TyOwnedFn(_, _) -> {
-			let dst_slot = ir_add_slot(mut hf, "out_ofn", 32, 8)
-			let out_p = ir_emit(mut hf, bb, IrPtr, OpSlotAddr(dst_slot))
-			ir_emit_void(mut hf, bb, OpMemcpy(out_p, src_param, 32))
-			let env_p = ir_emit(mut hf, bb, IrPtr, OpLoad(src_param, IrPtr))
-			let null_p = ir_emit(mut hf, bb, IrPtr, OpConstNull)
-			let has_env = ir_emit(mut hf, bb, IrI8, OpICmp(CmpNe, env_p, null_p, IrPtr))
-			let chk_cf_bb = ir_add_block(mut hf, "ofc_cf")
-			let done_bb = ir_add_block(mut hf, "ofc_done")
-			ir_set_term(mut hf, bb, TermCondBr(has_env, chk_cf_bb, vec.new(), done_bb, vec.new()))
-
-			let mut cbb = chk_cf_bb
-			let cf_pp = ir_emit(mut hf, cbb, IrPtr, OpPtrAddImm(src_param, 24))
-			let cf_p = ir_emit(mut hf, cbb, IrPtr, OpLoad(cf_pp, IrPtr))
-			let null_p2 = ir_emit(mut hf, cbb, IrPtr, OpConstNull)
-			let no_cf = ir_emit(mut hf, cbb, IrI8, OpICmp(CmpEq, cf_p, null_p2, IrPtr))
-			emit_cond_panic(mut ctx, mut hf, mut cbb, no_cf, "cannot clone closure capturing non-clonable value")
-			let new_env = ir_emit(
-				mut hf,
-				cbb,
-				IrPtr,
-				OpCallIndirect(cf_p, vec1_val(env_p), vec1_ir_ty(IrPtr), IrPtr, None),
-			)
-			ir_emit_void(mut hf, cbb, OpStore(out_p, new_env, IrPtr))
-			ir_set_term(mut hf, cbb, TermBr(done_bb, vec.new()))
-
-			let ret_ptr = ir_emit(mut hf, done_bb, IrPtr, OpSlotAddr(dst_slot))
-			ir_set_term(mut hf, done_bb, TermRet(Some(ret_ptr)))
-		}
 		types.TyMutex(_) | types.TyChan(_) -> {
 			let inner_p = ir_emit(mut hf, bb, IrPtr, OpLoad(src_param, IrPtr))
 			let null_p = ir_emit(mut hf, bb, IrPtr, OpConstNull)
@@ -1468,8 +1412,7 @@ fn emit_clone_from_ptr(
 		| types.TyArray(_, _)
 		| types.TyAdt(_, _)
 		| types.TyMap(_, _)
-		| types.TyPool(_)
-		| types.TyOwnedFn(_, _) -> {
+		| types.TyPool(_) -> {
 			let hname = ensure_clone_helper(mut ctx, prog, ty)
 			emit_call_1_agg(&prog.env, mut f, cur_bb, &hname, src_ptr, IrPtr, ty)
 		}
@@ -2466,10 +2409,6 @@ fn ensure_debug_into_helper(
 			emit_push_cstr(mut ctx, mut hf, bb, out_param, "<fn>")
 			ir_set_term(mut hf, bb, TermRet(None))
 		}
-		types.TyOwnedFn(_, _) -> {
-			emit_push_cstr(mut ctx, mut hf, bb, out_param, "<Fn>")
-			ir_set_term(mut hf, bb, TermRet(None))
-		}
 		types.TyMutex(_) -> {
 			emit_push_cstr(mut ctx, mut hf, bb, out_param, "<Mutex>")
 			ir_set_term(mut hf, bb, TermRet(None))
@@ -2736,7 +2675,6 @@ fn emit_debug_append(
 		| types.TyChan(_)
 		| types.TyThread(_)
 		| types.TyFn(_, _, _)
-		| types.TyOwnedFn(_, _)
 		| types.TyBox(_)
 		| types.TyArray(_, _)
 		| types.TyAdt(_, _) -> {

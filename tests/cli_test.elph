@@ -475,7 +475,7 @@ test "cli negative compile diagnostics" {
 	cli_assert_check_err(
 		&base,
 		"fn_never_mismatch",
-		"import \"std:os\"\nfn main() -> Nil {{\n  let _f: Fn() -> Int = Fn() -> Never {{ os.exit(1) }}\n  Nil\n}}\n",
+		"import \"std:os\"\nfn run(f: fn() -> Int) -> Int {{ f() }}\nfn main() -> Nil {{\n  let _ = run(fn() -> Never {{ os.exit(1) }})\n  Nil\n}}\n",
 		"type mismatch",
 	)
 
@@ -762,7 +762,7 @@ test "cli front end lexer parser and pkg fixes" {
 		result.is_ok(
 			&fs.write_file(
 				&path.join(&sub_dir, "sub.elph"),
-				"pub fn make_adder(k: Int) -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ k + x }} }}\nfn secret_adder() -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ x }} }}\n",
+				"pub fn add(k: Int, x: Int) -> Int {{ k + x }}\nfn secret_add(x: Int) -> Int {{ x }}\n",
 			),
 		),
 	)
@@ -770,7 +770,7 @@ test "cli front end lexer parser and pkg fixes" {
 		result.is_ok(
 			&fs.write_file(
 				&path.join(&work_dir, "main.elph"),
-				"import \"std:io\"\nimport \"sub\"\npub fn main() -> Nil {{ io.println_int(sub.make_adder(5)(10)) }}\n",
+				"import \"std:io\"\nimport \"sub\"\npub fn main() -> Nil {{ io.println_int(sub.add(5, 10)) }}\n",
 			),
 		),
 	)
@@ -778,14 +778,14 @@ test "cli front end lexer parser and pkg fixes" {
 	vec.push(mut ok_args, str.to_string("run"))
 	vec.push(mut ok_args, clone(&work_dir))
 	let ok_res = cli_exec_elephant(&base, &ok_args)
-	assert(ok_res.status == 0, "sub.make_adder(5)(10) failed:\n{ok_res.stderr}")
+	assert(ok_res.status == 0, "sub.add(5, 10) failed:\n{ok_res.stderr}")
 	assert(str.contains(&ok_res.stdout, "15"))
 
 	assert(
 		result.is_ok(
 			&fs.write_file(
 				&path.join(&priv_dir, "main.elph"),
-				"import \"std:io\"\nimport \"../sub\"\npub fn main() -> Nil {{ io.println_int(sub.secret_adder()(10)) }}\n",
+				"import \"std:io\"\nimport \"../sub\"\npub fn main() -> Nil {{ io.println_int(sub.secret_add(10)) }}\n",
 			),
 		),
 	)
@@ -802,9 +802,9 @@ test "cli typechecker soundness negative diagnostics" {
 
 	cli_assert_check_err(
 		&base,
-		"fn_unann_view_ret",
+		"owned_fn_removed",
 		"fn main() -> Nil {{\n  let _f = Fn(s: &String) {{ str.as_view(s) }}\n}}\n",
-		"second-class",
+		"escaping owned closures",
 	)
 
 	cli_assert_check_err(
@@ -1965,7 +1965,7 @@ test "cli native per-package object cache and parallel determinism" {
 	}
 	assert(result.is_ok(&fs.mkdir_all(&sub_dir)))
 	assert(result.is_ok(&fs.mkdir_all(&other_dir)))
-	let mut sub_src = str.to_string("pub fn add_bonus(x: Int) -> Int {{ x + 5 }}\npub fn apply_twice(f: Fn(Int) -> Int, x: Int) -> Int {{\n  let mut g = f\n  let y = g(x)\n  g(y)\n}}\n")
+	let mut sub_src = str.to_string("pub fn add_bonus(x: Int) -> Int {{ x + 5 }}\npub fn apply_twice(f: fn(Int) -> Int, x: Int) -> Int {{\n  let y = f(x)\n  f(y)\n}}\n")
 	for i in 0..<8 {
 		str.push(mut sub_src, "pub fn s{i}(x: Int) -> Int {{ x + {i} }}\n")
 	}
@@ -1979,7 +1979,7 @@ test "cli native per-package object cache and parallel determinism" {
 	let main_path = path.join(&work_dir, "main.elph")
 	assert(result.is_ok(&fs.write_file(
 				&main_path,
-				"import \"std:io\"\nimport \"./sub\"\nimport \"./other\"\npub fn main() -> Nil {{\n  let f = Fn(x: Int) -> Int {{ sub.add_bonus(x) }}\n  let v = sub.apply_twice(f, 10) + sub.s0(1) + sub.s1(1)\n  io.println(\"{{other.label()}}:{{v}}\")\n}}\n",
+				"import \"std:io\"\nimport \"./sub\"\nimport \"./other\"\npub fn main() -> Nil {{\n  let f = fn(x: Int) -> Int {{ sub.add_bonus(x) }}\n  let v = sub.apply_twice(f, 10) + sub.s0(1) + sub.s1(1)\n  io.println(\"{{other.label()}}:{{v}}\")\n}}\n",
 			),
 		),
 	)

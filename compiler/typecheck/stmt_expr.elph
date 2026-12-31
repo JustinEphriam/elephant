@@ -330,7 +330,7 @@ pub fn check_block_slice(
 							"closures are second-class and cannot escape a block, `if`, or `case` expression",
 							te.span,
 						),
-						"use an escaping owned closure `Fn(params) -> Ret {{ ... }}` if the closure must outlive this expression",
+						"call the closure directly or use an explicit struct/ADT instead",
 					),
 				)
 			}
@@ -351,22 +351,6 @@ pub fn check_block_slice(
 			pop_scope(mut c)
 			Ok(types.TypedBlock(typed_stmts, None, block_ty, block_span))
 		}
-	}
-}
-
-fn owned_closure_captures_non_clonable(c: mut Checker, shared: &SharedCheckEnv, expr: &types.TypedExpr) -> Bool {
-	case &expr.kind {
-		types.TekOwnedClosure(caps, _, _, _) -> {
-			for cap in caps {
-				let r = unifier_resolve(mut c.unifier, &cap.ty)
-				if types.contains_thread(&shared.env, &r) || types.contains_arena(&shared.env, &r) {
-					return True
-				}
-			}
-			False
-		}
-		types.TekVar(src_id, _, _) -> map.has(&c.non_clonable_fn_vars, &src_id.id)
-		_ -> False
 	}
 }
 
@@ -427,7 +411,7 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 										"scoped `fn` closures cannot be borrowed or aliased",
 										sp,
 									),
-									"call the closure directly, pass it to a function, or use an owned `Fn(params) -> Ret {{ ... }}`",
+									"call the closure directly, pass it to a function, or use an explicit struct/ADT instead",
 								),
 							)
 						}
@@ -481,7 +465,7 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 										"scoped `fn` closures cannot be borrowed or aliased",
 										sp,
 									),
-									"call the closure directly, pass it to a function, or use an owned `Fn(params) -> Ret {{ ... }}`",
+									"call the closure directly, pass it to a function, or use an explicit struct/ADT instead",
 								),
 							)
 						}
@@ -549,7 +533,7 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 							"scoped `fn` closures cannot be moved or aliased",
 							sp,
 						),
-						"call the closure directly, pass it to a function, or use an owned `Fn(params) -> Ret {{ ... }}`",
+						"call the closure directly, pass it to a function, or use an explicit struct/ADT instead",
 					),
 				)
 			}
@@ -562,9 +546,6 @@ pub fn check_stmt(c: mut Checker, shared: &SharedCheckEnv, stmt: &ast.Stmt) -> R
 			check_no_chan_of_thread(&val.ty, &shared.env, sp)?
 			vec.push(mut c.no_chan_thread_checks, TypeSpanCheck(clone(&val.ty), sp))
 			let id = fresh_var_id(mut c)
-			if owned_closure_captures_non_clonable(mut c, shared, &val) {
-				map.set(mut c.non_clonable_fn_vars, id.id, Nil)
-			}
 			insert_binding(
 				mut c,
 				clone(name),
@@ -1182,9 +1163,6 @@ pub fn check_expr_expected(
 			}
 			Ok(te)
 		}
-		ast.EkOwnedClosure(params, ret_type, body) -> {
-			check_owned_closure_expr(mut c, shared, params, ret_type, body, expected, expr.span)
-		}
 		ast.EkBlock(block) -> {
 			let tb = check_block(mut c, shared, block, expected)?
 			let ty = clone(&tb.ty)
@@ -1392,13 +1370,9 @@ pub fn check_expr(
 			Err(
 				span.diag_with_help(
 					span.diag_new("closures can only be passed directly as function call arguments", expr.span),
-					"for a local helper use `let f = fn(...) {{ ... }}`; for an escaping owned closure (`Fn(...) -> ...`), use uppercase `Fn(params) -> Ret {{ ... }}`",
+					"for a local helper use `let f = fn(...) {{ ... }}`; for an escaping value use an explicit struct/ADT",
 				),
 			)
-		}
-		ast.EkOwnedClosure(params, ret_type, body) -> {
-			let no_exp: Option(types.Type) = None
-			check_owned_closure_expr(mut c, shared, params, ret_type, body, &no_exp, expr.span)
 		}
 		ast.EkThreadScope(block) -> check_thread_scope_expr(mut c, shared, block, expr.span)
 		ast.EkBreak -> {
@@ -2208,7 +2182,7 @@ pub fn check_coalesce(
 		return Err(
 			span.diag_with_help(
 				span.diag_new("closures are second-class and cannot escape `??`", sp),
-				"use an escaping owned closure `Fn(params) -> Ret {{ ... }}` if the closure must outlive `??`",
+				"call the closure directly or use an explicit struct/ADT instead",
 			),
 		)
 	}
@@ -2951,7 +2925,7 @@ pub fn check_if_expected(
 			let prop_exp: Option(types.Type) = case expected {
 				Some(e) -> {
 					case unifier_resolve(mut c.unifier, e) {
-						types.TyOwnedFn(_, _) | types.TyCStr | types.TyStrView | types.TySlice(_) | types.TyNil -> Some(clone(e))
+						types.TyCStr | types.TyStrView | types.TySlice(_) | types.TyNil -> Some(clone(e))
 						_ -> None
 					}
 				}

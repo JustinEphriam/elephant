@@ -37,7 +37,7 @@
 - **Avoid conditional partial-move ambiguity**: Extract `Option(String)` via `case &expr.kind { ... }` before returning rather than destructuring `expr` under an `if cond` branch whose fallback arm leaves `expr` moved.
 - **`Box(T)` behavior**: `&Box(T)` auto-coerces to `&T` for concrete parameters (`f(x: &T)`), while unconstrained generic parameters (`clone(&b)`) preserve `Box(T)` so `clone(&b)` returns `Box(T)` directly; `b.field` / `b.field = val` / `&b.field` / `mut b.field` auto-deref through `Box(T)` (including nested `Box(Box(T))`).
 - **No `Option<&T>` or slice references**: Pass `&Option(T)` and `(items: &Vec(T), start_idx: Int, ...)`.
-- **Closure kinds**: Non-escaping borrowed closures use `fn(...)` (inline or scoped `let f = fn(...) { ... }`, callable without `mut`); escaping heap closures use `Fn(...)`. Calling an `Fn` variable requires `let mut f` since calling borrows it as `mut`. Local non-capturing `fn helper(...) { ... }` declarations are allowed inside blocks and hoisted for mutual recursion.
+- **Closure kinds**: Non-escaping borrowed closures use `fn(...)` (inline or scoped `let f = fn(...) { ... }`, callable without `mut`). Escaping owned closures (`Fn(...)`) were removed.
 - **Syntax details**: Statements are newline-delimited (no `;`), `thread.scope { ... }` takes no parentheses, and literal `{`/`}` inside string literals must be escaped as `{{`/`}}`.
 - **Moving out of `mut` / `Vec`**: Use `mem.take(mut place)` for `Option`/`Vec`/`String`/`Map`, or `mem.replace(mut place, dummy)` for other types.
 - **Memoize recursive ADT type walks**: Mutually recursive ADTs (`CheckedExpr`/`CheckedBlock`/`CheckedStmt`/`DropTarget`) must memoize visited types across calls rather than removing from `visiting` on exit, or traversal becomes exponential.
@@ -49,6 +49,6 @@
 - **Scoped local `&` aliases** (`let v = &vec[i]`, `let v = &m[&k]`, `let f = &rec.field`)
 - **Zero-copy map access combinators** (`map.with`, `map.with_mut`)
 - **In-place mutable pattern matching** (`case mut x`)
-- **Mutable owned parameters** (`fn f(mut x: T)`, `fn(mut acc, x)`, `Fn(mut x: T) -> R`), keeping `x: mut T` as exclusive borrow
+- **Mutable owned parameters** (`fn f(mut x: T)`, `fn(mut acc, x)`), keeping `x: mut T` as exclusive borrow
 - **Two-phase borrows & pure `Copy` field reads with moves** (`vec.push(mut v, vec.len(&v))`, `vec.push(mut v, v[0])`, `Node(scrut, scrut.span)`)
 - **Local nested `fn` helpers & scoped `let`-bound closures** (`fn helper(...) { ... }` hoisted inside blocks, non-capturing; `let f = fn(...) { ... }` stack-allocated with transitive capture aliasing and `defer` pinning)

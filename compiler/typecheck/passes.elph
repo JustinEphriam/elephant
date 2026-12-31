@@ -345,51 +345,6 @@ pub fn resolve_expr(
 			let rbody = resolve_block(mut c, shared, body)?
 			types.TekClosure(out_caps, rparams, rret, rbody)
 		}
-		types.TekOwnedClosure(captures, params, ret_type, body) -> {
-			let mut out_caps: Vec(types.TypedOwnedClosureCapture) = vec.with_capacity(vec.len(&captures))
-			for cap in captures {
-				let types.TypedOwnedClosureCapture(oid, iid, cname, cty, omode, cmode, cmut, csp) = cap
-				let rcty = resolve_ty_strict(mut c, &cty, csp)?
-				if types.contains_second_class(&rcty) {
-					let disp = types.type_display(&rcty)
-					let diag = span.diag_new(
-						"escaping `Fn` closure cannot capture second-class value `{cname}` of type `{disp}`",
-						csp,
-					)
-					return Err(
-						span.diag_with_help(
-							diag,
-							"convert views to owned `String` or `Vec` before capturing in `Fn`",
-						),
-					)
-				}
-				if !types.is_copy(&shared.env, &rcty) && omode != ast.ModeOwned {
-					let diag = span.diag_new(
-						"escaping `Fn` closure cannot capture borrowed value `{cname}` by move",
-						csp,
-					)
-					return Err(
-						span.diag_with_help(
-							diag,
-							"call `clone(&{cname})` into a local variable before capturing",
-						),
-					)
-				}
-				vec.push(
-					mut out_caps,
-					types.TypedOwnedClosureCapture(oid, iid, cname, rcty, omode, cmode, cmut, csp),
-				)
-			}
-			let rparams = resolve_fn_param_vec(mut c, params)?
-			let rret = resolve_ty_strict(mut c, &ret_type, sp)?
-			let rbody = resolve_block(mut c, shared, body)?
-			types.TekOwnedClosure(out_caps, rparams, rret, rbody)
-		}
-		types.TekOwnedClosureCall(callee, is_place, args) -> {
-			let rcallee = resolve_expr(mut c, shared, box.unbox(callee))?
-			let rargs = resolve_call_args(mut c, shared, args)?
-			types.TekOwnedClosureCall(box.new(rcallee), is_place, rargs)
-		}
 		types.TekThreadScope(b) -> {
 			types.TekThreadScope(resolve_block(mut c, shared, b)?)
 		}
@@ -579,7 +534,7 @@ fn check_type_map_keys_inner(
 		| types.TyMutex(inner)
 		| types.TyThread(inner)
 		| types.TyChan(inner) -> check_type_map_keys_inner(inner, env, sp, mut visiting, depth)
-		types.TyFn(params, ret, _) | types.TyOwnedFn(params, ret) -> {
+		types.TyFn(params, ret, _) -> {
 			for p in params {
 				check_type_map_keys_inner(&p.ty, env, sp, mut visiting, depth)?
 			}
@@ -801,13 +756,6 @@ pub fn fix_owned_modes_in_expr(
 		types.TekCall(callee, args) -> {
 			types.TekCall(callee, fix_owned_call_args(args, to_owned))
 		}
-		types.TekOwnedClosureCall(callee, is_place, args) -> {
-			types.TekOwnedClosureCall(
-				box.new(fix_owned_modes_in_expr(box.unbox(callee), to_owned)),
-				is_place,
-				fix_owned_call_args(args, to_owned),
-			)
-		}
 		types.TekArrayLit(ety, elems) -> {
 			types.TekArrayLit(ety, fix_owned_expr_vec(elems, to_owned))
 		}
@@ -874,18 +822,6 @@ pub fn fix_owned_modes_in_expr(
 				)
 			}
 			types.TekClosure(out_caps, params, ret_ty, fix_owned_modes_in_block(body, to_owned))
-		}
-		types.TekOwnedClosure(caps, params, ret_ty, body) -> {
-			let mut out_caps: Vec(types.TypedOwnedClosureCapture) = vec.with_capacity(vec.len(&caps))
-			for cap in caps {
-				let types.TypedOwnedClosureCapture(oid, iid, cname, cty, omode, cmode, cmut, csp) = cap
-				let nomode = if map.has(to_owned, &oid.id) { ast.ModeOwned } else { omode }
-				vec.push(
-					mut out_caps,
-					types.TypedOwnedClosureCapture(oid, iid, cname, cty, nomode, cmode, cmut, csp),
-				)
-			}
-			types.TekOwnedClosure(out_caps, params, ret_ty, fix_owned_modes_in_block(body, to_owned))
 		}
 		types.TekReturn(val_opt) -> {
 			let nval = case val_opt {
@@ -1083,7 +1019,7 @@ pub fn collect_moved_vars_in_expr(
 		ast.EkSpawn(b) -> {
 			collect_moved_vars_in_block(b, shadowed, True, mut out)
 		}
-		ast.EkClosure(params, _, body) | ast.EkOwnedClosure(params, _, body) -> {
+		ast.EkClosure(params, _, body) -> {
 			let mut inner_shadowed = clone(shadowed)
 			for p in params {
 				map.set(mut inner_shadowed, clone(&p.name), Nil)
@@ -1284,7 +1220,7 @@ pub fn collect_mutated_vars_in_expr(
 		ast.EkBlock(b) | ast.EkSpawn(b) | ast.EkThreadScope(b) -> {
 			collect_mutated_vars_in_block(b, shadowed, mut out)
 		}
-		ast.EkClosure(params, _, body) | ast.EkOwnedClosure(params, _, body) -> {
+		ast.EkClosure(params, _, body) -> {
 			let mut inner_shadowed = clone(shadowed)
 			for p in params {
 				map.set(mut inner_shadowed, clone(&p.name), Nil)
@@ -1361,17 +1297,6 @@ pub fn typed_expr_diverges(expr: &types.TypedExpr) -> Bool {
 			}
 			False
 		}
-		types.TekOwnedClosureCall(callee, _, args) -> {
-			if typed_expr_diverges(callee) {
-				return True
-			}
-			for a in args {
-				if typed_expr_diverges(&a.expr) {
-					return True
-				}
-			}
-			False
-		}
 		types.TekConstructor(_, _, _, _, args) -> {
 			for a in args {
 				if typed_expr_diverges(a) {
@@ -1424,17 +1349,6 @@ fn typed_expr_has_unscoped_break(expr: &types.TypedExpr) -> Bool {
 			False
 		}
 		types.TekCall(_, args) -> {
-			for a in args {
-				if typed_expr_has_unscoped_break(&a.expr) {
-					return True
-				}
-			}
-			False
-		}
-		types.TekOwnedClosureCall(callee, _, args) -> {
-			if typed_expr_has_unscoped_break(callee) {
-				return True
-			}
 			for a in args {
 				if typed_expr_has_unscoped_break(&a.expr) {
 					return True

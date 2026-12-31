@@ -2433,23 +2433,6 @@ pub fn emit_expr(
 			}
 			res
 		}
-		borrowcheck.CekOwnedClosureCall(callee, is_place, drop_temp_callee, args) -> {
-			let res = emit_owned_closure_call(
-				mut g,
-				prog,
-				callee,
-				is_place,
-				drop_temp_callee,
-				args,
-				&expr.ty,
-				drop_flags,
-				ret_sink,
-				mut buf,
-				depth,
-			)
-			map.clear(mut g.proven_len_vars)
-			res
-		}
 		borrowcheck.CekFieldAccess(target, field_idx, _, drop_temp_target) -> {
 			emit_field_access_expr(
 				mut g,
@@ -2667,14 +2650,6 @@ pub fn emit_expr(
 				}
 			}
 			emit_closure_expr(mut g, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
-		}
-		borrowcheck.CekOwnedClosure(mono_id, captures, _, _, _, _, _) -> {
-			for c in captures {
-				if c.moves_outer {
-					invalidate_len_vars_for_container(mut g, c.outer_id)
-				}
-			}
-			emit_owned_closure_expr(mut g, prog, mono_id, captures, &expr.ty, drop_flags, mut buf, depth)
 		}
 		borrowcheck.CekArrayLit(_, elems) -> {
 			emit_array_lit_expr(mut g, prog, &expr.ty, elems, drop_flags, ret_sink, mut buf, depth)
@@ -3186,57 +3161,6 @@ fn emit_closure_expr(
 		indent(mut buf, depth)
 		str.push(mut buf, "{fn_cty} {res_var} = {{ &{env_var}, {cname} }};\n")
 	}
-	res_var
-}
-
-fn emit_owned_closure_expr(
-	g: mut Codegen,
-	prog: &mono.MonoProgram,
-	mono_id: Int,
-	captures: &Vec(borrowcheck.CheckedOwnedClosureCapture),
-	fn_ty: &types.Type,
-	drop_flags: &Map(Int, Nil),
-	buf: mut String,
-	depth: Int,
-) -> String {
-	let cname = "el_owned_closure_{mono_id}"
-	let fn_cty = mono.c_type_name(fn_ty)
-	let res_var = fresh_tmp(mut g)
-	if vec.is_empty(captures) {
-		indent(mut buf, depth)
-		str.push(mut buf, "{fn_cty} {res_var} = {{ NULL, {cname}, NULL, NULL }};\n")
-		return res_var
-	}
-	let env_var = fresh_tmp(mut g)
-	indent(mut buf, depth)
-	str.push(mut buf, "{cname}_env* {env_var} = ({cname}_env*)malloc(sizeof({cname}_env));\n")
-	indent(mut buf, depth)
-	str.push(mut buf, "if (!{env_var}) el_panic(\"out of memory\");\n")
-	let nc = vec.len(captures)
-	for i in 0..<nc {
-		let oid = captures[i].outer_id.id
-		let val_expr = if captures[i].outer_mode == ast.ModeOwned {
-			"v_{oid}"
-		} else {
-			"(*v_{oid})"
-		}
-		indent(mut buf, depth)
-		str.push(mut buf, "{env_var}->cap_{i} = {val_expr};\n")
-		if captures[i].moves_outer && map.has(drop_flags, &oid) {
-			indent(mut buf, depth)
-			str.push(mut buf, "v_{oid}__moved = true;\n")
-		}
-	}
-	let mut clonable = False
-	for oc in &prog.owned_closures {
-		if oc.id == mono_id {
-			clonable = oc.clonable
-			break
-		}
-	}
-	let clone_fn = if clonable { "{cname}_clone_env" } else { "NULL" }
-	indent(mut buf, depth)
-	str.push(mut buf, "{fn_cty} {res_var} = {{ {env_var}, {cname}, {cname}_drop_env, {clone_fn} }};\n")
 	res_var
 }
 
@@ -3981,107 +3905,6 @@ pub fn emit_call_args_c(
 	Some(c_args)
 }
 
-fn emit_owned_closure_call(
-	g: mut Codegen,
-	prog: &mono.MonoProgram,
-	callee: &borrowcheck.CheckedExpr,
-	is_place: Bool,
-	drop_temp_callee: Bool,
-	args: &Vec(borrowcheck.CheckedCallArg),
-	ret_ty: &types.Type,
-	drop_flags: &Map(Int, Nil),
-	ret_sink: StrView,
-	buf: mut String,
-	depth: Int,
-) -> String {
-	let temp_mark = vec.len(&g.active_temps)
-	let mut post_drops: Vec(TempDrop) = vec.new()
-	let fcty = mono.c_type_name(&callee.ty)
-	let mut via_ptr = False
-	let cal_var = if is_place {
-		let mut diverged = False
-		let ptr_opt = emit_place_ptr(
-			mut g,
-			prog,
-			callee,
-			True,
-			drop_flags,
-			ret_sink,
-			mut buf,
-			depth,
-			mut post_drops,
-			mut diverged,
-		)
-		if diverged {
-			truncate_temps(mut g, temp_mark)
-			return "el_nil()"
-		}
-		let ptr = case ptr_opt {
-			Some(p) -> p
-			None -> {
-				truncate_temps(mut g, temp_mark)
-				return "el_nil()"
-			}
-		}
-		let fp = fresh_tmp(mut g)
-		indent(mut buf, depth)
-		str.push(mut buf, "{fcty}* {fp} = {ptr};\n")
-		via_ptr = True
-		fp
-	} else {
-		let cal_val = emit_expr(mut g, prog, callee, drop_flags, ret_sink, mut buf, depth)
-		if borrowcheck.expr_diverges(callee) {
-			truncate_temps(mut g, temp_mark)
-			return "el_nil()"
-		}
-		let fv = fresh_tmp(mut g)
-		indent(mut buf, depth)
-		str.push(mut buf, "{fcty} {fv} = {cal_val};\n")
-		if drop_temp_callee && !types.is_copy(&prog.env, &callee.ty) {
-			vec.push(mut post_drops, TempDrop(clone(&fv), clone(&callee.ty)))
-			vec.push(mut g.active_temps, TempDrop(clone(&fv), clone(&callee.ty)))
-		}
-		fv
-	}
-
-	let c_args = case emit_call_args_c(
-		mut g,
-		prog,
-		args,
-		temp_mark,
-		drop_flags,
-		ret_sink,
-		mut buf,
-		depth,
-		mut post_drops,
-	) {
-		Some(ca) -> ca
-		None -> return "el_nil()"
-	}
-	truncate_temps(mut g, temp_mark)
-
-	let call_str = if via_ptr {
-		if vec.is_empty(&c_args) {
-			"{cal_var}->call({cal_var}->env)"
-		} else {
-			let joined = str.join(&c_args, ", ")
-			"{cal_var}->call({cal_var}->env, {joined})"
-		}
-	} else if vec.is_empty(&c_args) {
-		"{cal_var}.call({cal_var}.env)"
-	} else {
-		let joined = str.join(&c_args, ", ")
-		"{cal_var}.call({cal_var}.env, {joined})"
-	}
-
-	let res = fresh_tmp(mut g)
-	let rcty = mono.c_type_name(ret_ty)
-	indent(mut buf, depth)
-	str.push(mut buf, "{rcty} {res} = {call_str};\n")
-	emit_temp_drops(prog, &post_drops, True, mut buf, depth)
-	res
-}
-
 pub fn checked_expr_root_var(expr: &borrowcheck.CheckedExpr) -> Option(types.VarId) {
 	case &expr.kind {
 		borrowcheck.CekVar(id, _, _, _) -> Some(id)
@@ -4323,25 +4146,6 @@ pub fn expr_mutates_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) -> 
 			}
 			False
 		}
-		borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
-			for c in captures {
-				if c.outer_id.id == var_id.id && c.moves_outer {
-					return True
-				}
-			}
-			False
-		}
-		borrowcheck.CekOwnedClosureCall(callee, is_place, _, args) -> {
-			let place_mut = if is_place {
-				case checked_expr_root_var(callee) {
-					Some(rid) -> rid.id == var_id.id
-					None -> False
-				}
-			} else {
-				False
-			}
-			place_mut || expr_mutates_var(callee, var_id) || args_mutate_var(args, var_id)
-		}
 		borrowcheck.CekReturn(Some(v), _) -> expr_mutates_var(v, var_id)
 		_ -> False
 	}
@@ -4519,15 +4323,6 @@ pub fn expr_may_resize_var(expr: &borrowcheck.CheckedExpr, var_id: types.VarId) 
 			}
 			False
 		}
-		borrowcheck.CekOwnedClosure(_, captures, _, _, _, _, _) -> {
-			for c in captures {
-				if c.outer_id.id == var_id.id && c.moves_outer {
-					return True
-				}
-			}
-			False
-		}
-		borrowcheck.CekOwnedClosureCall(_, _, _, _) -> True
 		borrowcheck.CekReturn(Some(v), _) -> expr_may_resize_var(v, var_id)
 		_ -> False
 	}

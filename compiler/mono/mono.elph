@@ -79,7 +79,7 @@ fn validate_map_keys_in_type_inner(
 		| types.TyChan(inner) -> {
 			validate_map_keys_in_type_inner(inner, env, sp, mut interner, validated, mut visiting, mut visiting_ids)
 		}
-		types.TyFn(params, ret, _) | types.TyOwnedFn(params, ret) -> {
+		types.TyFn(params, ret, _) -> {
 			for fp in params {
 				validate_map_keys_in_type_inner(&fp.ty, env, sp, mut interner, validated, mut visiting, mut visiting_ids)?
 			}
@@ -343,24 +343,6 @@ fn validate_mono_expr(
 			}
 			validate_mono_drops(drops, env, mut interner, mut validated)
 		}
-		borrowcheck.CekOwnedClosure(_, captures, params, ret_type, body, param_end_drops, _) -> {
-			for c in captures {
-				validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
-			}
-			for p in params {
-				validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-			}
-			validate_map_keys_in_type(ret_type, env, body.span, mut interner, mut validated)?
-			validate_mono_block(body, env, mut interner, mut validated)?
-			validate_mono_drops(param_end_drops, env, mut interner, mut validated)
-		}
-		borrowcheck.CekOwnedClosureCall(callee, _, _, args) -> {
-			validate_mono_expr(callee, env, mut interner, mut validated)?
-			for a in args {
-				validate_mono_expr(&a.expr, env, mut interner, mut validated)?
-			}
-			Ok(Nil)
-		}
 		borrowcheck.CekBreak(drops) | borrowcheck.CekContinue(drops) -> {
 			validate_mono_drops(drops, env, mut interner, mut validated)
 		}
@@ -372,7 +354,6 @@ fn validate_mono_program(
 	fns: &Vec(MonoFn),
 	spawns: &Vec(MonoSpawn),
 	closures: &Vec(MonoClosure),
-	owned_closures: &Vec(MonoOwnedClosure),
 	seen_order: &Vec(types.TypeId),
 	interner: mut types.TypeInterner,
 	env: &types.TypeEnv,
@@ -397,17 +378,6 @@ fn validate_mono_program(
 		validate_map_keys_in_type(&cl.ret_type, env, cl.body.span, mut interner, mut validated)?
 		validate_mono_block(&cl.body, env, mut interner, mut validated)?
 		validate_mono_drops(&cl.param_end_drops, env, mut interner, mut validated)?
-	}
-	for oc in owned_closures {
-		for c in &oc.captures {
-			validate_map_keys_in_type(&c.ty, env, c.span, mut interner, mut validated)?
-		}
-		for p in &oc.params {
-			validate_map_keys_in_type(&p.ty, env, p.span, mut interner, mut validated)?
-		}
-		validate_map_keys_in_type(&oc.ret_type, env, oc.body.span, mut interner, mut validated)?
-		validate_mono_block(&oc.body, env, mut interner, mut validated)?
-		validate_mono_drops(&oc.param_end_drops, env, mut interner, mut validated)?
 	}
 	for tid in seen_order {
 		let err_opt = types.type_with(&interner, tid, fn(ty: &types.Type) -> Option(span.Diagnostic) {
@@ -659,23 +629,17 @@ fn monomorphize_roots(
 			if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
 		},
 	)
-	vec.sort_by(mut st.owned_closures, fn(a, b) {
-			if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
-		},
-	)
-
 	validate_mono_program(
 		&mono_fns,
 		&st.spawns,
 		&st.closures,
-		&st.owned_closures,
 		&st.seen_order,
 		mut st.interner,
 		&module.env,
 	)?
 
 	let value_types = topo_sort_value_types(&raw_value_types, &module.env, mut st.interner)
-	let MonoState(interner, _, _, _, _, spawns, _, closures, _, owned_closures, _, _) = st
+	let MonoState(interner, _, _, _, _, spawns, _, closures, _, _) = st
 
 	Ok(MonoProgram(
 			clone(&module.env),
@@ -685,7 +649,6 @@ fn monomorphize_roots(
 			mono_fns,
 			spawns,
 			closures,
-			owned_closures,
 			tests,
 			test_mode,
 			clone(&module.externs),

@@ -45,7 +45,6 @@ pub type Type {
 	TyThread(inner: Box(Type))
 	TyChan(inner: Box(Type))
 	TyFn(params: Vec(FnParamType), ret: Box(Type), is_once: Bool)
-	TyOwnedFn(params: Vec(FnParamType), ret: Box(Type))
 	TyWaitGroup
 	TyRawPtr
 	TyCStr
@@ -391,19 +390,6 @@ pub type TypedClosureCapture {
 	)
 }
 
-pub type TypedOwnedClosureCapture {
-	TypedOwnedClosureCapture(
-		outer_id: VarId,
-		inner_id: VarId,
-		name: String,
-		ty: Type,
-		outer_mode: ast.ParamMode,
-		capture_mode: CaptureMode,
-		mutable: Bool,
-		span: span.Span,
-	)
-}
-
 pub type Callee {
 	CalleeUser(name: String, type_args: Vec(Type))
 	CalleeExtern(name: String, c_name: String, ret_void: Bool)
@@ -670,17 +656,6 @@ pub type TypedExprKind {
 		ret_type: Type,
 		body: TypedBlock,
 	)
-	TekOwnedClosure(
-		captures: Vec(TypedOwnedClosureCapture),
-		params: Vec(TypedParam),
-		ret_type: Type,
-		body: TypedBlock,
-	)
-	TekOwnedClosureCall(
-		callee: Box(TypedExpr),
-		is_place: Bool,
-		args: Vec(TypedCallArg),
-	)
 	TekThreadScope(body: TypedBlock)
 	TekBreak
 	TekContinue
@@ -865,11 +840,6 @@ fn display_inner(ty: &Type, hide_vars: Bool) -> String {
 			let rs = display_inner(ret, hide_vars)
 			"fn({ps}) -> {rs}"
 		}
-		TyOwnedFn(params, ret) -> {
-			let ps = display_fn_params(params, hide_vars)
-			let rs = display_inner(ret, hide_vars)
-			"Fn({ps}) -> {rs}"
-		}
 		TyWaitGroup -> "WaitGroup"
 		TyRawPtr -> "RawPtr"
 		TyCStr -> "CStr"
@@ -1006,13 +976,6 @@ pub fn is_once_fn(ty: &Type) -> Bool {
 	}
 }
 
-pub fn is_owned_fn(ty: &Type) -> Bool {
-	case ty {
-		TyOwnedFn(_, _) -> True
-		_ -> False
-	}
-}
-
 pub fn is_second_class(ty: &Type) -> Bool {
 	is_view(ty) || is_fn(ty)
 }
@@ -1024,7 +987,6 @@ pub fn contains_view(ty: &Type) -> Bool {
 pub fn contains_second_class(ty: &Type) -> Bool {
 	case ty {
 		TyStrView | TySlice(_) | TyFn(_, _, _) -> True
-		TyOwnedFn(_, ret) -> contains_second_class(ret)
 		TyVec(inner)
 		| TyArray(inner, _)
 		| TyBox(inner)
@@ -1070,13 +1032,6 @@ pub fn substitute_type(ty: &Type, sub: &Map(String, Type)) -> Type {
 				vec.push(mut out, FnParamType(p.mode, substitute_type(&p.ty, sub)))
 			}
 			TyFn(out, box.new(substitute_type(ret, sub)), is_once)
-		}
-		TyOwnedFn(params, ret) -> {
-			let mut out: Vec(FnParamType) = vec.with_capacity(vec.len(params))
-			for p in params {
-				vec.push(mut out, FnParamType(p.mode, substitute_type(&p.ty, sub)))
-			}
-			TyOwnedFn(out, box.new(substitute_type(ret, sub)))
 		}
 		TyAdt(name, args) -> {
 			let mut out: Vec(Type) = vec.with_capacity(vec.len(args))
@@ -1434,8 +1389,7 @@ fn supports_structural_fast(
 		| TyChan(_)
 		| TyMutex(_)
 		| TyWaitGroup
-		| TyFn(_, _, _)
-		| TyOwnedFn(_, _) -> False
+		| TyFn(_, _, _) -> False
 		TySlice(inner) -> {
 			!require_hash && supports_structural_fast(env, inner, cap_kind, allow_params, allow_vars)
 		}
@@ -1512,8 +1466,7 @@ fn supports_structural_inner(
 		| TyChan(_)
 		| TyMutex(_)
 		| TyWaitGroup
-		| TyFn(_, _, _)
-		| TyOwnedFn(_, _) -> False
+		| TyFn(_, _, _) -> False
 		TySlice(inner) -> {
 			!require_hash
 				&& supports_structural_inner(
@@ -1881,7 +1834,6 @@ pub fn contains_arena_handle(env: &TypeEnv, ty: &Type) -> Bool {
 		| TyThread(inner)
 		| TyChan(inner) -> contains_arena_handle(env, inner)
 		TyMap(k, v) -> contains_arena_handle(env, k) || contains_arena_handle(env, v)
-		TyOwnedFn(_, ret) -> contains_arena_handle(env, ret)
 		TyAdt(name, args) -> {
 			if vec.is_empty(args) {
 				case map.get(&env.adt_flags, name) {
@@ -1924,7 +1876,6 @@ fn contains_arena_handle_inner(
 			contains_arena_handle_inner(env, k, mut visiting, depth)
 				|| contains_arena_handle_inner(env, v, mut visiting, depth)
 		}
-		TyOwnedFn(_, ret) -> contains_arena_handle_inner(env, ret, mut visiting, depth)
 		TyAdt(name, args) -> {
 			if vec.is_empty(args) {
 				case map.get(&env.adt_flags, name) {
@@ -2203,8 +2154,8 @@ test "types env display copy eq hash cycles and place extraction" {
 	let mut fp: Vec(FnParamType) = vec.new()
 	vec.push(mut fp, FnParamType(ast.ModeRef, TyString))
 	vec.push(mut fp, FnParamType(ast.ModeMut, TyInt))
-	let fn_ty = TyOwnedFn(fp, box.new(TyBool))
-	assert_eq(&type_display(&fn_ty), &"Fn(&String, mut Int) -> Bool")
+	let fn_ty = TyFn(fp, box.new(TyBool), False)
+	assert_eq(&type_display(&fn_ty), &"fn(&String, mut Int) -> Bool")
 	assert_eq(&type_display(&TyArray(box.new(TyU8), 4)), &"[U8; 4]")
 
 	let mut opt_args: Vec(Type) = vec.new()

@@ -106,7 +106,7 @@ test "mono name mangling across primitives containers and functions" {
 }
 
 test "mono positive specialization pruning topo order closures and tests" {
-	let src = "type Inner {{\n  Inner(v: Int)\n}}\ntype Outer {{\n  Outer(arr: [Inner; 2])\n}}\nfn dead_unused(x: a) -> a {{ x }}\nfn id(x: a) -> a {{ x }}\nfn main() -> Nil {{\n  let a = id(42)\n  let b = id(\"hi\")\n  let _ = a\n  let _ = str.len(&b)\n  let o = Outer([Inner(1), Inner(2)])\n  let _ = o.arr[0].v\n  let mut xs: Vec(Int) = vec.new()\n  vec.push(mut xs, 1)\n  vec.each(vec.as_slice(&xs), fn(x) {{ let _ = x }})\n  let s = \"cap\"\n  let mut f_clone: Fn(Int) -> Int = Fn(n: Int) -> Int {{ n + str.len(&s) }}\n  assert_eq(f_clone(2), 5)\n  let mut ar = arena.new()\n  let mut f_arena: Fn(Int) -> Int = Fn(n: Int) -> Int {{\n    let _ = arena.alloc(mut ar, n)\n    0\n  }}\n  let _ = f_arena(1)\n  let thr = thread.scope {{\n    let t = spawn {{ 9 }}\n    thread.join(t)\n  }}\n  let _ = thr\n  Nil\n}}\ntest \"sample mono test\" {{\n  assert_eq(id(10), 10)\n}}\n"
+	let src = "type Inner {{\n  Inner(v: Int)\n}}\ntype Outer {{\n  Outer(arr: [Inner; 2])\n}}\nfn dead_unused(x: a) -> a {{ x }}\nfn id(x: a) -> a {{ x }}\nfn main() -> Nil {{\n  let a = id(42)\n  let b = id(\"hi\")\n  let _ = a\n  let _ = str.len(&b)\n  let o = Outer([Inner(1), Inner(2)])\n  let _ = o.arr[0].v\n  let mut xs: Vec(Int) = vec.new()\n  vec.push(mut xs, 1)\n  vec.each(vec.as_slice(&xs), fn(x) {{ let _ = x }})\n  let thr = thread.scope {{\n    let t = spawn {{ 9 }}\n    thread.join(t)\n  }}\n  let _ = thr\n  Nil\n}}\ntest \"sample mono test\" {{\n  assert_eq(id(10), 10)\n}}\n"
 	case mono_source(&src) {
 		Ok(mp) -> {
 			assert(!mp.test_mode)
@@ -138,9 +138,6 @@ test "mono positive specialization pruning topo order closures and tests" {
 
 			assert_eq(vec.len(&mp.closures), 1)
 			assert_eq(vec.len(&mp.spawns), 1)
-			assert_eq(vec.len(&mp.owned_closures), 2)
-			assert(mp.owned_closures[0].clonable)
-			assert(!mp.owned_closures[1].clonable)
 		}
 		Err(d) -> assert(False, "unexpected mono error: {d.message}")
 	}
@@ -176,7 +173,7 @@ test "mono negative validation diagnostics" {
 		"not hashable",
 	)
 	assert_mono_err(
-		"fn main() -> Nil {{\n  let mut fs: Vec(Fn(Int) -> Int) = vec.new()\n  let f = Fn(x: Int) -> Int {{ x }}\n  vec.push(mut fs, Fn(x: Int) -> Int {{ x }})\n  let _ = vec.contains(vec.as_slice(&fs), &f)\n}}\n",
+		"fn main() -> Nil {{\n  let mut ms: Vec(Mutex(Int)) = vec.new()\n  let m = mutex.new(1)\n  vec.push(mut ms, mutex.new(1))\n  let _ = vec.contains(vec.as_slice(&ms), &m)\n}}\n",
 		"is not supported for type",
 	)
 	assert_mono_err(
@@ -190,14 +187,13 @@ test "mono negative validation diagnostics" {
 	let empty_fns: Vec(MonoFn) = vec.new()
 	let empty_spawns: Vec(MonoSpawn) = vec.new()
 	let empty_cls: Vec(MonoClosure) = vec.new()
-	let empty_ocs: Vec(MonoOwnedClosure) = vec.new()
 	let mut interner = types.type_interner_new()
 	let mut bad_chan_ids: Vec(types.TypeId) = vec.new()
 	vec.push(
 		mut bad_chan_ids,
 		types.type_intern(mut interner, &types.TyChan(box.new(types.TyThread(box.new(types.TyInt))))),
 	)
-	case validate_mono_program(&empty_fns, &empty_spawns, &empty_cls, &empty_ocs, &bad_chan_ids, mut interner, &types.type_env_new()) {
+	case validate_mono_program(&empty_fns, &empty_spawns, &empty_cls, &bad_chan_ids, mut interner, &types.type_env_new()) {
 		Ok(_) -> assert(False, "expected validate_mono_program rejection for Chan(Thread)")
 		Err(d) -> assert(str.contains(&d.message, "`Chan` cannot hold values"))
 	}

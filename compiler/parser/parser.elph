@@ -948,37 +948,17 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 		)
 	}
 
-	if peek_is_ident_named(&p, "once") {
-		let idx_n = peek_idx(&p) + 1
-		let once_tag = if idx_n < vec.len(&p.tokens) {
-			case &p.tokens[idx_n].kind {
-				lexer.TkFn -> 1
-				lexer.TkUpperIdent(un) -> if str.eq(un, "Fn") { 2 } else { 0 }
-				_ -> 0
-			}
-		} else {
-			0
-		}
-		if once_tag == 1 {
-			let start = advance(mut p)
-			return Err(
-				span.diag_with_help(
-					span.diag_new(
-						"`once fn` syntax was removed; the compiler infers at-most-once closure parameters automatically",
-						start,
-					),
-					"write `fn(...)` instead of `once fn(...)`",
-				),
-			)
-		} else if once_tag == 2 {
-			let start = advance(mut p)
-			return Err(
+	if peek_is_ident_named(&p, "once") && peek_next_is(&p, &lexer.TkFn) {
+		let start = advance(mut p)
+		return Err(
+			span.diag_with_help(
 				span.diag_new(
-					"`once` was removed; write `Fn(...)` for escaping closures or `fn(...)` for scoped closures",
+					"`once fn` syntax was removed; the compiler infers at-most-once closure parameters automatically",
 					start,
 				),
-			)
-		}
+				"write `fn(...)` instead of `once fn(...)`",
+			),
+		)
 	}
 
 	if check(&p, &lexer.TkFn) {
@@ -999,16 +979,10 @@ fn parse_type_expr(p: mut Parser) -> Result(ast.TypeExpr, span.Diagnostic) {
 
 	if peek_is_upper_named(&p, "Fn") && peek_next_is(&p, &lexer.TkLParen) {
 		let start = advance(mut p)
-		let sig_span = parse_fn_type_sig(mut p)?
-		let FnTypeSigSpan(sig, end) = sig_span
-		return Ok(
-			ast.TypeExpr(
-				None,
-				"__OwnedFn",
-				vec.new(),
-				None,
-				Some(sig),
-				span.span_merge(start, end),
+		return Err(
+			span.diag_with_help(
+				span.diag_new("escaping owned closures (`Fn(...)`) were removed", start),
+				"use a scoped `fn(...)` parameter or an explicit struct/ADT instead",
 			),
 		)
 	}
@@ -1799,14 +1773,11 @@ fn parse_primary(p: mut Parser) -> Result(ast.Expr, span.Diagnostic) {
 		}
 		PdUpperIdent(is_fn_closure) -> {
 			if is_fn_closure {
-				let start = advance(mut p)
-				let cr = parse_closure_rest(mut p)?
-				let ClosureRest(params, ret_type, body) = cr
-				let end = body.span
-				Ok(
-					ast.Expr(
-						ast.EkOwnedClosure(params, ret_type, body),
-						span.span_merge(start, end),
+				let _ = advance(mut p)
+				Err(
+					span.diag_with_help(
+						span.diag_new("escaping owned closures (`Fn(...)`) were removed", sp),
+						"use a scoped `fn(...)` closure or an explicit struct/ADT instead",
 					),
 				)
 			} else {
@@ -2524,7 +2495,7 @@ fn expr_to_assign_target(expr: ast.Expr) -> Result(ast.AssignTarget, span.Diagno
 }
 
 test "parser constructs and error diagnostics" {
-	let valid_src = "import \"../span\"\nimport p \"../ast\"\npub const LIMIT: Int = 10\npub type Pair(a) {{ Pair(first: a, second: a) }}\nfn add(pair: Pair(Int), bonus: Int) -> Int {{\n  let Pair(first:, second:) = pair\n  let mut total = first + second * 2\n  total += bonus\n  let _ = total |> int.to_string\n  if total > 10 {{\n    total\n  }} else if total == 10 {{\n    0\n  }} else {{\n    -1\n  }}\n}}\ntest \"smoke\" {{\n  let mut arr = [0; 4]\n  let f: Fn(Int) -> Int = Fn(x: Int) -> Int {{ x + 1 }}\n  let _ = fn(y) {{ y + 1 }}\n  let _ = spawn clone(arr) f(arr[0])\n  let _ = thread.scope {{ 1 }}\n  for i in 0..<4 {{\n    arr[i] = i\n  }}\n  while let Some(v) = Some(1) {{\n    let Some(x) = Some(v) else {{ break }}\n    case x {{\n      -5..=0 | 1 -> arr[0] = 9\n      _ -> break\n    }}\n  }}\n  let msg = \"hi {{1 + 2}}\"\n  assert(!str.is_empty(&msg))\n}}\n"
+	let valid_src = "import \"../span\"\nimport p \"../ast\"\npub const LIMIT: Int = 10\npub type Pair(a) {{ Pair(first: a, second: a) }}\nfn add(pair: Pair(Int), bonus: Int) -> Int {{\n  let Pair(first:, second:) = pair\n  let mut total = first + second * 2\n  total += bonus\n  let _ = total |> int.to_string\n  if total > 10 {{\n    total\n  }} else if total == 10 {{\n    0\n  }} else {{\n    -1\n  }}\n}}\ntest \"smoke\" {{\n  let mut arr = [0; 4]\n  let _ = fn(y) {{ y + 1 }}\n  let _ = spawn clone(arr) arr[0]\n  let _ = thread.scope {{ 1 }}\n  for i in 0..<4 {{\n    arr[i] = i\n  }}\n  while let Some(v) = Some(1) {{\n    let Some(x) = Some(v) else {{ break }}\n    case x {{\n      -5..=0 | 1 -> arr[0] = 9\n      _ -> break\n    }}\n  }}\n  let msg = \"hi {{1 + 2}}\"\n  assert(!str.is_empty(&msg))\n}}\n"
 	let m = case parse_source(&valid_src) {
 		Ok(mod_ast) -> mod_ast
 		Err(d) -> {
@@ -2738,10 +2709,13 @@ test "parser contextual once fn removal diagnostic" {
 		Ok(_) -> assert(False, "expected removal error for once fn")
 		Err(d) -> assert(str.contains(&d.message, "`once fn` syntax was removed"), "got: {d.message}")
 	}
-	let bad_src = "fn run(f: once Fn(Int) -> Int) -> Int {{ 0 }}\n"
-	case parse_source(&bad_src) {
-		Ok(_) -> assert(False, "expected removal error for once Fn")
-		Err(d) -> assert(str.contains(&d.message, "`once` was removed"), "got: {d.message}")
+	case parse_source("fn f() -> Fn(Int) -> Int {{ Fn(x: Int) -> Int {{ x }} }}\n") {
+		Ok(_) -> assert(False, "expected removal error for Fn type")
+		Err(d) -> assert(str.contains(&d.message, "escaping owned closures"), "got: {d.message}")
+	}
+	case parse_source("fn f() -> Nil {{ let g = Fn(x: Int) -> Int {{ x }} let _ = g }}\n") {
+		Ok(_) -> assert(False, "expected removal error for Fn expr")
+		Err(d) -> assert(str.contains(&d.message, "escaping owned closures"), "got: {d.message}")
 	}
 }
 
